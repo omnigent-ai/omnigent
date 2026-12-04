@@ -8,20 +8,21 @@ import json
 import logging
 import secrets
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from omnigent.db.utils import builtin_agent_id
+from omnigent.db.utils import builtin_agent_id, generate_item_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import NewConversationItem, parse_item_data
+from omnigent.entities import CompactionData, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -32,6 +33,7 @@ from omnigent.server.schemas import SessionCreateRequest
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
+    MAX_IMPORT_ITEMS,
     ImportSource,
     title_from_items,
 )
@@ -40,24 +42,23 @@ from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labels
 
 _logger = logging.getLogger(__name__)
 
-# Upper bound on items in one imported session, shared by the CLI-normalized
-# ``/imports`` body and the host-streamed ``/imports/local`` path.
-_MAX_IMPORT_ITEMS = 100_000
 _LOCAL_IMPORT_STREAM_ERROR_MESSAGE = (
     "The local session import stopped unexpectedly. Retry the import or contact an administrator."
 )
 
 
-def _record_local_import_failure() -> tuple[str, str]:
-    """Log the active import exception and return its safe client correlation data."""
+def _record_local_import_failure(error: OmnigentError) -> tuple[str, str]:
+    """Log the import exception and return its safe client correlation data."""
     error_id = f"err_{secrets.token_hex(16)}"
-    _logger.exception(
+    _logger.error(
         "Local session import failed; error_id=%s",
         error_id,
         extra={"error_id": error_id},
+        exc_info=error,
     )
     return error_id, f"{_LOCAL_IMPORT_STREAM_ERROR_MESSAGE} Error ID: {error_id}."
 
@@ -99,7 +100,10 @@ class ImportSessionRequest(BaseModel):
     # the transcript came from and resumes there. Bound only alongside a
     # workspace (the workspace-required-for-host check constraint).
     host_id: str | None = None
-    items: list[ImportItemInput] = Field(min_length=1, max_length=_MAX_IMPORT_ITEMS)
+    # The harness had archived this session (e.g. ``codex archive``); the
+    # imported conversation is archived too instead of landing in the sidebar.
+    archived: bool = False
+    items: list[ImportItemInput] = Field(min_length=1, max_length=MAX_IMPORT_ITEMS)
 
     @field_validator("external_session_id")
     @classmethod
@@ -133,7 +137,7 @@ class LocalImportRequest(BaseModel):
     # A specific harness, or "all" to import from every supported harness on
     # the host in one batch (each imported session keeps its own source).
     source: ImportSource | Literal["all"]
-    limit: int = Field(default=10, ge=1, le=100)
+    limit: int = Field(default=10, ge=1, le=1000)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("session_id")
@@ -258,9 +262,10 @@ async def _stream_local_sessions_from_host(
 
     Sends a recent or exact import frame and drains the per-request queue the
     tunnel fills: each ``host.import_local_session`` frame yields one session
-    dict (``{total, external_session_id, workspace, items, title, source}``); the
-    terminal ``host.import_local_done`` ends the stream. The caller persists each
-    session as it arrives, so a large batch never buffers in one frame.
+    dict (``{total, external_session_id, workspace, items, title, source,
+    archived}``); the terminal ``host.import_local_done`` ends the stream. The
+    caller persists each session as it arrives, so a large batch never buffers
+    in one frame.
 
     :raises OmnigentError: If the host connection drops, a frame times out, or
         the host reports a read failure.
@@ -295,7 +300,7 @@ async def _stream_local_sessions_from_host(
         while True:
             try:
                 kind, data = await asyncio.wait_for(queue.get(), timeout=_HOST_IMPORT_TIMEOUT_S)
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise OmnigentError(
                     f"host '{host_conn.host_id}' stalled mid-import "
                     f"(no session within {_HOST_IMPORT_TIMEOUT_S:.0f}s)",
@@ -328,6 +333,27 @@ async def _stream_local_sessions_from_host(
         host_conn.pending_import_local.pop(request_id, None)
 
 
+def _anchor_compactions(items: list[NewConversationItem]) -> list[NewConversationItem]:
+    """Point each imported compaction at the stored item it follows, or itself when first.
+
+    Only anchors get a minted ``stable_id``, since the store looks up every stable id.
+    """
+    anchored = list(items)
+    for index, item in enumerate(items):
+        if not isinstance(item.data, CompactionData):
+            continue
+        boundary = index - 1 if index else index
+        if anchored[boundary].stable_id is None:
+            anchored[boundary] = anchored[boundary].model_copy(
+                update={"stable_id": generate_item_id(anchored[boundary].type)}
+            )
+        boundary_id = anchored[boundary].stable_id
+        anchored[index] = anchored[index].model_copy(
+            update={"data": item.data.model_copy(update={"last_item_id": boundary_id})}
+        )
+    return anchored
+
+
 def create_imports_router(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -350,7 +376,11 @@ def create_imports_router(
         user_id: str | None,
         native_title: str | None = None,
         project_id: str | None = None,
+        project_explicit: bool = True,
         host_id: str | None = None,
+        archived: bool = False,
+        replace_conversation_id: str | None = None,
+        request_headers: Mapping[str, str] | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -362,8 +392,12 @@ def create_imports_router(
         session to the host that read the transcript (``/imports/local``), so
         resuming defaults to the machine the workspace lives on; bound only
         alongside a workspace (the ``ck_conversations_workspace_required_for_host``
-        check constraint). Caller handles the already-imported / force decision
-        first. Returns ``(conversation id, title)``.
+        check constraint). ``archived`` files the session under Archived
+        sessions when the harness had archived it. ``request_headers`` are the
+        import request's; the desktop app's browser-tool header labels the
+        session as on a create. Caller authorizes any
+        ``replace_conversation_id``; replacement waits until validation
+        succeeds. Returns ``(conversation id, title)``.
         """
         native_agent = native_coding_agent_for_harness(f"{source}-native")
         if native_agent is None:
@@ -389,11 +423,19 @@ def create_imports_router(
             # resume lands on the right machine. Requires a workspace (check
             # constraint), so only set host_id when one is recorded.
             if host_id is not None:
+                # Host ownership must still hold when the import is persisted.
+                if host_store is not None:
+                    await asyncio.to_thread(
+                        resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+                    )
                 create_kwargs["host_id"] = host_id
         if project_id is not None:
             create_kwargs["project_id"] = project_id
+        create_body = SessionCreateRequest(**create_kwargs)
+        if not project_explicit:
+            create_body.model_fields_set.discard("project_id")
         resolved_create = await resolve_project_session_create(
-            body=SessionCreateRequest(**create_kwargs),
+            body=create_body,
             user_id=user_id,
             project_store=project_store,
         )
@@ -401,6 +443,11 @@ def create_imports_router(
         workspace = resolved_create.body.workspace
         resolved_host_id = resolved_create.body.host_id
         title = (native_title or "").strip() or title_from_items(items)
+        conversation_id = _import_conversation_id(source, external_session_id)
+        if replace_conversation_id == conversation_id:
+            await conversation_store.delete_conversation(
+                conversation_id, preserve_host_binding=resolved_host_id
+            )
         try:
             conversation = await asyncio.to_thread(
                 conversation_store.create_conversation,
@@ -408,7 +455,7 @@ def create_imports_router(
                 agent_id=agent_id,
                 host_id=resolved_host_id,
                 workspace=workspace,
-                conversation_id=_import_conversation_id(source, external_session_id),
+                conversation_id=conversation_id,
                 project_id=resolved_create.project_id,
             )
         except ConversationAlreadyExistsError as exc:
@@ -422,13 +469,22 @@ def create_imports_router(
                 conversation.id,
                 external_session_id,
             )
-            await asyncio.to_thread(conversation_store.append, conversation.id, items)
+            await asyncio.to_thread(
+                conversation_store.append, conversation.id, _anchor_compactions(items)
+            )
             labels = {
                 **native_agent.presentation_labels,
                 IMPORT_SOURCE_LABEL_KEY: source,
                 IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY: external_session_id,
+                **browser_agent_tools_creation_labels(request_headers or {}),
             }
             await asyncio.to_thread(conversation_store.set_labels, conversation.id, labels)
+            if archived:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation_with_changes,
+                    conversation.id,
+                    archived=True,
+                )
             if permission_store is not None and user_id is not None:
                 await asyncio.to_thread(permission_store.ensure_user, user_id)
                 await asyncio.to_thread(
@@ -440,6 +496,8 @@ def create_imports_router(
         except Exception:
             await conversation_store.delete_conversation(conversation.id)
             raise
+        if replace_conversation_id is not None and replace_conversation_id != conversation.id:
+            await conversation_store.delete_conversation(replace_conversation_id)
         return conversation.id, title
 
     @router.post(
@@ -463,6 +521,7 @@ def create_imports_router(
             body.external_session_id,
         )
         if existing is not None:
+            await require_session_scope(request, existing.id)
             await require_access(
                 user_id,
                 existing.id,
@@ -478,9 +537,15 @@ def create_imports_router(
                     code=ErrorCode.CONFLICT,
                 )
 
-        if existing is not None:
-            await conversation_store.delete_conversation(existing.id)
-
+        project_explicit = "project_id" in body.model_fields_set
+        if agent_scope_enabled(request):
+            body.project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                existing.id if existing is not None else None,
+                body.project_id,
+                project_explicit,
+            )
         session_id, _title = await _persist_import(
             source=body.source,
             external_session_id=body.external_session_id,
@@ -489,7 +554,11 @@ def create_imports_router(
             user_id=user_id,
             native_title=body.title,
             project_id=body.project_id,
+            project_explicit=project_explicit,
             host_id=body.host_id,
+            archived=body.archived,
+            replace_conversation_id=existing.id if existing is not None else None,
+            request_headers=request.headers,
         )
 
         response.status_code = 201
@@ -531,6 +600,8 @@ def create_imports_router(
         host_conn: HostConnection,
         counts: dict[str, int],
         failures: list[ImportFailureRef],
+        request_headers: Mapping[str, str],
+        project_id: str | None = None,
     ) -> AsyncIterator[ImportedSessionRef]:
         """Import the host's requested sessions, one at a time.
 
@@ -589,7 +660,7 @@ def create_imports_router(
                 or source is None
                 # Mirror the /imports item cap so one oversized transcript can't
                 # balloon a batch import's memory.
-                or len(raw_items) > _MAX_IMPORT_ITEMS
+                or len(raw_items) > MAX_IMPORT_ITEMS
             ):
                 _fail(
                     external_session_id,
@@ -619,7 +690,11 @@ def create_imports_router(
                     workspace=workspace if isinstance(workspace, str) else None,
                     user_id=user_id,
                     native_title=native_title if isinstance(native_title, str) else None,
+                    project_id=project_id,
+                    project_explicit=False,
                     host_id=body.host_id,
+                    archived=session.get("archived") is True,
+                    request_headers=request_headers,
                 )
             except OmnigentError as exc:
                 # A create that lost the dedup race collides on the deterministic
@@ -632,6 +707,15 @@ def create_imports_router(
                 continue
             except ValueError:
                 _fail(external_session_id, source, "This session's data could not be imported.")
+                continue
+            except HTTPException:
+                # Host authorization can change during a batch. Retain the
+                # per-session failure handling instead of aborting the batch.
+                _fail(
+                    external_session_id,
+                    source,
+                    "This session's host is no longer available to you.",
+                )
                 continue
             counts["imported"] += 1
             yield ImportedSessionRef(session_id=session_id, title=title)
@@ -672,15 +756,26 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
         try:
-            async for ref in _import_local_core(body, user_id, host_conn, counts, failures):
+            async for ref in _import_local_core(
+                body, user_id, host_conn, counts, failures, request.headers, project_id
+            ):
                 sessions.append(ref)
         except OmnigentError as exc:
-            error_id, message = _record_local_import_failure()
+            error_id, message = _record_local_import_failure(exc)
             return JSONResponse(
                 status_code=exc.http_status,
                 content={
@@ -724,6 +819,15 @@ def create_imports_router(
         retry is idempotent). Request validation still fails ahead of the stream
         with the usual HTTP error.
         """
+        project_id = None
+        if agent_scope_enabled(request):
+            project_id = await asyncio.to_thread(
+                request.app.state.agent_session_scope.project_for_create,
+                request,
+                None,
+                None,
+                False,
+            )
         user_id, host_conn = _resolve_import_target(request, body)
 
         async def _events() -> AsyncIterator[bytes]:
@@ -731,14 +835,16 @@ def create_imports_router(
             failures: list[ImportFailureRef] = []
             error: tuple[str, str] | None = None
             try:
-                async for ref in _import_local_core(body, user_id, host_conn, counts, failures):
+                async for ref in _import_local_core(
+                    body, user_id, host_conn, counts, failures, request.headers, project_id
+                ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
                     )
-            except OmnigentError:
+            except OmnigentError as exc:
                 # The read dropped/stalled mid-stream. The 200 + partial body is
                 # already sent, so report the failure inline rather than raising.
-                error = _record_local_import_failure()
+                error = _record_local_import_failure(exc)
             # Per-session failures (with reasons) after the successes so the
             # caller can name each one, not just count them.
             for failure in failures:

@@ -19,6 +19,32 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
+
+from pydantic import BaseModel, ConfigDict
+
+# The most automatic retries of a failed startup a task can have, and how many a
+# create that leaves them out gets on a server that supports retries.
+MAX_SCHEDULED_TASK_RETRIES = 5
+DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
+# What a due occurrence can do while the task's previous run is still going.
+ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
+SCHEDULED_TASK_OVERLAP_MODES: tuple[str, ...] = get_args(ScheduledTaskOverlapMode)
+
+
+class ScheduledRunLogContext(BaseModel):
+    """Occurrence identity retained with a saved prompt across replica changes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    task_id: str
+    run_id: str
+    task_workspace_id: int
+    scheduled_at: int
+    trigger_key: str | None = None
+    target: str
+    session_mode: str
 
 
 @dataclass
@@ -28,7 +54,7 @@ class ScheduledTask:
 
     A task's trigger is a required recurring ``rrule``.
 
-    :param id: UUID primary key (bare 32-char hex string, no dashes).
+    :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
     :param name: Human-readable task name, e.g. ``"nightly triage"``.
     :param prompt: The instruction dispatched to the agent on each firing.
@@ -45,32 +71,62 @@ class ScheduledTask:
         ``"claude-opus-4-7"``. ``None`` means use the agent default.
     :param reasoning_effort: Per-task reasoning-effort hint, e.g. ``"high"``.
         ``None`` means use the agent default.
-    :param permission_mode: Per-task permission mode for native coding harnesses
-        that support one (currently Claude Code), e.g. ``"acceptEdits"`` or
-        ``"bypassPermissions"``. The fire path turns it into the runner's
-        ``["--permission-mode", <value>]`` terminal launch args. ``None`` means
-        use the agent's configured default.
+    :param permission_mode: Harness-specific permission or execution mode.
+        The fire path translates it into that harness's launch options.
+        ``None`` means use the agent's configured default.
+    :param mcp_services: MCP services every fired session starts with, as the
+        deployment's service names, e.g. ``("github", "linear")``. The server's
+        session MCP selection turns them into session labels at fire time.
+        Empty means fired sessions get no MCP selection.
     :param max_cost_usd: Optional per-firing cost budget in USD. When set, the
         fire path attaches a ``cost_budget`` policy to each spawned session that
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
-    :param workspace: Absolute existing path where a fired session's connected
-        host runner should start. ``None`` only for legacy or invalid rows.
-    :param base_branch: Reserved legacy column; scheduled tasks currently do
-        not create git worktrees at fire time.
-    :param execution_target: Reserved legacy column; scheduled tasks currently
-        run only on ``"connected_host"``.
+    :param notifications: Whether the sessions its runs start, and the sessions
+        those runs launch, notify ``user_id``. ``False`` starts them muted;
+        sessions already started keep their own mute.
+    :param max_retries: How many times a run whose startup failed before its
+        prompt reached the agent is started again, e.g. ``3``. ``0`` (the
+        default) never retries.
+    :param overlap_mode: What a due occurrence does while the task's previous
+        run is still going: ``"allow"`` (default) starts it anyway, ``"skip"``
+        records it as a skipped run, and ``"queue"`` starts it once the previous
+        run finishes, keeping at most one queued.
+    :param session_mode: ``"new"`` (default) starts a new session per firing;
+        ``"continue"`` sends each firing's prompt into ``session_id``.
+    :param session_id: The session a ``"continue"`` task sends its prompt to.
+        ``None`` until its first firing creates one, unless the owner picked an
+        existing session.
+    :param source_session_id: The session each firing copies. Every run starts a
+        new session that begins with that session's history. ``None`` for a
+        task whose runs start empty.
+    :param workflow_id: The saved workflow every run starts as a run of, e.g.
+        ``"0123456789abcdef0123456789abcdef"``. ``prompt`` holds the message that
+        runs it. ``None`` for a task saved without one, whose prompt may still
+        run a workflow in the form older servers wrote (see
+        :func:`~omnigent.server.scheduled.workflow_automations.task_workflow_id`).
+    :param workspace: Connected-host directory or managed-sandbox repository URL.
+        ``None`` uses the execution target's default workspace.
+    :param base_branch: Create a random worktree from this ref for each new
+        session. ``None`` runs in the selected workspace; ``"HEAD"`` opts in.
+    :param execution_target: ``"connected_host"`` for a pinned host, or
+        ``"managed_sandbox"`` for a fresh sandbox per occurrence.
     :param host_id: Specific connected host to run on. ``None`` only for legacy
         or invalid rows.
     :param state: Lifecycle state — one of ``"active"``, ``"paused"``,
-        ``"deleted"``. Defaults to ``"active"``.
+        ``"deleted"``, or ``"completed"`` once a schedule has no remaining
+        occurrences. Defaults to ``"active"``.
     :param last_run_at: Unix epoch seconds of the most recent firing, or
         ``None`` if it has never fired.
-    :param last_run_conversation_id: Conversation created by the most recent
+    :param last_run_conversation_id: Conversation used by the most recent
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
+    :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
+        agent set for its own session, or ``"timer"`` for a wake an agent set with
+        ``sys_timer_set``. Clients list both apart from automations, and only a
+        timer is scheduled and fired differently.
     """
 
     id: str
@@ -85,7 +141,16 @@ class ScheduledTask:
     model_override: str | None = None
     reasoning_effort: str | None = None
     permission_mode: str | None = None
+    mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    notifications: bool = True
+    max_retries: int = 0
+    overlap_mode: str = "allow"
+    session_mode: str = "new"
+    kind: str = "automation"
+    session_id: str | None = None
+    source_session_id: str | None = None
+    workflow_id: str | None = None
     workspace: str | None = None
     base_branch: str | None = None
     execution_target: str = "connected_host"
@@ -95,6 +160,14 @@ class ScheduledTask:
     last_run_conversation_id: str | None = None
     updated_at: int | None = None
     account_generation: str | None = None
+    next_run_at: int | None = None
+    project_id: str | None = None
+    delegation_ref: str | None = None
+
+    @property
+    def continues_session(self) -> bool:
+        """Whether the next firing sends its prompt into an existing session."""
+        return self.session_mode == "continue" and self.session_id is not None
 
 
 @dataclass
@@ -104,11 +177,13 @@ class ScheduledTaskRun:
     table.
 
     :param id: UUID primary key (bare 32-char hex string, no dashes).
-    :param scheduled_task_id: The task this run belongs to (a bare 32-char hex
-        UUID string).
-    :param status: Lifecycle state — one of ``"scheduled"``, ``"running"``,
+    :param scheduled_task_id: The ID of the task this run belongs to; by default a
+        bare 32-char hex UUID.
+    :param status: Lifecycle state — one of ``"scheduled"``, ``"starting"``, ``"running"``,
         ``"succeeded"``, ``"failed"``, ``"skipped"``.
-    :param scheduled_at: Unix epoch seconds the firing was scheduled for.
+    :param scheduled_at: Unix epoch seconds. Persistent dispatch records the
+        occurrence's scheduled time; legacy timers record when the fire worker
+        began handling the firing, before dispatch.
     :param conversation_id: Conversation created by this firing, or ``None``
         before dispatch / after the conversation is deleted.
     :param fired_at: Unix epoch seconds dispatch began, or ``None``.
@@ -118,6 +193,10 @@ class ScheduledTaskRun:
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
+    :param prompt_dispatch: ``"not_started"`` from the claim until the run's
+        prompt is about to leave its executor, then ``"started"``. ``None`` on a
+        run that was never claimed, or was claimed by a release that doesn't
+        record it.
     """
 
     id: str
@@ -129,3 +208,8 @@ class ScheduledTaskRun:
     finished_at: int | None = None
     error: str | None = None
     error_code: str | None = None
+    workspace_id: int = 0
+    trigger_key: str | None = None
+    host_id: str | None = None
+    lease_expires_at: int | None = None
+    prompt_dispatch: str | None = None

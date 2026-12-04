@@ -3,8 +3,8 @@ default:
 
 export FASTLANE_SKIP_UPDATE_CHECK := "1"
 
-# iOS device override (default: iPhone 17 Pro)
-DEVICE := env("OMNIGENT_IOS_SIMULATOR", "iPhone 17 Pro")
+# iOS simulator name override (default: an available iPhone, preferring a booted one)
+DEVICE := env("OMNIGENT_IOS_SIMULATOR", "")
 
 # --- uv Python env ---
 
@@ -15,6 +15,12 @@ _check-uv:
 
 _ensure-uv:
     uv sync --extra all --group dev
+
+# Installs the pre-commit and pre-push git hooks (see default_install_hook_types
+# in .pre-commit-config.yaml). Worktrees share the main checkout's .git, so one
+# install covers all of them.
+_ensure-hooks: _ensure-uv
+    uv run --no-sync pre-commit install
 
 # --- iOS Ruby dependencies ---
 
@@ -32,8 +38,43 @@ _install-omnidev:
 _check-omnidev:
     command -v omnidev >/dev/null 2>&1
 
+# Reinstall unless the installed omnidev was built from this checkout's omnidev source (committed
+# tree, local edits, untracked files). The binary reports its own build fingerprint via --source-id.
 _ensure-omnidev:
-    command -v omnidev >/dev/null 2>&1 || just _install-omnidev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
+    reported_id() { omnidev --source-id 2>/dev/null | sed -n "s/^omnidev-source-id //p"; }
+    if [ ! -e .git ]; then
+        # Not a git checkout (e.g. a source archive): nothing to compare, so keep an installed binary.
+        if command -v omnidev >/dev/null 2>&1; then exit 0; fi
+        source_id=unknown
+    elif ! source_id=$({ git rev-parse HEAD:dev/omnidev \
+        && git diff --no-ext-diff --no-textconv --no-color --binary HEAD -- dev/omnidev \
+        && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin); then
+        echo "warning: could not fingerprint dev/omnidev, so omnidev is rebuilt on every run" >&2
+        # One-off ID: never matches an installed binary, yet still lets the check below verify this build.
+        source_id="unfingerprinted-$$-$(date +%s)"
+    fi
+    if command -v omnidev >/dev/null 2>&1 && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
+    echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
+    if ! OMNIDEV_SOURCE_ID=$source_id just _install-omnidev; then
+        # Offline, an old toolchain or a broken build: keep a working setup rather than block `just dev`.
+        if ! command -v omnidev >/dev/null 2>&1; then exit 1; fi
+        echo "warning: could not rebuild omnidev (see the cargo output above); running the installed one," \
+            "which may be stale" >&2
+        exit 0
+    fi
+    hash -r  # the check above may have cached the path of an older omnidev
+    if [ "$(reported_id)" != "$source_id" ]; then
+        if binary=$(command -v omnidev); then
+            echo "error: $binary still isn't this checkout's build after reinstalling (another omnidev" \
+                "earlier on PATH, or the new build fails to start); check with: omnidev --source-id" >&2
+        else
+            echo "error: cargo installed omnidev, but cargo's bin dir is not on PATH" >&2
+        fi
+        exit 1
+    fi
 
 # --- Aggregate setup checks / installs ---
 
@@ -41,13 +82,15 @@ _ensure-omnidev:
 check: _check-uv _check-ios _check-omnidev
 
 [group('setup')]
-ensure: _ensure-uv _ensure-ios _ensure-omnidev
+ensure: _ensure-uv _ensure-hooks _ensure-ios _ensure-omnidev
 
 # --- Local dev ---
 
+# Local dev pod; `just dev ui` runs only the UI against a remote server.
 [group('dev')]
-dev: _ensure-omnidev
-    omnidev
+[positional-arguments]
+dev *args: _ensure-omnidev
+    omnidev "$@"
 
 [group('dev')]
 dev-mobile: _ensure-omnidev
@@ -105,7 +148,18 @@ generate-theme-palettes: _ensure-web
 # --- Electron desktop app ---
 
 _ensure-electron:
-    cd web/electron && test -d node_modules || pnpm install
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd web/electron
+    test -d node_modules || pnpm install
+    # A macOS package is built for both CPUs and each needs its own native
+    # Keychain binding, but a plain install fetches only this machine's.
+    if [ "$(uname)" = "Darwin" ] && ! node -e '
+        const fromKeyring = require("node:module").createRequire(require.resolve("@napi-rs/keyring"));
+        for (const cpu of ["x64", "arm64"]) fromKeyring.resolve(`@napi-rs/keyring-darwin-${cpu}`);
+    ' 2>/dev/null; then
+        (cd ../.. && pnpm install --filter ./web --filter ./web/electron --cpu x64 --cpu arm64)
+    fi
 
 [group('electron')]
 electron-dev: _ensure-web _ensure-electron
@@ -195,6 +249,57 @@ electron-run *flags:
         open -n "$app"
     fi
 
+#   set <url>[,<url>...] [--internal]   offer servers; --internal sets databricksInternalFeaturesEnabled
+#   import                              copy this Mac's MDM values for the release app
+#   show | clear
+# Relaunch to apply. Real MDM profiles and release builds are untouched.
+# Test managed preferences for local builds (ai.omnigent.desktop-dev).
+[group('electron')]
+[positional-arguments]
+electron-mdm cmd="show" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ "$(uname)" = "Darwin" ] || { echo "electron-mdm is macOS-only."; exit 1; }
+    domain=ai.omnigent.desktop-dev
+    managed="/Library/Managed Preferences/ai.omnigent.desktop.plist"
+    usage="usage: just electron-mdm [set <url>[,<url>...] [--internal] | import | show | clear]"
+    unset_all() {
+        defaults delete "$domain" serverUrls 2>/dev/null || true
+        defaults delete "$domain" databricksInternalFeaturesEnabled 2>/dev/null || true
+    }
+    cmd="${1:-show}"
+    shift || true
+    case "$cmd" in
+        set)
+            [ $# -ge 1 ] || { echo "$usage"; exit 2; }
+            IFS=',' read -ra urls <<< "$1"
+            shift
+            internal=0
+            for f in "$@"; do
+                case "$f" in
+                    --internal) internal=1 ;;
+                    *) echo "unknown flag: $f"; echo "$usage"; exit 2 ;;
+                esac
+            done
+            unset_all
+            defaults write "$domain" serverUrls -array "${urls[@]}"
+            [ "$internal" = 0 ] || defaults write "$domain" databricksInternalFeaturesEnabled -bool true
+            ;;
+        import)
+            [ -r "$managed" ] || { echo "No managed preferences for ai.omnigent.desktop on this Mac."; exit 1; }
+            # import merges, so drop the old values first for an exact copy.
+            unset_all
+            defaults import "$domain" "$managed"
+            ;;
+        clear) unset_all ;;
+        show) ;;
+        *) echo "$usage"; exit 2 ;;
+    esac
+    for key in serverUrls databricksInternalFeaturesEnabled; do
+        printf '%s = ' "$key"
+        defaults read "$domain" "$key" 2>/dev/null || echo "(unset)"
+    done
+
 # --- Lint ---
 
 [group('lint')]
@@ -204,6 +309,10 @@ lint: _ensure-uv
 [group('lint')]
 lint-all: _ensure-uv
     uv run --no-sync pre-commit run --all-files
+
+# Install (or reinstall) the git hooks without the rest of `just ensure`.
+[group('lint')]
+hooks: _ensure-hooks
 
 [group('lint')]
 typecheck-python: _ensure-uv
@@ -221,3 +330,11 @@ lint-ts:
 [group('lint')]
 normalize-locks: _ensure-uv
     uv run --no-sync scripts/normalize_uv_lock_registry.py uv.lock || true
+
+# Resolve the declared dependencies through a package mirror without writing
+# uv.lock; fails when a floor needs a release the mirror does not serve yet.
+# Dependency groups resolve too, so a dev-only gap can fail it as well.
+# No `_ensure-uv`: its `uv sync` would re-resolve and rewrite uv.lock first.
+[group('lint')]
+check-internal-mirror index="https://pypi-proxy.cloud.databricks.com/simple":
+    uv lock --dry-run --default-index {{ index }}

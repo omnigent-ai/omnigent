@@ -13,6 +13,7 @@ runner is needed), and the GET read path that surfaces it.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +25,18 @@ from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.routes._auth_helpers import attribution_user
 from omnigent.server.routes.sessions import _build_new_item
+from omnigent.server.scheduled.schedule import timer_rule
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -38,6 +44,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.helpers import create_test_agent
 
 _RUNNER_BINDING_TOKEN = "runner-created-by-token"
@@ -148,7 +155,9 @@ def _seed_items(db_uri: str, session_id: str) -> None:
 
 
 @pytest.fixture()
-def auth_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
+def auth_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> FastAPI:
     """App with ``permission_store`` enabled so auth is active.
 
     Uses header-mode auth so tests can authenticate via
@@ -173,6 +182,7 @@ def auth_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
         comment_store=SqlAlchemyCommentStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=True),
+        runner_tunnel_tokens=getattr(request, "param", None),
     )
 
 
@@ -316,6 +326,175 @@ async def test_post_event_uses_runner_supplied_created_by(
     items = await asyncio.to_thread(SqlAlchemyConversationStore(db_uri).list_items, session_id)
     [persisted] = items.data
     assert persisted.created_by == "bob@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth_app",
+    [None, frozenset({_RUNNER_BINDING_TOKEN, "different-runner-token"})],
+    indirect=True,
+    ids=["no-global-token", "global-token"],
+)
+@pytest.mark.parametrize("binding", ["token-bound", "different-token", "stable-id"])
+@pytest.mark.parametrize(
+    "event,args",
+    [
+        (
+            {
+                "type": "external_codex_approval_mode_change",
+                "data": {"terminal_launch_args": ["--sandbox", "read-only"]},
+            },
+            ["--sandbox", "read-only"],
+        ),
+        (
+            {
+                "type": "external_permission_mode_change",
+                "data": {"permission_mode": "default", "initial_observation": False},
+            },
+            ["--permission-mode", "default"],
+        ),
+    ],
+    ids=["codex", "claude"],
+)
+async def test_bound_runner_can_update_native_approval_mode(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    binding: str,
+    event: dict[str, object],
+    args: list[str],
+) -> None:
+    session_id = _seed_shared_session(
+        db_uri, {"alice@example.com": LEVEL_EDIT, "bob@example.com": LEVEL_OWNER}
+    )
+    if binding == "stable-id":
+        assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "legacy-runner")
+        runner_headers = {RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN}
+    else:
+        runner_headers = _bind_runner(db_uri, session_id)
+        if binding == "different-token":
+            runner_headers[RUNNER_TUNNEL_TOKEN_HEADER] = "different-runner-token"
+    response = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json=event,
+        headers={"X-Forwarded-Email": "alice@example.com", **runner_headers},
+    )
+    authorized = binding == "token-bound"
+    assert response.status_code == (202 if authorized else 403), response.text
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert stored is not None
+    assert stored.terminal_launch_args == (args if authorized else None)
+    if binding == "stable-id":
+        response = await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=event,
+            headers={"X-Forwarded-Email": "bob@example.com"},
+        )
+        assert response.status_code == 202, response.text
+        stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert stored is not None
+        assert stored.terminal_launch_args == args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize(
+    "poster,transcript_status,supersession_status",
+    [
+        ("reader", 403, 403),
+        ("editor", 403, 202),
+        ("manager", 403, 202),
+        ("owner", 202, 202),
+        ("bound-runner", 202, 202),
+    ],
+)
+@pytest.mark.parametrize("native_event", ["transcript", "supersession"])
+async def test_native_reports_follow_session_permissions(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    poster: str,
+    transcript_status: int,
+    supersession_status: int,
+    batched: bool,
+    native_event: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editors can report moves and retire all loops; transcripts require more authority."""
+    expected_status = transcript_status if native_event == "transcript" else supersession_status
+    session_id = _seed_shared_session(
+        db_uri,
+        {
+            "reader@example.com": LEVEL_READ,
+            "editor@example.com": LEVEL_EDIT,
+            "manager@example.com": LEVEL_MANAGE,
+            "owner@example.com": LEVEL_OWNER,
+        },
+    )
+    email = "editor@example.com" if poster == "bound-runner" else f"{poster}@example.com"
+    headers = {"X-Forwarded-Email": email}
+    if poster == "bound-runner":
+        headers.update(_bind_runner(db_uri, session_id))
+    event = {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "typed in the terminal"}],
+            },
+            "response_id": "resp_transcript_authority",
+        },
+    }
+    redirects = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._publish_session_superseded",
+        lambda source, target: redirects.append((source, target)),
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    named = {}
+    if native_event == "supersession":
+        event = {
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": uuid.uuid4().hex},
+        }
+        agent = await create_test_agent(auth_client, user="owner@example.com")
+        task_id = uuid.uuid4().hex
+        tasks.create(
+            task_id,
+            "Loop: check CI",
+            "check CI",
+            timer_rule(120, repeat=True),
+            "owner@example.com",
+            agent["id"],
+            "UTC",
+            session_mode="continue",
+            session_id=session_id,
+            first_run_at=120,
+            kind="timer",
+        )
+        conversations.arm_loop(session_id, task_id)
+        named[LOOP_TIMER_LABEL_KEY] = task_id
+    response = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json=[event] if batched else event,
+        headers=headers,
+    )
+    assert response.status_code == expected_status, response.text
+    items = SqlAlchemyConversationStore(db_uri).list_items(session_id)
+    assert len(items.data) == (1 if expected_status == 202 and native_event == "transcript" else 0)
+    if native_event == "supersession":
+        assert redirects == (
+            [(session_id, event["data"]["target_conversation_id"])]
+            if expected_status == 202
+            else []
+        )
+        labels = conversations.get_conversation(session_id).labels
+        assert (LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels) == (expected_status == 202)
+        if expected_status != 202:
+            assert all(
+                labels.get(key) == timer and tasks.get(timer).state == "active"
+                for key, timer in named.items()
+            )
 
 
 @pytest.mark.asyncio
@@ -527,7 +706,8 @@ async def test_external_conversation_item_direct_terminal_attributes_request_act
     """
     from omnigent.runtime import pending_inputs
 
-    session_id = _seed_shared_session(db_uri, {"alice@example.com": LEVEL_EDIT})
+    # External transcripts require session ownership or a bound runner.
+    session_id = _seed_shared_session(db_uri, {"alice@example.com": LEVEL_OWNER})
 
     # Ensure no stale pending entry exists for this session — the fix only
     # fires on the no-pending-entry branch, so a leftover entry would mask

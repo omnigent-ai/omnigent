@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import importlib.resources
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -20,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 from omnigent.llms.adapters._content import redact_binary_payloads
@@ -38,9 +42,10 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 if sys.platform != "win32":
     import termios
     import tty
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,6 +59,7 @@ if TYPE_CHECKING:
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.styles import Style
 
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec
 
@@ -82,15 +88,25 @@ from omnigent._wrapper_labels import (
 from omnigent.claude_launcher import resolve_claude_launch
 from omnigent.cli_invocation import cli_invocation
 from omnigent.conversation_browser import conversation_url, open_conversation_link_if_enabled
+from omnigent.databricks_ai_gateway import (
+    CLAUDE_CODE_AGENT,
+    is_databricks_ai_gateway_url,
+    is_ug_route,
+    with_gateway_attribution_lines,
+)
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
+    RESUME_COPY_MARKER_SUFFIX,
     ClaudeNativeHookInterpreterMismatchError,
     augment_claude_args,
     bridge_dir_for_bridge_id,
+    claude_terminal_relay_env,
+    clear_resume_cost_baseline,
     prepare_bridge_dir,
     read_active_session_id,
-    read_user_effort_level,
+    record_resume_cost_baseline,
+    resolve_launch_effort_level,
     url_component,
     validate_claude_hook_interpreter_compatibility,
 )
@@ -103,6 +119,10 @@ from omnigent.harnesses.claude_native.state import (
     redirect_launch_state,
     write_launch_state,
 )
+from omnigent.harnesses.claude_native.status_file import (
+    find_background_holder,
+    session_has_live_process,
+)
 from omnigent.host.daemon_launch import (
     daemon_poll_intervals,
     error_text,
@@ -110,6 +130,12 @@ from omnigent.host.daemon_launch import (
     open_daemon_client,
     wait_for_host_online,
     wait_for_runner_online,
+)
+from omnigent.inner import _proc
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    close_subprocess_transport,
+    terminate_direct_subprocess,
 )
 from omnigent.models import model_catalog
 from omnigent.models.claude_model_vocabulary import (
@@ -136,6 +162,10 @@ from omnigent.native.native_terminal import (
 )
 from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
+)
+from omnigent.native.native_terminal import post_initial_prompt
+from omnigent.native.native_terminal import (
+    request_with_429_retry as _request_with_429_retry,
 )
 from omnigent.native.native_terminal import (
     terminal_attach_url as _attach_url,
@@ -201,6 +231,9 @@ _CLAUDE_CODE_NESTED_SESSION_ENV = "CLAUDECODE"
 _CLAUDE_CODE_API_KEY_HELPER_TTL_ENV = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
 _CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS_ENV = "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"
 _CLAUDE_CODE_USE_GATEWAY_ENV = "CLAUDE_CODE_USE_GATEWAY"
+#: Kill-switch for Claude Code's server-side advisor tool, which runs only when the
+#: user sets an advisor model in their own Claude settings.
+_CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 #: Kill-switch Claude Code treats as covering nonessential startup traffic;
 #: the probe strips it so speed knobs never mask harness output.
 _CLAUDE_NONESSENTIAL_TRAFFIC_ENV = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
@@ -210,19 +243,18 @@ _CLAUDE_NONESSENTIAL_TRAFFIC_ENV = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 #: same rows page fine at smaller sizes.
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT = 1000
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR = 100
-_CLAUDE_MODEL_PROBE_TIMEOUT_S = 20.0
+# Configured launchers may bootstrap credentials and settings before Claude starts.
+_CLAUDE_MODEL_PROBE_TIMEOUT_S = 60.0
 #: Wall-clock cap for the per-alias resolution fan-out as a whole; aliases
 #: still unresolved when it expires keep their bare rows (the cache's
-#: revalidation retries them later). Startup dominates each run and
-#: stretches with box load (measured 0.7s–17s for the same command), so the
-#: concurrency covers a whole alias set in one wave and the budget fits one
-#: slow wave.
-_CLAUDE_ALIAS_RESOLUTION_BUDGET_S = 30.0
+#: revalidation retries them later). Allow one full probe wave, including
+#: configured-launcher bootstrap, while concurrency bounds process fan-out.
+_CLAUDE_ALIAS_RESOLUTION_BUDGET_S = _CLAUDE_MODEL_PROBE_TIMEOUT_S
 _CLAUDE_ALIAS_RESOLUTION_CONCURRENCY = 12
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 _CLAUDE_CODE_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
-# request headers. The Databricks AI gateway only serves Claude requests
+# request headers. The Databricks Unity Gateway only serves Claude requests
 # in coding-agent mode when this header is present.
 _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
 # Claude Code's agent view (the session list opened by `claude agents`, the
@@ -236,6 +268,17 @@ _CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV = "CLAUDE_CODE_DISABLE_AGENT_VIEW"
 # only in the pane, so a web-driven session shows an unanswerable prompt —
 # often with nobody attached to the terminal at all.
 _CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"
+# Gateway catalogs can reject Claude's canonical refusal fallback.
+# Keep the original model and refusal instead of switching to an unservable id.
+_CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK_ENV = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
+# Claude Code sources this script before every Bash command. The pane's
+# TMUX/TMUX_PANE point at Omnigent's private tmux server, so without the scrub a
+# tool's `tmux kill-session` or `kill-server` ends Claude itself.
+_CLAUDE_CODE_ENV_FILE_ENV = "CLAUDE_ENV_FILE"
+_CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
+# Claude Code waits 10 minutes by default for response headers, so a request
+# whose connection died silently (e.g. across host sleep) stalls the turn.
+_CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
 # than normalising to canonical Anthropic names (which the Databricks gateway
@@ -262,6 +305,16 @@ _ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV = CUSTOM_MODEL_OPTION_NAME_ENV_VAR
 _UCODE_CLAUDE_CUSTOM_TIER = LEGACY_CUSTOM_SLOT_ROW_ID
 _UCODE_CLAUDE_CUSTOM_TIER_LABEL = "Sonnet 5"
 _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
+#: How old a live Databricks Claude discovery (a token plus two model listings) the
+#: pre-launch picker accepts. It re-resolves every ~15 s, and model services
+#: change rarely; launches keep discovering live.
+PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
+#: The latest live discovery per (profile, workspace URL), with its monotonic time.
+_live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+#: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
+_live_discovery_max_age_s: ContextVar[float] = ContextVar(
+    "omnigent_live_claude_discovery_max_age_s", default=0.0
+)
 _SESSION_LABELS = {
     "omnigent.ui": "terminal",
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
@@ -286,6 +339,8 @@ def _managed_settings_paths() -> tuple[Path, ...]:
 
 
 _CLAUDE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# Transcript record Claude Code restores a resumed session's running cost from.
+_CLAUDE_COST_STATE_RECORD_TYPE = "cost-state"
 _RESUME_ACTION_SWITCH = "switch"
 _RESUME_ACTION_MOVE = "move"
 _RESUME_ACTION_LEAVE = "leave"
@@ -294,6 +349,8 @@ _RESUME_ACTION_LEAVE = "leave"
 _ATTACH_INITIAL_RECONNECT_DELAY_S = 0.5
 _ATTACH_MAX_RECONNECT_DELAY_S = 5.0
 _CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S = 0.25
+_DIRECT_TMUX_ATTACH_TERMINATE_TIMEOUT_S = 5.0
+_DIRECT_TMUX_ATTACH_KILL_TIMEOUT_S = 1.0
 _CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 0.25
 _CLAUDE_TERMINAL_GONE_WATCH_HTTP_TIMEOUT_S = 1.0
 _CLAUDE_STARTUP_PROFILE_ENV_VAR = "OMNIGENT_CLAUDE_STARTUP_PROFILE"
@@ -421,6 +478,8 @@ class ClaudeNativeUcodeConfig:
         Claude Code's ``modelOverrides`` setting. Consumers treat both sides
         as opaque ids; an empty map means the provider supplied no reliable
         equivalence information.
+    :param subscription_auth: Use the selected claude.ai login without inherited
+        API keys or bearer tokens. Claude still owns its model configuration.
     """
 
     env: dict[str, str]
@@ -428,6 +487,7 @@ class ClaudeNativeUcodeConfig:
     model: str | None = None
     routable_models: tuple[str, ...] = ()
     model_overrides: dict[str, str] = field(default_factory=dict)
+    subscription_auth: bool = False
 
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
@@ -446,17 +506,23 @@ def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> b
     return host == "anthropic.com" or host.endswith(".anthropic.com")
 
 
-def _ambient_env_is_non_anthropic_gateway() -> bool:
-    """Whether the ambient process env routes through a non-Anthropic gateway.
+def _ambient_env_is_non_anthropic_gateway(configured_base_url: str | None = None) -> bool:
+    """Whether managed settings or the process env route through a gateway.
 
     Used as the ``claude_config is None`` counterpart to
     :func:`_serves_canonical_anthropic_ids`: when managed settings (e.g. Isaac)
     set ``ANTHROPIC_BASE_URL`` to a Databricks gateway, the catalog and its
     fingerprint must treat the env as a non-canonical endpoint.
-    """
-    from urllib.parse import urlparse
 
-    base_url = os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    :param configured_base_url: Optional launch override for the ambient URL;
+        managed settings still take precedence.
+    """
+    managed_base_url, _ = managed_claude_gateway_signal()
+    base_url = managed_base_url or (
+        configured_base_url
+        if configured_base_url is not None
+        else os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    )
     if not base_url:
         return False
     host = (urlparse(base_url).hostname or "").lower()
@@ -504,6 +570,8 @@ def claude_catalog_serves_model(
 
     if catalog_contains(rows, model):
         return True
+    if claude_config is None and _ambient_env_is_non_anthropic_gateway():
+        return False
     if claude_config is not None and not _serves_canonical_anthropic_ids(claude_config):
         return False
     if not model.lower().startswith("claude-"):
@@ -706,19 +774,43 @@ def claude_config_with_launch_model_pinned(
         env set.
     """
     from omnigent.models.claude_model_vocabulary import (
+        LONG_CONTEXT_MARKER,
+        alias_pins,
         claude_model_command_arg,
         normalized_model_id,
     )
 
-    if claude_config is None or not launch_model or not launch_model.strip():
+    if (
+        claude_config is None
+        or claude_config.subscription_auth
+        or not launch_model
+        or not launch_model.strip()
+    ):
         return claude_config
     model = launch_model.strip()
     if model in _UCODE_CLAUDE_TIER_TO_ENV or model == _UCODE_CLAUDE_CUSTOM_TIER:
         return claude_config
-    if claude_model_command_arg(model, claude_config.env) is not None:
-        # Already speakable: an alias pinned to exactly this id, or the
-        # custom slot already holding it.
+    custom_slot = claude_config.env.get(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV, "").strip()
+    speakable = claude_model_command_arg(model, claude_config.env)
+    resolved_speakable = (
+        alias_pins(claude_config.env).get(speakable, speakable) if speakable is not None else None
+    )
+    wants_marker = model.lower().endswith(LONG_CONTEXT_MARKER)
+    if (
+        speakable is not None
+        and speakable != custom_slot
+        and resolved_speakable is not None
+        and resolved_speakable.lower().endswith(LONG_CONTEXT_MARKER) == wants_marker
+    ):
+        # A family alias preserves the window only when its configured pin
+        # carries the same marker.
         return claude_config
+    if custom_slot == model:
+        # The slot already holds this id byte-for-byte, marker included.
+        return claude_config
+    # Otherwise (re)write the slot to the launch model. A slot that matches only
+    # once ``[1m]`` is stripped would make ``/model`` re-select the bare id and
+    # fall back to 200K, so the slot must carry the marked spelling verbatim.
     normalized = normalized_model_id(model)
     tier = next(
         (family for family in _UCODE_CLAUDE_TIER_TO_ENV if family in normalized.split("-")),
@@ -799,6 +891,74 @@ def managed_claude_gateway_signal() -> tuple[str | None, bool]:
     return claude_managed_gateway(_managed_settings_paths())
 
 
+# Env flags that switch Claude Code to a gateway or cloud transport.
+_CLAUDE_TRANSPORT_FLAGS = (
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+@dataclass(frozen=True)
+class ClaudeAmbientTransport:
+    """Settings that can move an unconfigured Claude Code launch off its own login.
+
+    :param env: The effective ``ANTHROPIC_BASE_URL`` and transport flags,
+        each from managed settings, else user settings, else the process env,
+        e.g. ``(("ANTHROPIC_BASE_URL", "https://gateway.example"),)``.
+    :param user_api_key_helper: Whether user settings name an ``apiKeyHelper``.
+    """
+
+    env: tuple[tuple[str, str], ...]
+    user_api_key_helper: bool
+
+    def leaves_login(self) -> bool:
+        """Whether Claude Code would use a gateway, helper, or cloud transport.
+
+        :returns: ``True`` when the effective base URL is not Anthropic's, a gateway
+            or cloud transport is enabled, or user settings name an ``apiKeyHelper``.
+        """
+        env = dict(self.env)
+        if self.user_api_key_helper or any(
+            env.get(name, "").lower() in ("1", "true", "yes", "on")
+            for name in _CLAUDE_TRANSPORT_FLAGS
+        ):
+            return True
+        base_url = env.get(_UCODE_CLAUDE_BASE_URL_ENV)
+        if not base_url:
+            return False
+        host = (urlparse(base_url).hostname or "").lower()
+        return host != "anthropic.com" and not host.endswith(".anthropic.com")
+
+
+def claude_ambient_transport() -> ClaudeAmbientTransport:
+    """Read the transport settings an unconfigured Claude Code launch applies.
+
+    Project settings depend on the session workspace and are not read here.
+
+    :returns: The effective transport settings across managed settings, user
+        settings, and the process env.
+    """
+    from omnigent.onboarding.ambient import read_claude_managed_settings, read_claude_user_settings
+
+    user_settings = read_claude_user_settings() or {}
+    layers: list[Mapping[str, object]] = []
+    for settings in (read_claude_managed_settings(_managed_settings_paths()), user_settings):
+        env = settings.get("env") if settings is not None else None
+        layers.append(env if isinstance(env, dict) else {})
+    layers.append(os.environ)
+    effective: list[tuple[str, str]] = []
+    for name in (_UCODE_CLAUDE_BASE_URL_ENV, *_CLAUDE_TRANSPORT_FLAGS):
+        values = (str(layer.get(name) or "").strip() for layer in layers)
+        value = next((value for value in values if value), None)
+        if value is not None:
+            effective.append((name, value))
+    return ClaudeAmbientTransport(
+        env=tuple(effective), user_api_key_helper=bool(user_settings.get("apiKeyHelper"))
+    )
+
+
 def claude_native_model_options(
     claude_config: ClaudeNativeUcodeConfig | None,
 ) -> list[dict[str, object]]:
@@ -812,7 +972,9 @@ def claude_native_model_options(
     :returns: Wire-ready model option objects.
     """
     options: list[dict[str, object]] = []
-    effective_config = claude_config or _managed_claude_model_config()
+    effective_config = claude_config
+    if effective_config is None or effective_config.subscription_auth:
+        effective_config = _managed_claude_model_config()
     if effective_config is not None:
         default_model = (effective_config.model or "").removesuffix("[1m]")
         for tier, env_var in _UCODE_CLAUDE_TIER_TO_ENV.items():
@@ -898,48 +1060,59 @@ def _parse_claude_current_model(stdout: str) -> dict[str, str]:
     return resolved
 
 
-def _claude_model_probe_invocation(
+def _claude_model_probe_launch(
     claude_config: ClaudeNativeUcodeConfig | None,
     extra_args: Sequence[str] = (),
     *,
     stream_input: bool = False,
-) -> tuple[str, list[str], dict[str, str]]:
+) -> tuple[str, list[str]]:
     """
-    Assemble one headless ``/model`` probe invocation.
-
-    Shared by the alias-enumeration run and the per-alias resolution runs
-    so the two cannot drift: same launch resolution, session env, speed
-    env, and env-unset list.
+    Resolve probe command and arguments without constructing the launch environment.
 
     :param claude_config: The resolved native launch config, or ``None``.
     :param extra_args: Appended CLI args (e.g. ``--model <alias>``).
     :param stream_input: Send control requests and /model over stdin.
-    :returns: ``(command, launch_args, env)`` ready to exec.
+    :returns: ``(command, launch_args)`` shared by discovery and its cache key.
     """
     from omnigent.claude_launcher import resolve_claude_launch
+    from omnigent.config import load_effective_config
+    from omnigent.harness_startup_config import resolve_harness_args, resolve_harness_command
+    from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
     args = ["-p"]
     if stream_input:
         args.extend(("--input-format", "stream-json"))
     else:
         args.append("/model")
-    args.extend(
-        [
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            # The probe asks one client-side question; the MCP fleet, session
-            # persistence, and background chatter are irrelevant startup weight.
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-            "--no-session-persistence",
-            *extra_args,
-        ]
-    )
+    args.extend(["--output-format", "stream-json", "--verbose"])
+    # The probe asks one client-side question; the MCP fleet, session
+    # persistence, and background chatter are irrelevant startup weight.
+    # Claude Code refuses both MCP flags while an enterprise MCP config exists.
+    if not claude_code_managed_mcp_present():
+        args.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
+    args.extend(["--no-session-persistence", *extra_args])
+    # The user's SessionStart hooks would otherwise run for this headless call
+    # and push it past the probe timeout.
+    probe_settings: dict[str, object] = {"disableAllHooks": True}
     if claude_config is not None and claude_config.api_key_helper:
-        args.extend(("--settings", json.dumps({"apiKeyHelper": claude_config.api_key_helper})))
-    command, launch_args = resolve_claude_launch("claude", args)
+        probe_settings["apiKeyHelper"] = claude_config.api_key_helper
+    args.extend(("--settings", json.dumps(probe_settings)))
+    cfg = load_effective_config()
+    command = resolve_harness_command("claude-native", default="claude", cfg=cfg)
+    launch_args = resolve_harness_args("claude-native", tuple(args), cfg=cfg)
+    return resolve_claude_launch(command, launch_args)
+
+
+def _claude_model_probe_invocation(
+    claude_config: ClaudeNativeUcodeConfig | None,
+    extra_args: Sequence[str] = (),
+    *,
+    stream_input: bool = False,
+) -> tuple[str, list[str], dict[str, str]]:
+    """Assemble a headless probe with the terminal's launch and auth environment."""
+    command, launch_args = _claude_model_probe_launch(
+        claude_config, extra_args, stream_input=stream_input
+    )
     env = dict(os.environ)
     env.update(build_native_claude_terminal_env(claude_config))
     env.update(
@@ -954,8 +1127,8 @@ def _claude_model_probe_invocation(
     env.pop("DATABRICKS_CONFIG_PROFILE", None)
     env.pop(_CLAUDE_CODE_NESTED_SESSION_ENV, None)
     env.pop(_CLAUDE_NONESSENTIAL_TRAFFIC_ENV, None)
-    if claude_config is not None and claude_config.api_key_helper:
-        env.pop(_ANTHROPIC_API_KEY_ENV, None)
+    for name in native_claude_auth_env_unset(claude_config):
+        env.pop(name, None)
     return command, launch_args, env
 
 
@@ -981,29 +1154,31 @@ async def _resolve_claude_model_alias(
     )
     try:
         process = await asyncio.create_subprocess_exec(
-            command,
-            *launch_args,
+            *_proc.pipe_supervised_command(command, *launch_args),
             cwd=str(Path.home()),
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_proc.spawn_kwargs(),
         )
     except OSError:
         _logger.debug("Claude alias resolution could not launch for %r", alias, exc_info=True)
         return {}
+    _proc.remember_process_group(process)
     try:
         async with asyncio.timeout(_CLAUDE_MODEL_PROBE_TIMEOUT_S):
             stdout, _stderr = await process.communicate()
     except (TimeoutError, asyncio.CancelledError) as exc:
-        if process.returncode is None:
-            process.kill()
+        _proc.kill_tree(process)
         with contextlib.suppress(Exception):
-            await process.wait()
+            await asyncio.wait_for(process.wait(), timeout=1.0)
         if isinstance(exc, asyncio.CancelledError):
             raise
         _logger.debug("Claude alias resolution timed out for %r", alias)
         return {}
+    finally:
+        close_subprocess_transport(process)
     if process.returncode != 0:
         _logger.debug("Claude alias resolution exited %s for %r", process.returncode, alias)
         return {}
@@ -1152,29 +1327,31 @@ async def _run_claude_model_probe(
     )
     try:
         process = await asyncio.create_subprocess_exec(
-            command,
-            *launch_args,
+            *_proc.pipe_supervised_command(command, *launch_args),
             cwd=str(Path.home()),
             env=env,
             stdin=asyncio.subprocess.PIPE if stream_input else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_proc.spawn_kwargs(),
         )
     except OSError:
         _logger.warning("Claude model probe could not launch the claude CLI", exc_info=True)
         return None
+    _proc.remember_process_group(process)
     try:
         async with asyncio.timeout(_CLAUDE_MODEL_PROBE_TIMEOUT_S):
             stdout, stderr = await process.communicate(probe_input)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        if process.returncode is None:
-            process.kill()
+        _proc.kill_tree(process)
         with contextlib.suppress(Exception):
-            await process.wait()
+            await asyncio.wait_for(process.wait(), timeout=1.0)
         if isinstance(exc, asyncio.CancelledError):
             raise
         _logger.warning("Claude model probe timed out")
         return None
+    finally:
+        close_subprocess_transport(process)
     text = stdout.decode(errors="replace")
     if process.returncode != 0:
         _logger.warning(
@@ -1287,17 +1464,19 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
     The Claude Code executable is part of the key. The catalog holds that
     binary's own answer, so an upgraded CLI must re-probe instead of
     serving model names the previous release printed. The binary is
-    resolved the same way the probe launches it.
+    resolved the same way the probe launches it, including wrapper arguments.
 
     :param claude_config: The resolved launch config, or ``None``.
     :returns: A stable fingerprint string.
     """
-    from omnigent.claude_launcher import resolve_claude_launch
     from omnigent.models.model_catalog_store import binary_identity, fingerprint_of
     from omnigent.onboarding.ambient import claude_managed_model_picker
 
-    command, _ = resolve_claude_launch("claude", [])
-    ambient_gateway = os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is None else None
+    command, launch_args = _claude_model_probe_launch(claude_config, stream_input=True)
+    # Keying on every transport setting means a catalog probed under a gateway or
+    # cloud transport is never read again once that setting is removed.
+    uses_cli_settings = claude_config is None or claude_config.subscription_auth
+    ambient_transport = claude_ambient_transport() if uses_cli_settings else None
     return fingerprint_of(
         "claude-native",
         "control-picker-v3",
@@ -1305,9 +1484,13 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
         claude_config.api_key_helper if claude_config is not None else None,
         claude_config.model if claude_config is not None else None,
         sorted(claude_config.routable_models) if claude_config is not None else None,
+        claude_config.subscription_auth if claude_config is not None else False,
+        command,
+        launch_args,
         binary_identity(command),
-        ambient_gateway,
-        claude_managed_model_picker() if claude_config is None else None,
+        binary_identity("claude"),
+        ambient_transport,
+        claude_managed_model_picker() if uses_cli_settings else None,
     )
 
 
@@ -1498,18 +1681,48 @@ def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None
     )
 
 
+def native_claude_auth_env_unset(
+    claude_config: ClaudeNativeUcodeConfig | None,
+) -> tuple[str, ...]:
+    """Inherited credentials that would override the selected authentication."""
+    if claude_config is not None and (
+        claude_config.api_key_helper or claude_config.subscription_auth
+    ):
+        return (_ANTHROPIC_API_KEY_ENV, "ANTHROPIC_AUTH_TOKEN")
+    return ()
+
+
+def claude_tool_env_file() -> str:
+    """
+    Return the packaged script Claude Code sources before each Bash command.
+
+    :returns: Absolute script path, e.g.
+        ``"/opt/omnigent/omnigent/resources/scripts/claude_tool_env.sh"``.
+    """
+    return str(
+        importlib.resources.files("omnigent.resources.scripts").joinpath(_CLAUDE_TOOL_ENV_SCRIPT)
+    )
+
+
 def build_native_claude_terminal_env(
     claude_config: ClaudeNativeUcodeConfig | None,
+    *,
+    client_surface: str | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
 
     Forces MCP Tool Search on so Claude defers MCP tool schemas and
-    loads them on demand, disables Claude Code's agent view so the
-    terminal stays pinned to the session the Omnigent UI is showing, and
-    disables the in-TUI feedback surveys, which a web-driven session
-    cannot see or answer (see
-    :data:`_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV`).
+    loads them on demand, keeps Bash tool commands off Omnigent's private
+    tmux server (see :data:`_CLAUDE_CODE_ENV_FILE_ENV`), disables Claude
+    Code's agent view so the terminal stays pinned to the session the
+    Omnigent UI is showing, and disables the in-TUI feedback surveys,
+    which a web-driven session cannot see or answer (see
+    :data:`_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV`). Custom Anthropic
+    endpoints keep the selected model when it refuses, since their catalogs
+    may not serve Claude Code's canonical refusal-fallback target. Model
+    requests default to :class:`RetryPolicy`'s per-request timeout so an
+    unanswered request is retried (see :data:`_CLAUDE_CODE_API_TIMEOUT_ENV`).
 
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
@@ -1518,23 +1731,49 @@ def build_native_claude_terminal_env(
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
     terminal_env = {
+        "CLAUDE_AGENT_SDK_CLIENT_APP": "omnigent",
         _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV: "true",
         _CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV: "1",
         _CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV: "1",
     }
     if claude_config is not None:
         terminal_env.update(claude_config.env)
+        terminal_env["CLAUDE_AGENT_SDK_CLIENT_APP"] = "omnigent"
         terminal_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
         terminal_env[_CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV] = "1"
         terminal_env[_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV] = "1"
-    # On the apiKeyHelper path the credential reaches Claude Code via the
-    # helper; a raw ANTHROPIC_API_KEY here re-triggers Claude Code's "Detected a
-    # custom API key" menu, which hangs tmux delivery. Fail loud if one leaks.
-    if claude_config is not None and claude_config.api_key_helper:
-        if _ANTHROPIC_API_KEY_ENV in terminal_env:
+    configured_base_url = (
+        claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
+    )
+    base_url = configured_base_url or os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    if is_databricks_ai_gateway_url(base_url):
+        terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+            terminal_env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV)
+            or os.environ.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
+            CLAUDE_CODE_AGENT,
+            via_ug=is_ug_route(base_url),
+            client_surface=client_surface,
+        )
+    if _ambient_env_is_non_anthropic_gateway(configured_base_url):
+        terminal_env[_CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK_ENV] = "1"
+    # A user-provided env file keeps priority; it replaces the tmux scrub.
+    if _CLAUDE_CODE_ENV_FILE_ENV not in terminal_env and not os.environ.get(
+        _CLAUDE_CODE_ENV_FILE_ENV
+    ):
+        terminal_env[_CLAUDE_CODE_ENV_FILE_ENV] = claude_tool_env_file()
+    if _CLAUDE_CODE_API_TIMEOUT_ENV not in terminal_env and not os.environ.get(
+        _CLAUDE_CODE_API_TIMEOUT_ENV
+    ):
+        from omnigent.spec.types import RetryPolicy
+
+        retry_env = RetryPolicy().claude_cli.env()
+        terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    # A raw credential can override the helper or open Claude's API-key menu.
+    for name in native_claude_auth_env_unset(claude_config):
+        if name in terminal_env:
             raise RuntimeError(
                 "native-claude: apiKeyHelper is configured but the terminal env "
-                f"carries a raw {_ANTHROPIC_API_KEY_ENV}; the credential must reach "
+                f"carries a raw {name}; the credential must reach "
                 "Claude Code via the helper, not the environment."
             )
     return terminal_env
@@ -1593,13 +1832,11 @@ def run_claude_native(
     :param resume_picker: ``True`` runs the claude-native picker
         once the server is reachable; ``False`` keeps the existing
         ``session_id``-or-fresh-session behavior.
-    :param prompt: Optional first prompt for the TUI, e.g.
-        ``"review the last commit"``. Delivered as Claude Code's
-        positional prompt argument, so a multi-line prompt survives
-        intact (one argv entry — never a tmux paste). Placed before
-        the pass-through args: a trailing variadic value flag (e.g.
-        ``--mcp-config <configs...>``) would consume a trailing
-        positional as another value. ``None`` starts the TUI empty.
+    :param prompt: Optional prompt for the TUI, e.g.
+        ``"review the last commit"``. Remote launches queue it as a
+        message after preparing the terminal, including on explicit resume.
+        Local launches pass it as one leading positional argv entry.
+        ``None`` starts the TUI empty.
     :param command: Executable to run in the terminal resource,
         e.g. ``"claude"``. Kept off the public CLI surface so v0
         always exposes Claude Code, while tests can supply a fake
@@ -1629,14 +1866,7 @@ def run_claude_native(
     _preflight_local_tools(resolved_command)
     startup_profiler.mark("local tools ready")
     sanitized_args = _strip_resume_from_claude_args(claude_args)
-    # Claude Code takes the initial prompt as a positional argument, so it
-    # rides along with the launch args (persisted for the runner on the remote
-    # path). One argv entry keeps newlines and quotes intact. The prompt goes
-    # first: pass-through args may end in a variadic value flag (e.g.
-    # ``--mcp-config <configs...>``) that would swallow a trailing positional
-    # as another value, while every later merge point only appends flags.
-    if prompt and prompt.strip():
-        sanitized_args = (prompt, *sanitized_args)
+    prompt = prompt if prompt and prompt.strip() else None
     startup_profiler.mark("claude args normalized")
     # Resolve the launch config across all offerings: a configured provider
     # (configure harnesses), the Databricks ucode profile, or Claude's own
@@ -1654,11 +1884,13 @@ def run_claude_native(
         spec_path = _materialize_claude_agent_spec(Path(tmpdir))
         startup_profiler.mark("agent spec materialized")
         if server is None:
+            # Keep the one-shot local prompt ahead of variadic flag values.
+            local_args = (prompt, *sanitized_args) if prompt is not None else sanitized_args
             _run_with_local_server(
                 spec_path,
                 session_id=session_id,
                 resume_picker=resume_picker,
-                claude_args=sanitized_args,
+                claude_args=local_args,
                 command=resolved_command,
                 claude_config=claude_config,
                 auto_open_conversation=auto_open_conversation,
@@ -1674,6 +1906,7 @@ def run_claude_native(
                 session_id=session_id,
                 resume_picker=resume_picker,
                 claude_args=sanitized_args,
+                prompt=prompt,
                 auto_open_conversation=auto_open_conversation,
                 startup_profiler=startup_profiler,
             )
@@ -2355,7 +2588,7 @@ def _fetch_external_session_id_for_redirect(
         if resp.status_code >= 400:
             return None
         payload = resp.json()
-    except Exception:  # noqa: BLE001
+    except Exception:
         _logger.warning(
             "failed to fetch external Claude session id for redirect; session=%s",
             session_id,
@@ -2400,7 +2633,7 @@ def _redirect_claude_transcript_to_current_project(
     :param external_session_id: Claude session id / transcript stem,
         e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
     :param current: Current cwd, already resolved.
-    :returns: Path to the moved transcript.
+    :returns: Path to the moved transcript, or the original while a background job holds it.
     :raises click.ClickException: If the source transcript is missing
         or unsafe.
     """
@@ -2413,8 +2646,13 @@ def _redirect_claude_transcript_to_current_project(
     if source is None:
         raise click.ClickException(
             f"Claude transcript {external_session_id!r} was not found under "
-            f"{_CLAUDE_PROJECTS_DIR}."
+            f"{_claude_projects_dir()}."
         )
+    if find_background_holder(external_session_id) is not None:
+        # Cold resume will rebuild a copy in the requested workspace.
+        redirect_launch_state(session_id, str(current))
+        click.echo("Keeping the background job's transcript; resuming a copy here.", err=True)
+        return source
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = target.with_suffix(".jsonl.tmp")
     try:
@@ -2430,7 +2668,12 @@ def _redirect_claude_transcript_to_current_project(
 
 
 def _copy_transcript_with_cwd(
-    *, source: Path, target: Path, current: Path, new_session_id: str | None = None
+    *,
+    source: Path,
+    target: Path,
+    current: Path,
+    new_session_id: str | None = None,
+    side_chat_boundary: _SideChatCloneBoundary | None = None,
 ) -> None:
     """
     Copy *source* JSONL to *target* while rewriting top-level cwd.
@@ -2445,10 +2688,29 @@ def _copy_transcript_with_cwd(
         clone's own Claude session id rather than the source's. ``None``
         (the cwd-only redirect/move path) leaves ``sessionId`` untouched.
         The ``uuid`` / ``parentUuid`` chain is preserved verbatim in
-        either case.
+        either case. A clone also sheds the source's live background
+        sub-agent launch handles (see
+        :func:`_detach_cloned_background_launch`) and its ``cost-state``
+        records, so the fork counts its own spend from zero; the move keeps
+        both, since it is still the same session.
+    :param side_chat_boundary: The hidden boundary a side chat's clone must
+        carry; the record is resolved from the records as they are copied
+        (one pass) and written before *target* is published, so the clone and
+        its boundary appear together. ``None`` copies without one. Requires
+        *new_session_id*.
     :returns: None.
-    :raises click.ClickException: If a transcript line is malformed.
+    :raises click.ClickException: If a transcript line is malformed or the
+        boundary cannot be written.
+    :raises _SideChatCloneBoundaryDeclined: If the boundary cannot be placed
+        on the copied history.
     """
+    boundary_scan = None
+    if side_chat_boundary is not None:
+        if not new_session_id:
+            raise click.ClickException(
+                "A cloned side-chat boundary requires the clone's session id."
+            )
+        boundary_scan = _SideChatCloneBoundaryScan(side_chat_boundary, new_session_id)
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):
@@ -2463,12 +2725,77 @@ def _copy_transcript_with_cwd(
                     f"line {line_number} is not valid JSON."
                 ) from exc
             if isinstance(payload, dict):
+                if (
+                    new_session_id is not None
+                    and payload.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE
+                ):
+                    continue
                 if isinstance(payload.get("cwd"), str):
                     payload["cwd"] = current_text
-                if new_session_id is not None and isinstance(payload.get("sessionId"), str):
-                    payload["sessionId"] = new_session_id
+                if new_session_id is not None:
+                    if isinstance(payload.get("sessionId"), str):
+                        payload["sessionId"] = new_session_id
+                    _detach_cloned_background_launch(payload)
                 _sanitize_cloned_tool_result_record(payload)
+                if boundary_scan is not None:
+                    boundary_scan.note_record(payload, line_number)
             dst.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        if boundary_scan is not None:
+            boundary_scan.append_to(dst, current)
+
+
+def _is_background_subagent_launch(tool_use_result: object) -> bool:
+    """
+    Whether ``toolUseResult`` metadata is a live background sub-agent handle.
+
+    These are the shapes Claude Code's ``--resume`` scan treats as a background
+    agent still owed a ``<task-notification>``: an ``Agent`` launch with
+    ``status: "async_launched"``, or a ``Skill`` fork with ``status: "forked"``
+    and ``background: true``, each carrying the agent id.
+
+    :param tool_use_result: The record's ``toolUseResult`` value.
+    :returns: ``True`` for a background launch handle.
+    """
+    if not isinstance(tool_use_result, dict):
+        return False
+    if not isinstance(tool_use_result.get("agentId"), str):
+        return False
+    status = tool_use_result.get("status")
+    return status == "async_launched" or (
+        status == "forked" and tool_use_result.get("background") is True
+    )
+
+
+def _detach_cloned_background_launch(payload: _JsonObject) -> None:
+    """
+    Detach a background sub-agent launch handle from one cloned record, in place.
+
+    On ``--resume`` Claude Code reads ``toolUseResult`` metadata for background
+    agents that were launched but never reported back and treats them as
+    orphaned by a process exit: it injects a failed/stopped
+    ``<task-notification>`` for each (and may restart the agent), and the model
+    then answers that notice in the resumed session. A clone is a new Claude
+    session that cannot own the source's still-running agents, so the handle is
+    replaced with the JSON-safe string form Omnigent writes for rebuilt tool
+    results. The model-visible ``tool_result`` content is left as it was.
+
+    :param payload: One decoded transcript record (mutated).
+    :returns: None.
+    """
+    if not _is_background_subagent_launch(payload.get("toolUseResult")):
+        return
+    message = payload.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    result_text = ""
+    for block in content if isinstance(content, list) else ():
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            inner = block.get("content")
+            if isinstance(inner, str):
+                result_text = inner
+            elif inner is not None:
+                result_text = json.dumps(inner, separators=(",", ":"))
+            break
+    payload["toolUseResult"] = _json_safe_tool_use_result(result_text)
 
 
 def _sanitize_cloned_tool_result_record(payload: _JsonObject) -> None:
@@ -2550,6 +2877,28 @@ def _carries_any_payload(text: str, payloads: list[str]) -> bool:
     return any(item in compact or item.rstrip("=") in compact for item in payloads)
 
 
+def _blank_read_file_payload(value: object, payloads: list[str]) -> object:
+    """
+    Blank a duplicated payload in Claude Code's own Read metadata.
+
+    Image and PDF Read results store ``{"type": ..., "file": {"base64": ...}}``;
+    current Claude Code writes ``base64`` empty, the shape its renderer expects.
+
+    :param value: A record's ``toolUseResult`` object.
+    :param payloads: Base64 payloads present in the structured content.
+    :returns: *value* with ``file.base64`` emptied, or *value* unchanged.
+    """
+    if not isinstance(value, dict):
+        return value
+    file_meta = value.get("file")
+    if not isinstance(file_meta, dict):
+        return value
+    data = file_meta.get("base64")
+    if not isinstance(data, str) or not _carries_any_payload(data, payloads):
+        return value
+    return {**value, "file": {**file_meta, "base64": ""}}
+
+
 def _repair_cloned_tool_use_result(
     payload: _JsonObject,
     blocks: list[_JsonObject],
@@ -2562,7 +2911,8 @@ def _repair_cloned_tool_use_result(
     structured content. Matching is spelling-insensitive: the content blocks hold
     canonical base64 while the metadata may hold the producer's wrapped or
     unpadded original, so an exact substring test would miss the duplicate it is
-    meant to find. A redacted passthrough is preferred; when the payload survives
+    meant to find. A redacted passthrough is preferred, keeping Claude Code's Read
+    metadata shape via :func:`_blank_read_file_payload`; when the payload survives
     that (a JSON string literal wrapping mixed text-plus-image, which structured
     redaction cannot reach), the canonical redacted block list replaces it.
 
@@ -2583,7 +2933,7 @@ def _repair_cloned_tool_use_result(
     if isinstance(tool_use_result, str):
         candidate: object = _json_safe_tool_use_result(tool_use_result)
     else:
-        candidate = _redact_binary_blocks(tool_use_result)
+        candidate = _redact_binary_blocks(_blank_read_file_payload(tool_use_result, payloads))
     candidate_text = candidate if isinstance(candidate, str) else json.dumps(candidate)
     if _carries_any_payload(candidate_text, payloads):
         candidate = json.dumps(_redact_binary_blocks(blocks), separators=(",", ":"))
@@ -2595,6 +2945,7 @@ def _clone_claude_transcript(
     source_external_session_id: str,
     target_external_session_id: str,
     clone_workspace: Path,
+    side_chat_boundary: _SideChatCloneBoundary | None = None,
 ) -> Path | None:
     """
     Clone a source Claude transcript into the clone's project dir.
@@ -2627,9 +2978,15 @@ def _clone_claude_transcript(
         project dir and the rewritten ``cwd`` value. Pass an
         already-resolved path (symlinks collapsed) so the project-dir
         encoding matches what Claude computes.
+    :param side_chat_boundary: The hidden boundary a side chat's clone
+        must carry after its copied history. When it cannot be placed —
+        no chained record to hang it on — the clone is not written and
+        ``None`` is returned, so the caller's item-history rebuild path
+        takes over and inherited history is never resumed unfenced.
     :returns: Path to the written clone transcript, or ``None`` when the
-        target id is unsafe or the source transcript can't be found on
-        this host (caller launches fresh in that case).
+        target id is unsafe, the source transcript can't be found on
+        this host, or the side-chat boundary can't be placed (caller
+        launches fresh / rebuilds in those cases).
     :raises click.ClickException: If the source transcript is malformed
         or the clone can't be written.
     """
@@ -2648,12 +3005,245 @@ def _clone_claude_transcript(
             target=tmp,
             current=clone_workspace,
             new_session_id=target_external_session_id,
+            side_chat_boundary=side_chat_boundary,
         )
         os.replace(tmp, target)
+    except _SideChatCloneBoundaryDeclined as exc:
+        # The tmp file never became the clone, so inherited history can
+        # only resume through a transcript that carries the boundary.
+        _logger.warning(
+            "Not cloning Claude transcript for side chat %s (%s); "
+            "falling back to the item-history rebuild",
+            side_chat_boundary.omnigent_session_id if side_chat_boundary else "?",
+            exc,
+        )
+        return None
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
     return target
+
+
+# Claude Code chains only these transcript record types into the conversation
+# its ``--resume`` rebuilds; every other JSONL row (api-request, last-prompt,
+# file-history-snapshot, cost-state, ...) is bookkeeping outside the chain.
+# ``progress`` rows ride the chain but never become resume points: Claude
+# Code's own checkpoint writer skips them when it tracks the live leaf.
+_CLAUDE_CHAINED_RECORD_TYPES = frozenset({"user", "assistant", "system", "attachment", "progress"})
+_CLAUDE_LEAF_RECORD_TYPES = _CLAUDE_CHAINED_RECORD_TYPES - {"progress"}
+
+
+@dataclass(frozen=True)
+class _SideChatCloneBoundary:
+    """
+    Inputs for the hidden boundary a side chat's cloned transcript carries.
+
+    :param omnigent_session_id: The side chat's Omnigent conversation id,
+        used with the clone's Claude session id in the boundary record's
+        stable uuid.
+    :param text: The boundary text, e.g. the reference-only instruction.
+    :param bridge_dir: Launch bridge path identifying the attachment cache.
+    """
+
+    omnigent_session_id: str
+    text: str
+    bridge_dir: Path
+
+
+class _SideChatCloneBoundaryDeclined(Exception):
+    """The clone cannot carry the boundary, so it must not be published."""
+
+
+def _parse_claude_timestamp(value: str) -> datetime | None:
+    """
+    Parse a Claude transcript timestamp, tolerating a missing zone.
+
+    :param value: Timestamp string, e.g. ``"2026-11-30T10:00:01.000Z"``.
+    :returns: Aware datetime (naive input is read as UTC), or ``None``.
+    """
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+
+
+def _is_claude_compact_boundary(record: _JsonObject) -> bool:
+    """Whether *record* is a ``compact_boundary`` row."""
+    return record.get("type") == "system" and record.get("subtype") == "compact_boundary"
+
+
+def _is_claude_fork_briefing(record: _JsonObject) -> bool:
+    """Whether *record* is a fork briefing, which the loader keeps off the live leaf."""
+    attachment = record.get("attachment")
+    return (
+        record.get("type") == "attachment"
+        and isinstance(attachment, dict)
+        and (attachment.get("type") == "fork_briefing")
+    )
+
+
+class _SideChatCloneBoundaryScan:
+    """
+    Resolve where a cloned transcript's hidden boundary record chains on.
+
+    Watches each record as the clone copies it (a single pass) and mirrors the
+    leaf choice Claude Code's ``--resume`` makes: the newest chained record
+    when it descends from the latest ``last-prompt`` checkpoint; the
+    checkpoint's own record when the checkpoint row ends the file or rewound
+    mid-file (an explicit end-of-file checkpoint still agrees at load time,
+    and a rewind's abandoned branch can sit later in the file); and the newest
+    chained record when no usable checkpoint exists. ``compact_boundary`` rows
+    and checkpoint withdrawals reset the checkpoint, as the loader does.
+    ``progress`` rows and fork briefings never become the leaf.
+
+    :param spec: The boundary the side chat's clone must carry.
+    :param clone_session_id: The clone's Claude session id, for the record
+        fields and the stable uuid.
+    """
+
+    def __init__(self, spec: _SideChatCloneBoundary, clone_session_id: str) -> None:
+        self._spec = spec
+        self._clone_session_id = clone_session_id
+        self._item = _side_chat_reference_boundary_item(spec.text)
+        self._boundary_uuid = _synthetic_claude_transcript_uuid(
+            session_id=spec.omnigent_session_id,
+            external_session_id=clone_session_id,
+            item=self._item,
+            index=0,
+        )
+        # Chained uuid -> its parentUuid; the ancestry walk needs nothing else,
+        # so large tool-result payloads stream straight to the clone file.
+        self._parent_links: dict[str, str | None] = {}
+        self._leaf_candidates: set[str] = set()
+        self._last_candidate: str | None = None
+        self._last_candidate_row: int = -1
+        self._checkpoint_leaf: str | None = None
+        self._checkpoint_rewound = False
+        self._checkpoint_explicit = False
+        self._checkpoint_row: int = -1
+        self._newest_timestamp: str | None = None
+        self._newest_timestamp_at: datetime | None = None
+
+    def note_record(self, record: _JsonObject, row_index: int) -> None:
+        """Track one record that is about to be written into the clone."""
+        if record.get("type") == "last-prompt":
+            leaf = record.get("leafUuid")
+            if isinstance(leaf, str) and leaf:
+                self._checkpoint_leaf = leaf
+                self._checkpoint_rewound = record.get("rewound") is True
+                self._checkpoint_explicit = record.get("explicit") is True
+                self._checkpoint_row = row_index
+            elif leaf is None and record.get("explicit") is True:
+                # A withdrawal clears Claude Code's checkpoint entirely.
+                self._checkpoint_leaf = None
+                self._checkpoint_rewound = False
+                self._checkpoint_explicit = False
+                self._checkpoint_row = -1
+            return
+        uuid = record.get("uuid")
+        if not isinstance(uuid, str) or not uuid or record.get("isSidechain"):
+            return
+        if uuid == self._boundary_uuid:
+            # Never let this clone's own boundary count as inherited history.
+            return
+        if record.get("type") not in _CLAUDE_CHAINED_RECORD_TYPES:
+            return
+        parent = record.get("parentUuid")
+        self._parent_links[uuid] = parent if isinstance(parent, str) and parent else None
+        if record.get("type") in _CLAUDE_LEAF_RECORD_TYPES and not _is_claude_fork_briefing(
+            record
+        ):
+            self._leaf_candidates.add(uuid)
+            self._last_candidate = uuid
+            self._last_candidate_row = row_index
+        timestamp = record.get("timestamp")
+        if isinstance(timestamp, str):
+            parsed = _parse_claude_timestamp(timestamp)
+            if parsed is not None and (
+                self._newest_timestamp_at is None or parsed > self._newest_timestamp_at
+            ):
+                self._newest_timestamp_at = parsed
+                self._newest_timestamp = timestamp
+        if _is_claude_compact_boundary(record):
+            # The post-compaction segment starts its own chain and checkpoints.
+            self._checkpoint_leaf = None
+            self._checkpoint_rewound = False
+            self._checkpoint_explicit = False
+            self._checkpoint_row = -1
+
+    def _reaches(self, leaf_uuid: str, ancestor_uuid: str) -> bool:
+        """Whether *leaf_uuid*'s parentUuid chain passes through *ancestor_uuid*."""
+        seen: set[str] = set()
+        current: str | None = leaf_uuid
+        while current is not None and current in self._parent_links and current not in seen:
+            if current == ancestor_uuid:
+                return True
+            seen.add(current)
+            current = self._parent_links[current]
+        return False
+
+    def resolve_leaf(self) -> str | None:
+        """The record Claude resumes from once the boundary chains onto it."""
+        checkpoint = self._checkpoint_leaf
+        if checkpoint is not None and checkpoint in self._leaf_candidates:
+            if self._last_candidate_row < self._checkpoint_row and (
+                self._checkpoint_rewound or self._checkpoint_explicit
+            ):
+                # The checkpoint row ends the file or cut its tail off, and an
+                # explicit or rewound checkpoint still agrees at load time
+                # (no live row follows to reset that), so Claude resumes the
+                # checkpoint's record and drops whatever sits past it.
+                return checkpoint
+            if self._last_candidate is not None and self._reaches(
+                self._last_candidate, checkpoint
+            ):
+                return self._last_candidate
+            return checkpoint
+        return self._last_candidate
+
+    def append_to(self, handle: TextIO, cwd: Path) -> None:
+        """
+        Write the boundary record after the copied history.
+
+        Any chained record reaches the model — hidden (``isMeta``) messages
+        included, which is how this boundary itself travels — so a leaf to
+        chain onto is all the copied history needs to be worth fencing.
+
+        :param handle: Open clone temp file, positioned after the last record.
+        :param cwd: Resolved clone cwd recorded in the record.
+        :raises _SideChatCloneBoundaryDeclined: When no chained record exists
+            to hang the boundary on.
+        :raises click.ClickException: When the boundary text produces no record.
+        """
+        leaf = self.resolve_leaf()
+        if leaf is None:
+            raise _SideChatCloneBoundaryDeclined(
+                "the cloned history has no chained record to attach the boundary to"
+            )
+        record = _side_chat_reference_boundary_record(
+            self._item,
+            session_id=self._clone_session_id,
+            record_uuid=self._boundary_uuid,
+            parent_uuid=leaf,
+            cwd=cwd,
+            bridge_dir=self._spec.bridge_dir,
+        )
+        if record is None:
+            raise click.ClickException(
+                "The side-chat boundary text produced no transcript record."
+            )
+        record_timestamp = _parse_claude_timestamp(str(record.get("timestamp", "")))
+        if (
+            self._newest_timestamp is not None
+            and record_timestamp is not None
+            and self._newest_timestamp_at is not None
+            and record_timestamp < self._newest_timestamp_at
+        ):
+            # Resume picks its starting record by newest timestamp, so a clock
+            # behind the cloned history must not demote the boundary.
+            record["timestamp"] = self._newest_timestamp
+        handle.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
 def _find_claude_transcript(
@@ -2670,12 +3260,13 @@ def _find_claude_transcript(
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(external_session_id):
         return None
-    if not _CLAUDE_PROJECTS_DIR.is_dir():
+    projects_dir = _claude_projects_dir()
+    if not projects_dir.is_dir():
         return None
     matches: list[Path] = []
     filename = f"{external_session_id}.jsonl"
     excluded = exclude.resolve() if exclude is not None else None
-    for project_dir in _CLAUDE_PROJECTS_DIR.iterdir():
+    for project_dir in projects_dir.iterdir():
         if not project_dir.is_dir():
             continue
         candidate = project_dir / filename
@@ -2687,18 +3278,31 @@ def _find_claude_transcript(
     return matches[0]
 
 
+def _claude_projects_dir() -> Path:
+    """
+    Return the directory Claude Code keeps its project transcripts in.
+
+    Mirrors Claude's own resolution: ``$CLAUDE_CONFIG_DIR/projects`` when set,
+    otherwise ``~/.claude/projects``.
+
+    :returns: The projects directory (not guaranteed to exist).
+    """
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(configured).expanduser() / "projects" if configured else _CLAUDE_PROJECTS_DIR
+
+
 def _claude_project_dir_for_cwd(cwd: Path) -> Path:
     """
     Return Claude's project transcript directory for *cwd*.
 
     Claude Code stores transcripts under
-    ``~/.claude/projects/<sanitized-cwd>/``. The observed sanitizer
-    replaces non-alphanumeric path characters with ``-``.
+    ``<projects dir>/<sanitized-cwd>/`` (see :func:`_claude_projects_dir`).
+    The observed sanitizer replaces non-alphanumeric path characters with ``-``.
 
     :param cwd: Absolute cwd, e.g. ``Path("/home/me/repo")``.
     :returns: Claude project transcript directory.
     """
-    return _CLAUDE_PROJECTS_DIR / _sanitize_claude_project_name(str(cwd))
+    return _claude_projects_dir() / _sanitize_claude_project_name(str(cwd))
 
 
 def _sanitize_claude_project_name(path: str) -> str:
@@ -2767,8 +3371,6 @@ def _strip_resume_from_claude_args(args: tuple[str, ...]) -> tuple[str, ...]:
             if not arg.startswith("-"):
                 _logger.warning("Stripped stray --resume value %r from claude args.", arg)
                 continue
-            out.append(arg)
-            continue
         if arg in ("--resume", "-r"):
             _logger.warning(
                 "Stripped stray %s from claude args; use `omnigent claude --resume`.", arg
@@ -2780,6 +3382,47 @@ def _strip_resume_from_claude_args(args: tuple[str, ...]) -> tuple[str, ...]:
             continue
         out.append(arg)
     return tuple(out)
+
+
+@contextlib.contextmanager
+def reusing_live_claude_discovery(max_age_s: float) -> Iterator[None]:
+    """
+    Let config resolution in this block reuse a live model discovery up to *max_age_s* old.
+
+    :param max_age_s: Oldest discovery to reuse, e.g.
+        :data:`PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S`.
+    """
+    token = _live_discovery_max_age_s.set(max_age_s)
+    try:
+        yield
+    finally:
+        _live_discovery_max_age_s.reset(token)
+
+
+def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCatalog:
+    """
+    The workspace's live Claude catalog, reusing a recent one when the caller allows.
+
+    Every successful discovery is remembered; a failure raises and is not.
+
+    :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
+    :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
+    :returns: The catalog from :func:`discover_databricks_claude_catalog`.
+    """
+    from omnigent.models.databricks_model_discovery import discover_databricks_claude_catalog
+    from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
+
+    key = (profile, workspace_url)
+    remembered = _live_claude_discovery.get(key)
+    if (
+        remembered is not None
+        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
+    ):
+        return remembered[1]
+    creds = resolve_databricks_workspace(profile)
+    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    return catalog
 
 
 def _ucode_config_for_profile(
@@ -2847,18 +3490,11 @@ def _ucode_config_for_profile(
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
-            from omnigent.models.databricks_model_discovery import (
-                discover_databricks_claude_catalog,
-            )
-            from omnigent.runtime.credentials.databricks import (
-                resolve_databricks_workspace,
-            )
-
-            creds = resolve_databricks_workspace(profile)
-            live_catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-            live_models = live_catalog.families
+            live_catalog = _live_claude_catalog(profile, workspace_url)
+            # A copy: the fable filter below must not edit the remembered catalog.
+            live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             # Recoverable fallback; frames are debug-only so a TTY-mirrored
             # host console stays concise.
             _logger.warning(
@@ -2896,8 +3532,22 @@ def _ucode_config_for_profile(
         # earlier ``CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`` workaround for
         # 400 "invalid beta flag" is no longer needed on this path.
         _CLAUDE_CODE_USE_GATEWAY_ENV: "1",
-        _CLAUDE_CODE_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
+        # The gateway rejects the advisor tool on the Opus route, and Omnigent
+        # does not offer one, so a user-set advisor model would fail every turn.
+        _CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV: "1",
+        _CLAUDE_CODE_CUSTOM_HEADERS_ENV: "\n".join(
+            value
+            for value in (
+                _DATABRICKS_CODING_AGENT_HEADER,
+                agent_state.env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
+            )
+            if value
+        ),
     }
+    if is_databricks_ai_gateway_url(base_url):
+        env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+            env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV], CLAUDE_CODE_AGENT, via_ug=True
+        )
     # Pin each Claude Code model-tier alias to the corresponding Databricks
     # gateway model ID so that the /model picker natively shows gateway model
     # names.  Without this Claude Code normalises the picked model to a
@@ -3071,10 +3721,20 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
         default_env_var = ALIAS_MODEL_ENV_VARS.get(base_alias)
         if default_env_var:
             pin_env.setdefault(default_env_var, family.default_model)
+    gateway_env: dict[str, str] = {}
+    if is_databricks_ai_gateway_url(family.base_url):
+        gateway_env[_CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV] = "1"
+        # Keep any headers the user already sends; the config env replaces theirs.
+        gateway_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+            os.environ.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
+            CLAUDE_CODE_AGENT,
+            via_ug=is_ug_route(family.base_url),
+        )
     return ClaudeNativeUcodeConfig(
         env={
             _UCODE_CLAUDE_BASE_URL_ENV: family.base_url,
             **pin_env,
+            **gateway_env,
             # Disable beta flags gateways reject (400 "invalid beta flag");
             # skip when CLAUDE_CODE_USE_GATEWAY=1 to keep tool search enabled.
             **(
@@ -3100,7 +3760,7 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
 def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
     """Build native Claude Code launch config for Bedrock-style gateways.
 
-    AWS Bedrock and Bedrock-compatible gateways (like corporate AI gateways)
+    AWS Bedrock and Bedrock-compatible gateways (like enterprise AI gateways)
     use a different set of environment variables than the standard Anthropic API:
     - ``ANTHROPIC_BEDROCK_BASE_URL`` instead of ``ANTHROPIC_BASE_URL``
     - ``AWS_BEARER_TOKEN_BEDROCK`` for the credential (a static ``api_key``
@@ -3214,8 +3874,8 @@ def _native_claude_config_from_entry(
     - ``bedrock`` → Bedrock-style gateway config
       (:func:`_bedrock_config_for_native_claude`).
     - ``databricks`` → the existing ucode path keyed on the provider profile.
-    - ``subscription`` → ``None`` (use the ``claude`` CLI's own login, e.g. a
-      Claude Enterprise seat) — intentional, not a fallback to ucode.
+    - ``subscription`` → use the ``claude`` CLI's login without inherited API
+      credentials, or defer to Claude's configured gateway/cloud transport.
 
     :param entry: The resolved provider entry.
     :param refresh_models: Forwarded to the ucode path's model discovery; pass
@@ -3237,10 +3897,17 @@ def _native_claude_config_from_entry(
     if entry.kind == DATABRICKS_KIND:
         log_info_once(_logger, "native-claude routing: Databricks ucode profile %r", entry.profile)
         return _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
+    if managed_claude_gateway_signal()[1] or claude_ambient_transport().leaves_login():
+        log_info_once(
+            _logger,
+            "native-claude routing: Claude Code's configured auth (provider %r)",
+            entry.name,
+        )
+        return None
     log_info_once(
         _logger, "native-claude routing: Claude CLI login (subscription provider %r)", entry.name
     )
-    return None
+    return ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
 
 
 # Refresh cadence for the broker-backed apiKeyHelper on the managed connect
@@ -3340,9 +4007,11 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
     env = {
         _UCODE_CLAUDE_BASE_URL_ENV: f"{workspace_host}/ai-gateway/anthropic",
         _CLAUDE_CODE_USE_GATEWAY_ENV: "1",
+        _CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV: "1",
         _CLAUDE_CODE_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
     }
     model = _connect_broker_default_model()
+    adopted_ug_route = False
 
     from omnigent.onboarding.ucode_state import read_ucode_state
 
@@ -3365,6 +4034,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
                 if k in _CONNECT_BROKER_UCODE_ENV_ALLOWLIST
             }
             env = {**env, **allowed, _UCODE_CLAUDE_BASE_URL_ENV: ucode_base_url}
+            adopted_ug_route = True
             # The served model is adopted only alongside a trusted (guarded) base
             # URL; a model with no/off-host URL falls back to the catalog default
             # rather than trusting a half-validated state entry.
@@ -3376,6 +4046,12 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
                 "connected workspace host) — using the profile-derived gateway route.",
             )
 
+    if is_databricks_ai_gateway_url(env[_UCODE_CLAUDE_BASE_URL_ENV]):
+        env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+            env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
+            CLAUDE_CODE_AGENT,
+            via_ug=adopted_ug_route,
+        )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
     return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
 
@@ -3398,7 +4074,9 @@ def resolve_native_claude_config(
        model → ambient detection), falling back to the spec's own
        ``executor.profile`` (ucode) when it routed to legacy databricks;
     2. when spec-less (``omnigent claude``): an explicit per-family default
-       → global ``auth:`` (→ ucode) → ambient detection;
+       → global ``auth:`` (→ ucode, or ``None`` when Claude Code managed
+       gateway settings own routing) → ambient detection. A spec that pins no
+       auth/profile also takes the global ``auth:`` step after step 1;
     3. otherwise ``None`` (Claude's own login).
 
     Credentials are controlled exclusively by the spec or by
@@ -3419,6 +4097,7 @@ def resolve_native_claude_config(
         resolve_bound_model,
         resolve_bound_provider,
     )
+    from omnigent.onboarding.ambient import claude_managed_gateway_routes
     from omnigent.onboarding.detected import effective_config_with_detected
     from omnigent.onboarding.provider_config import (
         default_provider_for_harness,
@@ -3445,8 +4124,8 @@ def resolve_native_claude_config(
         return resolved
 
     # 1. Spec-driven: reuse the harness routing precedence verbatim. A
-    #    non-None entry decides the config (including a deliberate None for a
-    #    subscription); a None entry means the spec routed to databricks /
+    #    non-None entry decides the config (including None for CLI-owned
+    #    transports); a None entry means the spec routed to databricks /
     #    global auth → fall back to the spec's own ucode profile.
     if spec is not None:
         entry = _resolve_provider_for_build(
@@ -3459,6 +4138,20 @@ def resolve_native_claude_config(
         )
         if ucode_config is not None:
             return ucode_config
+        if spec.executor.auth is None and not (
+            spec.executor.profile or spec.executor.config.get("profile")
+        ):
+            # A spec that pins no route must match the spec-less New Chat
+            # preview (step 2), which also routes a global databricks ``auth:``.
+            global_auth = _load_global_auth()
+            if isinstance(global_auth, DatabricksAuth):
+                if claude_managed_gateway_routes(_managed_settings_paths()):
+                    return None
+                ucode_config = _ucode_config_for_profile(
+                    global_auth.profile, refresh_models=refresh_models
+                )
+                if ucode_config is not None:
+                    return ucode_config
         # The spec named no provider and no usable ucode profile — fall through to
         # the managed-connect-host broker fallback (step 4) rather than giving up.
     else:
@@ -3470,6 +4163,10 @@ def resolve_native_claude_config(
         # A global databricks auth block → ucode.
         global_auth = _load_global_auth()
         if isinstance(global_auth, DatabricksAuth):
+            if claude_managed_gateway_routes(_managed_settings_paths()):
+                # Claude Code's managed settings override any env we pass, so a
+                # ucode route would only mislabel where inference goes.
+                return None
             return _ucode_config_for_profile(global_auth.profile, refresh_models=refresh_models)
         if global_auth is not None:
             # A global api_key auth: let Claude's own login handle it (parity
@@ -3494,7 +4191,7 @@ def resolve_native_claude_config(
         if broker_config is not None:
             log_info_once(
                 _logger,
-                "native-claude routing: managed connect host — Databricks AI gateway via the "
+                "native-claude routing: managed connect host — Databricks Unity Gateway via the "
                 "credential broker (host-only [omnigent] profile + broker sidecar).",
             )
             return broker_config
@@ -3558,8 +4255,8 @@ def _materialize_claude_agent_spec(tmpdir: Path) -> Path:
     return yaml_path
 
 
-def _wrapper_spec_raw_instructions(spec_path: Path) -> str | None:
-    """Resolve raw author instructions from the wrapper's agent spec.
+def _wrapper_spec_startup_instructions(spec_path: Path) -> str:
+    """Compose author instructions and stable guidance for the wrapper's session.
 
     Reuses :func:`omnigent.spec.load` (the same loader
     :func:`~omnigent.cli._bundle` and the server use for both an agent-image
@@ -3570,23 +4267,21 @@ def _wrapper_spec_raw_instructions(spec_path: Path) -> str | None:
 
     :param spec_path: The generated/current wrapper agent spec (a
         standalone YAML file or an agent-image directory).
-    :returns: The verbatim instructions text, or ``None`` if unresolvable
-        or absent/whitespace-only. Best-effort: a malformed spec must not
-        block the terminal launch, so load failures degrade to ``None``.
+    :returns: Startup instructions, with framework guidance if the spec fails.
     """
-    from omnigent.runtime.prompt import raw_author_instructions
+    from omnigent.runtime.prompt import build_native_startup_instructions
     from omnigent.spec import load as load_agent_spec
 
     try:
         spec = load_agent_spec(spec_path, expand_env=False)
-    except Exception:  # noqa: BLE001
+    except Exception:
         _logger.warning(
-            "Could not resolve raw instructions from wrapper spec %s",
+            "Could not resolve instructions from wrapper spec %s",
             spec_path,
             exc_info=True,
         )
-        return None
-    return raw_author_instructions(spec)
+        return build_native_startup_instructions(None)
+    return build_native_startup_instructions(spec)
 
 
 def _run_with_local_server(
@@ -3688,7 +4383,7 @@ def _run_with_local_server(
                     claude_config=claude_config,
                     startup_profiler=startup_profiler,
                     startup_progress=progress,
-                    append_system_prompt=_wrapper_spec_raw_instructions(spec_path),
+                    append_system_prompt=_wrapper_spec_startup_instructions(spec_path),
                 )
             )
             _mark_startup_step(
@@ -3840,49 +4535,62 @@ async def _attach_direct_tmux(
         tmux_target,
         env=env,
     )
-    record_startup_event("terminal_attach_started")
-    startup_profiler.mark("tmux attach subprocess started")
-
-    # Poll for a dead pane in the background. With ``remain-on-exit on``,
-    # the tmux session outlives the inner CLI, so ``tmux attach`` never exits
-    # on its own — the user sees "Pane is dead" and Ctrl-C is silently
-    # dropped because there is no process to receive the signal. Killing the
-    # attach subprocess forces it to exit so the CLI can tear down cleanly.
-    async def _kill_when_pane_dead() -> None:
-        _POLL_INTERVAL_S = 0.5
-        while True:
-            await asyncio.sleep(_POLL_INTERVAL_S)
-            if process.returncode is not None:
-                return  # already exited naturally
-            is_dead = await _check_pane_dead_definitive(str(socket_path), tmux_target)
-            if is_dead is True:
-                _logger.debug("direct-tmux: pane is dead; killing tmux attach child")
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                return
-
-    watcher = asyncio.create_task(_kill_when_pane_dead(), name="direct-tmux-pane-watcher")
+    watcher: asyncio.Task[None] | None = None
     try:
-        await process.wait()
-    finally:
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
+        record_startup_event("terminal_attach_started")
+        startup_profiler.mark("tmux attach subprocess started")
 
-    startup_profiler.mark("tmux attach subprocess exited")
-    record_startup_event("terminal_attach_exited", exit_code=process.returncode)
-    # Use the tri-state probe so a dead pane (session alive, pane_dead=1) is
-    # treated as EXITED rather than DETACHED. With remain-on-exit the session
-    # outlives the inner CLI, so _tmux_session_alive alone would wrongly signal
-    # a user detach and the reconnect loop would re-attach to the dead pane.
-    pane_dead = await _check_pane_dead_definitive(str(socket_path), tmux_target)
-    if pane_dead is True:
-        return _AttachOutcome.EXITED
-    if pane_dead is None:
-        # Inconclusive probe — fall back to session-existence check.
-        if not await _tmux_session_alive(str(socket_path), tmux_target):
+        # Poll for a dead pane in the background. With ``remain-on-exit on``,
+        # the tmux session outlives the inner CLI, so attach never exits alone.
+        async def _kill_when_pane_dead() -> None:
+            _POLL_INTERVAL_S = 0.5
+            while True:
+                await asyncio.sleep(_POLL_INTERVAL_S)
+                if process.returncode is not None:
+                    return  # already exited naturally
+                is_dead = await _check_pane_dead_definitive(str(socket_path), tmux_target)
+                if is_dead is True:
+                    _logger.debug("direct-tmux: pane is dead; killing tmux attach child")
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    return
+
+        watcher = asyncio.create_task(_kill_when_pane_dead(), name="direct-tmux-pane-watcher")
+        await process.wait()
+        startup_profiler.mark("tmux attach subprocess exited")
+        record_startup_event("terminal_attach_exited", exit_code=process.returncode)
+        # Use the tri-state probe so a dead pane (session alive, pane_dead=1) is
+        # treated as EXITED rather than DETACHED.
+        pane_dead = await _check_pane_dead_definitive(str(socket_path), tmux_target)
+        if pane_dead is True:
             return _AttachOutcome.EXITED
-    return _AttachOutcome.DETACHED
+        if pane_dead is None:
+            # Inconclusive probe — fall back to session-existence check.
+            if not await _tmux_session_alive(str(socket_path), tmux_target):
+                return _AttachOutcome.EXITED
+        return _AttachOutcome.DETACHED
+    except BaseException:
+        cleanup = asyncio.create_task(
+            terminate_direct_subprocess(
+                process,
+                terminate_timeout=_DIRECT_TMUX_ATTACH_TERMINATE_TIMEOUT_S,
+                kill_timeout=_DIRECT_TMUX_ATTACH_KILL_TIMEOUT_S,
+            ),
+            name="direct-tmux-attach-cleanup",
+        )
+        await await_cleanup_task(cleanup)
+        raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # watcher failure is secondary to attach outcome
+                _logger.warning(
+                    "direct-tmux pane watcher failed during attach cleanup", exc_info=True
+                )
 
 
 async def _attach_with_transcript_forwarder(
@@ -4002,7 +4710,7 @@ async def _attach_with_transcript_forwarder(
                 await forwarder
             except asyncio.CancelledError:
                 pass
-            except Exception:  # noqa: BLE001
+            except Exception:
                 # The forwarder is best-effort mirroring. A bug there
                 # (corrupt transcript JSONL, file-system error, anything
                 # uncaught in the parser) must not skip the Omnigent terminal
@@ -4100,7 +4808,7 @@ async def _attach_with_reconnect(
         if not first_attempt and recover is not None:
             try:
                 await recover()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _logger.warning(
                     "%s-native reconnect recovery callback raised; retrying attach anyway",
                     session_name.lower(),
@@ -4595,6 +5303,7 @@ async def _prepare_claude_terminal_via_daemon(
                     client,
                     session_bundle,
                     bridge_id=None,
+                    claude_args=tuple(persist_args),
                     terminal_launch_args=persist_args or None,
                 ),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
@@ -4761,6 +5470,7 @@ def _run_with_remote_server(
     session_id: str | None,
     resume_picker: bool,
     claude_args: tuple[str, ...],
+    prompt: str | None = None,
     auto_open_conversation: bool = False,
     startup_profiler: StartupProfiler | None = None,
 ) -> None:
@@ -4787,6 +5497,8 @@ def _run_with_remote_server(
         launches ``claude`` itself and derives the ucode config from the
         provider config, so this path takes neither a ``command`` nor a
         ``claude_config``.)
+    :param prompt: Optional message to submit once after preparation,
+        outside terminal attach/reconnect attempts.
     :param auto_open_conversation: When ``True``, open the browser
         conversation URL after the session is prepared.
     :param startup_profiler: Optional startup profiler for timing
@@ -4811,7 +5523,7 @@ def _run_with_remote_server(
     # long-lived transcript-forwarder client survives the ~1h Databricks
     # OAuth token TTL.
     startup_profiler.mark("remote auth resolving")
-    forwarder_auth = _server_auth(server_url=base_url, session_id=None)
+    forwarder_auth = _server_auth(server_url=base_url)
     startup_profiler.mark("remote auth resolved")
     prepared: PreparedClaudeTerminal | None = None
     # Bound before the attach call so the ``finally`` can read it even
@@ -4927,10 +5639,24 @@ def _run_with_remote_server(
             daemon-spawned runner died, the server relaunches it on the
             next message (host-bound auto-relaunch).
             """
-            new_headers = _remote_headers(server_url=base_url, host_id=host_id)
+            new_headers = await asyncio.to_thread(
+                _remote_headers, server_url=base_url, host_id=host_id
+            )
             headers.clear()
             headers.update(new_headers)
 
+        if prompt:
+            asyncio.run(
+                post_initial_prompt(
+                    base_url=base_url,
+                    headers=headers,
+                    session_id=prepared.session_id,
+                    prompt=prompt,
+                    auth=forwarder_auth,
+                    harness_name="Claude",
+                )
+            )
+            record_startup_event("initial_prompt_submitted")
         startup_profiler.mark("opening remote terminal attach")
         outcome = asyncio.run(
             _attach_with_transcript_forwarder(
@@ -5005,7 +5731,7 @@ async def _prepare_claude_terminal(
         marks. ``None`` disables output.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
-    :param append_system_prompt: Raw author instructions for
+    :param append_system_prompt: Session startup instructions for
         ``--append-system-prompt``, applied on fresh launch and cold
         resume only — the hot-reattach fast path below returns before
         this is used, so it never relaunches or duplicates the flag.
@@ -5046,6 +5772,7 @@ async def _prepare_claude_terminal(
                 client,
                 session_bundle,
                 bridge_id=bridge_id,
+                claude_args=claude_args,
             )
             _mark_startup_step(
                 startup_profiler,
@@ -5276,12 +6003,15 @@ async def _resolve_cold_resume_args(
         click.echo(f"warning: {message}", err=True)
         _logger.warning(message)
         return ()
+    resume_session_id = _claude_resume_session_id(external_session_id, session_id=session_id)
     transcript = await _ensure_local_claude_resume_transcript(
         client,
         session_id=session_id,
-        external_session_id=external_session_id,
+        external_session_id=resume_session_id,
         workspace=Path.cwd().resolve(),
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
+        resume_copy=resume_session_id != external_session_id,
+        resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or
@@ -5294,7 +6024,115 @@ async def _resolve_cold_resume_args(
         click.echo(f"warning: {message}", err=True)
         _logger.warning(message)
         return ()
-    return ("--resume", external_session_id)
+    return ("--resume", resume_session_id)
+
+
+# Namespace for the stable id a held Claude session's resume copy gets.
+_CLAUDE_RESUME_COPY_NAMESPACE = uuid.UUID("6f2b0d5e-3c41-4a8e-9b7d-2e5f1a9c4d60")
+
+
+def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> str:
+    """
+    Pick the Claude session id a cold resume passes to ``--resume``.
+
+    Claude Code refuses to resume a session one of its background jobs still
+    runs, and rebuilding that session's transcript would rewrite the file the
+    job appends to. Such a session resumes on a copy instead, rebuilt from the
+    same Omnigent history. The copy id is stable per Omnigent session, so
+    repeated resumes reuse one copy transcript, unless a live Claude still has
+    that copy open. The Omnigent session keeps its ``external_session_id``, so
+    a later resume checks the original again.
+
+    :param external_session_id: The session's Claude id, e.g.
+        ``"02857840-6362-408f-b41f-309e396ed7c6"``.
+    :param session_id: Omnigent conversation id the resume is for, e.g.
+        ``"conv_abc123"``.
+    :returns: *external_session_id*, or a copy id when a background job
+        holds it.
+    """
+    try:
+        holder = find_background_holder(external_session_id)
+    except Exception:  # A registry probe must not change how a resume launches.
+        _logger.warning(
+            "Could not check Claude's session registry for %s; resuming it in place",
+            external_session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return external_session_id
+    if holder is None:
+        return external_session_id
+    copy_session_id = str(
+        uuid.uuid5(_CLAUDE_RESUME_COPY_NAMESPACE, f"{session_id}:{external_session_id.lower()}")
+    )
+    try:
+        copy_in_use = session_has_live_process(copy_session_id)
+    except Exception:  # noqa: BLE001 — unknown means the copy may be live
+        copy_in_use = True
+    if copy_in_use:
+        # Rebuilding that transcript would swap the file under the live Claude.
+        copy_session_id = str(uuid.uuid4())
+    _logger.info(
+        "Claude session %s is running in a background job (pid=%s kind=%s job=%s); "
+        "resuming a copy as %s",
+        external_session_id,
+        holder.pid,
+        holder.kind,
+        holder.job_id,
+        copy_session_id,
+        extra={"session_id": session_id},
+    )
+    return copy_session_id
+
+
+def _claude_resume_cost_from_snapshot(snapshot: object) -> float | None:
+    """
+    Read a session's own recorded cost from its ``GET /v1/sessions`` snapshot.
+
+    :param snapshot: Parsed session response, e.g.
+        ``{"native_usage_baseline": {"cumulative_cost_usd": 1.25}}``.
+    :returns: The positive own-session cost in USD, or ``None`` when the
+        server reports none (an older server, or nothing spent yet).
+    """
+    baseline = snapshot.get("native_usage_baseline") if isinstance(snapshot, dict) else None
+    cost = baseline.get("cumulative_cost_usd") if isinstance(baseline, dict) else None
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    try:
+        value = float(cost)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _JsonObject:
+    """
+    Build the record Claude Code restores its running session cost from.
+
+    Claude appends a ``cost-state`` record when it exits and reads the last one
+    back on ``--resume``. It skips a partial record, so every field it writes is
+    present; durations and per-model usage start empty because only the total
+    is stored.
+
+    :param external_session_id: Claude session id the record belongs to, e.g.
+        ``"02857840-6362-408f-b41f-309e396ed7c6"``.
+    :param cost_usd: Session cost to resume from, e.g. ``1.25``.
+    :returns: The JSONL record.
+    """
+    return {
+        "type": _CLAUDE_COST_STATE_RECORD_TYPE,
+        "sessionId": external_session_id,
+        "totalCostUSD": cost_usd,
+        "totalAPIDuration": 0,
+        "totalAPIDurationWithoutRetries": 0,
+        "totalToolDuration": 0,
+        "totalLinesAdded": 0,
+        "totalLinesRemoved": 0,
+        "totalDuration": 0,
+        "startTime": int(datetime.now(UTC).timestamp() * 1000),
+        "hasUnknownModelCost": False,
+        "modelUsage": {},
+    }
 
 
 async def _ensure_local_claude_resume_transcript(
@@ -5304,6 +6142,9 @@ async def _ensure_local_claude_resume_transcript(
     external_session_id: str,
     workspace: Path,
     bridge_dir: Path | None = None,
+    resume_copy: bool = False,
+    resume_cost_usd: float | None = None,
+    reference_boundary: str | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -5330,6 +6171,15 @@ async def _ensure_local_claude_resume_transcript(
         what Claude computes.
     :param bridge_dir: Launch bridge path identifying the attachment cache.
         Defaults to the legacy session-id bridge when omitted.
+    :param resume_copy: Mark a temporary native copy so local import excludes it.
+    :param resume_cost_usd: The session's own recorded cost, e.g. ``1.25``.
+        The rebuilt transcript carries it so the resumed Claude keeps counting
+        from it instead of from zero, and the bridge dir records it so the
+        forwarder can tell whether Claude did. ``None`` when there is no cost
+        to restore, such as for a fork, which starts its own.
+    :param reference_boundary: Hidden note placed after the history a side chat
+        copied from its parent, e.g. the reference-only instruction. ``None``
+        for sessions that inherited nothing.
     :returns: Path to the local transcript that was written; ``None`` if
         *external_session_id* is not a safe transcript stem, or if the AP
         history yields no resumable records (an empty transcript would make
@@ -5342,6 +6192,14 @@ async def _ensure_local_claude_resume_transcript(
         return None
     from omnigent.harnesses.claude_native.bridge import bridge_dir_for_conversation_id
 
+    resolved_bridge_dir = bridge_dir or bridge_dir_for_conversation_id(session_id)
+    # A seeded cost applies only to the launch that seeded it.
+    try:
+        clear_resume_cost_baseline(resolved_bridge_dir)
+    except OSError:
+        _logger.warning(
+            "Could not clear the previous cold-resume cost for %r", session_id, exc_info=True
+        )
     current = workspace
     target_dir = _claude_project_dir_for_cwd(current)
     target = target_dir / f"{external_session_id}.jsonl"
@@ -5349,14 +6207,11 @@ async def _ensure_local_claude_resume_transcript(
     try:
         items = await _fetch_all_session_items_for_claude_resume(client, session_id)
     except _ResumeHistoryUnavailableError:
-        # Server history is unreachable (5xx / dropped connections at every
-        # page size), but an intact local transcript from a previous run on
-        # this machine can still resume the conversation — far better than
-        # silently starting blank. It may be somewhat stale relative to the
-        # server, which the resumed session tolerates. 4xx contract errors
-        # (plain ClickException) still propagate: the server explicitly
-        # rejected the conversation, so reviving local history is unsafe.
+        # After bounded read retries, an intact local transcript can recover
+        # unavailable history. Permanent rejections bypass this fallback.
         if _is_resumable_claude_transcript(target):
+            if resume_copy:
+                target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
             _logger.warning(
                 "Could not fetch server history for %r; resuming from the "
                 "existing local transcript %s",
@@ -5376,19 +6231,25 @@ async def _ensure_local_claude_resume_transcript(
         session_id=session_id,
         external_session_id=external_session_id,
         cwd=current,
-        bridge_dir=bridge_dir or bridge_dir_for_conversation_id(session_id),
+        bridge_dir=resolved_bridge_dir,
+        reference_boundary=reference_boundary,
     )
     # Empty transcript → ``claude --resume`` exits fatally ("No conversation
     # found"), killing the terminal-as-agent. Return None so the caller
     # launches fresh instead of resuming nothing.
     if not records:
         return None
+    if resume_cost_usd is not None:
+        records.append(_claude_cost_state_record(external_session_id, resume_cost_usd))
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = target.with_suffix(".jsonl.tmp")
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             for record in records:
                 handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+        if resume_copy:
+            # Publish the marker first so import never sees an unmarked copy.
+            target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(
@@ -5397,6 +6258,18 @@ async def _ensure_local_claude_resume_transcript(
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
+    if resume_cost_usd is not None:
+        try:
+            record_resume_cost_baseline(
+                resolved_bridge_dir,
+                claude_session_id=external_session_id,
+                cost_usd=resume_cost_usd,
+            )
+        except (OSError, RuntimeError):
+            # The transcript still restores the cost; only the forwarder's check is lost.
+            _logger.warning(
+                "Could not record the cold-resume cost for %r", session_id, exc_info=True
+            )
     return target
 
 
@@ -5431,11 +6304,11 @@ def _is_resumable_claude_transcript(path: Path) -> bool:
 
 
 class _ResumeHistoryUnavailableError(click.ClickException):
-    """Server history stayed unreachable after every page-size retry.
+    """Server history stayed unreachable after every page-size or 429 retry.
 
     Distinct from a plain :class:`click.ClickException` so callers can tell
     "the backend cannot serve the rows right now" (a local-transcript
-    fallback is safe) apart from 4xx contract errors (the server explicitly
+    fallback is safe) apart from permanent rejections (the server explicitly
     rejected the conversation — resuming local history could revive the
     wrong session).
     """
@@ -5464,9 +6337,12 @@ async def _fetch_all_session_items_for_claude_resume(
         if after is not None:
             params["after"] = after
         try:
-            resp = await client.get(
-                f"/v1/sessions/{url_component(session_id)}/items",
-                params=params,
+            resp = await _request_with_429_retry(
+                functools.partial(
+                    client.get,
+                    f"/v1/sessions/{url_component(session_id)}/items",
+                    params=params,
+                )
             )
         except httpx.TransportError as exc:
             # A backend choking on one oversized page can also drop the
@@ -5486,13 +6362,11 @@ async def _fetch_all_session_items_for_claude_resume(
             raise _ResumeHistoryUnavailableError(
                 f"Failed to fetch history for {session_id!r}: {exc}"
             ) from exc
-        if resp.status_code >= 500 and limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR:
-            # A deployed backend can fail reading one LARGE page of a big
-            # conversation while serving the same rows fine at smaller page
-            # sizes. The history is recoverable, so retry this page smaller
-            # instead of abandoning the resume (which silently launches a
-            # blank session). 4xx responses are contract errors and still
-            # raise immediately below.
+        if (resp.status_code == 499 or resp.status_code >= 500) and (
+            limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR
+        ):
+            # A failed or cancelled backing read can recover at a smaller page
+            # size. Keep the cursor until that page succeeds.
             limit = max(limit // 2, _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR)
             _logger.warning(
                 "History page fetch for %r failed (%s); retrying at smaller limit=%d",
@@ -5501,7 +6375,9 @@ async def _fetch_all_session_items_for_claude_resume(
                 limit,
             )
             continue
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 or resp.status_code in {429, 499}:
+            # Throttling that outlasts the retries is the server being busy,
+            # not a rejection, so the local-transcript fallback still applies.
             raise _ResumeHistoryUnavailableError(
                 f"Failed to fetch history for {session_id!r} "
                 f"({resp.status_code}): {error_text(resp)}"
@@ -5536,6 +6412,132 @@ async def _fetch_all_session_items_for_claude_resume(
         after = last_id
 
 
+_SIDE_CHAT_REFERENCE_BOUNDARY_ID = "side-chat-reference-boundary"
+
+
+def _side_chat_reference_boundary_item(text: str) -> _JsonObject:
+    """
+    The hidden user item marking where a side chat's copied history ends.
+
+    Shared by the rebuilt transcript (items inserted mid-history) and the
+    cloned transcript (one record appended at the end), so both paths emit
+    the same record shape and the same stable uuid for a session.
+
+    :param text: The note, e.g. the reference-only instruction.
+    :returns: An Omnigent-shaped user item carrying the note.
+    """
+    return {
+        "id": _SIDE_CHAT_REFERENCE_BOUNDARY_ID,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _side_chat_reference_boundary_record(
+    item: _JsonObject,
+    *,
+    session_id: str,
+    record_uuid: str,
+    parent_uuid: str | None,
+    cwd: Path,
+    bridge_dir: Path,
+) -> _JsonObject | None:
+    """
+    One hidden (``isMeta``) user record carrying the side-chat boundary.
+
+    The single place the boundary record is built, so the cloned transcript
+    and the rebuilt transcript emit the exact same shape.
+
+    :param item: The boundary item from :func:`_side_chat_reference_boundary_item`.
+    :param session_id: Claude-native session id for the transcript.
+    :param record_uuid: Stable uuid for the record.
+    :param parent_uuid: The copied-history record the boundary chains onto.
+    :param cwd: Working directory to record, e.g. ``Path("/home/me/repo")``.
+    :param bridge_dir: Session bridge directory for the attachment cache.
+    :returns: Claude transcript record, or ``None`` for unusable boundary text.
+    """
+    record = _claude_transcript_record_from_session_item(
+        item,
+        session_id=session_id,
+        record_uuid=record_uuid,
+        parent_uuid=parent_uuid,
+        cwd=cwd,
+        bridge_dir=bridge_dir,
+    )
+    if record is None:
+        return None
+    # Claude sends meta records to the model but does not display them.
+    record["isMeta"] = True
+    return record
+
+
+def _side_chat_copied_item_count(items: list[_JsonObject], session_id: str) -> int:
+    """
+    How many leading items a side chat copied from its parent.
+
+    :param items: The side chat's Omnigent items in chronological order.
+    :param session_id: The side chat's id; its copied items' ids start with
+        this id's first ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` characters.
+    :returns: Count of leading copied items, ``0`` when none were copied.
+    """
+    from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
+
+    copied_id_prefix = session_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN]
+    return next(
+        (
+            index + 1
+            for index in range(len(items) - 1, -1, -1)
+            if str(items[index].get("id", "")).startswith(copied_id_prefix)
+        ),
+        0,
+    )
+
+
+def _append_side_chat_boundary_record(
+    records: list[_JsonObject],
+    *,
+    text: str,
+    session_id: str,
+    external_session_id: str,
+    parent_uuid: str | None,
+    cwd: Path,
+    bridge_dir: Path,
+) -> str | None:
+    """
+    Append the rebuilt transcript's boundary record after the copied history.
+
+    :param records: Records built so far; the boundary is appended in place.
+    :param text: The boundary text, e.g. the reference-only instruction.
+    :param session_id: Omnigent conversation id, for the stable uuid.
+    :param external_session_id: Claude-native session id for the record.
+    :param parent_uuid: The last copied-history record's uuid.
+    :param cwd: Working directory to record, e.g. ``Path("/home/me/repo")``.
+    :param bridge_dir: Session bridge directory for the attachment cache.
+    :returns: The boundary record's uuid (the next record's chain parent),
+        or *parent_uuid* unchanged when the text produces no record.
+    """
+    item = _side_chat_reference_boundary_item(text)
+    record_uuid = _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=external_session_id,
+        item=item,
+        index=0,
+    )
+    record = _side_chat_reference_boundary_record(
+        item,
+        session_id=external_session_id,
+        record_uuid=record_uuid,
+        parent_uuid=parent_uuid,
+        cwd=cwd,
+        bridge_dir=bridge_dir,
+    )
+    if record is None:
+        return parent_uuid
+    records.append(record)
+    return record_uuid
+
+
 def _claude_transcript_records_from_session_items(
     items: list[_JsonObject],
     *,
@@ -5543,9 +6545,15 @@ def _claude_transcript_records_from_session_items(
     external_session_id: str,
     cwd: Path,
     bridge_dir: Path,
+    reference_boundary: str | None = None,
 ) -> list[_JsonObject]:
     """
     Convert Omnigent session items into Claude Code transcript records.
+
+    As in Claude Code's own transcripts, a run of tool calls (one model response's
+    parallel calls) shares one ``message.id``. Each result hangs off its own call, so
+    without the shared id ``--resume`` drops every call and result of the batch but
+    the last.
 
     :param items: Flat Omnigent item dicts in chronological order, e.g.
         ``{"type": "message", "role": "user", "content": [...]}``.
@@ -5557,13 +6565,42 @@ def _claude_transcript_records_from_session_items(
     :param cwd: Working directory to write into each transcript
         record, e.g. ``Path("/home/me/repo")``.
     :param bridge_dir: Launch bridge path identifying the attachment cache.
+    :param reference_boundary: Text for a hidden user record placed after the
+        items a side chat copied from its parent; ``None`` adds no record.
+        The record is inserted only when the copied items actually produced
+        something that reaches the model — any user or assistant record,
+        hidden ones included, in the chain that will be resumed, compaction
+        included.
     :returns: Claude JSONL record dictionaries.
     """
     records: list[_JsonObject] = []
     parent_uuid: str | None = None
     tool_parent_by_call_id: dict[str, str] = {}
+    batch_message_id: str | None = None
+    snapshot_item_ids: set[str] = set()
     previous_item: _JsonObject | None = None
+    # The boundary is decided from the converted records and inserted between
+    # the copied items' records and the side chat's own, so empty or meta-only
+    # copied history is treated exactly like nothing copied.
+    copied_count = _side_chat_copied_item_count(items, session_id) if reference_boundary else 0
+    boundary_pending = copied_count > 0
+    copied_conversation = False
     for index, item in enumerate(items):
+        if boundary_pending and index >= copied_count:
+            boundary_pending = False
+            if copied_conversation:
+                parent_uuid = _append_side_chat_boundary_record(
+                    records,
+                    text=reference_boundary or "",
+                    session_id=session_id,
+                    external_session_id=external_session_id,
+                    parent_uuid=parent_uuid,
+                    cwd=cwd,
+                    bridge_dir=bridge_dir,
+                )
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id in snapshot_item_ids:
+            continue
         # A forwarder retry that slipped past idempotency persists as an
         # adjacent row identical in everything but the store envelope
         # (id/created_at). Drop it so store duplicates don't become
@@ -5583,6 +6620,8 @@ def _claude_transcript_records_from_session_items(
                 records.clear()
                 parent_uuid = None
                 tool_parent_by_call_id.clear()
+                batch_message_id = None
+                snapshot_item_ids.clear()
                 # Emit a compact_boundary system record so Claude
                 # Code recognizes the compaction on resume.
                 boundary_uuid = _synthetic_claude_transcript_uuid(
@@ -5599,7 +6638,7 @@ def _claude_transcript_records_from_session_items(
                         "subtype": "compact_boundary",
                         "content": "Conversation compacted",
                         "isMeta": False,
-                        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                        "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                         "uuid": boundary_uuid,
                         "level": "info",
                         # Claude scans every compact_boundary and destructures
@@ -5613,10 +6652,12 @@ def _claude_transcript_records_from_session_items(
                     }
                 )
                 parent_uuid = boundary_uuid
-                for compacted_index, compacted_value in enumerate(compacted_messages):
-                    compacted_message = _json_object(compacted_value)
-                    if compacted_message is None:
-                        continue
+                rejoined, dropped_source_ids = _rejoin_split_server_tool_results(
+                    compacted_messages
+                )
+                snapshot_item_ids.update(_snapshot_item_ids(session_id, dropped_source_ids))
+                compacted_conversation = False
+                for compacted_index, compacted_message in enumerate(rejoined):
                     cm_uuid = _synthetic_claude_transcript_uuid(
                         session_id=session_id,
                         external_session_id=external_session_id,
@@ -5635,6 +6676,15 @@ def _claude_transcript_records_from_session_items(
                     if cm_record is not None:
                         records.append(cm_record)
                         parent_uuid = cm_uuid
+                        snapshot_item_ids.update(
+                            _snapshot_item_ids(session_id, _snapshot_source_ids(compacted_message))
+                        )
+                        if cm_record.get("type") in ("user", "assistant"):
+                            compacted_conversation = True
+                if index < copied_count:
+                    # A compaction the parent ran before the fork: only its
+                    # summarized messages remain of the copied conversation.
+                    copied_conversation = compacted_conversation
             continue
         record_uuid = _synthetic_claude_transcript_uuid(
             session_id=session_id,
@@ -5642,22 +6692,46 @@ def _claude_transcript_records_from_session_items(
             item=item,
             index=index,
         )
+        boundary_parent_uuid = tool_parent_by_call_id.get(str(item.get("call_id"))) or (
+            parent_uuid
+        )
         record = _claude_transcript_record_from_session_item(
             item,
             session_id=external_session_id,
             record_uuid=record_uuid,
-            parent_uuid=tool_parent_by_call_id.get(str(item.get("call_id"))) or parent_uuid,
+            parent_uuid=boundary_parent_uuid,
             cwd=cwd,
             bridge_dir=bridge_dir,
         )
         if record is None:
             continue
         records.append(record)
-        if item.get("type") == "function_call":
+        if index < copied_count and record.get("type") in ("user", "assistant"):
+            # Any record that reaches the model counts — hidden messages
+            # included, since they carry instructions as much as visible ones.
+            copied_conversation = True
+        message = record.get("message")
+        if item.get("type") == "function_call" and isinstance(message, dict):
+            batch_message_id = batch_message_id or f"msg_{record_uuid}"
+            message["id"] = batch_message_id
             call_id = item.get("call_id")
             if isinstance(call_id, str) and call_id:
                 tool_parent_by_call_id[call_id] = record_uuid
+        else:
+            batch_message_id = None
         parent_uuid = record_uuid
+    if boundary_pending and copied_conversation:
+        # The copied items were the whole history; the boundary still belongs
+        # after them.
+        _append_side_chat_boundary_record(
+            records,
+            text=reference_boundary or "",
+            session_id=session_id,
+            external_session_id=external_session_id,
+            parent_uuid=parent_uuid,
+            cwd=cwd,
+            bridge_dir=bridge_dir,
+        )
     return records
 
 
@@ -5694,7 +6768,8 @@ def _claude_transcript_record_from_session_item(
     :param bridge_dir: Session bridge directory for re-materializing
         attachment blocks.
     :param allow_native_message_content: Accept Claude-native string and
-        content-block shapes when API-block conversion finds no content.
+        content-block shapes when API-block conversion finds no content, and
+        write a snapshot entry's ``message_id`` back as ``message.id``.
     :returns: Claude transcript record, or ``None`` for unsupported or
         empty Omnigent items.
     """
@@ -5724,6 +6799,10 @@ def _claude_transcript_record_from_session_item(
             message = {"role": "assistant", "content": assistant_content}
         else:
             return None
+        message_id = item.get("message_id") if allow_native_message_content else None
+        if isinstance(message_id, str) and message_id:
+            # Claude Code rejoins records sharing message.id into one API message.
+            message["id"] = message_id
     elif item_type == "function_call":
         name = item.get("name")
         call_id = item.get("call_id")
@@ -5792,7 +6871,7 @@ def _claude_transcript_record_from_session_item(
         "userType": "external",
         "sessionId": session_id,
         "cwd": str(cwd),
-        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "message": message,
         **extra,
     }
@@ -5850,6 +6929,155 @@ def _claude_native_message_content(
     # downgrade any unusable image block to its omitted-image placeholder.
     sanitized = sanitize_replayed_image_blocks(blocks)
     return cast(list[_JsonObject], sanitized)
+
+
+_SERVER_TOOL_CALL_TYPES = frozenset({"server_tool_use", "mcp_tool_use"})
+
+
+def _server_tool_result_call_id(block: object) -> str | None:
+    """Return the call id a provider-executed tool result block answers."""
+    if not isinstance(block, dict):
+        return None
+    block_type, call_id = block.get("type"), block.get("tool_use_id")
+    if (
+        isinstance(block_type, str)
+        and block_type != "tool_result"
+        and block_type.endswith("_tool_result")
+        and isinstance(call_id, str)
+    ):
+        return call_id
+    return None
+
+
+def _server_tool_call_ids(blocks: list[object]) -> set[str]:
+    """Return the ids of provider-executed tool calls among assistant blocks."""
+    return {
+        block["id"]
+        for block in blocks
+        if isinstance(block, dict)
+        and block.get("type") in _SERVER_TOOL_CALL_TYPES
+        and isinstance(block.get("id"), str)
+    }
+
+
+def _assistant_snapshot_blocks(entry: _JsonObject) -> list[object] | None:
+    """Return an assistant snapshot entry's content blocks, else ``None``."""
+    content = entry.get("content")
+    if (
+        entry.get("type") == "message"
+        and entry.get("role") == "assistant"
+        and isinstance(content, list)
+    ):
+        return content
+    return None
+
+
+def _snapshot_source_ids(entry: _JsonObject) -> list[object]:
+    """Return the forwarded item source ids a snapshot entry already covers."""
+    source_ids = entry.get("forwarded_source_ids")
+    return list(source_ids) if isinstance(source_ids, list) else []
+
+
+def _snapshot_item_ids(session_id: str, source_ids: list[object]) -> set[str]:
+    """Return the Omnigent item ids of forwarded items a snapshot already covers."""
+    return {
+        uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source_id}").hex
+        for source_id in source_ids
+        if isinstance(source_id, str)
+    }
+
+
+def _rejoin_split_server_tool_results(
+    compacted_messages: list[object],
+) -> tuple[list[_JsonObject], list[object]]:
+    """
+    Return snapshot entries with each server tool result beside its call.
+
+    A snapshot stored without ``message_id`` replays a ``server_tool_use`` and
+    its ``*_tool_result`` as separate assistant messages, which Claude Code
+    treats as an interrupted call and the API rejects. Fold each result into
+    the preceding assistant run holding its call; drop results whose call is gone.
+
+    :param compacted_messages: Snapshot entries of a compaction item.
+    :returns: String-keyed entries with every server tool pair in one message,
+        and the forwarded source ids of entries dropped as orphaned results,
+        which the snapshot still covers.
+    """
+    rejoined: list[_JsonObject] = []
+    dropped_source_ids: list[object] = []
+    for value in compacted_messages:
+        entry = _json_object(value)
+        if entry is None:
+            continue
+        blocks = _assistant_snapshot_blocks(entry)
+        if blocks is None:
+            rejoined.append(entry)
+            continue
+        called = _server_tool_call_ids(blocks)
+        missing = {
+            call_id
+            for block in blocks
+            if (call_id := _server_tool_result_call_id(block)) is not None
+            and call_id not in called
+        }
+        if not missing:
+            rejoined.append(entry)
+            continue
+        # Claude Code rejoins records of one response only; never fold across ids.
+        known_message_id = entry.get("message_id") or None
+        start = len(rejoined)
+        for index in range(len(rejoined) - 1, -1, -1):
+            run_entry = rejoined[index]
+            run_blocks = _assistant_snapshot_blocks(run_entry)
+            run_message_id = run_entry.get("message_id") or None
+            if run_blocks is None or (
+                known_message_id and run_message_id and run_message_id != known_message_id
+            ):
+                break
+            known_message_id = known_message_id or run_message_id
+            found = missing & _server_tool_call_ids(run_blocks)
+            if found:
+                missing -= found
+                start = index
+            if not missing:
+                break
+        if missing:
+            _logger.warning(
+                "Dropping orphaned server tool result(s) from a Claude compaction "
+                "snapshot; tool_use_ids=%s",
+                sorted(missing),
+            )
+        kept: _JsonObject = {
+            **entry,
+            "content": [
+                block for block in blocks if _server_tool_result_call_id(block) not in missing
+            ],
+        }
+        if start == len(rejoined):
+            if kept["content"]:
+                rejoined.append(kept)
+            else:
+                dropped_source_ids.extend(_snapshot_source_ids(kept))
+            continue
+        run = [*rejoined[start:], kept]
+        del rejoined[start:]
+        rejoined.append(_merge_assistant_snapshot_entries(run))
+    return rejoined, dropped_source_ids
+
+
+def _merge_assistant_snapshot_entries(entries: list[_JsonObject]) -> _JsonObject:
+    """Merge consecutive assistant snapshot entries of one response into one message."""
+    merged: _JsonObject = {**entries[0]}
+    merged["content"] = [
+        block for entry in entries for block in cast(list[object], entry["content"])
+    ]
+    message_id = next((entry["message_id"] for entry in entries if entry.get("message_id")), None)
+    if message_id is not None:
+        merged["message_id"] = message_id
+    source_ids = [source_id for entry in entries for source_id in _snapshot_source_ids(entry)]
+    if source_ids:
+        merged["forwarded_source_ids"] = source_ids
+    return merged
 
 
 def _synthetic_claude_transcript_uuid(
@@ -6138,6 +7366,7 @@ async def _create_claude_session(
     bundle: bytes,
     *,
     bridge_id: str | None,
+    claude_args: tuple[str, ...] = (),
     terminal_launch_args: list[str] | None = None,
 ) -> str:
     """
@@ -6158,6 +7387,9 @@ async def _create_claude_session(
         convention the runner's own auto-create path uses, so a
         daemon-routed launch (where the runner brings the terminal up)
         stays consistent. See designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
+    :param claude_args: Pass-through ``claude`` CLI args, e.g.
+        ``("--effort", "xhigh")``; a valid ``--effort`` here is stamped as
+        the session's ``reasoning_effort`` over settings.json's default.
     :param terminal_launch_args: Pass-through ``claude`` CLI args to
         persist on the session, e.g.
         ``["--dangerously-skip-permissions"]``. The runner reads these
@@ -6173,8 +7405,8 @@ async def _create_claude_session(
     metadata: _JsonObject = {"labels": labels}
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
-    # Stamp the wrapped claude's real effortLevel so the pill isn't a guess.
-    effort = read_user_effort_level()
+    # Stamp the wrapped claude's real effort so the pill isn't a guess.
+    effort = resolve_launch_effort_level(claude_args)
     if effort is not None:
         metadata["reasoning_effort"] = effort
     resp = await client.post(
@@ -6220,9 +7452,8 @@ async def _launch_claude_terminal(
     :param bridge_dir: Bridge directory shared with Claude's MCP
         MCP server and the web-chat harness.
     :param claude_config: Optional ucode-derived Claude Code config.
-    :param append_system_prompt: Optional raw ``AgentSpec.instructions``
-        (author-supplied, not framework-composed) for this fresh native
-        session.
+    :param append_system_prompt: Optional author instructions and stable
+        framework guidance for this fresh native session.
     :param allowed_tools: Optional narrowly scoped Claude tools preapproved
         for this native session.
     :returns: Terminal resource id.
@@ -6399,9 +7630,8 @@ def _claude_terminal_request(
     :param ap_auth_headers: Auth headers for the
         ``PermissionRequest`` command hook.
     :param claude_config: Optional ucode-derived Claude Code config.
-    :param append_system_prompt: Optional raw ``AgentSpec.instructions``
-        (author-supplied, not framework-composed) to append to Claude
-        Code's system prompt.
+    :param append_system_prompt: Optional author instructions and stable
+        framework guidance to append to Claude Code's system prompt.
     :param allowed_tools: Optional narrowly scoped Claude tools preapproved
         for this native session.
     :returns: JSON body for ``POST /resources/terminals``.
@@ -6413,6 +7643,7 @@ def _claude_terminal_request(
     args = augment_claude_args(
         claude_args,
         bridge_dir=bridge_dir,
+        workspace=Path.cwd(),
         ap_server_url=ap_server_url,
         ap_auth_headers=ap_auth_headers,
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
@@ -6420,7 +7651,7 @@ def _claude_terminal_request(
         append_system_prompt=append_system_prompt,
         allowed_tools=allowed_tools,
     )
-    # Let a registered launcher plugin (e.g. Databricks' isaac) rewrite the
+    # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by
     # default. See omnigent.claude_launcher.
     command, args = resolve_claude_launch(command, args)
@@ -6446,13 +7677,17 @@ def _claude_terminal_request(
         "cwd": str(Path.cwd().resolve()),
         "scrollback": _CLAUDE_TERMINAL_SCROLLBACK_LINES,
     }
-    spec["env"] = build_native_claude_terminal_env(claude_config)
+    # This wrapper is the CLI; don't trust a surface inherited from a session's shell.
+    spec["env"] = {
+        **build_native_claude_terminal_env(claude_config, client_surface="cli"),
+        **claude_terminal_relay_env(bridge_dir),
+    }
     if claude_config is not None:
         # The runner's terminal layer inherits the parent process env.
-        # Remove provider/session variables that can override the
-        # ucode apiKeyHelper or make Claude think it is nested.
+        # Remove credentials that override the selected auth and the
+        # marker that makes Claude think it is nested.
         unset_env_vars = [
-            _ANTHROPIC_API_KEY_ENV,
+            *native_claude_auth_env_unset(claude_config),
             _CLAUDE_CODE_NESTED_SESSION_ENV,
         ]
         env_args = [part for var in unset_env_vars for part in ("-u", var)]
@@ -6624,13 +7859,21 @@ def _websocket_connect(
     import websockets
 
     from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+    from omnigent.session_host import session_routing_headers
+    from omnigent.telemetry.request_headers import pop_client_user_agent
     from omnigent.util.tls import client_ssl_context
 
     # Identify as a first-party client so the server's WebSocket origin
     # guard (CSWSH protection) allows the handshake — this attach client
     # is not a browser. Set on a copy so the caller's dict (which also
     # carries auth headers and may be reused) is not mutated here.
-    handshake_headers = {**headers, "Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
+    handshake_headers = {
+        **headers,
+        **session_routing_headers(attach_url),
+        "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
+    }
+    # websockets adds its own User-Agent on top of the handshake headers; send only ours.
+    user_agent = pop_client_user_agent(handshake_headers)
     # A remote (https) workspace yields a wss:// attach URL; build a verifying
     # SSL context from a real CA bundle so verification works on interpreters
     # whose OpenSSL default cert path is empty. ws:// passes ssl=None (the
@@ -6644,6 +7887,7 @@ def _websocket_connect(
                 additional_headers=handshake_headers,
                 close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
                 ssl=ssl_ctx,
+                user_agent_header=user_agent,
             ),
         )
     except TypeError:
@@ -6654,6 +7898,7 @@ def _websocket_connect(
                 extra_headers=handshake_headers,
                 close_timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S,
                 ssl=ssl_ctx,
+                user_agent_header=user_agent,
             ),
         )
 
@@ -6755,9 +8000,8 @@ async def _read_fd_with_reader(loop: asyncio.AbstractEventLoop, fd: int) -> byte
     try:
         return await fut
     finally:
-        if not fut.done():
-            with contextlib.suppress(Exception):
-                loop.remove_reader(fd)
+        with contextlib.suppress(Exception):
+            loop.remove_reader(fd)
 
 
 async def _send_resize(ws: _WebSocketClient, stdin_fd: int) -> None:

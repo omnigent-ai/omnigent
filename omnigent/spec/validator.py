@@ -274,11 +274,11 @@ def _validate_skills(spec: AgentSpec, result: ValidationResult) -> None:
     seen_names: set[str] = set()
     for i, skill in enumerate(spec.skills):
         prefix = f"skills[{i}]"
-        # Name format
+        # Name format (the directory name; the frontmatter label is free-form)
         if not _SKILL_NAME_PATTERN.match(skill.name):
             result.add(
                 f"{prefix}.name",
-                f"must match [a-z0-9-]+, got {skill.name!r}",
+                f"skill directory name must match [a-z0-9-]+, got {skill.name!r}",
             )
         # Name length
         if len(skill.name) > _SKILL_NAME_MAX_LEN:
@@ -319,12 +319,16 @@ def _validate_mcp_servers(spec: AgentSpec, result: ValidationResult) -> None:
     :param spec: The agent spec to check.
     :param result: Accumulator for any validation errors found.
     """
+    from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
     seen_names: set[str] = set()
     for i, mcp in enumerate(spec.mcp_servers):
         prefix = f"mcp_servers[{i}]"
         # Duplicate names
         if mcp.name in seen_names:
             result.add(f"{prefix}.name", f"duplicate MCP server name: {mcp.name!r}")
+        if mcp.name.casefold() == FACTORY_MCP_SERVICE:
+            result.add(f"{prefix}.name", f"{mcp.name!r} is reserved for the server's tools")
         seen_names.add(mcp.name)
         if mcp.transport == "http":
             if mcp.url is None:
@@ -335,6 +339,16 @@ def _validate_mcp_servers(spec: AgentSpec, result: ValidationResult) -> None:
                 result.add(f"{prefix}.args", "not allowed when transport is 'http'")
             if mcp.env:
                 result.add(f"{prefix}.env", "not allowed when transport is 'http'")
+        elif mcp.transport == "registry":
+            if (
+                mcp.url
+                or mcp.headers
+                or mcp.command
+                or mcp.args
+                or mcp.env
+                or mcp.databricks_profile
+            ):
+                result.add(prefix, "registry services cannot override server connection settings")
         elif mcp.transport == "stdio":
             if mcp.command is None:
                 result.add(f"{prefix}.command", "required when transport is 'stdio'")
@@ -540,6 +554,8 @@ def _validate_os_env(spec: AgentSpec, result: ValidationResult) -> None:
     egress_rules = (
         list(getattr(sandbox, "egress_rules", None) or []) if sandbox is not None else []
     )
+    git_ssh = list(getattr(sandbox, "git_ssh", None) or []) if sandbox is not None else []
+    tcp_egress = list(getattr(sandbox, "tcp_egress", None) or []) if sandbox is not None else []
 
     if start_in_scratch and fork:
         result.add(
@@ -567,6 +583,21 @@ def _validate_os_env(spec: AgentSpec, result: ValidationResult) -> None:
             "Fix: set os_env.sandbox.type to linux_bwrap on Linux or "
             "darwin_seatbelt on macOS; do not use sandbox.type=none with "
             "egress_rules.",
+        )
+    if git_ssh and sandbox_type not in _EGRESS_CAPABLE_BACKENDS:
+        result.add(
+            "os_env.sandbox.git_ssh",
+            "git_ssh requires linux_bwrap or darwin_seatbelt for hard network enforcement",
+        )
+    if tcp_egress and sandbox_type not in _EGRESS_CAPABLE_BACKENDS:
+        result.add(
+            "os_env.sandbox.tcp_egress",
+            "tcp_egress requires linux_bwrap or darwin_seatbelt for hard network enforcement",
+        )
+    if tcp_egress and egress_rules:
+        result.add(
+            "os_env.sandbox.tcp_egress",
+            "tcp_egress cannot coexist with HTTP egress_rules",
         )
 
 

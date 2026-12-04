@@ -15,10 +15,11 @@ projects share that scope.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -27,11 +28,19 @@ from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
+    ProjectList,
     ProjectOrderRequest,
     ProjectOrderResponse,
     UpdateProjectRequest,
 )
+from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+
+_logger = logging.getLogger(__name__)
+_DEFAULT_PROJECT_PAGE = 50
+_MAX_PROJECT_PAGE = 200
 
 
 def _to_response(project: Project) -> dict[str, Any]:
@@ -50,18 +59,60 @@ def _to_response(project: Project) -> dict[str, Any]:
     }
 
 
+def shared_project_response(project: Project, level: int) -> dict[str, Any]:
+    """A project shared with the caller, without its owner's session defaults."""
+    return {**_to_response(project), "config": {}, "shared": True, "permission_level": level}
+
+
+async def _shared_projects(
+    request: Request, user_id: str | None, project_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Factory projects shared with the caller, gated by each project owner."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return []
+    shared = await asyncio.to_thread(factory.shared_projects, user_id, project_ids)
+    return [shared_project_response(project, level) for project, level in shared]
+
+
+async def _shared_page(
+    request: Request, user_id: str | None
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The first page of Factory projects shared with the caller, and the next page's cursor."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return None, None
+    shared, cursor = await asyncio.to_thread(factory.shared_projects_page, user_id)
+    return [shared_project_response(project, level) for project, level in shared], cursor
+
+
 def create_projects_router(
     project_store: ProjectStore,
     auth_provider: AuthProvider | None = None,
+    conversation_store: ConversationStore | None = None,
+    permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the projects router (``/v1/projects``).
 
     :param project_store: The store backing project persistence.
     :param auth_provider: Auth provider used to identify the requesting user.
         ``None`` in single-user mode (owner scope is ``None``).
+    :param conversation_store: Resolves the calling session an agent tool names.
+    :param permission_store: Checks whether that session is shared with edit access.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+
+    async def _require_private_source(request: Request, user_id: str | None) -> None:
+        """Refuse an agent-tool write whose calling session is shared with edit access."""
+        if conversation_store is not None:
+            await asyncio.to_thread(
+                require_named_source_private,
+                request,
+                user_id,
+                conversation_store,
+                permission_store,
+            )
 
     @router.post("/projects")
     async def create_project(
@@ -77,6 +128,7 @@ def create_projects_router(
             if the caller already has a project with this name.
         """
         user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
         project = await asyncio.to_thread(
             project_store.create,
             uuid.uuid4().hex,
@@ -89,15 +141,47 @@ def create_projects_router(
         announce_projects_changed(user_id)
         return _to_response(project)
 
-    @router.get("/projects")
-    async def list_projects(request: Request) -> dict[str, Any]:
+    @router.get("/projects", response_model=None, responses={200: {"model": ProjectList}})
+    async def list_projects(
+        request: Request,
+        limit: int | None = Query(default=None, ge=1, le=_MAX_PROJECT_PAGE),
+        after: str | None = None,
+    ) -> dict[str, Any]:
         """List the caller's projects.
 
+        Without ``limit`` or ``after`` this returns every project in the
+        caller's display order, as the sidebar needs. When Factory is available,
+        ``shared_projects`` holds the first shared page by name. When more are shared,
+        ``shared_next_cursor`` continues them through
+        ``GET /v1/factory/shared-projects``. With ``limit`` or ``after``, it
+        returns one creation-ordered page of their own.
+
         :param request: The incoming request, used to identify the user.
-        :returns: ``{"object": "list", "data": [...]}``.
-        :raises OmnigentError: 401 if unauthenticated in multi-user mode.
+        :param limit: Page size, e.g. ``50``.
+        :param after: The previous page's ``last_id``.
+        :returns: ``{"object": "list", "data": [...]}``, plus ``first_id``,
+            ``last_id`` and ``has_more`` for a page.
+        :raises OmnigentError: 401 if unauthenticated in multi-user mode, 400
+            for an unknown ``after``.
         """
         user_id = require_user(request, auth_provider)
+        if limit is not None or after is not None:
+            try:
+                page, has_more = await asyncio.to_thread(
+                    project_store.list_page,
+                    user_id=user_id,
+                    limit=limit or _DEFAULT_PROJECT_PAGE,
+                    after_id=after,
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            return {
+                "object": "list",
+                "data": [_to_response(p) for p in page],
+                "first_id": page[0].id if page else None,
+                "last_id": page[-1].id if page else None,
+                "has_more": has_more,
+            }
 
         def read_projects() -> list[Project]:
             return apply_project_order(
@@ -108,7 +192,18 @@ def create_projects_router(
             )
 
         projects = await asyncio.to_thread(read_projects)
-        return {"object": "list", "data": [_to_response(p) for p in projects]}
+        shared, shared_cursor = await _shared_page(request, user_id)
+        listing: dict[str, Any] = {
+            "object": "list",
+            "data": [_to_response(p) for p in projects],
+        }
+        if shared is not None:
+            listing["shared_projects"] = sorted(
+                shared, key=lambda entry: (entry["name"].casefold(), entry["id"])
+            )
+        if shared_cursor is not None:
+            listing["shared_next_cursor"] = shared_cursor
+        return listing
 
     @router.get(
         "/projects/order", response_model=None, responses={200: {"model": ProjectOrderResponse}}
@@ -134,19 +229,22 @@ def create_projects_router(
 
     @router.get("/projects/{project_id}")
     async def get_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Return one of the caller's projects.
+        """Return one of the caller's projects, or a Factory project shared with them.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to fetch.
         :returns: The project as a serialized dict.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by or shared with the caller.
         """
         user_id = require_user(request, auth_provider)
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-        if project is None:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        return _to_response(project)
+        if project is not None:
+            return _to_response(project)
+        shared = await _shared_projects(request, user_id, [project_id])
+        if shared:
+            return shared[0]
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
     @router.patch("/projects/{project_id}")
     async def update_project(
@@ -165,6 +263,7 @@ def create_projects_router(
             projects.
         """
         user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
         project = await asyncio.to_thread(
             project_store.update,
             project_id,
@@ -185,18 +284,49 @@ def create_projects_router(
         """Delete one of the caller's projects.
 
         Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``).
+        unfile (clearing their ``project_id``). Factory tickets must first be
+        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
+        until its ``remaining`` count is zero; this DELETE never removes tickets.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller.
+            owned by the caller; 409 if tickets remain or another bounded
+            share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        factory = getattr(request.app.state, "factory", None)
+        project = None
+        cleanup_users = None
+        if factory is not None:
+            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            if project is not None and "factory" in project.config:
+                remaining = await asyncio.to_thread(
+                    factory.tickets.count_project_tickets, project.id, limit=1
+                )
+                if remaining:
+                    raise OmnigentError(
+                        "Delete this project's tickets first",
+                        code=ErrorCode.CONFLICT,
+                    )
+                cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
         deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
         if not deleted:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if factory is not None and project is not None:
+            # The project is committed; collect cleanup failures without leaking their content.
+            (cleanup,) = await asyncio.gather(
+                asyncio.to_thread(factory.delete_project_data, project, user_ids=cleanup_users),
+                return_exceptions=True,
+            )
+            if isinstance(cleanup, Exception):
+                _logger.warning(
+                    "Post-delete Factory cleanup failed for project %s (%s)",
+                    project_id,
+                    type(cleanup).__name__,
+                )
         # Drop the folder from the owner's other connected clients live.
         announce_projects_changed(user_id)
         return {"id": project_id, "object": "project.deleted", "deleted": True}

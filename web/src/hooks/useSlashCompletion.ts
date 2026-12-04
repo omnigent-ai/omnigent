@@ -1,5 +1,24 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { rankedSlashCommandNames } from "@/components/SlashCommandMenu";
+
+function commandContinuationLength(token: string | undefined, tokenSuffix: string, cmd: string) {
+  if (!tokenSuffix || !token) return 0;
+
+  const tokenBody = token.slice(1).toLowerCase();
+  const commandBody = cmd.slice(1).toLowerCase();
+  if (!commandBody.startsWith(tokenBody)) return 0;
+
+  const continuation = commandBody.slice(tokenBody.length);
+  if (!continuation) return 0;
+
+  const suffix = tokenSuffix.toLowerCase();
+  if (continuation.startsWith(suffix)) return tokenSuffix.length;
+  if (suffix.startsWith(continuation)) return continuation.length;
+  return 0;
+}
+
+const NO_LABELS: Readonly<Record<string, string>> = {};
 
 /** The slice of a textarea keydown the menu reads. */
 export interface SlashCompletionKeyEvent {
@@ -25,7 +44,11 @@ export interface UseSlashCompletionOptions {
   commands: Record<string, string>;
   /** Explicit skill inventory, including names that collide with built-ins. */
   skills: Record<string, string>;
-  textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  /** Built-in names that also occur in the leading skill inventory. */
+  builtinNames?: ReadonlySet<string>;
+  /** Skill display names by prefixed command; a query may match either. */
+  labels?: Readonly<Record<string, string>>;
+  textareaRef?: RefObject<ComposerTextTarget | null>;
   /**
    * The command prefix this surface's inventory uses ("$" for codex-native,
    * "/" otherwise). "/" always opens the menu as well.
@@ -61,8 +84,10 @@ export interface UseSlashCompletionResult {
   /** Inventory for this token; inline suggestions contain only skills. */
   commands: Record<string, string>;
   builtinNames: ReadonlySet<string>;
+  /** Display names the ranking matched against, for the menu to reuse. */
+  labels: Readonly<Record<string, string>>;
   inline: boolean;
-  onSelectionChange: (element: HTMLTextAreaElement) => void;
+  onSelectionChange: (element: ComposerTextTarget) => void;
   complete: (cmd: string) => { text: string; caret: number };
   /** Whether the suggestions menu is open. */
   open: boolean;
@@ -90,6 +115,8 @@ export function useSlashCompletion({
   text,
   commands,
   skills,
+  builtinNames: leadingBuiltinNames,
+  labels = NO_LABELS,
   textareaRef,
   prefix,
   status,
@@ -120,7 +147,11 @@ export function useSlashCompletion({
   const builtinNames = new Set(
     Object.keys(commands).filter((name) => !Object.hasOwn(skills, name)),
   );
+  if (!inline) leadingBuiltinNames?.forEach((name) => builtinNames.add(name));
   const menuCommands = inline ? skills : commands;
+  const menuLabels = inline
+    ? labels
+    : Object.fromEntries(Object.entries(labels).filter(([name]) => !builtinNames.has(name)));
   const baseOpen = Boolean(hasPrefix) && caret === selectionEnd && /^[\w:-]*$/.test(tokenSuffix);
   const isDismissed =
     dismissed?.text === text && dismissed.start === start && dismissed.end === end;
@@ -137,7 +168,7 @@ export function useSlashCompletion({
   // Kept in sync with what the menu renders so keyboard nav indexes into
   // the same list.
   const baseMatches = baseOpen
-    ? rankedSlashCommandNames(menuCommands, baseQuery, builtinNames)
+    ? rankedSlashCommandNames(menuCommands, baseQuery, builtinNames, menuLabels)
     : [];
   const query = open ? baseQuery : "";
   const matches = open ? baseMatches : [];
@@ -215,7 +246,7 @@ export function useSlashCompletion({
     return false;
   }
 
-  function onSelectionChange(element: HTMLTextAreaElement) {
+  function onSelectionChange(element: ComposerTextTarget) {
     const next = { text: element.value, start: element.selectionStart, end: element.selectionEnd };
     setSelection((previous) =>
       previous?.text === next.text && previous.start === next.start && previous.end === next.end
@@ -250,9 +281,11 @@ export function useSlashCompletion({
     commands: menuCommands,
     inline,
     builtinNames,
+    labels: menuLabels,
     onSelectionChange,
     complete: (cmd) => {
-      const suffix = text.slice(end);
+      const consumedContinuation = commandContinuationLength(token, tokenSuffix, cmd);
+      const suffix = text.slice(caret + consumedContinuation);
       const separator = /^\s/.test(suffix) ? "" : " ";
       const completedText = text.slice(0, start) + cmd + separator + suffix;
       // Leave existing newlines and tabs after the caret.

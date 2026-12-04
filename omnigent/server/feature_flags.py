@@ -1,29 +1,89 @@
 """Deployment-wide release feature management.
 
-Release features are enabled as a comma-separated set in
-``OMNIGENT_FEATURES``. The set is resolved once when an application or route
-factory is built, so every request handled by that process sees one immutable
-snapshot.
+Release feature defaults can be overridden by comma-separated names in
+``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
+resolved once when an application, route factory or runner resource registry
+is built, giving each one an immutable snapshot.
 """
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
+
+_logger = logging.getLogger(__name__)
 
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
+# Features made unconditional; leftover names or ``-name`` kill switches are ignored.
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
 
 
 class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
+    SANDBOX_PROFILES = "sandbox_profiles"
+    SESSION_ORCHESTRATION = "session_orchestration"
+    SCRIPTED_SESSIONS = "scripted_sessions"
+    SIBLING_SESSIONS = "sibling_sessions"
+    PEER_SESSION_MESSAGING = "peer_session_messaging"
+    CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
     HARNESS_INSTALL = "harness_install"
+    MCP_DISABLED_SERVERS = "mcp_disabled_servers"
+    MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
+    MCP_DISABLED_SERVERS_CODEX = "mcp_disabled_servers_codex"
     CANVAS = "canvas"
-    CUSTOMIZE = "customize"
+    IMPORT_REVIEW = "import_review"
+    SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
+    CLAUDE_OSC_STATUS = "claude_osc_status"
+    WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
+    GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
+    AUTOMATIONS = "automations"
+    AUTOMATIONS_V2 = "automations_v2"
+    ONE_TIME_AUTOMATIONS = "one_time_automations"
+    AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
+    AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    SESSION_TIMERS = "session_timers"
+    SESSION_LOOPS = "session_loops"
+    SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
+    CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
+    WORKFLOWS = "workflows"
+    SESSION_OVERVIEW = "session_overview"
+    PROJECT_KANBAN = "project_kanban"
+    VEGA_LITE_CHARTS = "vega_lite_charts"
+    PROJECT_REPOSITORY_CREATION = "project_repository_creation"
+    WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
+    WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
+    PROACTIVE_AGENT = "proactive_agent"
+    USER_INBOX = "user_inbox"
+    PI_CLAUDE_PLUGINS = "pi_claude_plugins"
+    MEMORY = "memory"
+    QUICK_PICK_PALETTE = "quick_pick_palette"
+    FLOATING_COMPOSER = "floating_composer"
+    WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
+    SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
+    FLOATING_PANES = "floating_panes"
+    SPACES = "spaces"
+    SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    PULL_REQUESTS_V2 = "pull_requests_v2"
+    FACTORY = "factory"
+
+
+class FeatureIntent(StrEnum):
+    """What a deployment asked for one feature in ``OMNIGENT_FEATURES``."""
+
+    AUTOMATIC = "automatic"
+    ON = "on"
+    OFF = "off"
 
 
 @dataclass(frozen=True)
@@ -35,9 +95,178 @@ class FeatureDefinition:
     owner: str
     review_by_release: str
     frontend_visible: bool = True
+    default_enabled: bool = False
+    # On Automatic the feature takes this feature's resolved value instead of its own default.
+    follows: Feature | None = None
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.CODEX_PLAN_AT_LAUNCH,
+        description="Start Codex in Plan mode with host compatibility checks",
+        owner="server",
+        review_by_release="0.22.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SANDBOX_PROFILES,
+        description="Sandbox profile discovery, configuration and launch selection",
+        owner="server",
+        review_by_release="0.22.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_ORCHESTRATION,
+        description="Private-owner session messaging and independent worker creation",
+        owner="server",
+        review_by_release="0.22.0",
+        # The Automations page offers trigger templates only when managers can
+        # start workers.
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SCRIPTED_SESSIONS,
+        description="Explicit host placement and PR linking for scripted sessions",
+        owner="server",
+        review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIBLING_SESSIONS,
+        description="Create nested agents on shared or separate compute",
+        owner="server",
+        review_by_release="0.24.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.PEER_SESSION_MESSAGING,
+        description=(
+            "sys_session_message to non-child sessions; both the server and the runner "
+            "must leave it enabled"
+        ),
+        owner="server",
+        review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATIONS,
+        description="Automations across the API, UI, agent tools and background schedulers",
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATIONS_V2,
+        description=(
+            "Automation improvements across scheduling, run management, execution targets and UI"
+        ),
+        owner="server",
+        review_by_release="0.20.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.ONE_TIME_AUTOMATIONS,
+        description=(
+            "Create one-time (COUNT=1) automations, including sys_reminder_set reminders. "
+            "Every database scheduler sharing the database must already accept them; "
+            "an older one pauses them as invalid"
+        ),
+        owner="server",
+        review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RETRIES,
+        description=(
+            "Save max_retries above 0 on automations, so a run whose startup failed before "
+            "its prompt was sent starts again, and give a new automation that leaves it "
+            "out a default above 0, unless it is a trigger or a reminder. Enable it only "
+            "once every database scheduler sharing the database runs a release with "
+            "retries; an older one starts a waiting retry even once the next occurrence "
+            "is due. Turning it off stops new retry settings, not saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_OVERLAP_MODE,
+        description=(
+            "Save an overlap_mode other than allow on automations, so a scheduled run is "
+            "skipped while the previous one is still going. Enable it only once every "
+            "database scheduler sharing the database runs a release with overlap modes; "
+            "an older one starts every occurrence. Turning it off stops new settings, not "
+            "saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_OVERLAP_QUEUE,
+        description=(
+            "Save the queue overlap_mode on automations, so a scheduled run waits for the "
+            "previous one and then starts. Needs automation_overlap_mode. Enable it only "
+            "once every database scheduler sharing the database runs a release with "
+            "queuing; an older one starts a queued run at once. Turning it off stops new "
+            "settings, not saved ones"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RUN_HISTORY_CHART,
+        description=(
+            "Chart of an automation's runs per day by outcome, with its success rate, "
+            "above the run list on the automation's page"
+        ),
+        owner="web",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_LOOPS,
+        description="Create repeating composer prompts after all schedulers support loop timers",
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_TIMERS,
+        description=(
+            "Save sys_timer_set timers on the server as scheduled tasks of kind 3. Enable it "
+            "only once every server sharing the database runs a release that reads them; an "
+            "older one fails to decode the rows. Turning it off stops new timers, not "
+            "existing ones"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.GRID_SESSIONS_DISPLAY_UI,
+        description="Local session grids with up to four live conversations",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.25.0.
+        review_by_release="0.25.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SPLITTABLE_TERMINAL_VIEW_UI,
+        description="Split the main terminal view into several shell panes",
+        owner="web",
+        review_by_release="0.22.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.MEMORY,
+        description="Long-term memory: the memory_* tools and the /v1/memory routes",
+        owner="server",
+        review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,
         description="Web Usage page with cost timeline and breakdowns",
@@ -51,29 +280,244 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.11.0",
     ),
     FeatureDefinition(
+        feature=Feature.MCP_DISABLED_SERVERS,
+        frontend_visible=False,
+        description="Per-harness MCP enablement in Omnigent sessions",
+        owner="server",
+        review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_DISABLED_SERVERS_CLAUDE,
+        frontend_visible=False,
+        description="Claude MCP enablement at launch",
+        owner="server",
+        review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_DISABLED_SERVERS_CODEX,
+        frontend_visible=False,
+        description="Codex MCP enablement at launch",
+        owner="server",
+        review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
         feature=Feature.CANVAS,
         description="Web Canvas page: sessions as draggable cards grouped by project",
         owner="web",
         review_by_release="0.15.0",
     ),
     FeatureDefinition(
-        feature=Feature.CUSTOMIZE,
-        description="Web Customize settings section (Harnesses & Skills)",
+        feature=Feature.IMPORT_REVIEW,
+        description="Auto-opening import review modal for a newly connected host's context",
+        owner="onboarding",
+        review_by_release="0.18.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_GROUPING_UI,
+        description="Sidebar grouping, ordering and row metadata options, Shared section",
         owner="web",
-        review_by_release="0.15.0",
+        # On by default; remove the flag and its off path in 0.23.0.
+        review_by_release="0.23.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_OSC_STATUS,
+        description="Claude-native working status from OSC 7501 terminal reports",
+        owner="runner",
+        review_by_release="0.20.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKSPACE_CONTENT_SEARCH,
+        description="Search workspace file contents through the session runner",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.25.0.
+        review_by_release="0.25.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.CHAT_COMPOSER_CODEMIRROR,
+        description="Write chat messages in a CodeMirror editor instead of the plain text box",
+        owner="web",
+        review_by_release="0.25.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKFLOWS,
+        description="Workflows and session journals across the API, UI and agent tools",
+        owner="server",
+        review_by_release="0.25.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_OVERVIEW,
+        description="Session cost sidebar beside chat, toggled from a header cost chip",
+        owner="web",
+        review_by_release="0.25.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.PROJECT_KANBAN,
+        description="Project home page opened from a project row: composer above a sessions board",
+        owner="web",
+        review_by_release="0.27.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.VEGA_LITE_CHARTS,
+        description="Draw Vega-Lite specs from agents as interactive charts in chat and files",
+        owner="web",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.PROJECT_REPOSITORY_CREATION,
+        description="New project repository linking: clone on a host or save for sandboxes",
+        owner="web",
+        review_by_release="0.25.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKSPACE_DIRECT_ACCESS,
+        description=(
+            "Owners read a session's workspace straight from its host's socket, "
+            "with a short-lived token this server issues"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKSPACE_API_SERVER_ACCESS,
+        description="Serve the workspace API through the server, answered by the session's host",
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.PROACTIVE_AGENT,
+        description="The proactive agent (Omni Advisor), which posts suggestions to the Inbox",
+        owner="server",
+        review_by_release="0.25.0",
+        # Clients probe proactive_agent_available in GET /v1/info; the settings
+        # decide whether it is enabled. It needs user_inbox to post.
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.USER_INBOX,
+        description="Agents post items to their owner's Inbox",
+        owner="server",
+        review_by_release="0.26.0",
+        # Clients probe inbox_items_available in GET /v1/info.
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.PI_CLAUDE_PLUGINS,
+        description="Expose enabled Claude Code plugins to managed Pi sessions",
+        owner="runner",
+        review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SPACES,
+        description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
+        owner="server",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.QUICK_PICK_PALETTE,
+        description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
+        owner="web",
+        review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FLOATING_COMPOSER,
+        description="The desktop app's floating New Agent panel, opened with Shift+Cmd+Space",
+        owner="web",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKSPACE_SIDEBAR_V2,
+        description="Show the workspace sidebar as tabs: Files, Changes and pull request pages",
+        owner="web",
+        review_by_release="0.26.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_SAVED_VIEWS,
+        description="Filter the sidebar's sessions by their pull request, and save views",
+        owner="web",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FLOATING_PANES,
+        description="Float the session's panes as rounded cards on the sidebar's color",
+        owner="web",
+        review_by_release="0.27.0",
+        follows=Feature.WORKSPACE_SIDEBAR_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.SHARED_SESSION_UPDATES_SOCKET,
+        description="Share one session-updates WebSocket between a browser's tabs",
+        owner="web",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUESTS_V2,
+        description="Show pull requests on the new page and list in the tabs sidebar",
+        owner="web",
+        review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY,
+        description="Factory projects (beta): ticket boards, sharing and the project Lead",
+        owner="server",
+        review_by_release="0.30.0",
     ),
 )
 
 
 @dataclass(frozen=True)
 class FeatureFlags:
-    """Immutable feature values for one server process."""
+    """Immutable feature values for one server or runner process."""
 
     enabled_features: frozenset[Feature] = frozenset()
+    # What the deployment asked for; a feature it didn't name is on Automatic.
+    intents: Mapping[Feature, FeatureIntent] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
 
     def enabled(self, feature: Feature) -> bool:
         """Return whether *feature* is enabled in this snapshot."""
         return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        """Resolve a flag for an explicit identity, independent of the current request.
+
+        Providers overriding ``enabled`` must also implement this method; an
+        ambient-only provider cannot safely evaluate another user's flag.
+        """
+        del user_id  # Static snapshots apply to every identity.
+        if type(self).enabled is not FeatureFlags.enabled:
+            return False
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        """Whether an unknown identity might enable a feature, without resolving it."""
+        if (
+            type(self).enabled is not FeatureFlags.enabled
+            or type(self).enabled_for is not FeatureFlags.enabled_for
+        ):
+            return True
+        return self.enabled(feature)
+
+    def intent(self, feature: Feature) -> FeatureIntent:
+        """Return what the deployment asked for *feature*, apart from its resolved value."""
+        return self.intents.get(feature, FeatureIntent.AUTOMATIC)
 
     def frontend_dict(self) -> dict[str, bool]:
         """Return every frontend-visible feature and its resolved value."""
@@ -88,16 +532,71 @@ class FeatureFlags:
         return tuple(sorted(feature.value for feature in self.enabled_features))
 
 
+# A deployment's per-request gate: a static bool, or a callable read on each request.
+DeploymentGate = bool | Callable[[], bool]
+HarnessInstallGate = DeploymentGate
+McpDisabledServersGate = DeploymentGate
+
+
+def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
+    """Resolve a deployment gate for the current request; a failing gate is off."""
+    try:
+        return bool(gate() if callable(gate) else gate)
+    except Exception:  # deployment gates fail closed
+        _logger.warning("%s gate failed; disabling it", name, exc_info=True)
+        return False
+
+
+def factory_enabled(features: FeatureFlags) -> bool:
+    """Whether Factory is on in the current request or identity scope, failing closed.
+
+    Embedded deployments may override :meth:`FeatureFlags.enabled` with a per-user
+    read, so call this inside the scope of the user it is for.
+    """
+    return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
+
+
+def harness_install_enabled(gate: HarnessInstallGate) -> bool:
+    """Resolve the harness-install gate for the current request."""
+    return deployment_gate_enabled(gate, "harness_install")
+
+
+def mcp_disabled_servers_enabled(gate: McpDisabledServersGate) -> bool:
+    """Resolve the MCP deployment gate for the current request, failing closed."""
+    return deployment_gate_enabled(gate, "mcp_disabled_servers")
+
+
+MCP_DISABLED_SERVERS_HARNESS_FEATURES = {
+    "claude": Feature.MCP_DISABLED_SERVERS_CLAUDE,
+    "codex": Feature.MCP_DISABLED_SERVERS_CODEX,
+}
+
+
+def active_harnesses(master: McpDisabledServersGate, features: FeatureFlags) -> list[str]:
+    """Harnesses with complete launch hooks and both release gates enabled."""
+    from omnigent.mcp_disabled_servers import HARNESS_EXECUTORS
+
+    if not mcp_disabled_servers_enabled(master):
+        return []
+    return [
+        harness
+        for harness in HARNESS_EXECUTORS
+        if features.enabled(MCP_DISABLED_SERVERS_HARNESS_FEATURES[harness])
+    ]
+
+
 def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFlags:
     """Resolve ``OMNIGENT_FEATURES`` into an immutable feature snapshot.
 
-    The variable is a comma-separated enabled set, for example
-    ``usage_page,harness_install``. Unset or empty means every release feature
-    is off. Unknown names fail startup instead of silently applying a typo.
+    Comma-separated names enable features; ``-name`` disables them, for example
+    ``usage_page,-claude_osc_status``. Unset or empty uses feature defaults.
+    Explicit disables win regardless of order. A feature that isn't named and
+    ``follows`` another takes that feature's value. Retired names are ignored
+    with a warning; other unknown names fail startup.
 
     :param environ: Environment mapping; defaults to :data:`os.environ`.
     :returns: Resolved immutable feature values.
-    :raises ValueError: If the enabled set contains an unknown feature name.
+    :raises ValueError: If an override contains an unknown feature name.
     """
     source = os.environ if environ is None else environ
     legacy_harness_install = source.get(_REMOVED_HARNESS_INSTALL_ENV_VAR, "").strip().lower()
@@ -110,13 +609,22 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
     raw = source.get(FEATURES_ENV_VAR, "")
     names = [name.strip() for name in raw.split(",") if name.strip()]
 
-    enabled: set[Feature] = set()
+    intents: dict[Feature, FeatureIntent] = {}
     unknown: list[str] = []
     for name in names:
+        if name.removeprefix("-") in _RETIRED_FEATURES:
+            _logger.warning("%s: %s has been retired; ignoring it", FEATURES_ENV_VAR, name)
+            continue
         try:
-            enabled.add(Feature(name))
+            feature = Feature(name.removeprefix("-"))
         except ValueError:
             unknown.append(name)
+            continue
+        # An explicit disable wins regardless of order.
+        if name.startswith("-"):
+            intents[feature] = FeatureIntent.OFF
+        elif intents.get(feature) is not FeatureIntent.OFF:
+            intents[feature] = FeatureIntent.ON
 
     if unknown:
         known = ", ".join(feature.value for feature in Feature)
@@ -125,4 +633,41 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
             f"unknown feature(s) in {FEATURES_ENV_VAR}: {invalid}; known features: {known}"
         )
 
-    return FeatureFlags(frozenset(enabled))
+    return FeatureFlags(
+        resolve_effective_features(FEATURE_DEFINITIONS, intents), MappingProxyType(intents)
+    )
+
+
+def resolve_effective_features(
+    definitions: tuple[FeatureDefinition, ...], intents: Mapping[Feature, FeatureIntent]
+) -> frozenset[Feature]:
+    """Return the enabled features: an explicit intent, else the feature's automatic policy.
+
+    A feature on Automatic takes the resolved value of the feature it ``follows``, else its
+    ``default_enabled``.
+
+    :raises ValueError: If a feature on Automatic follows one without a definition, or its follows
+        form a cycle. A feature with an explicit intent doesn't read what it follows.
+    """
+    by_feature = {definition.feature: definition for definition in definitions}
+    resolved: dict[Feature, bool] = {}
+
+    def effective(feature: Feature, chain: tuple[Feature, ...]) -> bool:
+        if feature in resolved:
+            return resolved[feature]
+        if feature in chain:
+            raise ValueError(f"feature {feature.value} follows itself through {chain}")
+        definition = by_feature.get(feature)
+        if definition is None:
+            raise ValueError(f"{chain[-1].value} follows {feature.value}, which has no definition")
+        intent = intents.get(feature, FeatureIntent.AUTOMATIC)
+        if intent is not FeatureIntent.AUTOMATIC:
+            value = intent is FeatureIntent.ON
+        elif definition.follows is not None:
+            value = effective(definition.follows, (*chain, feature))
+        else:
+            value = definition.default_enabled
+        resolved[feature] = value
+        return value
+
+    return frozenset(feature for feature in by_feature if effective(feature, ()))
