@@ -142,6 +142,11 @@ describe("transcriptMentionCopy", () => {
     [`${pill(file, "@README.md")}\n\nHello`, "@README.md\n\n\nHello", "@README.md\n\nHello"],
     [`Hello<br>\n${pill(file, "@README.md")}`, "Hello\n@README.md", "Hello\n@README.md"],
     [`${pill(file, "@README.md")}\n<br>Hello`, "@README.md\nHello", "@README.md\nHello"],
+    [
+      `Hello<br>\n${pill(file, "@README.md")}<br>\nAfter`,
+      "Hello\n@README.md\nAfter",
+      "Hello\n@README.md\nAfter",
+    ],
   ])("preserves block and br breaks but joins inline neighbours", (html, copied, expected) => {
     const { container, range } = message(html);
     const result = transcriptMentionCopy(copied, range, container);

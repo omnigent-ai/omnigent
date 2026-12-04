@@ -854,14 +854,12 @@ describe("mention copy", () => {
     expect(target.result.current.mentionedSessions).toEqual([existing]);
   });
 
-  it.each([
-    ["file", "@readme.md (files)", marker("readme.md")],
-    ["session", "@Fix CI (sess_wrong)", sessionMarker],
-  ])("leaves a near-miss %s suffix plain", (_kind, copied, chipMarker) => {
+  it("leaves a near-miss file suffix plain", () => {
+    const copied = "@readme.md (files)";
     rememberMentionCopy({
       copiedText: copied,
       text: copied,
-      chips: [{ start: 0, end: copied.length, marker: chipMarker }],
+      chips: [{ start: 0, end: copied.length, marker: marker("readme.md") }],
     });
     const target = renderOnInput();
     expect(paste(target, clipboard(copied))).toBe(false);
@@ -869,23 +867,20 @@ describe("mention copy", () => {
     expect(target.result.current.mentionTokens).toEqual([]);
   });
 
-  it.each(["Plan  review", "  Plan review  ", 'Plan "review"'])(
-    "restores a session using the canonical token for %s",
-    (title) => {
-      const copied = "@Plan review";
-      const copiedMarker = '[Session: "Plan review" id=s_plan subagent=no]';
-      rememberMentionCopy({
-        copiedText: copied,
-        text: copied,
-        chips: [{ start: 0, end: copied.length, marker: copiedMarker }],
-      });
-      const row = { id: "s_plan", title, isSubagent: false };
-      const target = renderOnInput("", { findSession: () => row });
-      expect(paste(target, clipboard(copied))).toBe(true);
-      expect(target.input.value).toBe(copied);
-      expect(target.result.current.mentionedSessions).toEqual([{ ...row, token: copied }]);
-    },
-  );
+  it("restores a session using its canonical token when the title has repeated spaces", () => {
+    const copied = "@Plan review";
+    const copiedMarker = '[Session: "Plan review" id=s_plan subagent=no]';
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: copied.length, marker: copiedMarker }],
+    });
+    const row = { id: "s_plan", title: "Plan  review", isSubagent: false };
+    const target = renderOnInput("", { findSession: () => row });
+    expect(paste(target, clipboard(copied))).toBe(true);
+    expect(target.input.value).toBe(copied);
+    expect(target.result.current.mentionedSessions).toEqual([{ ...row, token: copied }]);
+  });
 
   it("normalizes a copied nonbreaking space before insertion", () => {
     const copied = "Read\u00a0@readme.md";

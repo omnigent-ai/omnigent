@@ -694,6 +694,27 @@ describe("mention pills from tagged files", () => {
 });
 
 describe("person mention pills", () => {
+  it("keeps person pills distinct from session and file copy markers", () => {
+    const session = mentionPillMarkdown({
+      kind: "session",
+      id: "s_plan",
+      title: "Plan",
+      isSubagent: false,
+    });
+    const file = mentionPillMarkdown({ kind: "file", path: "README.md" });
+    renderMarkdown(`Ask @Plan about ${session} and ${file}`, [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "plan", label: "Plan" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).not.toHaveAttribute("data-omnigent-mention");
+    const [sessionPill, filePill] = screen.getAllByTestId("mention-pill");
+    expect(sessionPill).toHaveAttribute(
+      "data-omnigent-mention",
+      '[Session: "Plan" id=s_plan subagent=no]',
+    );
+    expect(filePill).toHaveAttribute("data-omnigent-mention", "[Attached: README.md]");
+  });
+
   it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
     const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
     const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';

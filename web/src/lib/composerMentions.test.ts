@@ -151,6 +151,10 @@ describe("unique tokens across files and sessions", () => {
     [{ ...readmeSession, id: "session_123456789" }, "@README.md (session_12345)", false],
     [{ ...readmeSession, id: "session_123456789" }, "@README.md (file)", false],
     [{ ...readmeSession, id: "session_123456789" }, "@README.md (1)", false],
+    [{ ...readmeSession, id: "sess_fix", title: "Fix CI" }, "@Fix CI (sess_wrong)", false],
+    [{ ...readmeSession, title: "Plan  review" }, "@Plan review", true],
+    [{ ...readmeSession, title: "  Plan review  " }, "@Plan review", true],
+    [{ ...readmeSession, title: 'Plan "review"' }, "@Plan review", true],
   ])("matches only tokens the allocator can produce for %o", (mention, token, expected) => {
     expect(matchesMentionToken(mention, token)).toBe(expected);
   });

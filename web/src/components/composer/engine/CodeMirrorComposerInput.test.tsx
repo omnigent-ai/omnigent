@@ -212,11 +212,10 @@ describe("CodeMirrorComposerInput", () => {
   it("leaves find-field copy, cut and paste to the field", () => {
     const mentionCopy = capability(true);
     const onPaste = vi.fn();
-    const { content, container, target } = mount({
-      value: "Read @readme.md",
-      mentionCopy,
-      onPaste,
-    });
+    const { content, container, target } = mount(
+      { value: "Read @readme.md", mentionCopy, onPaste },
+      { wrapper: InFloatingPanel },
+    );
     const editor = EditorView.findFromDOM(content)!;
     act(() => target().setSelectionRange(5, 15));
     fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
