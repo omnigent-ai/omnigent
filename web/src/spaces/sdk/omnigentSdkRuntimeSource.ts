@@ -34,6 +34,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var MUTATING = config.mutatingMethods;
   var KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
   var RETRYABLE_CODES = ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED'];
+  var MAY_HAVE_APPLIED = ' The change may still have been applied; retry with the same idempotency key.';
   var TERMINAL_WATCH_CODES = ['PERMISSION_DENIED', 'UNSUPPORTED', 'REVISION_CHANGED', 'INVALID_ARGUMENT', 'UNAUTHENTICATED'];
   var trustedSources = [window.parent];
   if (window.parent && window.parent.parent && window.parent.parent !== window.parent) {
@@ -170,6 +171,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var error = data.error && typeof data.error === 'object' ? data.error : {};
       var code = typeof error.code === 'string' ? error.code : 'INTERNAL';
       var message = typeof error.message === 'string' ? error.message : 'Request failed';
+      if (entry.mutating && error.mayHaveApplied === true) message += MAY_HAVE_APPLIED;
       var retryable = !entry.mutating && RETRYABLE_CODES.indexOf(code) !== -1;
       var failure = new OmnigentError(code, message, retryable, entry.operationId);
       if (typeof error.requestId === 'string') {
@@ -377,7 +379,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             // Cancellation is best-effort; a failed notice must not prevent local settlement.
           }
         }
-        var outcome = mutating ? ' The change may still have been applied; retry with the same idempotency key.' : '';
+        var outcome = mutating ? MAY_HAVE_APPLIED : '';
         reject(new OmnigentError(code, text + outcome, !mutating && code === 'DEADLINE_EXCEEDED', operationId));
       }
       timer = setTimeout(function () {
