@@ -2,8 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useProjects } from "@/hooks/useConversations";
-import { getFactorySettings, setFactoryEnabled, writeErrorMessage } from "@/lib/factoryApi";
-import { ApiError } from "@/lib/sessionsApi";
+import { getFactoryOptInSettings, setFactoryEnabled, writeErrorMessage } from "@/lib/factoryApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
@@ -19,14 +18,7 @@ function OwnerFactorySwitch({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
   const settings = useQuery({
     queryKey: ["factory", projectId, "opt-in"],
-    queryFn: async () => {
-      try {
-        return await getFactorySettings(projectId);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return null;
-        throw error;
-      }
-    },
+    queryFn: () => getFactoryOptInSettings(projectId),
     retry: false,
   });
   const toggle = useMutation({
