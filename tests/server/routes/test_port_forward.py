@@ -23,7 +23,6 @@ from omnigent.entities import Conversation, SessionPermission
 from omnigent.runner.routing import RoutedRunner
 from omnigent.runtime import _globals, set_runner_router, set_runner_ws_factory
 from omnigent.server._runner_ws_tunnel import _RUNNER_PATH_RE
-from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -32,13 +31,15 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     UnifiedAuthProvider,
 )
-from omnigent.server.oidc import mint_session_token
 from omnigent.server.routes.port_forward import (
     PortForwardLimiter,
     create_port_forward_router,
 )
-
-_COOKIE_SECRET = b"test-cookie-secret"
+from tests.server.routes._port_forward_auth import (
+    _accounts_provider,
+    _runner_token,
+    _user_token,
+)
 
 
 class _StubPermissionStore:
@@ -82,32 +83,6 @@ class _StubConversationStore:
             root_conversation_id=conversation_id,
             **fields,
         )
-
-
-def _accounts_provider() -> UnifiedAuthProvider:
-    return UnifiedAuthProvider(
-        source="accounts",
-        accounts_config=AccountsConfig(
-            cookie_secret=_COOKIE_SECRET,
-            session_ttl_hours=8,
-            base_url="https://a.test",
-            init_admin_password="admin-password",
-            invite_ttl_seconds=3600,
-            magic_ttl_seconds=300,
-        ),
-    )
-
-
-def _user_token(provider: UnifiedAuthProvider, user_id: str) -> str:
-    """A plain user session JWT (no token_kind claim)."""
-    return mint_session_token(user_id, _COOKIE_SECRET, 3600, "accounts")
-
-
-def _runner_token(provider: UnifiedAuthProvider, user_id: str) -> str:
-    """A runner-minted owner token (token_kind == "runner")."""
-    token = provider.mint_runner_token(user_id, 1800)
-    assert token is not None
-    return token
 
 
 class _FakeRunnerWSConn:
