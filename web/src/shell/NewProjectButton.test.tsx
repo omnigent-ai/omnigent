@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
+import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -13,7 +14,11 @@ const mocks = vi.hoisted(() => ({
   createProject: vi.fn(),
   createDirectory: vi.fn(),
   cloneRepository: vi.fn(),
+  setFactoryEnabled: vi.fn(),
+  getFactorySettings: vi.fn(),
+  onCreated: vi.fn(),
   projectError: null as Error | null,
+  projectPending: false,
   projects: [] as { id: string | null; name: string }[],
   serverInfo: "loading" as unknown,
 }));
@@ -26,11 +31,17 @@ vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
 vi.mock("@/hooks/useConversations", () => ({
   useCreateProject: () => ({
     mutate: mocks.createProject,
-    isPending: false,
+    isPending: mocks.projectPending,
     isError: mocks.projectError !== null,
     error: mocks.projectError,
   }),
   useProjects: () => ({ data: mocks.projects }),
+}));
+
+vi.mock("@/lib/factoryApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof FactoryApiModule>()),
+  setFactoryEnabled: mocks.setFactoryEnabled,
+  getFactorySettings: mocks.getFactorySettings,
 }));
 
 vi.mock("@/hooks/useHostFilesystem", () => ({
@@ -78,7 +89,12 @@ function projectButton(hostId: string | null, hosts: Host[] = []) {
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
       <TooltipProvider>
-        <NewProjectButton onCreated={vi.fn()} hostId={hostId} hosts={hosts} hostsLoading={false} />
+        <NewProjectButton
+          onCreated={mocks.onCreated}
+          hostId={hostId}
+          hosts={hosts}
+          hostsLoading={false}
+        />
       </TooltipProvider>
     </QueryClientProvider>
   );
@@ -94,15 +110,22 @@ function renderButton(hosts: Host[] = []) {
 
 beforeEach(() => {
   mocks.createProject.mockReset();
+  mocks.onCreated.mockReset();
+  mocks.setFactoryEnabled.mockReset().mockResolvedValue({ enabled: true });
+  mocks.getFactorySettings.mockReset();
   mocks.createDirectory.mockReset();
   mocks.cloneRepository.mockReset();
   mocks.cloneRepository.mockResolvedValue("/Users/me/app");
   mocks.projects = [];
   mocks.serverInfo = "loading";
   mocks.projectError = null;
+  mocks.projectPending = false;
   mocks.createProject.mockImplementation(
-    (input: { name: string }, options?: { onSuccess?: (project: { name: string }) => void }) => {
-      options?.onSuccess?.({ name: input.name });
+    (
+      input: { name: string },
+      options?: { onSuccess?: (project: { id: string; name: string }) => void },
+    ) => {
+      options?.onSuccess?.({ id: "new-project", name: input.name });
     },
   );
   mocks.createDirectory.mockResolvedValue("/Users/me/Garden");
@@ -800,5 +823,133 @@ describe("New project… in the QuickPick ⌘K palette", () => {
     mocks.serverInfo = { features: {} };
     render(paletteButton(true));
     expect(registeredPaletteCommands()).toEqual([]);
+  });
+});
+
+describe("Factory during project creation", () => {
+  function chooseName() {
+    fireEvent.change(screen.getByPlaceholderText("Project name…"), {
+      target: { value: "Garden" },
+    });
+  }
+
+  function offerFactory() {
+    mocks.serverInfo = { features: { factory: true } };
+    renderButton();
+    chooseName();
+  }
+
+  it("offers the settings toggle and copy, defaulting to on while the flag is enabled", () => {
+    offerFactory();
+    expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();
+    expect(
+      screen.getByText(/A ticket board and a team of roles whose sessions run as you/),
+    ).toBeVisible();
+    expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
+
+  it("turns Factory on once after the project is created", async () => {
+    offerFactory();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+    expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+  });
+
+  it.each(["rejected", "unconfirmed"])(
+    "keeps the created project and retries a %s opt-in without creating another",
+    async (failure) => {
+      if (failure === "rejected") {
+        mocks.setFactoryEnabled.mockRejectedValueOnce(new Error("Unavailable"));
+      } else {
+        mocks.setFactoryEnabled.mockResolvedValueOnce({ enabled: false });
+      }
+      offerFactory();
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The project was created, but Factory setup could not be confirmed.",
+      );
+      expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+      expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
+      expect(mocks.onCreated).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
+      expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
+      expect(mocks.createProject).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+    },
+  );
+
+  it("keeps the dialog open while creating a project that will opt in", async () => {
+    let saved!: () => void;
+    mocks.createProject.mockImplementationOnce(
+      (
+        _input: unknown,
+        options: { onSuccess: (project: { id: string; name: string }) => void },
+      ) => {
+        saved = () => options.onSuccess({ id: "new-project", name: "Garden" });
+      },
+    );
+    mocks.serverInfo = { features: { factory: true } };
+    const { rerenderHost } = renderButton();
+    chooseName();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    mocks.projectPending = true;
+    rerenderHost("host_2");
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+    await act(async () => saved());
+    expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+    expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
+  });
+
+  it("waits for the opt-in before closing and blocks duplicate attempts", async () => {
+    let confirm!: (value: { enabled: boolean }) => void;
+    mocks.setFactoryEnabled.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          confirm = resolve;
+        }),
+    );
+    offerFactory();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: "Close" })[0]).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    expect(mocks.onCreated).not.toHaveBeenCalled();
+    expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(1);
+    await act(async () => confirm({ enabled: true }));
+    expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
+  });
+
+  it("creates normally without a Factory request when the toggle is turned off", async () => {
+    offerFactory();
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    expect(screen.getByRole("switch", { name: "Factory" })).not.toBeChecked();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+  });
+
+  it("leaves creation unchanged and makes no Factory request with the flag off", async () => {
+    mocks.serverInfo = { features: { factory: false } };
+    renderButton();
+    chooseName();
+    expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+    expect(mocks.createProject).toHaveBeenCalledExactlyOnceWith(
+      { name: "Garden", config: undefined },
+      expect.any(Object),
+    );
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
   });
 });

@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { type CSSProperties, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
@@ -41,7 +42,9 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { setFactoryEnabled } from "@/lib/factoryApi";
+import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
+import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
@@ -236,11 +239,18 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [checkout, setCheckout] = useState<{ key: string; path: string } | null>(null);
   const [repositorySubmitting, setRepositorySubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
+  const [factoryProject, setFactoryProject] = useState<Project | null>(null);
+  const [factorySubmitting, setFactorySubmitting] = useState(false);
+  const factoryInFlight = useRef(false);
+  const queryClient = useQueryClient();
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
   const isComposingRef = useRef(false);
   const serverInfo = useServerInfo();
+  const factoryAvailable = isFeatureEnabled(serverInfo, "factory");
+  const factoryEnabled = factoryEnabledChoice ?? factoryAvailable;
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const sandboxProviders =
@@ -252,7 +262,10 @@ export const NewProjectButton = memo(function NewProjectButton({
   const createDirectory = useCreateHostDirectory();
   const cloneRepository = useCloneHostRepository();
   const isPending =
-    createProject.isPending || createDirectory.isPending || cloneRepository.isPending;
+    createProject.isPending ||
+    createDirectory.isPending ||
+    cloneRepository.isPending ||
+    factorySubmitting;
 
   const onlineHosts = hosts.filter((host) => host.status === "online" && !host.sandbox_provider);
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
@@ -278,9 +291,65 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
+  const finishCreation = (project: Project) => {
+    submissionGeneration.current += 1;
+    setOpen(false);
+    setName("");
+    setIcon(undefined);
+    setRunOn(null);
+    runOnPicked.current = false;
+    setSourceMode("folder");
+    setWorkspace(null);
+    setCreatedWorkspace(null);
+    setWorkspacePickerOpen(false);
+    setCreateWorkspaceFolder(false);
+    setRepositories([]);
+    setPendingRepoUrl("");
+    setPendingRepoBranch("");
+    setDestinationOverride(null);
+    setParentPickerOpen(false);
+    setCheckout(null);
+    setRepositorySubmitting(false);
+    setSubmitError(null);
+    onCreated(project.name);
+    setFactoryProject(null);
+    setFactoryEnabledChoice(null);
+  };
+
+  const enableCreatedFactory = async (project: Project, submission: number) => {
+    if (factoryInFlight.current) return;
+    factoryInFlight.current = true;
+    setFactorySubmitting(true);
+    setSubmitError(null);
+    try {
+      const confirmed = await setFactoryEnabled(project.id, true);
+      if (!confirmed.enabled) throw new Error("Factory is still off.");
+      if (submission !== submissionGeneration.current) return;
+      queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      finishCreation(project);
+    } catch {
+      if (submission !== submissionGeneration.current) return;
+      setSubmitError(
+        "The project was created, but Factory setup could not be confirmed. Try again to turn Factory on for this project.",
+      );
+      setRepositorySubmitting(false);
+    } finally {
+      factoryInFlight.current = false;
+      setFactorySubmitting(false);
+    }
+  };
+
   const submit = async () => {
+    if (factoryInFlight.current || isPending || repositorySubmitting) return;
+    if (factoryProject) {
+      if (factoryAvailable) {
+        await enableCreatedFactory(factoryProject, submissionGeneration.current);
+      }
+      return;
+    }
     const trimmed = name.trim();
-    if (trimmed === "" || isPending || repositorySubmitting) return;
+    if (trimmed === "") return;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
@@ -396,26 +465,12 @@ export const NewProjectButton = memo(function NewProjectButton({
       {
         onSuccess: (project) => {
           if (submission !== submissionGeneration.current) return;
-          submissionGeneration.current += 1;
-          setOpen(false);
-          setName("");
-          setIcon(undefined);
-          setRunOn(null);
-          runOnPicked.current = false;
-          setSourceMode("folder");
-          setWorkspace(null);
-          setCreatedWorkspace(null);
-          setWorkspacePickerOpen(false);
-          setCreateWorkspaceFolder(false);
-          setRepositories([]);
-          setPendingRepoUrl("");
-          setPendingRepoBranch("");
-          setDestinationOverride(null);
-          setParentPickerOpen(false);
-          setCheckout(null);
-          setRepositorySubmitting(false);
-          setSubmitError(null);
-          onCreated(project.name);
+          if (factoryAvailable && factoryEnabled) {
+            setFactoryProject(project);
+            void enableCreatedFactory(project, submission);
+          } else {
+            finishCreation(project);
+          }
         },
         onError: (error) => {
           if (submission !== submissionGeneration.current) return;
@@ -434,6 +489,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   const openDialog = () => {
     submissionGeneration.current += 1;
     setName("");
+    setFactoryEnabledChoice(null);
+    setFactoryProject(null);
     setIcon(undefined);
     setRunOn(hostId);
     runOnPicked.current = false;
@@ -481,7 +538,13 @@ export const NewProjectButton = memo(function NewProjectButton({
       open={open}
       onOpenChange={(next) => {
         // A clone or save in flight keeps the dialog open until it settles.
-        if (!next && repositorySubmitting) return;
+        if (
+          !next &&
+          (repositorySubmitting ||
+            factoryInFlight.current ||
+            (factoryAvailable && factoryEnabled && isPending))
+        )
+          return;
         if (!next) {
           submissionGeneration.current += 1;
         }
@@ -517,7 +580,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             Create a project, then file sessions into it from a session's menu.
           </DialogDescription>
         </DialogHeader>
-        <fieldset disabled={repositorySubmitting} className="contents">
+        <fieldset disabled={repositorySubmitting || factoryProject !== null} className="contents">
           {/* One combined control: emoji tile (left) + name (right) share a
             single border, so it reads as a single input. */}
           <div className="flex items-stretch overflow-hidden rounded-lg border border-input">
@@ -819,6 +882,15 @@ export const NewProjectButton = memo(function NewProjectButton({
               </CollapsibleContent>
             </Collapsible>
           )}
+          {factoryAvailable && (
+            <FactoryOptInControl
+              owner
+              checked={factoryEnabled}
+              disabled={isPending}
+              onCheckedChange={setFactoryEnabledChoice}
+              saveImmediately={false}
+            />
+          )}
           {(submitError || createProject.isError) && (
             <p className="text-ui text-destructive" role="alert">
               {submitError ?? friendlyProjectError(createProject.error)}
@@ -832,16 +904,21 @@ export const NewProjectButton = memo(function NewProjectButton({
             onClick={() => setOpen(false)}
             disabled={isPending || repositorySubmitting}
           >
-            Cancel
+            {factoryProject ? "Close" : "Cancel"}
           </Button>
           <Button
             type="button"
             data-testid="new-project-confirm"
             loading={isPending}
-            disabled={name.trim() === "" || isPending || repositorySubmitting}
+            disabled={
+              name.trim() === "" ||
+              isPending ||
+              repositorySubmitting ||
+              (factoryProject !== null && !factoryAvailable)
+            }
             onClick={() => void submit()}
           >
-            Create
+            {factoryProject ? "Retry Factory setup" : "Create"}
           </Button>
         </DialogFooter>
       </DialogContent>
