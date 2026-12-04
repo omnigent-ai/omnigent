@@ -7,7 +7,7 @@ import json
 import random
 import string
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -47,6 +47,7 @@ from omnigent.stores.session_pull_request_store import (
     PullRequestReport,
     SessionPullRequestStore,
 )
+from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 
@@ -378,17 +379,54 @@ def test_rate_refusal_leaves_an_incomplete_marker_and_retry_skips_finished_write
 
 
 def test_source_bounds_refuse_instead_of_publishing_partial_counts(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
 ) -> None:
-    _session(runtime, project)
-    _session(runtime, project, URL + "8")
-    monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 1)
-    with pytest.raises(BetaCapError, match="sessions"):
-        refresh(runtime, _project(runtime, project))
+    sources = {_session(runtime, project, URL + str(index)) for index in range(5)}
+    monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 6)
+    monkeypatch.setattr(pr_metrics, "SESSION_PAGE_MAX", 2)
+    entity = _project(runtime, project)
+    with recorded_statements(db_uri) as statements:
+        assert refresh(runtime, entity)["count"] == 5
+    pages = [
+        statement
+        for statement in statements
+        if statement.startswith("SELECT omnigent_conversation_metadata.id ")
+    ]
+    assert len(pages) == 3
+    for index, statement in enumerate(pages):
+        assert "omnigent_conversation_metadata.workspace_id =" in statement
+        assert "omnigent_conversation_metadata.project_id =" in statement
+        assert "ORDER BY omnigent_conversation_metadata.id" in statement
+        assert "LIMIT" in statement
+        assert ("omnigent_conversation_metadata.id >" in statement) is (index > 0)
+    record_property("session_page_sql", pages[1])
+    cached = runtime.beta.list_docs(project, "merged_prs").items
+    assert len(cached) == 5 and {doc.payload["session_id"] for doc in cached} == sources
+
+    monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 3)
+    with recorded_statements(db_uri) as statements:
+        with pytest.raises(BetaCapError, match="sessions"):
+            refresh(runtime, entity)
+    assert (
+        sum(
+            statement.startswith("SELECT omnigent_conversation_metadata.id ")
+            for statement in statements
+        )
+        == 2
+    )
+    assert runtime.beta.list_docs(project, "merged_prs").items == cached
     assert (
         runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False
     )
 
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    for session_id in sorted(sources)[2:]:
+        conversations.set_conversation_project(session_id, None)
     monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 2)
     monkeypatch.setattr(pr_metrics, "PAGE_MAX", 1)
     first = _ticket(runtime, project)
@@ -403,6 +441,23 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     assert (
         runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload["complete"] is False
     )
+
+
+def test_merged_pr_output_cap_refuses_before_mutating_cached_rows(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(runtime, project)
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["count"] == 1
+    cached = runtime.beta.list_docs(project, "merged_prs").items
+    spec = kinds.DOC_KINDS["merged_prs"]
+    monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs", replace(spec, cap=1))
+    _ticket(runtime, project, URL + "8")
+    with pytest.raises(BetaCapError, match="merged_prs"):
+        refresh(runtime, entity)
+    assert runtime.beta.list_docs(project, "merged_prs").items == cached
+    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload["complete"] is False
 
 
 def test_event_budget_refuses_before_mutating_derived_rows(

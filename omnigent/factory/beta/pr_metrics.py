@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 #: Source limits per refresh. Reaching one refuses the rebuild instead of publishing
 #: a count that silently leaves out sources.
 SOURCE_MAX = 2_000
+SESSION_PAGE_MAX = 500
 EVENT_MAX = 10_000
 LINE_STATS_BATCH_MAX = 50
 TICKET_SAMPLE_MAX = 20
@@ -179,18 +180,27 @@ def derive(
         get_or_create_engine(prs.storage_location),
         query_name_prefix="omnigent.factory.beta.pr_metrics",
     )
-    with session_db("read_project_session_ids") as session:
-        session_ids = list(
-            session.scalars(
-                select(SqlConversationMetadata.id)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.project_id == project.id,
-                )
-                .order_by(SqlConversationMetadata.id)
-                .limit(SOURCE_MAX + 1)
+    session_ids: list[str] = []
+    after = None
+    while len(session_ids) < SOURCE_MAX + 1:
+        limit = min(SESSION_PAGE_MAX, SOURCE_MAX + 1 - len(session_ids))
+        query = (
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.project_id == project.id,
             )
+            .order_by(SqlConversationMetadata.id)
+            .limit(limit)
         )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        with session_db("read_project_session_ids") as session:
+            session_page = list(session.scalars(query))
+        session_ids.extend(session_page)
+        if len(session_page) < limit:
+            break
+        after = session_page[-1]
     if len(session_ids) > SOURCE_MAX:
         raise BetaCapError("PR source sessions per refresh", SOURCE_MAX)
     skipped_invalid_urls = 0
