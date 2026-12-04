@@ -3252,11 +3252,22 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
 async def test_siblings_are_private_roots_and_owner_only_in_lists(
     auth_client, auth_app, peers, db_uri, bundled, monkeypatch
 ):
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation
     from omnigent.server.sharing_settings import DefaultPublicSessions
     from tests.server.integration.test_sessions_permissions import build_agent_bundle
 
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
+    # The target must sort ahead of the source even if they were created in the same second.
+    source["created_at"] = min(source["created_at"], target["created_at"]) - 1
+    with store._conv_session("test_setup") as session:
+        session.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == source["id"])
+            .values(created_at=source["created_at"])
+        )
     invalid = await auth_client.patch(
         f"/v1/sessions/{source['id']}", json={"project_id": "", "family_pinned": True}
     )
@@ -3267,9 +3278,10 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     permissions.grant("reader", source["id"], LEVEL_READ)
     auth_app.state.default_public_sessions = lambda: DefaultPublicSessions.ALL
     metadata = {"sibling_source_id": source["id"], "title": "Private sibling"}
+    # Leave a distinct timestamp between the target and sibling for the side chat.
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
-        lambda: max(source["created_at"], target["created_at"]) + 1,
+        lambda: max(source["created_at"], target["created_at"]) + 2,
     )
     if bundled:
         response = await auth_client.post(
