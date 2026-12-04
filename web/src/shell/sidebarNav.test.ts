@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
+import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
   type ActiveChatOverride,
   appendPinWrites,
@@ -19,6 +20,7 @@ import {
   moveCustomOrder,
   orderByPinnedTimestamp,
   pinOrderWrites,
+  placeForksBelowSources,
   resolveSidebarDrop,
   sessionInSidebarFolder,
   sessionsListAcceptsDrop,
@@ -1057,6 +1059,87 @@ describe("Custom order", () => {
     ]);
     expect(moveCustomOrder(order, rows, "s1", "s1", null, null)).toBeNull();
     expect(moveCustomOrder(order, rows, "s1", "deleted", null, null)).toBeNull();
+  });
+
+  it("saves a fork right below its source when both share a list and group", () => {
+    const order = { base: "updated" as const, since: 100, ids: ["s1", "s2"] };
+    const rows = [row("fork", 200), row("s1", 1), row("s2", 2), row("h1", 50)];
+    const listed = (saved: SidebarCustomOrder) =>
+      sortConversations(rows, null, null, "updated_at", customSortOrder(saved));
+    const list = listed(order);
+    const place = (
+      sources: Record<string, string>,
+      lists = [list],
+      groups: ReadonlyMap<string, string> | null = null,
+    ) =>
+      placeForksBelowSources(
+        order,
+        rows,
+        lists,
+        groups,
+        new Map(Object.entries(sources)),
+        null,
+        null,
+      );
+
+    const placed = place({ fork: "s1" })!;
+    expect(placed.ids).toEqual(["s1", "fork", "s2"]);
+    expect(ids(listed(placed))).toEqual(["s1", "fork", "s2", "h1"]);
+    // Below unsaved history, positions are saved through the fork.
+    expect(place({ fork: "h1" })?.ids).toEqual(["s1", "s2", "h1", "fork"]);
+    // A source in another list or group, or a fork already below it, keeps the slot.
+    expect(place({ fork: "s2" }, [list.slice(0, 2), list.slice(2)])).toBeNull();
+    expect(
+      place(
+        { fork: "s1" },
+        [list],
+        new Map([
+          ["fork", "Working"],
+          ["s1", "Done"],
+        ]),
+      ),
+    ).toBeNull();
+    expect(
+      placeForksBelowSources(
+        placed,
+        rows,
+        [listed(placed)],
+        null,
+        new Map([["fork", "s1"]]),
+        null,
+        null,
+      ),
+    ).toBeNull();
+    expect(place({ unlisted: "s1" })).toBeNull();
+
+    // A nested source puts the fork below its whole nest.
+    const family = { id: "origin", representative_id: "n1", pinned: false };
+    const nestOrder = { base: "updated" as const, since: 100, ids: ["s1", "origin"] };
+    const nestRows = [
+      row("fork", 200),
+      row("s1", 1),
+      { ...row("n1", 2), family },
+      { ...row("n2", 3), family },
+    ];
+    const nestList = orderSessionFamilies(
+      sortConversations(nestRows, null, null, "updated_at", customSortOrder(nestOrder)),
+    );
+    const nested = placeForksBelowSources(
+      nestOrder,
+      nestRows,
+      [nestList],
+      null,
+      new Map([["fork", "n2"]]),
+      null,
+      null,
+    )!;
+    expect(
+      ids(
+        orderSessionFamilies(
+          sortConversations(nestRows, null, null, "updated_at", customSortOrder(nested)),
+        ),
+      ),
+    ).toEqual(["s1", "n1", "n2", "fork"]);
   });
 });
 

@@ -423,6 +423,34 @@ export function moveCustomOrder(
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
 }
 
+/**
+ * Save each fork directly below its source, as dragging it down onto the
+ * source would, when one list and group hold both. Other forks keep the
+ * new-session slot. Null when no fork moves.
+ */
+export function placeForksBelowSources(
+  order: SidebarCustomOrder,
+  rows: Conversation[],
+  lists: readonly Conversation[][],
+  groupTitles: ReadonlyMap<string, string> | null,
+  forkSources: ReadonlyMap<string, string>,
+  activeOverride: ActiveChatOverride | null,
+  frozenKeys: Map<string, number> | null,
+): SidebarCustomOrder | null {
+  let placed = order;
+  for (const [forkId, sourceId] of forkSources) {
+    const source = rows.find((row) => row.id === sourceId);
+    const sameList = lists.some(
+      (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
+    );
+    if (!source || !sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
+    const moved = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys);
+    // A fork already below its source would move above it instead.
+    if (moved && moved.ids[moved.ids.indexOf(customOrderId(source)) + 1] === forkId) placed = moved;
+  }
+  return placed === order ? null : placed;
+}
+
 /** Status groups, in the order the grouped sidebar renders them. */
 export const STATUS_BUCKETS = ["Needs attention", "Unread", "Working", "Draft", "Done"] as const;
 export type StatusBucket = (typeof STATUS_BUCKETS)[number];

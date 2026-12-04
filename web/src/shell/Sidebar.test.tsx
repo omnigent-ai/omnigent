@@ -11,6 +11,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
+import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
@@ -3549,6 +3550,49 @@ describe("Sidebar project Show more", () => {
       "conv_filed_4",
       "conv_filed_6",
     ]);
+  });
+
+  // A fork made in this tab arrives filed with its source, created after Custom started.
+  const forkArrives = (refresh: () => void) => {
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [
+      conv("conv_fork", "Claude Code", {
+        labels: { omni_project: "Customer X" },
+        created_at: 2000,
+        updated_at: 2000,
+      }),
+      ...filedSessions(3),
+    ];
+    refresh();
+  };
+
+  it("saves a fork made in this tab right below its source in a Custom-order folder", () => {
+    localStorage.setItem(
+      "omnigent:sidebar-view",
+      JSON.stringify({ ordering: "custom", custom: { base: "updated", since: 1000, ids: [] } }),
+    );
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("leaves a fork at the top without starting Custom under Updated order", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+    expect(localStorage.getItem("omnigent:sidebar-view")).toBeNull();
+    // Used up once listed, so switching to Custom later doesn't move the fork.
+    expect(takeListedForkSources(() => true).size).toBe(0);
   });
 
   it("lists the configured number of sessions per Show more click until none remain", () => {
