@@ -284,6 +284,7 @@ class BrandingInfo(BaseModel):
     heading: str | None
     logos: BrandingLogosInfo
     powered_by: bool
+    theme: dict[str, Any] | None = None
 
 
 class PickerInfo(BaseModel):

@@ -972,6 +972,19 @@
           "powered_by": {
             "title": "Powered By",
             "type": "boolean"
+          },
+          "theme": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Theme"
           }
         },
         "required": [

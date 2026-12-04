@@ -15,7 +15,7 @@ import { QueueFlushProvider } from "./hooks/QueueFlushProvider";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
@@ -32,10 +32,14 @@ import {
   readUiFontFamily,
 } from "./lib/uiFontPreferences";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
-import { applyThemePalette, readThemePalette } from "./lib/themePalette";
+import { registerCachedBrandTheme } from "./lib/brandTheme";
+import {
+  followThemePaletteChanges,
+  reloadThemePalette,
+  syncServerBrandTheme,
+} from "./store/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
-import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
@@ -117,8 +121,10 @@ migrateLegacyProjectFolderPagination();
 
 // Apply the saved color palette (data-theme on <html>) before first paint too,
 // so the app renders in the chosen theme rather than flashing the brand default.
+// Register the operator palette first: the custom theme and the stored selection may name it.
+registerCachedBrandTheme();
 applyCustomTheme(readCustomTheme());
-applyThemePalette(readThemePalette());
+reloadThemePalette();
 // The floating panel is a second window on this origin; it follows a palette changed in another.
 followThemePaletteChanges();
 
@@ -141,6 +147,8 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     let alive = true;
     void bootServerInfo.settled.then((resolved) => {
       if (alive) setInfo(resolved);
+      // A failed probe says nothing about branding, so it must not clear the cache.
+      if (resolved !== FALLBACK_SERVER_INFO) syncServerBrandTheme(resolved.branding?.theme ?? null);
     });
     return () => {
       alive = false;

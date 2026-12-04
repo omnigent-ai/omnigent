@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -473,6 +474,98 @@ def _branding_powered_by(section: Mapping[str, Any]) -> bool:
     return True if value is None else bool(value)
 
 
+_THEME_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_THEME_TOKEN_RE = re.compile(r"^[a-z][A-Za-z0-9]{0,39}$")
+# Plain CSS color/gradient/var() syntax only: no declaration or rule breakout.
+_THEME_VALUE_RE = re.compile(r"^[A-Za-z0-9#%(),.\s/+-]{1,300}$")
+_THEME_FORBIDDEN_VALUE_FRAGMENTS = ("url(", "/*", "image(", "expression(")
+# Mirrors REQUIRED_PALETTE_TOKENS and themePalettes/"custom" in web/src/lib/themePalette.ts.
+_THEME_REQUIRED_TOKENS = frozenset(
+    {
+        "background",
+        "foreground",
+        "card",
+        "cardSolid",
+        "primary",
+        "primaryForeground",
+        "selectionBackground",
+        "secondary",
+        "muted",
+        "mutedForeground",
+        "codeBackground",
+        "accent",
+        "accentForeground",
+        "border",
+        "borderStrong",
+        "ring",
+        "sidebar",
+        "shellBackground",
+    }
+)
+_THEME_RESERVED_IDS = frozenset(
+    {"omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord", "custom"}
+)
+
+
+def _theme_modes(raw: Any) -> dict[str, str] | None:
+    """Return one mode's token map, or None when any key or value is unsafe."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    tokens: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not _THEME_TOKEN_RE.match(key):
+            return None
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            return None
+        text = str(value).strip()
+        if not _THEME_VALUE_RE.match(text) or any(
+            fragment in text.lower() for fragment in _THEME_FORBIDDEN_VALUE_FRAGMENTS
+        ):
+            return None
+        tokens[key] = text
+    return tokens
+
+
+def _branding_theme(section: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the validated ``branding.theme`` palette, or None when unset/invalid."""
+    raw = section.get("theme")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("branding.theme must be a mapping — ignoring")
+        return None
+    label = _branding_str(raw, "label")
+    theme_id = _branding_str(raw, "id")
+    if label is None or len(label) > 40:
+        logger.warning("branding.theme.label is required (max 40 characters) — ignoring theme")
+        return None
+    if theme_id is None:
+        theme_id = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    blurb = (_branding_str(raw, "blurb") or "")[:120]
+    if not _THEME_ID_RE.match(theme_id) or theme_id in _THEME_RESERVED_IDS:
+        logger.warning("branding.theme.id %r is invalid or reserved — ignoring theme", theme_id)
+        return None
+    light, dark = _theme_modes(raw.get("light")), _theme_modes(raw.get("dark"))
+    if light is None or dark is None:
+        logger.warning("branding.theme light/dark must be maps of safe CSS values — ignoring")
+        return None
+    for mode_name, tokens in (("light", light), ("dark", dark)):
+        missing = sorted(_THEME_REQUIRED_TOKENS - tokens.keys())
+        if missing:
+            logger.warning(
+                "branding.theme.%s lacks required tokens %s — ignoring", mode_name, missing
+            )
+            return None
+    return {
+        "id": theme_id,
+        "label": label,
+        "blurb": blurb,
+        "default": raw.get("default") is True,
+        "light": light,
+        "dark": dark,
+    }
+
+
 LOGO_VARIANTS: tuple[str, ...] = ("main", "loading", "favicon")
 BRANDING_ASSETS_DIRNAME = "branding-assets"
 BRANDING_ASSET_MAX_BYTES = 5 * 1024 * 1024
@@ -504,6 +597,7 @@ class BrandingSnapshot:
     logo_assets: Mapping[str, BrandingAsset]
     powered_by: bool
     server_name: str | None = None
+    theme: Mapping[str, Any] | None = None
 
     def config(self) -> dict[str, Any]:
         """Return the public branding block surfaced by ``GET /v1/info``."""
@@ -515,6 +609,7 @@ class BrandingSnapshot:
                 for variant in LOGO_VARIANTS
             },
             "powered_by": self.powered_by,
+            "theme": self.theme,
         }
 
     def logo_asset(self, variant: str = "main") -> BrandingAsset | None:
@@ -876,6 +971,7 @@ def load_branding_snapshot(config: Mapping[str, Any] | None = None) -> BrandingS
         logo_assets=MappingProxyType(logo_assets),
         powered_by=_branding_powered_by(section),
         server_name=_branding_str(section, "server_name"),
+        theme=_branding_theme(section),
     )
 
 

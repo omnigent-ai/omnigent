@@ -13,10 +13,10 @@ the machines that register as hosts (see [Execution model](#execution-model)).
 No local tooling needed. Pick a platform, click the button, and your
 Omnigent server is live with HTTPS in a few minutes.
 
-| Platform | Button | Docs |
-|---|---|---|
-| **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/omnigent-ai/omnigent) | [`render/README.md`](render/README.md) |
-| **Railway** | *(button pending; see below)* | [`railway/README.md`](railway/README.md) |
+| Platform    | Button                                                                                                                                               | Docs                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| **Render**  | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/omnigent-ai/omnigent) | [`render/README.md`](render/README.md)   |
+| **Railway** | _(button pending; see below)_                                                                                                                        | [`railway/README.md`](railway/README.md) |
 
 <!-- TODO(oss-release): publish the Railway template at railway.com/new/template
      once the repo is public, then replace the Railway row above with:
@@ -123,19 +123,19 @@ deploy/
 
 ## Pick your target
 
-| If you want to … | Use | Where to look |
-|---|---|---|
-| **Deploy from a browser (no local tools)** | **Render or Railway** | Buttons above: [Render](render/README.md) · [Railway](railway/README.md) |
-| Try the server on your laptop | Docker compose | [`docker/README.md`](docker/README.md): `./bootstrap.sh` to mint the `.env` secrets, then `docker compose up -d` |
-| Run on any host you already have (VPS, home server, on-prem) | Docker compose | [`docker/README.md`](docker/README.md): copy the compose stack, `./bootstrap.sh`, then `docker compose up -d` |
-| Deploy to Fly.io | Fly | [`fly/README.md`](fly/README.md): `fly deploy`, SQLite on a volume |
-| Deploy to Modal (durable artifact Volume) | Modal | [`modal/README.md`](modal/README.md): `modal deploy`, BYO Neon Postgres |
-| Deploy serverless (scale-to-zero, no VM/Postgres to manage) | Cloudflare Containers + D1 + R2 | [`cloudflare/README.md`](cloudflare/README.md): `wrangler deploy` |
-| Stand up a quick demo (no DB to provision) | HF Spaces | [`hf-spaces/README.md`](hf-spaces/README.md): Docker Space, SQLite |
-| Share a server running on your **laptop**: demo it to teammates, or let remote runners & cloud sandboxes connect back to it (nothing to deploy) | Cloudflare quick tunnel | `cloudflared tunnel --url http://localhost:6767` |
-| Access your server privately from **your phone, tablet, or other personal devices** without exposing it to the internet | Tailscale | [`tailscale/README.md`](tailscale/README.md): `tailscale serve https / http://localhost:8000` |
-| Cloud Run / Kubernetes / other | Docker image | [`docker/README.md`](docker/README.md), then point your platform at the image |
-| Deploy on a Databricks workspace (Lakebase + UC Volumes), self-managed | Databricks Apps | [`databricks/README.md`](databricks/README.md): uses Asset Bundles |
+| If you want to …                                                                                                                                | Use                             | Where to look                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| **Deploy from a browser (no local tools)**                                                                                                      | **Render or Railway**           | Buttons above: [Render](render/README.md) · [Railway](railway/README.md)                                         |
+| Try the server on your laptop                                                                                                                   | Docker compose                  | [`docker/README.md`](docker/README.md): `./bootstrap.sh` to mint the `.env` secrets, then `docker compose up -d` |
+| Run on any host you already have (VPS, home server, on-prem)                                                                                    | Docker compose                  | [`docker/README.md`](docker/README.md): copy the compose stack, `./bootstrap.sh`, then `docker compose up -d`    |
+| Deploy to Fly.io                                                                                                                                | Fly                             | [`fly/README.md`](fly/README.md): `fly deploy`, SQLite on a volume                                               |
+| Deploy to Modal (durable artifact Volume)                                                                                                       | Modal                           | [`modal/README.md`](modal/README.md): `modal deploy`, BYO Neon Postgres                                          |
+| Deploy serverless (scale-to-zero, no VM/Postgres to manage)                                                                                     | Cloudflare Containers + D1 + R2 | [`cloudflare/README.md`](cloudflare/README.md): `wrangler deploy`                                                |
+| Stand up a quick demo (no DB to provision)                                                                                                      | HF Spaces                       | [`hf-spaces/README.md`](hf-spaces/README.md): Docker Space, SQLite                                               |
+| Share a server running on your **laptop**: demo it to teammates, or let remote runners & cloud sandboxes connect back to it (nothing to deploy) | Cloudflare quick tunnel         | `cloudflared tunnel --url http://localhost:6767`                                                                 |
+| Access your server privately from **your phone, tablet, or other personal devices** without exposing it to the internet                         | Tailscale                       | [`tailscale/README.md`](tailscale/README.md): `tailscale serve https / http://localhost:8000`                    |
+| Cloud Run / Kubernetes / other                                                                                                                  | Docker image                    | [`docker/README.md`](docker/README.md), then point your platform at the image                                    |
+| Deploy on a Databricks workspace (Lakebase + UC Volumes), self-managed                                                                          | Databricks Apps                 | [`databricks/README.md`](databricks/README.md): uses Asset Bundles                                               |
 
 > **On Databricks?** The fully managed
 > [Omnigent on Databricks](https://docs.databricks.com/aws/en/omnigent/)
@@ -174,11 +174,11 @@ migrations; pick per `DATABASE_URL`):
   `DATABASE_URL=sqlite:////data/artifacts/chat.db`. Tradeoff: single instance
   only, no managed backups.
 
-**Who provisions the database.** Render and Railway create the Postgres *as part
-of the deploy* (one step; it's owned by your platform account). Platforms
+**Who provisions the database.** Render and Railway create the Postgres _as part
+of the deploy_ (one step; it's owned by your platform account). Platforms
 without a managed DB don't: there you either run on SQLite (zero setup,
 ephemeral on HF) or bring an owned Postgres like Neon (a one-time signup, then
-persistent). A deploy can't auto-provision a *persistent* database for you;
+persistent). A deploy can't auto-provision a _persistent_ database for you;
 persistence requires an owned account, and that's the one step that can't be
 automated away.
 
@@ -200,7 +200,7 @@ response (`GET /v1/sessions/{id}/stream`, `text/event-stream`) for as
 long as the view is on screen. Over **HTTP/1.1 browsers cap concurrent
 connections at ~6 per origin**, and every open stream occupies one of
 those slots. Open a handful of windows or tabs against the same server
-and the pool fills with held-open streams — then every *other* request
+and the pool fills with held-open streams — then every _other_ request
 the UI makes (sending a message, the session list, `/health`, auth)
 queues behind the cap and never fires. The symptom is the whole UI
 appearing to freeze across all windows while the server itself is idle;
@@ -374,12 +374,12 @@ omnigent sandbox connect --provider modal --sandbox-id <id> --server https://you
 > roll the host onto a fresh sandbox. Daytona and Islo have no Omnigent-imposed
 > lifetime cap; Daytona free-tier orgs restrict egress to an allowlist; see
 > [`daytona/README.md`](daytona/README.md) for the relay workaround. E2B
-> shares Modal's 24-hour cap **and** boots from a pre-built E2B *template*
+> shares Modal's 24-hour cap **and** boots from a pre-built E2B _template_
 > rather than a registry image — build it once first; see
 > [`e2b/README.md`](e2b/README.md).
 
 **Server-managed (Modal, Daytona, Blaxel, Islo, E2B, or Gensee).** With
-*managed hosts*, creating a session with `"host_type": "managed"` (e.g.
+_managed hosts_, creating a session with `"host_type": "managed"` (e.g.
 `POST /v1/sessions {"agent_id": ..., "host_type": "managed"}`) makes the
 server provision a sandbox, start a host in it, and run the session there.
 No laptop, no CLI steps per session; the sandbox is terminated when the
@@ -389,11 +389,11 @@ config (`omnigent server -c config.yaml`, or `<data_dir>/config.yaml`):
 ```yaml
 sandbox:
   provider: modal
-  server_url: https://your-host        # public URL sandboxes dial back to
-  reaper:                              # optional, disabled by default
+  server_url: https://your-host # public URL sandboxes dial back to
+  reaper: # optional, disabled by default
     enabled: true
-    terminate_after_offline_days: 30   # default: 30 days
-    sweep_interval_s: 86400            # default: 1 day
+    terminate_after_offline_days: 30 # default: 30 days
+    sweep_interval_s: 86400 # default: 1 day
 ```
 
 Modal credentials come from the server's environment (`MODAL_TOKEN_ID` /
@@ -416,11 +416,11 @@ setup before the first host connection.
 ```yaml
 sandbox:
   server_url: https://your-host
-  token_ttl_s: 86400                 # shared default: 1 day
+  token_ttl_s: 86400 # shared default: 1 day
   providers:
     - provider: daytona
     - provider: kubernetes
-      token_ttl_s: 604800            # override: 7 days
+      token_ttl_s: 604800 # override: 7 days
 ```
 
 With a single `provider`, put `token_ttl_s` beside it. In a `providers` list,
@@ -547,15 +547,15 @@ get `oidc`, otherwise you get the built-in `accounts` flow.
 `OMNIGENT_AUTH_PROVIDER` is an explicit escape hatch that pins the mode and
 overrides this auto-selection.
 
-| Mode | When to use | What's needed |
-|---|---|---|
-| `accounts` (deploy default) | Standalone deploy, no external IdP: built-in username/password with first-user-is-admin bootstrap and UI-based invites. Opt in with `OMNIGENT_AUTH_ENABLED=1` (and no OIDC vars). | Set `OMNIGENT_ACCOUNTS_COOKIE_SECRET` (or let `bootstrap.sh` mint it) and `OMNIGENT_ACCOUNTS_BASE_URL` (public URL). On first boot, set the admin password via the web Create-admin form, the terminal prompt, or `--admin-password` / `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`. |
-| `oidc` | Standalone deploy with your own IdP: server handles the full login flow | Set `OMNIGENT_AUTH_ENABLED=1` and the `OMNIGENT_OIDC_*` env vars; the presence of `OMNIGENT_OIDC_ISSUER` selects OIDC (or pin `OMNIGENT_AUTH_PROVIDER=oidc`). Requires HTTPS (the session cookie uses the `__Host-` prefix). |
-| `header` | Behind an existing SSO proxy (oauth2-proxy, AWS ALB OIDC, Cloudflare Access, Tailscale Funnel, …) that injects an identity header | The default when `OMNIGENT_AUTH_ENABLED` is off; or pin `OMNIGENT_AUTH_PROVIDER=header`. Reads `X-Forwarded-Email` by default; set `OMNIGENT_AUTH_HEADER` for proxies that use another name (e.g. `Cf-Access-Authenticated-User-Email`), and `OMNIGENT_AUTH_HEADER_STRIP_PREFIX=accounts.google.com:` for Google IAP. Proxy MUST strip any inbound copy of the header from clients. Missing headers are always rejected. |
+| Mode                        | When to use                                                                                                                                                                       | What's needed                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `accounts` (deploy default) | Standalone deploy, no external IdP: built-in username/password with first-user-is-admin bootstrap and UI-based invites. Opt in with `OMNIGENT_AUTH_ENABLED=1` (and no OIDC vars). | Set `OMNIGENT_ACCOUNTS_COOKIE_SECRET` (or let `bootstrap.sh` mint it) and `OMNIGENT_ACCOUNTS_BASE_URL` (public URL). On first boot, set the admin password via the web Create-admin form, the terminal prompt, or `--admin-password` / `OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`.                                                                                                                                          |
+| `oidc`                      | Standalone deploy with your own IdP: server handles the full login flow                                                                                                           | Set `OMNIGENT_AUTH_ENABLED=1` and the `OMNIGENT_OIDC_*` env vars; the presence of `OMNIGENT_OIDC_ISSUER` selects OIDC (or pin `OMNIGENT_AUTH_PROVIDER=oidc`). Requires HTTPS (the session cookie uses the `__Host-` prefix).                                                                                                                                                                                             |
+| `header`                    | Behind an existing SSO proxy (oauth2-proxy, AWS ALB OIDC, Cloudflare Access, Tailscale Funnel, …) that injects an identity header                                                 | The default when `OMNIGENT_AUTH_ENABLED` is off; or pin `OMNIGENT_AUTH_PROVIDER=header`. Reads `X-Forwarded-Email` by default; set `OMNIGENT_AUTH_HEADER` for proxies that use another name (e.g. `Cf-Access-Authenticated-User-Email`), and `OMNIGENT_AUTH_HEADER_STRIP_PREFIX=accounts.google.com:` for Google IAP. Proxy MUST strip any inbound copy of the header from clients. Missing headers are always rejected. |
 
 > [!NOTE]
 > **Managed sandboxes need `header`/`oidc` or single-user auth.** Each session's
-> runner dials back with the *user's* identity, which the built-in `accounts` mode
+> runner dials back with the _user's_ identity, which the built-in `accounts` mode
 > (the deploy default above) can't supply over the runner WebSocket — it returns
 > `403` even though the host connects. Framework-level; applies to every sandbox
 > provider (Modal / Daytona / Islo / Kubernetes / …).
@@ -654,8 +654,8 @@ remains the default.
 **Decide who's allowed in**, in your server config (`/data/config.yaml`):
 
 ```yaml
-allowed_domains: [yourcompany.com]    # only your company's emails can sign in
-admins: [you@yourcompany.com]         # who can manage members
+allowed_domains: [yourcompany.com] # only your company's emails can sign in
+admins: [you@yourcompany.com] # who can manage members
 ```
 
 > [!TIP]
@@ -718,7 +718,7 @@ OMNIGENT_AUTH_HEADER_STRIP_PREFIX=accounts.google.com:
 
 In header mode **the server trusts whatever that header says**. If no proxy
 sets it, requests are rejected (`401`) rather than silently sharing one
-identity. But a *misconfigured* proxy is still dangerous: if the proxy
+identity. But a _misconfigured_ proxy is still dangerous: if the proxy
 doesn't **strip** any client-supplied copy of the identity header before
 forwarding, anyone can impersonate anyone by sending the header themselves.
 Getting this wrong exposes every user's sessions, conversation history, tool
@@ -740,14 +740,26 @@ start.
 
 ```yaml
 branding:
-  app_name: "Acme Agent"        # tab title, sidebar wordmark, login screen
-  server_name: "Acme Engineering"  # this server's name in the desktop app's server list
-  heading: "How can I help?"     # landing hero; "" hides it, omit to keep the default
-  logo:                          # a bare string sets `main`; or per-variant:
-    main: logo.png               # branding-assets/logo.png
-    loading: loading.webp        # working indicator (falls back to main)
-    favicon: favicon.png         # browser-tab icon
-  powered_by: true               # "Powered by Omnigent" credit; false to hide
+  app_name: "Acme Agent" # tab title, sidebar wordmark, login screen
+  server_name: "Acme Engineering" # this server's name in the desktop app's server list
+  heading: "How can I help?" # landing hero; "" hides it, omit to keep the default
+  logo: # a bare string sets `main`; or per-variant:
+    main: logo.png # branding-assets/logo.png
+    loading: loading.webp # working indicator (falls back to main)
+    favicon: favicon.png # browser-tab icon
+  powered_by: true # "Powered by Omnigent" credit; false to hide
+  theme: # optional color palette added to the theme picker
+    label: "Acme Blue" # required, up to 40 characters
+    id: acme-blue # optional slug; defaults to the label
+    default: true # initial palette for visitors who have not chosen one
+    light: # tokens use the camelCase names in web/src/lib/themePalette.ts
+      background: "#ffffff"
+      foreground: "#111827"
+      primary: "#0a66c2"
+      # ...every required token, plus any optional overrides
+    dark:
+      background: "#0b1220"
+      # ...
 ```
 
 Logo files must live under a dedicated `branding-assets/` directory beside the
@@ -761,6 +773,17 @@ non-image files are ignored. Images are also bounded to 4096 pixels per side,
 The values are served over the unauthenticated `GET /v1/info` and
 `GET /v1/branding/logo/<variant>` endpoints so the login screen is branded before
 sign-in. Any unset field keeps its built-in default, so a partial block is fine.
+
+`branding.theme` registers one extra palette without editing the web source.
+Each of `light` and `dark` must define the required tokens (`background`,
+`foreground`, `card`, `cardSolid`, `primary`, `primaryForeground`,
+`selectionBackground`, `secondary`, `muted`, `mutedForeground`, `codeBackground`,
+`accent`, `accentForeground`, `border`, `borderStrong`, `ring`, `sidebar`,
+`shellBackground`); the other tokens are derived and can be overridden. Values
+must be plain CSS colors, gradients, or `var()` references: values containing
+`url(`, `;`, braces, or comments are rejected. An invalid block is ignored and
+logged at startup. The palette is cached in the browser so returning visitors
+do not see the default theme flash before the server responds.
 
 The small "Powered by Omnigent" credit under the landing composer appears only
 once you set custom branding; `powered_by: false` hides it even then. It always
@@ -781,8 +804,8 @@ config.yaml`, `OMNIGENT_CONFIG`, or `<data_dir>/config.yaml` — `/data/config.y
 in the Docker stack). Takes effect on the next server start.
 
 ```yaml
-restrict_to_agent_names: [polly, claude-native-ui]  # New Chat offers only these, in this order
-default_agent_name: polly                            # where a user with no history starts
+restrict_to_agent_names: [polly, claude-native-ui] # New Chat offers only these, in this order
+default_agent_name: polly # where a user with no history starts
 ```
 
 With `restrict_to_agent_names` set, New Chat shows one flat list: no Harnesses
