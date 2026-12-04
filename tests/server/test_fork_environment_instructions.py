@@ -76,13 +76,73 @@ def test_the_guidance_follows_the_fork_s_environment(
     assert provider.current_instructions(fork) == (FORK_ENVIRONMENT_INSTRUCTIONS if told else None)
 
 
-def test_sessions_that_are_not_forks_are_not_read(db_uri: str) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation(host_id=_hosts(db_uri)["source"], workspace="/work/repo")
-    provider = ForkEnvironmentInstructionsProvider(store)
+class _UnreadStore:
+    """A conversation store that fails if the provider reads it."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"a session that isn't a fork read the store: {name}")
+
+
+def test_sessions_that_are_not_forks_are_not_read() -> None:
+    session = Conversation(
+        id="conv_plain",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_plain",
+        host_id="host_plain",
+        workspace="/work/repo",
+    )
+    provider = ForkEnvironmentInstructionsProvider(_UnreadStore())  # type: ignore[arg-type]
 
     assert not provider.applies(session)
     assert provider.current_instructions(session) is None
+
+
+class _RecordingStore(SqlAlchemyConversationStore):
+    """Record the label projection of each conversation lookup."""
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.label_keys: list[tuple[str, ...] | None] = []
+
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        self.label_keys.append(label_keys)
+        return super().get_conversation(conversation_id, label_keys=label_keys)
+
+
+@pytest.mark.parametrize(
+    ("fork_host", "told"),
+    [pytest.param("other", True, id="new-host"), pytest.param("source", False, id="same-host")],
+)
+def test_a_side_chat_source_uses_its_host_session_s_environment(
+    db_uri: str, fork_host: str, told: bool
+) -> None:
+    """A side-chat source has no host or workspace of its own; it inherits its host session's."""
+    store = _RecordingStore(db_uri)
+    hosts = _hosts(db_uri)
+    host_session = store.create_conversation(
+        host_id=hosts["source"], workspace="/work/repo", runner_id="runner_source"
+    )
+    side_chat = store.create_conversation(
+        runner_id="runner_source",
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: host_session.id},
+    )
+    fork = Conversation(
+        id=(fork_id := uuid.uuid4().hex),
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=fork_id,
+        host_id=hosts[fork_host],
+        workspace="/work/repo",
+        labels={FORK_SOURCE_LABEL_KEY: side_chat.id},
+    )
+    provider = ForkEnvironmentInstructionsProvider(store)
+
+    assert provider.current_instructions(fork) == (FORK_ENVIRONMENT_INSTRUCTIONS if told else None)
+    # The source lookup loads only the routing labels, never all of the source's labels.
+    assert store.label_keys[0] == (SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
 
 
 def test_a_fork_whose_source_is_gone_is_not_told(db_uri: str) -> None:
