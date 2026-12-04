@@ -4512,6 +4512,44 @@ async def test_managed_runner_wait_follows_a_relaunch_at_once() -> None:
     assert helpers_module._runner_rebind_waiters.get("session_1") is None
 
 
+async def test_cancelling_the_managed_runner_wait_releases_its_tunnel_wait_and_signal() -> None:
+    """A cancelled launch leaves no parked tunnel wait and no rebind registration."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import helpers as helpers_module
+
+    waiting = asyncio.Event()
+    tunnel_wait_cancelled = asyncio.Event()
+
+    class _TunnelRegistry:
+        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> None:
+            del timeout_s
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                tunnel_wait_cancelled.set()
+                raise
+
+    wait = asyncio.create_task(
+        sessions_module._wait_for_managed_runner_tunnel(
+            "session_1",
+            "runner_launched",
+            _TunnelRegistry(),  # type: ignore[arg-type]
+            ManagedLaunchTracker(),
+            settle_failure=False,
+        )
+    )
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    assert helpers_module._runner_rebind_waiters.get("session_1")
+
+    wait.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(wait, timeout=5)
+    assert tunnel_wait_cancelled.is_set()
+    assert helpers_module._runner_rebind_waiters.get("session_1") is None
+
+
 async def test_managed_launch_stops_following_relaunched_runners_at_its_deadline(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
