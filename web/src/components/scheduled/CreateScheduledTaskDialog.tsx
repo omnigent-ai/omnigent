@@ -1478,7 +1478,7 @@ export function CreateScheduledTaskDialog({
     ) : null;
   const runTargetLabel = sandboxMode
     ? sandboxLabel
-    : (selectedHost?.name ?? (isEdit ? UNPINNED_HOST_LABEL : "Pick a host"));
+    : (selectedHost?.name ?? unlistedHostLabel(hostId, hostsPending, isEdit));
   const scheduleSummary = scheduleInvalid
     ? "Needs attention"
     : describeSchedule(buildRRule(schedule));
@@ -3187,6 +3187,12 @@ const HOURLY_SCHEDULE_MODEL: ScheduleModel = { ...DEFAULT_SCHEDULE_MODEL, preset
 
 /** How an older task with no pinned host reads; the task detail page uses the same words. */
 const UNPINNED_HOST_LABEL = "Most recently active host";
+
+/** Run on for a host id the host list lacks: unpinned, or pinned to a host gone from the list. */
+function unlistedHostLabel(hostId: string, hostsPending: boolean, isEdit: boolean): string {
+  if (hostId === "") return isEdit ? UNPINNED_HOST_LABEL : "Pick a host";
+  return hostsPending ? "Loading hosts…" : "Unavailable host";
+}
 
 /** Sentinel Select value for the "New Sandbox" option (execution_target=managed_sandbox). */
 const SANDBOX_HOST = "__sandbox__";
