@@ -42,6 +42,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import IncompleteRunnerBindingsError
 
 
 def has_level_cap(labels: Mapping[str, str] | None) -> bool:
@@ -180,12 +181,19 @@ def hosted_by_requesting_runner(connection: HTTPConnection, session: Conversatio
 
 
 def _runner_hosts_capped_session(conversation_store: ConversationStore, runner_id: str) -> bool:
-    """Whether a bound session is capped or the runner exceeds the attribution bound."""
+    """Whether a bound session is capped or its bounded page cannot prove absence."""
     from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 
-    bound = conversation_store.list_conversations_by_runner_id(
-        runner_id, limit=MAX_RUNNER_SESSIONS + 1, label_keys=(_TURN_LEVEL_CAP_LABEL,)
-    )
+    try:
+        bound = conversation_store.list_conversations_by_runner_id(
+            runner_id,
+            limit=MAX_RUNNER_SESSIONS + 1,
+            label_keys=(_TURN_LEVEL_CAP_LABEL,),
+            require_complete=True,
+        )
+    except (IncompleteRunnerBindingsError, NotImplementedError, TypeError):
+        # Older stores may not accept the completeness option; they cannot prove absence.
+        return True
     return len(bound) > MAX_RUNNER_SESSIONS or any(
         has_level_cap(session.labels) for session in bound
     )

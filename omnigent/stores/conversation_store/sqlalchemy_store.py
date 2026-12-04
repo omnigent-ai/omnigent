@@ -142,6 +142,7 @@ from omnigent.stores.conversation_store import (
     ConversationUpdateResult,
     CreatedSession,
     DailyCostState,
+    IncompleteRunnerBindingsError,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -6364,6 +6365,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         limit: int | None = None,
         after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
+        require_complete: bool = False,
     ) -> list[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
@@ -6374,6 +6376,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
+        :param require_complete: Raise :class:`IncompleteRunnerBindingsError` when
+            any selected metadata id has no conversation row, preserving the
+            metadata page's cardinality for attribution checks.
         :returns: List of :class:`Conversation` entities.
         """
         query = select(SqlConversationMetadata).where(
@@ -6408,6 +6413,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # so fork directives (carry-history / source transcript) never reach
             # the runner and a forked native session launches without history.
             labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
+        if require_complete and len(ap_rows) != len(conv_ids):
+            raise IncompleteRunnerBindingsError("A runner binding has no conversation row")
         if limit is not None:
             position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
             ap_rows = sorted(ap_rows, key=lambda row: position[row.id])

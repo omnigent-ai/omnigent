@@ -523,6 +523,30 @@ async def test_a_capped_session_and_its_runner_change_no_automation(
             )
             assert saturated.status_code == 403 and refusal in saturated.text, saturated.text
             assert timezone_store.get_default_timezone("alice@example.com") == "America/Chicago"
+            from sqlalchemy import delete
+
+            from omnigent.db.db_models import SqlConversation, current_workspace_id
+
+            orphan_token = "orphaned-runner-token"
+            for index in range(52):
+                conversations.create_conversation(
+                    conversation_id=f"{1000 + index:032x}",
+                    runner_id=token_bound_runner_id(orphan_token),
+                    labels={_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)} if index == 51 else None,
+                )
+            with conversations._conv_engine.begin() as connection:
+                connection.execute(
+                    delete(SqlConversation).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == f"{1000:032x}",
+                    )
+                )
+            orphaned = await client.delete(
+                task_url, headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: orphan_token}
+            )
+            assert orphaned.status_code == 403 and refusal in orphaned.text, orphaned.text
+            still_present = await client.get(task_url, headers=_headers())
+            assert still_present.status_code == 200, still_present.text
         for headers in (agent, runner):
             cancel_timer_id = timer_id
             if not capped:

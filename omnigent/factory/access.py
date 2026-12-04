@@ -191,8 +191,8 @@ async def require_project(
         level = caller.level
         level_cap = None if source is None else _source_level_cap(request, source)
         if level_cap is not None:
-            # A capped session acts at its cap, as it does through the tools, and
-            # never as the owner.
+            # Routes intersect the authenticated account's level with the session cap.
+            # Tools also account for the recorded turn actor; neither grants owner powers.
             if owner_only:
                 raise OmnigentError("Only the project owner can do this", code=ErrorCode.FORBIDDEN)
             level = min(level, level_cap)
