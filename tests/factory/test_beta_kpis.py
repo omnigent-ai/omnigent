@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import uuid
 from collections.abc import Iterator
@@ -31,6 +32,7 @@ from omnigent.factory.ticket_store import EventActor
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.factory._beta_helpers import _docs
 
 OWNER = "owner@example.com"
 DEFINITION = {
@@ -163,6 +165,112 @@ def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
     assert set(results) == {3, "conflict"}
     assert kpis.current(runtime, project)["revision"] == 3
     assert [row["revision"] for row in kpis.revisions(runtime, project)["items"]] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("role", [False, True])
+def test_concurrent_first_saves_cannot_replace_the_winning_revision(
+    runtime: FactoryRuntime, project: str, db_uri: str, role: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity_id = (
+        runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder").id
+        if role
+        else None
+    )
+    kind = "role_kpi_rev" if role else "kpi_rev"
+    paused, committed = threading.Event(), threading.Event()
+    barrier = threading.Barrier(2, timeout=30)
+    postgres = runtime.beta._engine.dialect.name == "postgresql"
+    original = runtime.beta._upsert
+
+    def pause_first_revision(
+        session: Any,
+        workspace: int,
+        project_id: str,
+        spec: kinds.DocKind,
+        key: bytes,
+        now: int,
+        payload: dict[str, Any],
+        **options: Any,
+    ) -> None:
+        # This call follows the next-revision existence check, before any write.
+        if (
+            postgres
+            and spec.code == kinds.DOC_KINDS[kind].code
+            and payload.get("created_by_user_id") == "first@example.com"
+            and not paused.is_set()
+        ):
+            paused.set()
+            assert committed.wait(30), "the competing save did not commit"
+        original(session, workspace, project_id, spec, key, now, payload, **options)
+
+    monkeypatch.setattr(runtime.beta, "_upsert", pause_first_revision)
+
+    def save(label: str) -> dict[str, Any] | None:
+        with workspace_scope(0):
+            if not postgres:
+                barrier.wait()
+            body = SetProjectKpis.model_validate(
+                {"kpis": [{**DEFINITION, "name": f"{label} deliveries"}], "base_revision": 0}
+            )
+            try:
+                return kpis.save(
+                    runtime,
+                    project,
+                    body,
+                    identity_id=identity_id,
+                    user_id=f"{label}@example.com",
+                )
+            except BetaRevisionConflictError:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if postgres:
+            first = pool.submit(save, "first")
+            assert paused.wait(30), "the first save did not reach its existence check"
+            try:
+                winner = save("second")
+            finally:
+                committed.set()
+            results = [first.result(timeout=30), winner]
+            assert winner is not None and winner["created_by_user_id"] == "second@example.com"
+        else:
+            results = list(pool.map(save, ("first", "second")))
+    assert results.count(None) == 1
+    winner = next(result for result in results if result is not None)
+    assert winner["revision"] == 1
+    assert kpis.current(runtime, project, identity_id=identity_id) == winner
+    key = f"{identity_id}:1" if role else "1"
+    assert runtime.beta.get_doc(project, kind, key).payload == winner
+    assert kpis.revisions(runtime, project, identity_id=identity_id)["items"] == [winner]
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {
+        kinds.DOC_KINDS[kind].code.to_bytes(2, "big"): 1,
+        kinds.DOC_KINDS["kpi_head"].code.to_bytes(2, "big"): 1,
+        b"total": 2,
+    }
+
+
+@pytest.mark.parametrize("role", [False, True])
+def test_envelope_size_refusal_rolls_back_the_revision_head_and_counters(
+    runtime: FactoryRuntime, project: str, db_uri: str, role: bool
+) -> None:
+    identity_id = (
+        runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder").id
+        if role
+        else None
+    )
+    saved = kpis.save(runtime, project, _body(0), identity_id=identity_id, user_id=OWNER)
+    codes = [kinds.DOC_KINDS[name].code for name in ("kpi_head", "kpi_rev", "role_kpi_rev")]
+    codes.append(kinds.COUNTER_KIND_CODE)
+    before = {code: _docs(db_uri, project, code) for code in codes}
+    # Oversized attribution reaches the real envelope limit with model-valid definitions.
+    attribution = random.Random(0).randbytes(20_000).hex()
+    with pytest.raises(kpis.KpiSizeError, match="KPI stored payload"):
+        kpis.save(runtime, project, _body(1), identity_id=identity_id, session_id=attribution)
+    assert {code: _docs(db_uri, project, code) for code in codes} == before
+    assert kpis.current(runtime, project, identity_id=identity_id) == saved
 
 
 @pytest.mark.parametrize("kind", ["kpi_rev", "role_kpi_rev", "kpi_head"])

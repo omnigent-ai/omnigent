@@ -774,7 +774,7 @@ class SqlAlchemyBetaFactoryStore:
             ):
                 raise BetaStoreError("The next KPI revision already exists")
             saved = {**payload, "revision": revision, "created_at": now}
-            self._upsert(session, workspace, project, spec, raw, now, saved)
+            self._upsert(session, workspace, project, spec, raw, now, saved, insert_only=True)
             self._upsert(
                 session,
                 workspace,
@@ -1824,12 +1824,16 @@ class SqlAlchemyBetaFactoryStore:
         key: bytes,
         now: int,
         payload: dict[str, Any],
+        *,
+        insert_only: bool = False,
     ) -> None:
-        """Replace *key*'s document without reading its payload, counting a new key."""
+        """Write a document, counting new keys; insert_only never replaces an existing row."""
         pk = _doc_pk(workspace, project, spec.code, key)
-        found = session.execute(
-            select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
-        ).first()
+        found = None
+        if not insert_only:
+            found = session.execute(
+                select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+            ).first()
         _require_version(payload)
         expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
