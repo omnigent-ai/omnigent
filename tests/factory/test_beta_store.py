@@ -360,11 +360,13 @@ def test_forgetting_a_scope_leaves_only_expiring_documents_and_counters(
     assert new is not None and new != old
     assert store.list_docs(new, "user_note").items == []
     clock.now += 31 * 86_400
-    # Small batches remove the documents before their counters.
+    # A full walk passes kept counters, then the next walk removes them.
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
     deleted = 0
-    while count := store.purge_steps()[0]().deleted:
-        deleted += count
+    for _ in range(2):
+        step = store.purge_steps()[0]
+        while (batch := step()).scanned:
+            deleted += batch.deleted
     assert deleted == 3
     with get_or_create_engine(db_uri).connect() as connection:
         assert (
@@ -453,7 +455,10 @@ def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
         store.put_doc(scope, "user_note", key, {"v": 1})
     clock.now += 31 * 86_400
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
-    assert store.purge_steps()[0]().deleted == 1
+    step = store.purge_steps()[0]
+    assert step().deleted == 0
+    assert step().deleted == 0
+    assert step().deleted == 1
     assert store.get_doc(scope, "user_note", "a") is None
     assert store.get_doc(scope, "user_note", "b") is not None
     store.put_doc(scope, "user_note", "b", {"v": 2})
@@ -462,6 +467,349 @@ def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
         store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
     with pytest.raises(BetaCapError):
         store.put_doc(scope, "user_note", "too_many", {"v": 1})
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_purge_reads_a_bounded_page_before_checking_each_counter_scope(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    live: bool,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.test")
+    assert scope is not None
+    store.put_doc(scope, "user_note", "a", {"v": 1})
+    later = "f" * 32
+    store.put_doc(later, "seen", "later", {"v": 1})
+    clock.now += 31 * 86400
+    if live:
+        # Leave counters expired while the document remains live.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind > 0)
+                .values(expires_day=day_of(clock.now) + 30)
+            )
+    limits = []
+
+    def record_limits(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            limits.append(context.compiled.params["param_1"])
+        if store._engine.dialect.name == "mysql" and (
+            "ORDER BY beta_factory_docs.expires_day" in sql
+            or "ORDER BY beta_factory_docs.kind" in sql
+        ):
+            print("Purge SQL:", sql, "Parameters:", parameters)
+
+    sa.event.listen(store._engine, "before_cursor_execute", record_limits)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = store.purge_steps()[0]()
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record_limits)
+    assert limits == [200]
+    selects = [sql for sql in statements if sql.startswith("SELECT")]
+    page = selects[0]
+    assert "EXISTS" not in page.upper() and page.upper().count("SELECT") == 1
+    assert "LIMIT" in page.upper() and result.scanned == (3 if live else 4)
+    seeks = [sql for sql in selects if "ORDER BY beta_factory_docs.kind" in sql]
+    assert len(seeks) == 1  # Both counters share one scope check.
+    assert "LIMIT" in seeks[0]
+    if store._engine.dialect.name == "mysql":
+        assert "FORCE INDEX (ix_beta_factory_docs_expiry)" in page
+        assert "FORCE INDEX (PRIMARY)" in seeks[0]
+    assert store.get_doc(later, "seen", "later") is None
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.kind).where(SqlBetaFactoryDoc.project_id == scope)
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == (3 if live else 0)
+    assert result.deleted == (1 if live else 4)
+
+
+def test_kept_counters_do_not_stop_the_purge_cursor(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.test")
+    assert scope is not None
+    store.put_doc(scope, "user_note", "live", {"v": 1})
+    store.put_doc("f" * 32, "seen", "expired", {"v": 1})
+    clock.now += 31 * 86400
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind > 0)
+            .values(expires_day=day_of(clock.now) + 30)
+        )
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    step = store.purge_steps()[0]
+    for _ in range(2):
+        page = step()
+        assert page.scanned == 1 and page.deleted == 0 and page.cursor is not None
+    assert step().deleted == 1
+    assert step().scanned == 0
+    assert store.get_doc(scope, "user_note", "live") is not None
+
+
+@pytest.mark.parametrize("batch_writer", [False, True])
+def test_insert_waits_for_purge_then_recreates_the_counters(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    batch_writer: bool,
+) -> None:
+    if store._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("requires independent row locks")
+    store.put_doc(project, "seen", "old", {"v": 1})
+    store.delete_doc(project, "seen", "old")
+    clock.now += 31 * 86400
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == project)
+            .values(expires_day=day_of(clock.now) - 1)
+        )
+    attempting, finished = threading.Event(), threading.Event()
+    writer_thread = None
+    future = None
+
+    def insert() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        try:
+            with workspace_scope(0):
+                if batch_writer:
+                    assert store.add_to_totals(project, "seen", {"new": 1}, field="n")
+                else:
+                    assert store.put_doc(project, "seen", "new", {"v": 1})
+        finally:
+            finished.set()
+
+    def before(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if threading.get_ident() == writer_thread and "FOR UPDATE" in sql:
+            # The first document lookup may finish; the counter lookup must wait.
+            if "beta_factory_docs.payload" in sql and "doc_key IN" not in sql:
+                attempting.set()
+
+    def after(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal future
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            assert "EXISTS" not in sql.upper()
+            future = pool.submit(insert)
+            assert attempting.wait(10)
+            assert not finished.wait(0.2)
+
+    with ThreadPoolExecutor(1) as pool:
+        sa.event.listen(store._engine, "before_cursor_execute", before)
+        sa.event.listen(store._engine, "after_cursor_execute", after)
+        try:
+            assert store.purge_steps()[0]().deleted == 2
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", before)
+            sa.event.remove(store._engine, "after_cursor_execute", after)
+        assert future is not None
+        future.result(timeout=20)
+    with get_or_create_engine(db_uri).connect() as connection:
+        counters = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.payload).where(
+                    SqlBetaFactoryDoc.project_id == project, SqlBetaFactoryDoc.kind == 0
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert counters == [{"v": 1, "n": 1}, {"v": 1, "n": 1}]
+    assert store.get_doc(project, "seen", "new") is not None
+
+
+@pytest.mark.parametrize("resume_writer_before_purge", [False, True])
+def test_purge_skips_a_scope_when_a_writer_holds_its_kind_counter(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_writer_before_purge: bool,
+) -> None:
+    if store._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("requires independent row locks")
+    scope = store.ensure_user_scope("alice@example.test")
+    healthy = store.ensure_user_scope("bob@example.test")
+    assert scope is not None and healthy is not None
+    for owner in (scope, healthy):
+        store.put_doc(owner, "user_note", "old", {"v": 1})
+    clock.now += 31 * 86400
+    kind_locked, page_locked = threading.Event(), threading.Event()
+    release_writer, release_purge = threading.Event(), threading.Event()
+    total_attempted = threading.Event()
+    writer_thread = None
+    original_move = store._move_counter
+
+    def move(
+        session: Any,
+        workspace: int,
+        project: str,
+        key: bytes,
+        delta: int,
+        cap: int | None,
+        now: int,
+    ) -> None:
+        if threading.get_ident() == writer_thread and key == beta_store._TOTAL_KEY:
+            kind_locked.set()
+            assert release_writer.wait(15)
+            total_attempted.set()
+        original_move(session, workspace, project, key, delta, cap, now)
+
+    def insert() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        with workspace_scope(0):
+            assert store.put_doc(scope, "user_note", "new", {"v": 1})
+
+    def purge() -> Any:
+        with workspace_scope(0):
+            return store.purge_steps()[0]()
+
+    def after_page(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            page_locked.set()
+            assert release_purge.wait(15)
+
+    def record_locks(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if sql.startswith("SELECT beta_factory_docs.doc_key") and "SKIP LOCKED" in sql:
+            assert context.compiled.params["param_1"] <= beta_store.DELETE_BATCH
+            assert "beta_factory_docs.doc_key IN" in sql
+            print("Counter lock SQL:", sql, "Parameters:", parameters)
+
+    monkeypatch.setattr(store, "_move_counter", move)
+    sa.event.listen(store._engine, "after_cursor_execute", after_page)
+    sa.event.listen(store._engine, "before_cursor_execute", record_locks)
+    with ThreadPoolExecutor(2) as pool:
+        writer = pool.submit(insert)
+        try:
+            assert kind_locked.wait(10)
+            with recorded_statements(engines=[store._engine]) as statements:
+                purger = pool.submit(purge)
+                assert page_locked.wait(10)
+                if resume_writer_before_purge:
+                    release_writer.set()
+                    assert total_attempted.wait(10)
+                release_purge.set()
+                result = purger.result(timeout=5)
+        finally:
+            release_purge.set()
+            release_writer.set()
+            sa.event.remove(store._engine, "after_cursor_execute", after_page)
+            sa.event.remove(store._engine, "before_cursor_execute", record_locks)
+        writer.result(timeout=15)
+    assert result.deleted == 3  # Only the healthy scope is removed.
+    assert result.scanned == 5
+    assert any("SKIP LOCKED" in sql and "doc_key IN" in sql for sql in statements)
+    rollbacks = [sql for sql in statements if sql.startswith("ROLLBACK TO SAVEPOINT")]
+    assert len(rollbacks) == 1
+    print("Scope rollback SQL:", rollbacks[0])
+    assert store.get_doc(scope, "user_note", "old") is not None
+    assert store.get_doc(scope, "user_note", "new") is not None
+    with get_or_create_engine(db_uri).connect() as connection:
+        counters = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.payload).where(
+                    SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind == 0
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            connection.execute(
+                sa.select(sa.func.count())
+                .select_from(SqlBetaFactoryDoc)
+                .where(SqlBetaFactoryDoc.project_id == healthy)
+            ).scalar_one()
+            == 0
+        )
+    assert counters == [{"v": 1, "n": 2}, {"v": 1, "n": 2}]
+    # Lock contention does not exclude the scope from the next walk.
+    assert store.purge_steps()[0]().deleted == 1
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(
+            sa.select(SqlBetaFactoryDoc.payload).where(
+                SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind == 0
+            )
+        ).scalars().all() == [{"v": 1, "n": 1}, {"v": 1, "n": 1}]
+
+
+@pytest.mark.parametrize("kind", ["seen", "ws_note"])
+def test_purge_leaves_missing_counters_alone_without_waiting_for_an_insert(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    kind: str,
+    clock: FakeClock,
+    db_uri: str,
+) -> None:
+    scope = project if kind == "seen" else WORKSPACE_SCOPE
+    store.put_doc(scope, kind, "old", {"v": 1})
+    table = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(sa.delete(table).where(table.project_id == scope, table.kind == 0))
+    clock.now += 31 * 86400
+
+    def purge() -> Any:
+        with workspace_scope(0):
+            return store.purge_steps()[0]()
+
+    def record(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if sql.startswith("SELECT beta_factory_docs.doc_key"):
+            assert context.compiled.params["param_1"] == 1
+            print("Counter read SQL:", sql, "Parameters:", parameters)
+
+    with ThreadPoolExecutor(1) as pool:
+        with get_or_create_engine(db_uri).connect() as connection:
+            transaction = connection.begin()
+            try:
+                if store._engine.dialect.name in {"postgresql", "mysql"}:
+                    # The counter is absent to plain reads while this insert is uncommitted.
+                    connection.execute(
+                        sa.insert(table).values(
+                            workspace_id=0,
+                            project_id=scope,
+                            kind=0,
+                            doc_key=kinds.DOC_KINDS[kind].code.to_bytes(2, "big"),
+                            payload={"v": 1, "n": 0},
+                            updated_at=int(clock.now),
+                        )
+                    )
+                sa.event.listen(store._engine, "before_cursor_execute", record)
+                try:
+                    with recorded_statements(engines=[store._engine]) as statements:
+                        result = pool.submit(purge).result(timeout=5)
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", record)
+            finally:
+                transaction.rollback()
+    assert result.deleted == 1
+    assert not any(sql.startswith("INSERT") for sql in statements)
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(sa.func.count()).select_from(table).where(table.project_id == scope)
+            ).scalar_one()
+            == 0
+        )
 
 
 def test_scope_reads_and_creation_are_gated_without_queries(

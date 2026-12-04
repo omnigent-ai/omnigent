@@ -55,7 +55,6 @@ from sqlalchemy import (
     bindparam,
     case,
     delete,
-    or_,
     select,
     tuple_,
     type_coerce,
@@ -1789,27 +1788,11 @@ class SqlAlchemyBetaFactoryStore:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
-        remaining = docs.__table__.alias("remaining_documents")
-        has_documents = (
-            select(1)
-            .with_hint(remaining, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
-            .where(
-                remaining.c.workspace_id == docs.workspace_id,
-                remaining.c.project_id == docs.project_id,
-                remaining.c.kind != COUNTER_KIND_CODE,
-            )
-            .exists()
-        )
-        # Keep counters until their scope's documents are gone. A rewrite between
-        # purge batches must still find its document counted under the caps.
         expiry_key = (docs.expires_day, *key)
         batch = (
             select(*expiry_key)
             .with_hint(docs, "FORCE INDEX (ix_beta_factory_docs_expiry)", dialect_name="mysql")
-            .where(
-                docs.expires_day < day_of(now),
-                or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
-            )
+            .where(docs.expires_day < day_of(now))
             .order_by(*expiry_key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
@@ -1828,11 +1811,61 @@ class SqlAlchemyBetaFactoryStore:
             for (workspace, project), rows in sorted(per_project.items()):
                 try:
                     # A bad owner's counters must not roll back healthy owners in this page.
-                    with session.begin_nested():
-                        session.execute(delete(docs).where(tuple_(*key).in_(rows)))
-                        # An expired counter row goes without moving any counter.
+                    with session.begin_nested() as scope_savepoint:
                         counted = [row for row in rows if row[2] != COUNTER_KIND_CODE]
+                        counters = [row for row in rows if row[2] == COUNTER_KIND_CODE]
+                        counter_keys = {row[3] for row in counters}
+                        if counted:
+                            counter_keys.update(row[2].to_bytes(2, "big") for row in counted)
+                            counter_keys.add(_TOTAL_KEY)
+                        # The page may hold the total while a writer holds a kind counter.
+                        # Acquire every needed counter without waiting before changing rows.
+                        available = True
+                        locked_keys: set[bytes] = set()
+                        for lock_keys in (
+                            sorted(counter_keys - {_TOTAL_KEY}),
+                            [_TOTAL_KEY] if _TOTAL_KEY in counter_keys else [],
+                        ):
+                            if not lock_keys:
+                                continue
+                            counter_read = (
+                                select(docs.doc_key)
+                                .with_hint(docs, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                                .where(
+                                    docs.workspace_id == workspace,
+                                    docs.project_id == project,
+                                    docs.kind == COUNTER_KIND_CODE,
+                                )
+                                .order_by(docs.doc_key)
+                            )
+                            locked = set(
+                                session.execute(
+                                    counter_read.where(docs.doc_key.in_(lock_keys))
+                                    .limit(len(lock_keys))
+                                    .with_for_update(skip_locked=True)
+                                ).scalars()
+                            )
+                            locked_keys.update(locked)
+                            if len(locked) != len(lock_keys):
+                                # A plain read distinguishes locked rows from absent ones.
+                                # Missing counters are left alone, even if a writer inserts one.
+                                present = session.execute(
+                                    counter_read.where(
+                                        docs.doc_key.in_(sorted(set(lock_keys) - locked))
+                                    ).limit(1)
+                                ).first()
+                                if present is not None:
+                                    available = False
+                                    break
+                        if not available:
+                            # Lock contention does not exclude the scope from the next walk.
+                            scope_savepoint.rollback()
+                            continue
+                        if counted:
+                            session.execute(delete(docs).where(tuple_(*key).in_(counted)))
                         for code, count in sorted(Counter(row[2] for row in counted).items()):
+                            if code.to_bytes(2, "big") not in locked_keys:
+                                continue
                             self._move_counter(
                                 session,
                                 workspace,
@@ -1842,7 +1875,7 @@ class SqlAlchemyBetaFactoryStore:
                                 None,
                                 now,
                             )
-                        if counted:
+                        if counted and _TOTAL_KEY in locked_keys:
                             self._move_counter(
                                 session,
                                 workspace,
@@ -1852,10 +1885,29 @@ class SqlAlchemyBetaFactoryStore:
                                 None,
                                 now,
                             )
+                        # Check once per scope after its document deletes. Writers lock
+                        # their kind counter and the total before inserting a document.
+                        if counters:
+                            remaining = session.execute(
+                                select(1)
+                                .select_from(docs)
+                                .with_hint(docs, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                                .where(
+                                    docs.workspace_id == workspace,
+                                    docs.project_id == project,
+                                    docs.kind > COUNTER_KIND_CODE,
+                                )
+                                .order_by(docs.kind, docs.doc_key)
+                                .limit(1)
+                            ).first()
+                            if remaining is None:
+                                session.execute(delete(docs).where(tuple_(*key).in_(counters)))
+                            else:
+                                counters = []
                 except BetaUnreadableCounterError:
                     state.excluded.add((workspace, project))
                 else:
-                    deleted += len(rows)
+                    deleted += len(counted) + len(counters)
             after = candidates[-1] if len(candidates) == DELETE_BATCH else None
             cursor = [*after[:4], after[4].hex()] if after is not None else None
             return PurgeBatch(deleted, len(candidates), cursor), after
