@@ -3,6 +3,7 @@ import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState
 import { createPortal } from "react-dom";
 import { MaximizeIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Button } from "@/components/ui/button";
@@ -558,9 +559,12 @@ export function useSpaceRailTabState(
       urlSpaceUnavailable && urlSpace !== null ? { conversationId, spaceId: urlSpace } : null,
     );
   }, [routed, urlSpaceUnavailable, urlSpace, conversationId]);
-  // The session this panel is for, read when a link's show request comes back.
+  // The session this panel is for, and the URL's space, read when a link's show request comes back:
+  // the viewer may have navigated on meanwhile.
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
+  const navigationRef = useRef<string | null>(null);
+  navigationRef.current = urlSpace === null ? null : `${location.key}\n${urlSpace}`;
   useEffect(() => {
     if (urlSpace === null) {
       handledUrlRef.current = null;
@@ -586,10 +590,13 @@ export function useSpaceRailTabState(
           handlesActions: false,
         })
         .then(() => {
-          if (conversationRef.current === shownAt)
+          if (conversationRef.current === shownAt && navigationRef.current === marker)
             requestSpaceRailTab(shownAt, key, { maximize: true, keepSidebar });
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (navigationRef.current === marker)
+            toast.error("This space can't be shown in this session");
+        });
       return;
     }
     if (fullScreenSpaceId === urlSpace) return;

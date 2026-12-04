@@ -523,9 +523,11 @@ the header menu), and each place is a separate entry point.
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete space**, as the viewer's access allows; the confirmation says it can't be
   undone. A space nothing has built yet is a **Draft** row (**Resume build** reopens its
-  build, **Discard draft** asks first and is also final). Closing a space's tab takes it out
-  of that session's side panel for the viewer who closed it only; it stays linked for
-  others who show it there.
+  build, **Discard draft** asks first and is also final). The × on a space's tab is named **Hide from this session**. It takes the space out of
+  that session's side panel for the viewer only; the space stays linked for others who
+  show it there. A hidden space comes back from the panel's **Open new** menu or the
+  session header's **Show space…**, both marked **Hidden** when hidden, and from the
+  Spaces list or a `?space=` link, which shows it in that session again.
 
 ## How to get to it (user POV)
 

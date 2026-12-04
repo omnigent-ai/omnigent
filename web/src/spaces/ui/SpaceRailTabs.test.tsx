@@ -250,6 +250,66 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report");
   });
 
+  it("shows a hidden space from the Open new menu even when the choices list is still stale", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    // The choices list hasn't caught up with the hide, so it still says Report is shown.
+    vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+      { ...BOARD, shown: true },
+      { ...REPORT, shown: true },
+    ]);
+    vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT]);
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    await screen.findByRole("tab", { name: "Board" });
+
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "new items" })).getByRole("button", {
+        name: "Report",
+      }),
+    );
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
+        handlesActions: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report"),
+    );
+  });
+
+  it("does not show a space the URL named once the viewer has navigated away", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    let answer: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(linkSpaceToSession).mockReturnValue(
+      new Promise<Space[]>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    let navigate: ((url: string) => void) | null = null;
+    function CaptureNavigate() {
+      const go = useNavigate();
+      useEffect(() => {
+        navigate = (url: string) => go(url);
+      }, [go]);
+      return null;
+    }
+    renderWithSpaces(
+      <>
+        <Rail conversationId="conv_1" />
+        <CaptureNavigate />
+      </>,
+      { path: "/c/conv_1?space=2" },
+    );
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+
+    // Back to the session without the space, before the show request answers.
+    act(() => navigate!("/c/conv_1"));
+    await act(async () => answer([BOARD, REPORT]));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/),
+    );
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+  });
+
   it("leaves the session showing when the URL names a space the viewer can't read", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));

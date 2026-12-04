@@ -30046,7 +30046,7 @@
     },
     "/v1/spaces/sessions/{session_id}/choices": {
       "get": {
-        "description": "Every space the caller can show beside one of their sessions, `{\"session_id\", \"items\"}`: the shown ones, then those hidden from it, each with `shown`.",
+        "description": "A page of every space the caller can show beside one of their sessions,\n`{\"session_id\", \"items\", \"next_cursor\"}`: the shown ones, then those hidden from it,\neach with `shown`.",
         "operationId": "session_space_choices_v1_spaces_sessions__session_id__choices_get",
         "parameters": [
           {
@@ -30055,6 +30055,21 @@
             "required": true,
             "schema": {
               "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
               "type": "string"
             }
           }

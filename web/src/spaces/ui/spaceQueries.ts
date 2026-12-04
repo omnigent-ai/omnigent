@@ -3,6 +3,7 @@
 // every session's side panel and the space pages share these caches.
 import { useCallback, useEffect } from "react";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -228,18 +229,24 @@ export function useShowSpaceInSession() {
 }
 
 /**
- * Brings a space into view in a session's side panel: shows it there first when it is hidden,
- * then asks the panel for its tab. A failed show leaves the lists as the server has them.
+ * Brings a space into view in a session's side panel: shows it there first unless the panel
+ * already lists it, then asks the panel for its tab. The panel's own list decides, since a
+ * choices list can be older than the last hide or show. A failed show says so and leaves the
+ * lists as the server has them.
  */
 export function useRevealSpaceInSession(sessionId: string) {
   const queryClient = useQueryClient();
   const { mutateAsync } = useShowSpaceInSession();
   return useCallback(
-    async (space: { id: string; shown: boolean }) => {
-      if (!space.shown) {
+    async (space: { id: string; name: string }) => {
+      const listed = (queryClient.getQueryData<Space[]>(sessionSpacesKey(sessionId)) ?? []).some(
+        (item) => item.id === space.id,
+      );
+      if (!listed) {
         try {
           await mutateAsync({ spaceId: space.id, sessionId, shown: true });
         } catch {
+          toast.error(`Couldn't show ${space.name} in this session`);
           invalidateSpaces(queryClient);
           return;
         }

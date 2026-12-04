@@ -139,6 +139,8 @@ MAX_COPY_PAGES = 64
 MAX_SESSION_SPACES = 20
 # Spaces the viewer hid from a session, newest first, kept so the session can show them again.
 MAX_HIDDEN_SESSION_SPACES = 50
+# Every space a session can show, shown and hidden: one page of them at most this long.
+MAX_SESSION_CHOICES = MAX_SESSION_SPACES + MAX_HIDDEN_SESSION_SPACES
 # The most a space's first description may take, as JSON (a document holds 32 KiB, and JSON
 # escapes control and non-ASCII characters, so the bound is on the encoded size).
 MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
@@ -1732,26 +1734,35 @@ class SpaceService:
         hidden = _ids(value.get("hidden"))
         return current, shown, hidden
 
-    def session_space_choices(self, session_id: str) -> dict:
-        """Every space the viewer can show beside a session: the shown ones, then the hidden ones.
+    def session_space_choices(
+        self, session_id: str, limit: Any = MAX_SESSION_CHOICES, cursor: Any = None
+    ) -> dict:
+        """One page of every space the viewer can show beside a session: the shown ones, then
+        the hidden ones.
 
-        :returns: ``{"session_id", "items"}``; each item is a space as :meth:`session_spaces`
-            gives it, with ``"shown"`` true while it is shown beside the session. A space the
-            viewer can no longer read is left out.
+        :returns: ``{"session_id", "items", "next_cursor"}``; each item is a space as
+            :meth:`session_spaces` gives it, with ``"shown"`` true while it is shown beside the
+            session. A space the viewer can no longer read is left out of its page, which can
+            then be short and still continue.
         """
         session_id = _session_id(session_id)
         _, shown, hidden = self._session_lists(session_id)
+        everything = [*((value, True) for value in shown), *((value, False) for value in hidden)]
+        start = _position_cursor(cursor)
+        page = everything[start : start + _page_limit(limit, MAX_SESSION_CHOICES)]
         items = []
-        for app_id, is_shown in [
-            *((value, True) for value in shown),
-            *((value, False) for value in hidden),
-        ]:
+        for app_id, is_shown in page:
             try:
                 space, permissions = self._resolve(app_id)
             except (NotFound, CorruptData):
                 continue
             items.append({**self._app(space, permissions), "shown": is_shown})
-        return {"session_id": session_id, "items": items}
+        following = start + len(page)
+        return {
+            "session_id": session_id,
+            "items": items,
+            "next_cursor": _encode_position(following) if following < len(everything) else None,
+        }
 
     def session_spaces(
         self, session_id: str, limit: Any = MAX_SESSION_SPACES, cursor: Any = None

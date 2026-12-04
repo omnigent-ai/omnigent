@@ -138,7 +138,7 @@ def test_a_hidden_space_opened_from_spaces_shows_full_screen_in_its_session(
 def test_a_hidden_space_comes_back_from_the_open_new_menu(page: Page, spaces_server: str) -> None:
     base = spaces_server
     name = _unique_name()
-    _, session_id = _space_with_session(base, name)
+    space_id, session_id = _space_with_session(base, name)
     page.set_viewport_size({"width": 1280, "height": 800})
 
     page.goto(f"{base}/c/{session_id}")
@@ -153,13 +153,13 @@ def test_a_hidden_space_comes_back_from_the_open_new_menu(page: Page, spaces_ser
 
     expect(_tab(page, name)).to_be_visible(timeout=_UI_MS)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    assert _shown_in(base, session_id) == [_space_id_of(base, name)]
+    assert _shown_in(base, session_id) == [space_id]
 
 
 def test_a_hidden_space_comes_back_from_the_session_menu(page: Page, spaces_server: str) -> None:
     base = spaces_server
     name = _unique_name()
-    _, session_id = _space_with_session(base, name)
+    space_id, session_id = _space_with_session(base, name)
     page.set_viewport_size({"width": 1280, "height": 800})
 
     page.goto(f"{base}/c/{session_id}")
@@ -171,7 +171,7 @@ def test_a_hidden_space_comes_back_from_the_session_menu(page: Page, spaces_serv
 
     expect(_tab(page, name)).to_be_visible(timeout=_UI_MS)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
-    assert _shown_in(base, session_id) == [_space_id_of(base, name)]
+    assert _shown_in(base, session_id) == [space_id]
 
 
 def test_a_space_link_to_a_hidden_space_shows_it_again(page: Page, spaces_server: str) -> None:
@@ -188,8 +188,3 @@ def test_a_space_link_to_a_hidden_space_shows_it_again(page: Page, spaces_server
     page.goto(f"{base}/c/{session_id}?space={space_id}")
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     assert _shown_in(base, session_id) == [space_id]
-
-
-def _space_id_of(base: str, name: str) -> str:
-    items = httpx.get(f"{base}/v1/spaces", timeout=10.0).json()["items"]
-    return next(str(item["id"]) for item in items if item["name"] == name)
