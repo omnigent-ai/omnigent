@@ -12,6 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 
+from omnigent.server.assistant_sessions import assistant_owner_id
 from omnigent.server.auth import AuthProvider
 from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, NEEDS_YOU_LIMIT_MAX, read_needs_you
 from omnigent.server.routes._auth_helpers import require_user
@@ -45,6 +46,7 @@ def create_needs_you_router(
             assistant_mail=getattr(
                 getattr(request.app.state, "assistant_mailbox", None), "store", None
             ),
+            assistant_owner=assistant_owner_id(auth_provider, user_id),
         )
         return page.view()
 

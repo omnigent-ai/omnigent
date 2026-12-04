@@ -9,6 +9,9 @@ lets them work.
 ``GET /v1/assistant/doorbell`` serves the person, never an agent: whether their
 assistant can be reached, for the page's offline state.
 
+Every route answers 404 while the deployment doesn't offer Otto. The mailbox is keyed
+by the caller's canonical owner id, the one Otto's session is bound to.
+
 A send goes through the same session-message path ``sys_session_message`` uses, so
 every check that path makes still applies. The send is recorded first; a refusal
 writes a delivery notice to the mailbox and is returned at once. Nothing is ever
@@ -19,9 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.entities.assistant_mail import (
@@ -40,7 +44,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.instructions import fenced_data
 from omnigent.runtime import pending_inputs
 from omnigent.server.assistant_mailbox import DOORBELL_TEXT, AssistantMailbox
-from omnigent.server.assistant_sessions import assistant_sessions
+from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection, require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
@@ -167,24 +171,36 @@ def create_assistant_mail_router(
     *,
     permission_store: PermissionStore | None,
     auth_provider: AuthProvider | None,
+    offered: Callable[[], bool],
 ) -> APIRouter:
-    """Build the ``/assistant/*`` routes over *mailbox*."""
+    """Build the ``/assistant/*`` routes over *mailbox*.
+
+    :param offered: Whether the deployment offers Otto; while it doesn't, every route
+        answers 404.
+    """
     store = mailbox.store
     store_clock = store.clock
-    router = APIRouter()
 
-    def _owner(request: Request) -> str:
+    def require_offered() -> None:
+        if not offered():
+            raise HTTPException(status_code=404, detail="not found")
+
+    router = APIRouter(dependencies=[Depends(require_offered)])
+
+    def _caller(request: Request) -> tuple[str, str]:
+        """The caller's identity, for session checks, and the owner key of their mailbox."""
         user_id = require_user(request, auth_provider)
-        return user_id if user_id is not None else RESERVED_USER_LOCAL
+        caller = user_id if user_id is not None else RESERVED_USER_LOCAL
+        return caller, assistant_owner_id(auth_provider, user_id)
 
-    async def _assistant(request: Request, action: str) -> tuple[str, str]:
-        """The caller and their assistant session, which must be the calling session."""
-        owner = _owner(request)
+    async def _assistant(request: Request, action: str) -> tuple[str, str, str]:
+        """The caller, their owner key and assistant session, which must be the calling one."""
+        caller, owner = _caller(request)
         source_id = await asyncio.to_thread(
             lambda: require_agent_origin(
                 request,
                 action=action,
-                owner=owner,
+                owner=caller,
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
@@ -197,7 +213,7 @@ def create_assistant_mail_router(
             raise OmnigentError(
                 f"{action} is only for your assistant, Otto", code=ErrorCode.FORBIDDEN
             )
-        return owner, source_id
+        return caller, owner, source_id
 
     @router.get("/assistant/mail")
     async def read_mail(
@@ -206,7 +222,7 @@ def create_assistant_mail_router(
         limit: int = Query(default=READ_PAGE_MAX, ge=1, le=READ_PAGE_MAX),
     ) -> dict[str, Any]:
         """Acknowledge mail through *since*, then return what's unread in ``seq`` order."""
-        owner, _ = await _assistant(request, "Reading mail")
+        _, owner, _ = await _assistant(request, "Reading mail")
         read = await asyncio.to_thread(store.read, owner, since=since, limit=limit)
         return {
             "object": "assistant.mail",
@@ -235,7 +251,7 @@ def create_assistant_mail_router(
     @router.post("/assistant/send", status_code=201)
     async def send(request: Request, body: AssistantSendBody) -> dict[str, Any]:
         """Send a message as the assistant, recording it and its reply deadline."""
-        owner, source_id = await _assistant(request, "Sending as Otto")
+        caller, owner, source_id = await _assistant(request, "Sending as Otto")
         target_id = _hex_id(body.to, "to")
         thread_id = _hex_id(body.reply_to, "reply_to") if body.reply_to else None
         if target_id == source_id:
@@ -245,10 +261,10 @@ def create_assistant_mail_router(
         resolve_error: str | None = None
         try:
             # A former Lead's messages go to the project's current Lead, as peers' do.
-            delivered_to, _ = await resolve_message_target(request, target_id, owner)
+            delivered_to, _ = await resolve_message_target(request, target_id, caller)
         except OmnigentError as exc:
             delivered_to, resolve_error = target_id, str(exc)[:500]
-        receiver = await asyncio.to_thread(_owned_target, delivered_to, owner)
+        receiver = await asyncio.to_thread(_owned_target, delivered_to, caller)
         spoke_at = await asyncio.to_thread(person_last_spoke_at, conversation_store, source_id)
         try:
             sent = await asyncio.to_thread(
@@ -322,7 +338,7 @@ def create_assistant_mail_router(
         )
         if pending_id is not None:
             # So the relay's "not delivered" report for it reaches the mailbox.
-            pending_inputs.note_sender(delivered_to, pending_id, source_id, owner)
+            pending_inputs.note_sender(delivered_to, pending_id, source_id, caller)
         return {
             "object": "assistant.send",
             "seq": sent.seq,
@@ -338,7 +354,7 @@ def create_assistant_mail_router(
         """Whether the caller's assistant can be reached. For the person, not agents."""
         if is_agent_connection(request):
             raise OmnigentError("The doorbell's state is for the person", code=ErrorCode.FORBIDDEN)
-        owner = _owner(request)
+        _, owner = _caller(request)
         state = await asyncio.to_thread(store.doorbell, owner)
         return {
             "object": "assistant.doorbell",

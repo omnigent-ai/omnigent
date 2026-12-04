@@ -5225,8 +5225,11 @@ def create_app(
         from omnigent.server.assistant_sessions import assistant_sessions
         from omnigent.server.routes.assistant_mail import create_assistant_mail_router
 
+        def assistant_offered() -> bool:
+            return app.state.feature_flags.enabled(Feature.ASSISTANT)
+
         assistant_busy = make_session_busy_check(conversation_store)
-        app.state.assistant_mailbox = AssistantMailbox(
+        assistant_mailbox = AssistantMailbox(
             assistant_mail_store,
             sessions=lambda: assistant_sessions(app),
             ring=make_runner_ring(
@@ -5240,12 +5243,16 @@ def create_app(
             ),
             is_busy=assistant_busy,
         )
+        # Only a deployment that offers Otto runs its mailbox. Everything else reads it
+        # from here, so while Otto is off nothing rings, sweeps or takes mail.
+        app.state.assistant_mailbox = assistant_mailbox if assistant_offered() else None
         app.include_router(
             create_assistant_mail_router(
-                app.state.assistant_mailbox,
+                assistant_mailbox,
                 conversation_store,
                 permission_store=permission_store,
                 auth_provider=auth_provider,
+                offered=assistant_offered,
             ),
             prefix="/v1",
             tags=["assistant"],

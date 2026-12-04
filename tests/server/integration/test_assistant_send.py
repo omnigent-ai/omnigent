@@ -14,6 +14,7 @@ from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -55,6 +56,7 @@ def auth_app(
         permission_store=startup_permissions,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         assistant_mail_store=AssistantMailStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "assistant"}),
     )
 
 

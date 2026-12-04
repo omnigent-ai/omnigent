@@ -204,7 +204,9 @@ def create_assistant_router(
             first_run=True,
         )
 
-    def _needs_you_count(user_id: str | None, factory: Any, assistant_mail: Any = None) -> int:
+    def _needs_you_count(
+        user_id: str | None, factory: Any, assistant_mail: Any = None, owner: str | None = None
+    ) -> int:
         if project_store is None or ticket_store is None:
             return 0
         page = read_needs_you(
@@ -215,6 +217,7 @@ def create_assistant_router(
             factory=factory,
             limit=NEEDS_YOU_LIMIT_DEFAULT,
             assistant_mail=assistant_mail,
+            assistant_owner=owner,
         )
         return len(page.items)
 
@@ -261,6 +264,7 @@ def create_assistant_router(
             getattr(request.app.state, "factory", None),
             # The mailbox's items count too: due reminders and "Otto couldn't be reached".
             getattr(getattr(request.app.state, "assistant_mailbox", None), "store", None),
+            owner,
         )
         if start.session_id is None:
             state: OttoState = "offline" if start.offline_reason is not None else "starting"

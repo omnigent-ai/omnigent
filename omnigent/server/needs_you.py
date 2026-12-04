@@ -144,6 +144,7 @@ class NeedsYouInputs:
     ticket_store: ProjectTicketStore
     conversation_store: ConversationStore
     assistant_mail: AssistantMailStore | None = None
+    assistant_owner: str | None = None
 
     @property
     def session_viewer(self) -> str:
@@ -443,7 +444,9 @@ def _mailbox_items(inputs: NeedsYouInputs, kind: str) -> SourceRead:
                 project=None,
                 refs=item["refs"],
             )
-            for item in needs_you_items(inputs.assistant_mail, inputs.session_viewer)
+            for item in needs_you_items(
+                inputs.assistant_mail, inputs.assistant_owner or inputs.session_viewer
+            )
             if item["kind"] == kind
         ]
     )
@@ -484,10 +487,15 @@ def read_needs_you(
     factory: FactoryRuntime | None,
     limit: int = NEEDS_YOU_LIMIT_DEFAULT,
     assistant_mail: AssistantMailStore | None = None,
+    assistant_owner: str | None = None,
 ) -> NeedsYouPage:
     """The caller's Needs you list. The one entry point; the route and any tool call it.
 
     Blocking: call it from a worker thread when on the event loop.
+
+    :param assistant_mail: The assistant mailboxes, or ``None`` while the server runs none.
+    :param assistant_owner: The caller's canonical owner id, which their mailbox is keyed
+        by; ``None`` reads it as *user_id*.
     """
     projects = {project.id: project for project in project_store.list(user_id=user_id)}
     inputs = NeedsYouInputs(
@@ -498,5 +506,6 @@ def read_needs_you(
         ticket_store=ticket_store,
         conversation_store=conversation_store,
         assistant_mail=assistant_mail,
+        assistant_owner=assistant_owner,
     )
     return collect_needs_you(inputs, limit=limit)

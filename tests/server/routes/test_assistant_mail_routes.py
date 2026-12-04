@@ -23,6 +23,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.server import undelivered_notice
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -81,8 +82,9 @@ def otto(stores: SimpleNamespace) -> str:
     return _session(stores, title="Otto")
 
 
-@pytest.fixture()
-def app(stores: SimpleNamespace, tmp_path: Path, otto: str) -> FastAPI:
+def _build_app(
+    stores: SimpleNamespace, tmp_path: Path, otto: str, *, assistant_on: bool = True
+) -> FastAPI:
     app = create_app(
         agent_store=stores.agents,
         file_store=SqlAlchemyFileStore(stores.conversations.storage_location),
@@ -90,9 +92,17 @@ def app(stores: SimpleNamespace, tmp_path: Path, otto: str) -> FastAPI:
         artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
         agent_cache=_AgentCacheStub(),  # type: ignore[arg-type]
         assistant_mail_store=stores.mail,
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "assistant"} if assistant_on else {}
+        ),
     )
     app.state.assistant_sessions = _Sessions(otto=otto)
     return app
+
+
+@pytest.fixture()
+def app(stores: SimpleNamespace, tmp_path: Path, otto: str) -> FastAPI:
+    return _build_app(stores, tmp_path, otto)
 
 
 @pytest_asyncio.fixture()
@@ -111,6 +121,27 @@ def _take(store: AssistantMailStore, owner: str = _OWNER) -> Any:
 
 def _from(session_id: str) -> dict[str, str]:
     return {ORCHESTRATION_SOURCE_HEADER: session_id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+
+
+async def test_with_otto_off_the_mailbox_routes_are_404_and_no_mailbox_runs(
+    stores: SimpleNamespace, tmp_path: Path, otto: str
+) -> None:
+    app = _build_app(stores, tmp_path, otto, assistant_on=False)
+    lead = _session(stores, title="acme Lead")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        mail = await client.get("/v1/assistant/mail", headers=_from(otto))
+        send = await client.post(
+            "/v1/assistant/send", headers=_from(otto), json={"to": lead, "text": "Hi"}
+        )
+        doorbell = await client.get("/v1/assistant/doorbell")
+
+    assert (mail.status_code, send.status_code, doorbell.status_code) == (404, 404, 404)
+    # The sweeper, host nudges, Needs you and other sessions' messages all find no mailbox.
+    assert app.state.assistant_mailbox is None
+    assert stores.mail.read(_OWNER).mail == []
 
 
 async def test_only_the_assistant_reads_its_mail(
