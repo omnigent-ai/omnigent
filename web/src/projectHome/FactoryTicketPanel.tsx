@@ -26,7 +26,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useViewerId } from "@/hooks/useViewerId";
-import { draftOwner } from "@/lib/workspaceDraftOwner";
 import {
   commentOnTicket,
   factoryKeys,
@@ -165,11 +164,11 @@ export function FactoryTicketPanel({
     queryKey: factoryKeys.ticket(projectId, ticketId),
     queryFn: async () => {
       // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
-      const owner = draftOwner();
+      const reader = factoryDraftSender();
       try {
         return await getTicket(projectId, ticketId);
       } catch (error) {
-        dropDraftsOnRefusal(error, owner, projectId, ticketId);
+        dropDraftsOnRefusal(error, reader, projectId, ticketId);
         throw error;
       }
     },

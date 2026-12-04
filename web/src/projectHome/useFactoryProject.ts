@@ -9,8 +9,7 @@ import {
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { draftOwner } from "@/lib/workspaceDraftOwner";
-import { dropDraftsOnRefusal } from "./factoryTicketDrafts";
+import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
 /** Probe shared projects only when the server can serve an enabled Factory owner. */
 export function useFactoryFeature(): boolean {
@@ -54,11 +53,11 @@ async function findSharedProject(
  * drops the unsent ticket text of whoever made the read, even after a switch of person.
  */
 export async function readFactorySettings(projectId: string) {
-  const owner = draftOwner();
+  const reader = factoryDraftSender();
   try {
     return await getFactorySettings(projectId);
   } catch (error) {
-    dropDraftsOnRefusal(error, owner, projectId);
+    dropDraftsOnRefusal(error, reader, projectId);
     throw error;
   }
 }

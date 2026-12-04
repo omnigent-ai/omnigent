@@ -143,7 +143,10 @@ function updateDraft(writer: DraftWriter, next: string | ((current: string) => s
   save(key, typeof next === "function" ? next(textOf(key, known)) : next, known);
 }
 
-/** Whose drafts a form sent, taken when it's sent, for clearing them once the server has them. */
+/**
+ * Whose drafts a form sent, or a read was for, taken when it starts: for clearing them once
+ * the server has them, or dropping them if it refuses the read.
+ */
 export interface FactoryDraftSender {
   owner: string;
   known: boolean;
@@ -218,19 +221,42 @@ export function dropFactoryDrafts(projectId: string, ticketId?: string, owner = 
   changed();
 }
 
+/** Projects and tickets refused to reads made before sign-in was known, to drop once it is. */
+const refusedBeforeSignIn: { projectId: string; ticketId?: string }[] = [];
+let stopAwaitingSignIn: (() => void) | null = null;
+
+/** Drop these drafts for whoever this window signs in as, as soon as that's known. */
+function dropOnceSignedIn(projectId: string, ticketId?: string) {
+  refusedBeforeSignIn.push({ projectId, ticketId });
+  stopAwaitingSignIn ??= subscribeIdentity(() => {
+    if (!signInKnown()) return;
+    stopAwaitingSignIn?.();
+    stopAwaitingSignIn = null;
+    const owner = draftOwner();
+    for (const refused of refusedBeforeSignIn.splice(0)) {
+      dropFactoryDrafts(refused.projectId, refused.ticketId, owner);
+    }
+  });
+}
+
 /**
- * Drop the drafts of *owner*, who made a read that failed with *error*, if it refused them the
- * project or ticket (403 or 404). An expired sign-in (401) keeps them for after signing in again.
+ * Drop the drafts of whoever made a read that failed with *error*, if it refused them the
+ * project or ticket (403 or 404). *reader* is who that was when the read started. A read
+ * started before anyone was known was made for whoever this window signs in as, so their
+ * drafts go too, once that's known. An expired sign-in (401) keeps them for after signing in.
  */
 export function dropDraftsOnRefusal(
   error: unknown,
-  owner: string,
+  reader: FactoryDraftSender,
   projectId: string,
   ticketId?: string,
 ) {
-  if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-    dropFactoryDrafts(projectId, ticketId, owner);
-  }
+  if (!(error instanceof ApiError && (error.status === 403 || error.status === 404))) return;
+  dropFactoryDrafts(projectId, ticketId, reader.owner);
+  // Only a read started before anyone was known is for whoever signs in, as with early text.
+  if (reader.known || reader.owner !== SIGNED_OUT_DRAFT_OWNER) return;
+  if (signInKnown()) dropFactoryDrafts(projectId, ticketId, draftOwner());
+  else dropOnceSignedIn(projectId, ticketId);
 }
 
 /** Removes every Factory draft this window kept, for tests starting afresh. */
@@ -238,6 +264,9 @@ export function clearFactoryDraftsForTests() {
   drafts.clearForTests();
   unstored.clear();
   joinedEarly.clear();
+  refusedBeforeSignIn.length = 0;
+  stopAwaitingSignIn?.();
+  stopAwaitingSignIn = null;
   changed();
 }
 

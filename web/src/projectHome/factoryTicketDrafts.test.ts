@@ -46,6 +46,8 @@ afterEach(() => {
 });
 
 const stored = () => Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+/** Who made a read, as a request captures it once sign-in is known. */
+const signedIn = (owner: string) => ({ owner, known: true });
 
 describe("Factory ticket drafts", () => {
   it("keeps a draft per project, ticket and field for this window, and drops it when blank", () => {
@@ -212,6 +214,59 @@ describe("Factory ticket drafts", () => {
     expect(early.description.current[0]).toBe("Who changed what");
   });
 
+  it("drops the signed-in person's drafts when a read started before sign-in settled is refused", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    // The window reloads, and the read starts before the server has said who's signed in.
+    person.owner = "(signed out)";
+    person.known = false;
+    const reader = factoryDraftSender();
+    signInSettles("ann@example.com");
+    act(() => dropDraftsOnRefusal(new ApiError("Gone", 404, null), reader, "project-1"));
+    expect(stored()).toEqual([]);
+  });
+
+  it("drops them once sign-in settles when the refusal comes first, and keeps them on a 401", () => {
+    const draft = (projectId: string, ticketId = "ticket-1") => {
+      const { result, unmount } = renderHook(() => useFactoryDraft(projectId, ticketId, "comment"));
+      act(() => result.current[1](`Ann's ${projectId}/${ticketId} draft`));
+      unmount();
+    };
+    draft("project-1");
+    draft("project-1", "ticket-2");
+    draft("project-2");
+    person.owner = "(signed out)";
+    person.known = false;
+    const reader = factoryDraftSender();
+    act(() =>
+      dropDraftsOnRefusal(new ApiError("Expired", 401, null), reader, "project-2", "ticket-1"),
+    );
+    act(() => dropDraftsOnRefusal(new ApiError("No", 403, null), reader, "project-1", "ticket-1"));
+    // Until the server says who this is, nobody's drafts are known to be refused.
+    expect(stored()).toHaveLength(3);
+    signInSettles("ann@example.com");
+    expect(stored()).toHaveLength(2);
+    // Only the refused ticket's draft went; another ticket and the 401's project keep theirs.
+    const kept = (projectId: string, ticketId: string) =>
+      renderHook(() => useFactoryDraft(projectId, ticketId, "comment")).result.current[0];
+    expect(kept("project-1", "ticket-2")).toBe("Ann's project-1/ticket-2 draft");
+    expect(kept("project-2", "ticket-1")).toBe("Ann's project-2/ticket-1 draft");
+  });
+
+  it("drops only the drafts of a known person whose read was refused while their sign-in was unchecked", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Ann's draft"));
+    // Should sign-in become unknown again while Ann is still the owner.
+    person.known = false;
+    const ann = factoryDraftSender();
+    signInSettles("sam@example.com");
+    const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => sams.result.current[1]("Sam's draft"));
+    act(() => dropDraftsOnRefusal(new ApiError("No", 403, null), ann, "project-1"));
+    expect(sams.result.current[0]).toBe("Sam's draft");
+    expect(stored()).toHaveLength(1);
+  });
+
   it("drops only the viewer's drafts when they're refused a project", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
@@ -233,17 +288,27 @@ describe("Factory ticket drafts", () => {
     const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => sams.result.current[1]("Sam's draft"));
     // Ann's read was refused after Sam signed in in this window.
-    act(() => dropDraftsOnRefusal(new ApiError("No", 403, null), "ann@example.com", "project-1"));
+    act(() =>
+      dropDraftsOnRefusal(new ApiError("No", 403, null), signedIn("ann@example.com"), "project-1"),
+    );
     expect(
       renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
     ).toBe("Sam's draft");
     // An expired sign-in keeps the drafts; a project that's gone drops them.
     act(() =>
-      dropDraftsOnRefusal(new ApiError("Expired", 401, null), "sam@example.com", "project-1"),
+      dropDraftsOnRefusal(
+        new ApiError("Expired", 401, null),
+        signedIn("sam@example.com"),
+        "project-1",
+      ),
     );
     expect(stored()).toHaveLength(1);
     act(() =>
-      dropDraftsOnRefusal(new ApiError("Not found", 404, null), "sam@example.com", "project-1"),
+      dropDraftsOnRefusal(
+        new ApiError("Not found", 404, null),
+        signedIn("sam@example.com"),
+        "project-1",
+      ),
     );
     expect(stored()).toEqual([]);
   });
