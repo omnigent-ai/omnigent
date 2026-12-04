@@ -118,14 +118,17 @@ class AssistantMetricsStore:
 
         return run_write_transaction(self._session, "forget_cleared_needs_you_item", write)
 
-    def open_counts(self) -> list[tuple[str, int]]:
-        """``(kind, waiting_since)`` of every open item in the workspace, for the backlog."""
-        stmt = select(SqlAssistantNeedsYouOpen.kind, SqlAssistantNeedsYouOpen.waiting_since).where(
-            SqlAssistantNeedsYouOpen.workspace_id == current_workspace_id()
-        )
+    def open_counts(self) -> list[tuple[str, str, int]]:
+        """``(owner_user_id, kind, waiting_since)`` of every open item in the workspace."""
+        stmt = select(
+            SqlAssistantNeedsYouOpen.owner_user_id,
+            SqlAssistantNeedsYouOpen.kind,
+            SqlAssistantNeedsYouOpen.waiting_since,
+        ).where(SqlAssistantNeedsYouOpen.workspace_id == current_workspace_id())
         with self._session("read_needs_you_backlog") as session:
             return [
-                (str(kind), int(waiting_since)) for kind, waiting_since in session.execute(stmt)
+                (str(owner), str(kind), int(waiting_since))
+                for owner, kind, waiting_since in session.execute(stmt)
             ]
 
     def profiles(self) -> list[ProfileRow]:

@@ -2,12 +2,14 @@
 
 ``POST /v1/assistant/opened`` is a person's call: it records that they opened Otto's page, at most
 once a day. ``GET /v1/assistant/metrics`` returns aggregates across everyone with Otto, never a row
-per person, and only to an admin. Agents are refused both.
+per person, and only to an admin; a section describing fewer than 5 people is withheld unless
+asked for. Agents are refused both.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -54,6 +56,15 @@ def create_assistant_metrics_router(
         window: Annotated[
             MetricsWindow, Query(description="7d or 30d, in UTC days, as on the Summary page.")
         ] = "7d",
+        show_small_cohort: Annotated[
+            bool,
+            Query(
+                description=(
+                    "Return a section's figures even when it describes fewer than 5 people, "
+                    "so they describe individuals. Off unless asked for."
+                )
+            ),
+        ] = False,
     ) -> dict[str, Any]:
         user_id, _ = person_owner(request, auth_provider)
         if not (permissions is None or local_single_user_enabled()) and not (
@@ -64,6 +75,15 @@ def create_assistant_metrics_router(
         metrics = assistant_metrics(request.app)
         if metrics is None:
             return {"object": "assistant.metrics", "window": window, "measured": False}
-        return await asyncio.to_thread(metrics_report, metrics, conversations, window, now_epoch())
+        return await asyncio.to_thread(
+            functools.partial(
+                metrics_report,
+                metrics,
+                conversations,
+                window,
+                now_epoch(),
+                show_small_cohort=show_small_cohort,
+            )
+        )
 
     return router

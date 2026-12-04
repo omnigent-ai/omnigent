@@ -84,6 +84,7 @@ async def test_only_an_admin_reads_the_report_and_it_names_no_one(
     by_person = await client.get(METRICS_PATH, headers=_as(ALICE))
     by_agent = await client.get(METRICS_PATH, headers=_as(ALICE, workspace.otto))
     by_admin = await client.get(METRICS_PATH, params={"window": "30d"}, headers=_as(BOB))
+    asked = await client.get(METRICS_PATH, params={"show_small_cohort": "true"}, headers=_as(BOB))
     bad_window = await client.get(METRICS_PATH, params={"window": "all"}, headers=_as(BOB))
 
     assert (by_person.status_code, by_agent.status_code) == (403, 403)
@@ -91,5 +92,7 @@ async def test_only_an_admin_reads_the_report_and_it_names_no_one(
     assert by_admin.status_code == 200, by_admin.text
     report = by_admin.json()
     assert (report["window"], report["measured"], report["people_with_otto"]) == ("30d", True, 1)
-    assert report["weekly_active"]["people"] == 1
-    assert ALICE not in json.dumps(report)
+    # One person with Otto: the figures would describe them, so they're withheld by default.
+    assert report["weekly_active"] == {"people_described": 1, "withheld": True}
+    assert asked.json()["weekly_active"]["people"] == 1
+    assert ALICE not in json.dumps(report) and ALICE not in asked.text

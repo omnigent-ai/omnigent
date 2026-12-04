@@ -255,7 +255,7 @@ def _settings_document(stored: str | None) -> dict[str, Any]:
 
 def _first_task(
     profiles: Iterable[Any], events: Sequence[UsageEvent], since: int, until: int
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     first_message: dict[str, int] = {}
     for event in events:
         if event.name == MESSAGE_SENT and event.user_id is not None:
@@ -266,11 +266,12 @@ def _first_task(
         for profile in cohort
         if profile.owner_user_id in first_message
     ]
-    return {
+    section = {
         "people_started": len(cohort),
         "people_with_task": len(waits),
         "seconds_to_first_task": _spread(waits),
     }
+    return section, len(cohort)
 
 
 #: What a person does that counts them as using Otto.
@@ -290,13 +291,16 @@ def _active(events: Sequence[UsageEvent], since: int) -> dict[str, Any]:
 
 
 def _needs_you(
-    events: Sequence[UsageEvent], backlog: Sequence[tuple[str, int]], now: int
-) -> dict[str, Any]:
+    events: Sequence[UsageEvent], backlog: Sequence[tuple[str, str, int]], now: int
+) -> tuple[dict[str, Any], int]:
     waits: dict[str, list[int]] = defaultdict(list)
     listed: dict[str, list[int]] = defaultdict(list)
+    people = {owner for owner, _, _ in backlog}
     for event in events:
         if event.name != NEEDS_YOU_CLEARED:
             continue
+        if event.user_id:
+            people.add(event.user_id)
         kind = str(event.props.get("kind", "unknown"))
         if isinstance(event.props.get("wait_seconds"), int):
             waits[kind].append(event.props["wait_seconds"])
@@ -307,14 +311,14 @@ def _needs_you(
         for kind in sorted(set(waits) | set(listed))
     }
     open_items: dict[str, dict[str, int]] = {}
-    for kind, waiting_since in backlog:
+    for _, kind, waiting_since in backlog:
         entry = open_items.setdefault(kind, {"items": 0, "waiting_over_a_day": 0})
         entry["items"] += 1
         entry["waiting_over_a_day"] += int(now - waiting_since >= 86_400)
-    return {"cleared": cleared, "open": dict(sorted(open_items.items()))}
+    return {"cleared": cleared, "open": dict(sorted(open_items.items()))}, len(people)
 
 
-def _flags(events: Sequence[UsageEvent], since: int) -> dict[str, int]:
+def _flags(events: Sequence[UsageEvent], since: int) -> tuple[dict[str, int], int]:
     raised = {
         (event.user_id, event.subject_id)
         for event in events
@@ -324,12 +328,13 @@ def _flags(events: Sequence[UsageEvent], since: int) -> dict[str, int]:
     for event in events:
         if event.name in (FLAG_RESOLVED, FLAG_DISMISSED, NEEDS_YOU_SNOOZED):
             outcomes[event.name].add((event.user_id, event.subject_id))
-    return {
+    section = {
         "raised": len(raised),
         "dismissed": len(raised & outcomes[FLAG_DISMISSED]),
         "resolved": len(raised & outcomes[FLAG_RESOLVED]),
         "snoozed_at_least_once": len(raised & outcomes[NEEDS_YOU_SNOOZED]),
     }
+    return section, len({owner for owner, _ in raised})
 
 
 def _notifications(
@@ -367,7 +372,7 @@ def _cost(
     conversations: ConversationStore,
     since_day: str,
     until_day: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     rows = store.session_day_costs(since_day, until_day)
     session_ids = sorted({session_id for session_id, _, _ in rows})
     owners: dict[str, str] = {}
@@ -390,7 +395,7 @@ def _cost(
     people = len({owner for owner, _ in person_days})
     total = sum(spend)
     p90 = _percentile(spend, 0.9)
-    return {
+    section = {
         "people_with_spend": people,
         "person_days": len(spend),
         "total_usd": round(total, 4),
@@ -402,6 +407,17 @@ def _cost(
         "daily_budget_usd": DAILY_BUDGET_USD,
         "person_days_over_budget": sum(amount > DAILY_BUDGET_USD for amount in spend),
     }
+    return section, people
+
+
+def _cohort(section: dict[str, Any], people: int, show_small_cohort: bool) -> dict[str, Any]:
+    """*section* with how many people it describes, its figures withheld below the threshold.
+
+    With few people, an aggregate describes individuals, so it's returned only when asked for.
+    """
+    if people < SMALL_COHORT_PEOPLE and not show_small_cohort:
+        return {"people_described": people, "withheld": True}
+    return {"people_described": people, "withheld": False, **section}
 
 
 def metrics_report(
@@ -409,10 +425,14 @@ def metrics_report(
     conversations: ConversationStore,
     window: MetricsWindow,
     now: int,
+    *,
+    show_small_cohort: bool = False,
 ) -> dict[str, Any]:
     """Otto's metrics over *window*: aggregates across people, never a row per person.
 
-    "Weekly active" always covers the trailing 7 days. Unasked messages aren't measured yet.
+    Each section says how many people it describes. Below :data:`SMALL_COHORT_PEOPLE` its
+    figures are withheld unless *show_small_cohort* asks for them. "Weekly active" always
+    covers the trailing 7 days. Unasked messages aren't measured yet.
     """
     usage = usage_event_store(metrics.app)
     period = status_period(window, now)
@@ -438,6 +458,14 @@ def metrics_report(
     )
     in_window = [event for event in events if event.created_at >= since]
     people_with_otto = sum(profile.enabled for profile in profiles)
+    sections: dict[str, tuple[dict[str, Any], int]] = {
+        "first_task": _first_task(profiles, events, since, now),
+        "weekly_active": (_active(events, now - WEEK_SECONDS), people_with_otto),
+        "needs_you": _needs_you(in_window, metrics.store.open_counts(), now),
+        "flags": _flags(events, since),
+        "notifications": (_notifications(events, since, profiles), people_with_otto),
+        "cost": _cost(metrics.store, conversations, period.since_day_utc or "", period.today_utc),
+    }
     return {
         "object": "assistant.metrics",
         "window": window,
@@ -446,11 +474,11 @@ def metrics_report(
         "measured": usage is not None,
         "people_with_otto": people_with_otto,
         "small_cohort": people_with_otto < SMALL_COHORT_PEOPLE,
-        "first_task": _first_task(profiles, events, since, now),
-        "weekly_active": _active(events, now - WEEK_SECONDS),
-        "needs_you": _needs_you(in_window, metrics.store.open_counts(), now),
-        "flags": _flags(events, since),
+        "small_cohort_people": SMALL_COHORT_PEOPLE,
+        "showing_small_cohorts": show_small_cohort,
+        **{
+            name: _cohort(section, people, show_small_cohort)
+            for name, (section, people) in sections.items()
+        },
         "unasked_messages": None,
-        "notifications": _notifications(events, since, profiles),
-        "cost": _cost(metrics.store, conversations, period.since_day_utc or "", period.today_utc),
     }

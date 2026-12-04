@@ -303,16 +303,30 @@ def test_the_report_aggregates_across_people_and_names_no_one(
     conversations.add_session_daily_cost(otto, today, 0.5)
     conversations.add_session_daily_cost(other, today, 9.0)
 
-    report = metrics_report(metrics, conversations, "7d", NOW)
+    # Two people: every section describes fewer than five, so its figures are withheld.
+    withheld = metrics_report(metrics, conversations, "7d", NOW)
+    assert withheld["small_cohort"] is True and withheld["showing_small_cohorts"] is False
+    assert withheld["cost"] == {"people_described": 1, "withheld": True}
+    assert withheld["first_task"] == {"people_described": 2, "withheld": True}
+
+    report = metrics_report(metrics, conversations, "7d", NOW, show_small_cohort=True)
 
     assert report["people_with_otto"] == 2 and report["small_cohort"] is True
+    assert report["needs_you"]["people_described"] == 1
     assert report["first_task"]["people_started"] == 2
     assert report["first_task"]["people_with_task"] == 1
     assert report["first_task"]["seconds_to_first_task"]["p50"] == 90
-    assert report["weekly_active"] == {"people": 2, "chatting_people": 1}
+    assert report["weekly_active"] == {
+        "people_described": 2,
+        "withheld": False,
+        "people": 2,
+        "chatting_people": 1,
+    }
     decisions = report["needs_you"]["cleared"]["decision"]["wait_seconds"]
     assert decisions == {"count": 2, "p50": 60, "p90": 600}
     assert report["flags"] == {
+        "people_described": 1,
+        "withheld": False,
         "raised": 1,
         "dismissed": 1,
         "resolved": 0,

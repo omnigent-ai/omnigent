@@ -24996,6 +24996,18 @@
               "title": "Window",
               "type": "string"
             }
+          },
+          {
+            "description": "Return a section's figures even when it describes fewer than 5 people, so they describe individuals. Off unless asked for.",
+            "in": "query",
+            "name": "show_small_cohort",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Return a section's figures even when it describes fewer than 5 people, so they describe individuals. Off unless asked for.",
+              "title": "Show Small Cohort",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
