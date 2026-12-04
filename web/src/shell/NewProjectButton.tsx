@@ -266,6 +266,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     createDirectory.isPending ||
     cloneRepository.isPending ||
     factorySubmitting;
+  const configurationDisabled =
+    repositorySubmitting ||
+    factoryProject !== null ||
+    (factoryAvailable && factoryEnabled && createProject.isPending);
 
   const onlineHosts = hosts.filter((host) => host.status === "online" && !host.sandbox_provider);
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
@@ -587,7 +591,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             Create a project, then file sessions into it from a session's menu.
           </DialogDescription>
         </DialogHeader>
-        <fieldset disabled={repositorySubmitting || factoryProject !== null} className="contents">
+        <fieldset disabled={configurationDisabled} className="contents">
           {/* One combined control: emoji tile (left) + name (right) share a
             single border, so it reads as a single input. */}
           <div className="flex items-stretch overflow-hidden rounded-lg border border-input">
@@ -665,7 +669,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               <Select
                 value={runOn ?? NO_RUN_ON_TARGET}
                 // Radix opens on pointerdown without checking the fieldset's disabled state.
-                disabled={repositorySubmitting || factoryProject !== null}
+                disabled={configurationDisabled}
                 onValueChange={(next) => {
                   runOnPicked.current = true;
                   if (next !== runOn) {
@@ -893,7 +897,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             <FactoryOptInControl
               owner
               checked={factoryEnabled}
-              disabled={isPending}
+              disabled={isPending || configurationDisabled}
               onCheckedChange={setFactoryEnabledChoice}
               saveImmediately={false}
             />
@@ -918,7 +922,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             data-testid="new-project-confirm"
             loading={isPending}
             disabled={
-              name.trim() === "" ||
+              (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
               (factoryProject !== null && !factoryAvailable)

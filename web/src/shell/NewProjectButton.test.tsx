@@ -925,32 +925,70 @@ describe("Factory during project creation", () => {
     },
   );
 
-  it("keeps the dialog open while creating a project that will opt in", async () => {
-    let saved!: () => void;
-    mocks.createProject.mockImplementationOnce(
-      (
-        _input: unknown,
-        options: { onSuccess: (project: { id: string; name: string }) => void },
-      ) => {
-        saved = () => options.onSuccess({ id: "new-project", name: "Garden" });
-      },
-    );
-    usePaletteCommandsStore.setState({ groups: {} });
-    mocks.serverInfo = { features: { factory: true, quick_pick_palette: true } };
-    const { rerenderHost } = renderButton([], true);
-    chooseName();
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-    mocks.projectPending = true;
-    rerenderHost("host_2");
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
-    const command = registeredPaletteCommands().find((candidate) => candidate.id === "project.new");
-    expect(command).toBeDefined();
-    act(() => command!.run());
-    await act(async () => saved());
-    expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
-    expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
-  });
+  it.each(["unchanged", "cleared"])(
+    "keeps the dialog open while creating a project that will opt in (%s draft)",
+    async (draft) => {
+      let saved!: () => void;
+      mocks.createProject.mockImplementationOnce(
+        (
+          _input: unknown,
+          options: { onSuccess: (project: { id: string; name: string }) => void },
+        ) => {
+          saved = () => options.onSuccess({ id: "new-project", name: "Garden" });
+        },
+      );
+      mocks.setFactoryEnabled.mockRejectedValueOnce(new Error("Unavailable"));
+      usePaletteCommandsStore.setState({ groups: {} });
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true, quick_pick_palette: true },
+      };
+      const { rerenderHost } = renderButton([laptop, desktop], true);
+      chooseName();
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      // A draft edit queued before the pending state renders must not disable recovery.
+      if (draft === "cleared") {
+        fireEvent.change(screen.getByPlaceholderText("Project name…"), { target: { value: "" } });
+      }
+      mocks.projectPending = true;
+      rerenderHost("host_2");
+      expect(screen.getByPlaceholderText("Project name…")).toBeDisabled();
+      const runOn = screen.getByRole("combobox", { name: "Run on" });
+      expect(runOn).toBeDisabled();
+      fireEvent.pointerDown(runOn, { button: 0, pointerType: "mouse", ctrlKey: false });
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(runOn).toHaveTextContent("Laptop");
+      expect(screen.getByRole("radio", { name: "Folder" })).toBeDisabled();
+      expect(screen.getByRole("radio", { name: "Repository" })).toBeDisabled();
+      expect(screen.getByRole("radio", { name: "Folder" })).toBeChecked();
+      expect(screen.getByRole("switch", { name: "Factory" })).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+      const command = registeredPaletteCommands().find(
+        (candidate) => candidate.id === "project.new",
+      );
+      expect(command).toBeDefined();
+      act(() => command!.run());
+      await act(async () => saved());
+      mocks.projectPending = false;
+      rerenderHost("host_2");
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The project was created, but Factory setup could not be confirmed.",
+      );
+      expect(screen.getByPlaceholderText("Project name…")).toHaveValue(
+        draft === "cleared" ? "" : "Garden",
+      );
+      expect(screen.getByRole("button", { name: "Retry Factory setup" })).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "Retry Factory setup" }));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden"));
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
+      expect(mocks.setFactoryEnabled).toHaveBeenNthCalledWith(2, "new-project", true);
+      expect(mocks.createProject).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+    },
+  );
 
   it.each(["confirmed", "rejected"])(
     "waits for the opt-in before closing and blocks duplicate attempts (%s)",
