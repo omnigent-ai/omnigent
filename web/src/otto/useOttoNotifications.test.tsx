@@ -220,6 +220,21 @@ describe("Otto's notifications in the app", () => {
     expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1);
   });
 
+  it("doesn't send the zone again from a browser that already sent it", async () => {
+    vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
+    const first = setup();
+    await waitFor(() => expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    // The person then chose UTC on purpose; a reload must keep it.
+    const second = setup();
+    await waitFor(() =>
+      expect(second.queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
+    );
+    await Promise.resolve();
+    expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves a zone the server already has", async () => {
     vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
     vi.mocked(getOttoNotificationPrefs).mockResolvedValue({

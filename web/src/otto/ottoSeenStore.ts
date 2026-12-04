@@ -7,6 +7,7 @@ import { EMPTY_SEEN_RECORD, type OttoSeenRecord } from "./ottoNotifications";
 export const SEEN_STORAGE_KEY = "omnigent:otto-notified:v2";
 export const SNOOZE_STORAGE_KEY = "omnigent:otto-snoozed:v1";
 export const VIEWING_STORAGE_KEY = "omnigent:otto-viewing:v1";
+export const ZONE_SENT_STORAGE_KEY = "omnigent:otto-zone-sent:v1";
 const NOTIFY_LOCK = "omnigent:otto-notify";
 /** A window that last said it was looking at Otto longer ago than this has stopped. */
 export const VIEWING_STALE_MS = 45_000;
@@ -119,6 +120,15 @@ export function anotherWindowViewing(nowMs: number): boolean {
   return Object.entries(stored).some(
     ([id, beatMs]) => id !== windowId && nowMs - beatMs < VIEWING_STALE_MS,
   );
+}
+
+/** Whether this browser has already sent its time zone for quiet hours. */
+export function zoneAlreadySent(): boolean {
+  return readStored(ZONE_SENT_STORAGE_KEY) === true;
+}
+
+export function markZoneSent(): void {
+  writeStored(ZONE_SENT_STORAGE_KEY, true);
 }
 
 /** Forget this window's storage problems and memory, for tests. */

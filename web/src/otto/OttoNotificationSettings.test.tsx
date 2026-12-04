@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getNotificationPermission } from "@/lib/browserNotifications";
@@ -73,6 +74,20 @@ describe("Otto's notification settings", () => {
     failSave(new Error("500"));
     expect(await screen.findByText("Couldn't save that change. Try again.")).toBeInTheDocument();
     expect(sound).not.toBeChecked();
+  });
+
+  it("doesn't offer an end hour equal to the start", async () => {
+    const user = userEvent.setup();
+    renderWithOtto(<OttoNotificationsGroup />);
+    await user.click(await screen.findByRole("combobox", { name: "Working hours end" }));
+    expect(await screen.findByRole("option", { name: "09:00" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("option", { name: "10:00" })).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   it("disables the hours while quiet hours are off", async () => {

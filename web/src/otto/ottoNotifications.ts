@@ -167,6 +167,8 @@ export function isQuietTime(quietHours: QuietHours, now: Date): boolean {
   // 22:00–06:00 window is still Sunday's, which is the weekend.
   const shiftDay = startHour > endHour && hour < endHour ? (day + 6) % 7 : day;
   if (shiftDay === 0 || shiftDay === 6) return true;
+  // Equal hours leave no working window; weekdays then never hold alerts. Settings can't
+  // pick them, but Otto or the server could store them.
   if (startHour === endHour) return false;
   const working =
     startHour < endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
@@ -237,6 +239,22 @@ function itemTag(item: NeedsYouItem, key: string): string {
 
 export const OTTO_PAGE_PATH = "/otto";
 const FROM_OTTO_FALLBACK = "Otto has something for you.";
+/** The longest "From Otto" body, as the server caps its preview. */
+export const FROM_OTTO_BODY_MAX = 140;
+
+/** The preview's first line, cut to `FROM_OTTO_BODY_MAX` characters. */
+function fromOttoBody(preview: string | null): string {
+  const line =
+    preview
+      ?.split(/\r?\n/)
+      .find((part) => part.trim() !== "")
+      ?.trim() ?? "";
+  if (line === "") return FROM_OTTO_FALLBACK;
+  const chars = [...line];
+  return chars.length > FROM_OTTO_BODY_MAX
+    ? `${chars.slice(0, FROM_OTTO_BODY_MAX - 1).join("")}…`
+    : line;
+}
 
 /** Identifies Otto's newest unread message: by id when the server sends one, else by its text. */
 export function unreadKeyOf(status: {
@@ -342,7 +360,7 @@ export function planOttoNotifications(
         key,
         tag: `omnigent:otto:${key}`,
         title: "Otto",
-        body: snapshot.unreadPreview ?? FROM_OTTO_FALLBACK,
+        body: fromOttoBody(snapshot.unreadPreview),
         href: OTTO_PAGE_PATH,
       });
     }

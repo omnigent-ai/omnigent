@@ -34,11 +34,13 @@ import {
 import {
   anotherWindowViewing,
   markThisWindowViewing,
+  markZoneSent,
   readSeenRecord,
   readSnoozes,
   withNotifyLock,
   writeSeenRecord,
   writeSnoozes,
+  zoneAlreadySent,
 } from "./ottoSeenStore";
 
 /** How often held notifications are rechecked, so they go out when quiet hours end. */
@@ -103,14 +105,19 @@ export function useOttoNotifications(): void {
     return () => window.clearInterval(timer);
   }, [enabled]);
 
-  // The server reads quiet hours in UTC until it knows the person's zone; send this device's once.
+  // The server reads quiet hours in UTC until it knows the person's zone, so each browser sends
+  // its zone once. It can't tell that default from a chosen UTC, so it never sends it again.
   useEffect(() => {
     const stored = prefsQuery.data;
     if (!enabled || !stored || zoneSent.current) return;
     zoneSent.current = true;
     const device = deviceTimeZone();
-    if (stored.quietHours.timezone === DEFAULT_TIMEZONE && device !== DEFAULT_TIMEZONE) {
-      savePrefs({ quietHours: { timezone: device } });
+    if (
+      stored.quietHours.timezone === DEFAULT_TIMEZONE &&
+      device !== DEFAULT_TIMEZONE &&
+      !zoneAlreadySent()
+    ) {
+      savePrefs({ quietHours: { timezone: device } }, { onSuccess: markZoneSent });
     }
   }, [enabled, prefsQuery.data, savePrefs]);
 

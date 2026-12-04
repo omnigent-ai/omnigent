@@ -4,6 +4,8 @@ import type { NeedsYouItem } from "./ottoApi";
 import {
   BURST_LIMIT,
   DEFAULT_OTTO_NOTIFICATION_PREFS,
+  EMPTY_SEEN_RECORD,
+  FROM_OTTO_BODY_MAX,
   NOTIFIED_TTL_MS,
   type OttoSeenRecord,
   type OttoSnapshot,
@@ -198,6 +200,20 @@ describe("Otto's notifications", () => {
     expect(out).toEqual([[], ["Otto"], [], ["Otto"]]);
   });
 
+  it("shows only the first line of Otto's message, clipped, as the body", () => {
+    const body = (preview: string | null) =>
+      planOttoNotifications(EMPTY_SEEN_RECORD, snapshot([], "item:m1", preview), {
+        quiet: false,
+        viewingOtto: false,
+        nowMs: 0,
+      }).notifications[0]?.body;
+    expect(body("\n  The Lead replied.  \nSecond line")).toBe("The Lead replied.");
+    const long = body("x".repeat(FROM_OTTO_BODY_MAX + 10)) ?? "";
+    expect([...long]).toHaveLength(FROM_OTTO_BODY_MAX);
+    expect(long.endsWith("…")).toBe(true);
+    expect(body(null)).toBe("Otto has something for you.");
+  });
+
   it("holds Otto's message through quiet hours, and across a reload", () => {
     const quiet = run([{ snap: snapshot([]) }, { snap: snapshot([], "item:m1"), quiet: true }]);
     expect(quiet.out).toEqual([[], []]);
@@ -266,6 +282,12 @@ describe("quiet hours", () => {
     expect(isQuietTime(night, at(7, 3))).toBe(true);
     expect(isQuietTime(night, at(5, 3))).toBe(false);
     expect(isQuietTime({ ...hours, enabled: false }, at(5, 3))).toBe(false);
+  });
+
+  it("never hold weekday alerts when start and end are the same hour", () => {
+    const none = { ...hours, startHour: 9, endHour: 9 };
+    expect(isQuietTime(none, at(2, 3))).toBe(false);
+    expect(isQuietTime(none, at(5, 12))).toBe(true);
   });
 
   it("read the hours in the person's zone, not the device's", () => {

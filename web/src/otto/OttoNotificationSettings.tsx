@@ -166,7 +166,11 @@ export function OttoNotificationsGroup() {
               </SelectTrigger>
               <SelectContent {...settingsOverlayProps(OTTO_QUIET_HOURS_ENTRY, "start")}>
                 {OTTO_HOUR_LABELS.map((label, hour) => (
-                  <SelectItem key={label} value={String(hour)}>
+                  <SelectItem
+                    key={label}
+                    value={String(hour)}
+                    disabled={hour === prefs.quietHours.endHour}
+                  >
                     {label}
                   </SelectItem>
                 ))}
@@ -188,7 +192,11 @@ export function OttoNotificationsGroup() {
               </SelectTrigger>
               <SelectContent {...settingsOverlayProps(OTTO_QUIET_HOURS_ENTRY, "end")}>
                 {OTTO_HOUR_LABELS.map((label, hour) => (
-                  <SelectItem key={label} value={String(hour)}>
+                  <SelectItem
+                    key={label}
+                    value={String(hour)}
+                    disabled={hour === prefs.quietHours.startHour}
+                  >
                     {label}
                   </SelectItem>
                 ))}
