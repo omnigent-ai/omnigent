@@ -445,7 +445,12 @@ describe("Factory ticket drafts", () => {
     // A post that lands late clears one; the other still waits for sign-in.
     act(() => first.result.current[1](""));
     expect(person.listeners.size).toBe(1);
-    // Dropping the last lets go.
+    // Clearing the last lets go.
+    act(() => second.result.current[1](""));
+    expect(person.listeners.size).toBe(0);
+    // So does dropping it.
+    act(() => second.result.current[1]("Three"));
+    expect(person.listeners.size).toBe(1);
     act(() => dropFactoryDrafts("project-1", "ticket-2", "(signed out)"));
     expect(person.listeners.size).toBe(0);
   });
@@ -611,6 +616,30 @@ describe("Factory ticket drafts that tell none from cleared", () => {
     expect(editor.current[0]).toBe("A long pasted log");
     // The older copy is gone, so a reload can't show it as the current draft.
     expect(stored()).toEqual([]);
+  });
+
+  it("stops keeping a blank the plain hook writes over one kept before sign-in", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const editor = value();
+    act(() => editor.current[1]("  "));
+    const plain = renderHook(() => useFactoryDraft("project-1", "ticket-1", "description"));
+    act(() => plain.result.current[1]("  "));
+    signInSettles("ann@example.com");
+    // Written last through the plain hook, the blank is shown but not kept.
+    expect(stored()).toEqual([]);
+  });
+
+  it("leaves a cleared field as it is when a blank sent before sign-in settled doesn't match it", () => {
+    const editor = value();
+    act(() => editor.current[1](""));
+    person.owner = "(signed out)";
+    person.known = false;
+    const sender = factoryDraftSender();
+    signInSettles("ann@example.com");
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { description: "  " }, sender));
+    expect(value().current[0]).toBe("");
+    expect(stored()).toHaveLength(1);
   });
 
   it("clears what an edit saved back to no draft, a cleared field included", () => {

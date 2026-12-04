@@ -262,8 +262,8 @@ export function clearSentFactoryDrafts(
     const key = keyOf(owner, projectId, ticketId, field);
     const current = textOf(key, known);
     if (asSent(field, current) === asSent(field, text)) return { key, rest: "" };
-    // A field sent blank before sign-in settled only hid the saved draft, which stays.
-    if (sentEarly && !text.trim()) return { key, rest: current };
+    // A field sent blank before sign-in settled only hid the saved draft, which stays as is.
+    if (sentEarly && !text.trim()) return { key, rest: null };
     const join = sentEarly ? joinedEarly.get(key) : undefined;
     const sentJoined =
       join?.joined === current && asSent(field, join.added) === asSent(field, text);
@@ -272,7 +272,7 @@ export function clearSentFactoryDrafts(
   if (left.every((field) => field !== null)) {
     for (const { key, rest } of left) {
       joinedEarly.delete(key);
-      save(key, rest, known);
+      if (rest !== null) save(key, rest, known);
     }
   }
 }
