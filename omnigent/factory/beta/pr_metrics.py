@@ -77,7 +77,7 @@ TICKET_SAMPLE_MAX = 20
 #: Reserve room for envelope framing and cipher metadata.
 MERGED_PR_PAYLOAD_MAX_BYTES = 8_192
 _PR_PATH = re.compile(
-    r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
+    r"^/[^/]+/[^/]+(?:/[^/]+)*/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
     r"([0-9][^/]*)(?=/|$)"
 )
 

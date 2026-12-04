@@ -136,6 +136,13 @@ def test_urls_are_canonicalized_without_changing_repository_case(
         url.lower() for url in nested
     ]
     assert pr_key(nested[0] + gitlab_suffix) != pr_key(nested[1] + gitlab_suffix)
+    unconfigured = [url.replace("gitlab.com", "code.example.com") for url in nested]
+    assert [canonical_pr_url(url + suffix) for url in unconfigured] == unconfigured
+    assert [canonical_pr_url(url + "/diffs") for url in unconfigured] == unconfigured
+    assert pr_key(unconfigured[0] + suffix) != pr_key(unconfigured[1] + suffix)
+    for url in unconfigured:
+        with pytest.raises(BetaStoreError):
+            canonical_pr_url(url + "oops/diffs")
     for url, output_url, canonical in [
         (
             "https://github.com:443/Team/Repo/pull/7",
