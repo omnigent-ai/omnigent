@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -1778,6 +1779,9 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
 async def test_kpi_values_and_attribution_are_viewer_reads(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    frozen = int(time.time() // 86_400) * 86_400 + 43_200
+    monkeypatch.setattr(kpi_values, "time", SimpleNamespace(time=lambda: frozen))
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: frozen)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     paths = [
         f"/v1/projects/{project}/kpis/values",
@@ -1799,11 +1803,16 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
             },
         )
     ).status_code == 200
+    attribution_args = {"dimension": "ticket"}
     for path in paths:
-        assert (await client.get(path)).status_code == 200
+        assert (await client.get(path, params=attribution_args)).status_code == 200
         for days in (0, 401):
-            assert (await client.get(path, params={"days": days})).status_code == 422
-        assert (await client.get(path, headers={"X-Forwarded-Email": BOB})).status_code in {
+            assert (
+                await client.get(path, params={**attribution_args, "days": days})
+            ).status_code == 422
+        assert (
+            await client.get(path, params=attribution_args, headers={"X-Forwarded-Email": BOB})
+        ).status_code in {
             403,
             404,
         }
@@ -1811,7 +1820,9 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     entity = runtime.project(project)
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
     for path in paths:
-        response = await client.get(path, headers={"X-Forwarded-Email": BOB})
+        response = await client.get(
+            path, params=attribution_args, headers={"X-Forwarded-Email": BOB}
+        )
         assert response.status_code == 200, response.text
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.create_conversation(project_id=project)
@@ -1819,12 +1830,77 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     reply = await provider.call(conversation, "kpi_values_get", {"days": 7}, {"run_as": BOB})
     assert not reply["isError"], reply
     assert json.loads(reply["result"]["output"])["kpis"][0]["value"] == 0
-    spend = await provider.call(conversation, "spend_attribution_get", {}, {"run_as": BOB})
+    spend = await provider.call(
+        conversation, "spend_attribution_get", attribution_args, {"run_as": BOB}
+    )
     assert not spend["isError"], spend
     assert json.loads(spend["result"]["output"])["total_micros"] == 0
     assert (await provider.call(conversation, "kpi_values_get", {"days": True}, {"run_as": BOB}))[
         "isError"
     ]
+    # Both tables page independently; every page retains the complete totals.
+    ticket_ids = []
+    for index, amount in enumerate((3, 5)):
+        root = conversations.create_conversation(
+            project_id=project,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "1" * 32 if index == 0 else LEAD_IDENTITY_UUID},
+        )
+        response = await client.post(
+            f"/v1/projects/{project}/tickets", json={"title": f"Bounded ticket {index}"}
+        )
+        assert response.status_code == 200, response.text
+        ticket_id = response.json()["id"]
+        ticket_ids.append(ticket_id)
+        runtime.tickets.link_session(project, ticket_id, root.id)
+        runtime.beta.add_to_totals(
+            project, "cost_day", {total_key(frozen // 86_400, root.id): amount}, field="micros"
+        )
+    assert (await client.get(paths[1])).status_code == 422
+    for dimension, field, expected in (
+        ("role", "identity_id", ["1" * 32, "orchestrator"]),
+        ("ticket", "ticket_id", sorted(ticket_ids)),
+    ):
+        args = {"dimension": dimension, "days": 1, "limit": 1}
+        first = (await client.get(paths[1], params=args)).json()
+        assert first["next_cursor"]
+        continuation = {**args, "after": first["next_cursor"]}
+        second = (await client.get(paths[1], params=continuation)).json()
+        assert second["next_cursor"] is None
+        assert [row[field] for row in first["items"] + second["items"]] == expected
+        assert {
+            key: value for key, value in first.items() if key not in {"items", "next_cursor"}
+        } == {key: value for key, value in second.items() if key not in {"items", "next_cursor"}}
+        assert first["total_micros"] == 8
+        for options, expected_page in ((args, first), (continuation, second)):
+            reply = await provider.call(
+                conversation, "spend_attribution_get", options, {"run_as": BOB}
+            )
+            assert not reply["isError"], reply
+            assert json.loads(reply["result"]["output"]) == expected_page
+        for bad in (
+            {**args, "after": "broken"},
+            {**continuation, "dimension": "ticket" if dimension == "role" else "role"},
+            {**continuation, "days": 2},
+        ):
+            response = await client.get(paths[1], params=bad)
+            assert response.status_code == 400, response.text
+            assert (
+                await provider.call(conversation, "spend_attribution_get", bad, {"run_as": BOB})
+            )["isError"]
+
+    # A newer definition head is neither an empty configuration nor writable.
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    unreadable = {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    assert (await client.get(f"/v1/projects/{project}/kpis")).json() == unreadable
+    response = await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "kpi_definitions_unreadable"
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 1, "revision": 1})
     SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
     assert (await provider.call(conversation, "kpi_values_get", {}, {"run_as": BOB}))["isError"]
 
@@ -1832,19 +1908,15 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     assert (
         await client.put(f"/v1/projects/{project}/kpis", json={"kpis": [KPI_DEFINITION]})
     ).status_code == 200
-    for title in ("First bounded ticket", "Second bounded ticket"):
-        assert (
-            await client.post(f"/v1/projects/{project}/tickets", json={"title": title})
-        ).status_code == 200
     runtime.beta.add_to_totals(
         project,
         "cost_day",
-        {total_key(int(time.time() // 86_400), conversation.id): 1},
+        {total_key(int(frozen // 86_400), conversation.id): 1},
         field="micros",
     )
     monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
     for path in paths:
-        response = await client.get(path, params={"days": 1})
+        response = await client.get(path, params={**attribution_args, "days": 1})
         assert response.status_code == 409
         assert response.json() == {
             "error": {

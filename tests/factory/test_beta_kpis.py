@@ -415,6 +415,7 @@ def test_stored_revision_validation(changes: dict[str, Any]) -> None:
     "damage",
     [
         "head_version",
+        "unreadable_head",
         "revision_version",
         "unreadable_revision",
         "missing_revision",
@@ -436,6 +437,18 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
     key = f"{head}:2" if role else "2"
     if damage == "head_version":
         runtime.beta.put_doc(project, "kpi_head", head, {"v": 2, "revision": 2})
+    elif damage == "unreadable_head":
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == 0,
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["kpi_head"].code,
+                    SqlBetaFactoryDoc.doc_key == head.encode(),
+                )
+                .values(payload={"broken": True})
+            )
     elif damage == "revision_version":
         runtime.beta.put_doc(project, kind, key, {"v": 2, "revision": 2, "kpis": []})
     elif damage == "missing_revision":
@@ -458,10 +471,12 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
         runtime.beta.put_doc(project, kind, key, latest)
     page = kpis.revisions(runtime, project, identity_id=identity_id, limit=1)
     assert page["items"] == []
-    if damage == "head_version":
+    if damage in {"head_version", "unreadable_head"}:
         assert kpis.current(runtime, project, identity_id=identity_id) == {
-            "revision": 0,
+            "revision": None,
             "kpis": [],
+            "readable": False,
+            "unreadable_reason": "unsupported_head",
         }
         assert page["next_before"] is None
         with pytest.raises(BetaStoreError, match="The KPI head cannot be read safely"):

@@ -12,6 +12,8 @@ one-day window. Exceeding that cap refuses the whole request without partial tot
 """
 
 import asyncio
+import base64
+import binascii
 import itertools
 import json
 import math
@@ -20,7 +22,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -33,6 +35,7 @@ from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, day_of
+from omnigent.factory.identity_store import api_identity_id
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -71,9 +74,12 @@ class KpiHistoryLimitError(BetaCapError):
 
 
 class AttributionOptions(BaseModel):
-    """UTC days to attribute, including today."""
+    """One page of a spend dimension over UTC days including today."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
+    dimension: Literal["role", "ticket"]
+    after: str | None = Field(default=None, max_length=2048)
+    limit: int = Field(default=50, ge=1, le=PAGE_MAX)
     days: int = Field(default=30, ge=1, le=SPEND_DAYS_MAX)
 
 
@@ -142,6 +148,7 @@ def _tickets(
     skipped: Counter[str],
     *,
     tickets: list[Any] | None = None,
+    load_links: bool = True,
 ) -> tuple[list[Any], dict[str, list[Any]], list[Any]]:
     tickets = (
         tickets
@@ -171,6 +178,8 @@ def _tickets(
             raise KpiHistoryLimitError() from exc
         remaining -= len(events) + skipped["ticket_events"] - before
         histories[ticket.id] = events
+        if not load_links:
+            continue
         before = skipped["ticket_links"]
         previous_links = len(links)
         links.extend(
@@ -239,7 +248,8 @@ def _sessions(runtime: "FactoryRuntime", project: str, ids: set[str]) -> dict[st
     if store is None:
         return {}
     result = {}
-    ordered = sorted(ids)
+    codec = runtime._session_ids()
+    ordered = sorted(key for key in ids if codec.to_stored(key) is not None)
     for offset in range(0, len(ordered), PAGE_MAX):
         found = store.get_conversations(
             ordered[offset : offset + PAGE_MAX], label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
@@ -384,7 +394,8 @@ def values(
     first, last = today - days, today - 1
     earliest = min(first, today - TREND_DAYS)
     definitions = kpis.current(runtime, project, identity_id=identity_id)
-    if definitions.get("readable") is False:
+    unsupported_head = definitions.get("unreadable_reason") == "unsupported_head"
+    if definitions.get("readable") is False and not unsupported_head:
         skipped["role_kpi_rev" if identity_id is not None else "kpi_rev"] += 1
     parsed = [ProjectKpi.model_validate(item) for item in definitions["kpis"]]
     wanted = {kpi.metric for kpi in parsed}
@@ -415,7 +426,7 @@ def values(
             )
         }
     if measurable & TICKET_METRICS:
-        tickets, events, _ = _tickets(runtime, project, skipped, tickets=tickets)
+        tickets, events, _ = _tickets(runtime, project, skipped, tickets=tickets, load_links=False)
         if role_tickets is not None:
             tickets = [ticket for ticket in tickets if ticket.id in role_tickets]
         series.update(_ticket_series(runtime, project, tickets, events, skipped))
@@ -555,6 +566,11 @@ def values(
     return {
         **_partial(skipped),
         "revision": definitions["revision"],
+        **(
+            {"readable": False, "unreadable_reason": "unsupported_head"}
+            if unsupported_head
+            else {}
+        ),
         "first_day": first,
         "last_day": last,
         "kpis": rows,
@@ -574,12 +590,49 @@ def values(
     }
 
 
+class AttributionPageError(BetaStoreError):
+    """An attribution page or cursor is invalid."""
+
+
 def attribution(
-    runtime: "FactoryRuntime", project: str, *, days: int = 30, now: float | None = None
+    runtime: "FactoryRuntime",
+    project: str,
+    *,
+    dimension: str,
+    days: int = 30,
+    now: float | None = None,
+    after: str | None = None,
+    limit: int = 50,
 ) -> dict[str, Any]:
-    """Split daily costs without inventing turn-level precision or losing a remainder."""
+    """Page one dimension while preserving complete scalar totals on every page.
+
+    Each page recomputes the bounded sources. Amounts can change between requests;
+    for a stable set of keys, ascending keyset paging neither repeats nor skips keys.
+    """
     skipped: Counter[str] = Counter()
     first, last = _days(days, now)
+    if dimension not in {"role", "ticket"} or type(limit) is not int or not 1 <= limit <= PAGE_MAX:
+        raise AttributionPageError("Invalid attribution dimension or limit")
+    last_key = ""
+    if after is not None:
+        try:
+            if not isinstance(after, str) or not 1 <= len(after) <= 2048:
+                raise ValueError()
+            decoded = json.loads(base64.b64decode(after, altchars=b"-_", validate=True))
+            if (
+                not isinstance(decoded, list)
+                or len(decoded) != 6
+                or [type(value) for value in decoded] != [int, str, str, int, int, str]
+                or decoded[:5] != [1, project, dimension, first, last]
+                or not isinstance(decoded[5], str)
+                or not decoded[5]
+            ):
+                raise ValueError()
+            last_key = decoded[5]
+        except (ValueError, TypeError, UnicodeError, binascii.Error) as exc:
+            raise AttributionPageError(
+                "Invalid attribution cursor for this dimension or window"
+            ) from exc
     rows = _spend_rows(runtime, project, first, last, skipped)
     tickets, events, links = _tickets(runtime, project, skipped) if rows else ([], {}, [])
     ids = {root for root, _, _ in rows}
@@ -619,7 +672,7 @@ def attribution(
         session = sessions.get(root)
         role = session.labels.get(PROJECT_IDENTITY_LABEL_KEY) if session else None
         if role:
-            by_role[role] += amount
+            by_role[api_identity_id(role)] += amount
         else:
             unknown_role += amount
         weights = activity.get((root, day)) or Counter(
@@ -637,18 +690,24 @@ def attribution(
         shares = {ticket: amount * weight // total for ticket, weight in weights.items()}
         shares[max(weights, key=lambda key: (weights[key], key))] += amount - sum(shares.values())
         by_ticket.update(shares)
+    counts = by_role if dimension == "role" else by_ticket
+    key_field = "identity_id" if dimension == "role" else "ticket_id"
+    page = [(key, amount) for key, amount in sorted(counts.items()) if key > last_key][: limit + 1]
+    next_cursor = (
+        base64.urlsafe_b64encode(
+            json.dumps([1, project, dimension, first, last, page[limit - 1][0]]).encode()
+        ).decode()
+        if len(page) > limit
+        else None
+    )
     return {
         **_partial(skipped),
         "unit": "micro_usd",
         "first_day": first,
         "last_day": last,
         "total_micros": sum(amount for _, _, amount in rows),
-        "by_role": [
-            {"identity_id": role, "micros": amount} for role, amount in sorted(by_role.items())
-        ],
-        "by_ticket": [
-            {"ticket_id": ticket, "micros": amount} for ticket, amount in sorted(by_ticket.items())
-        ],
+        "items": [{key_field: key, "micros": amount} for key, amount in page[:limit]],
+        "next_cursor": next_cursor,
         "unattributed_role_micros": unknown_role,
         "unattributed_ticket_micros": unknown_ticket,
         "approximate": True,
@@ -680,7 +739,7 @@ def attribution_tool(call: "BetaToolCall") -> str:
         options = AttributionOptions.model_validate(call.arguments)
     except ValidationError as exc:
         raise BetaStoreError("Invalid spend attribution arguments") from exc
-    return json.dumps(attribution(call.runtime, call.project.id, days=options.days))
+    return json.dumps(attribution(call.runtime, call.project.id, **options.model_dump()))
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
@@ -708,11 +767,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def read_attribution(
         request: Request,
         caller: Annotated[BetaCaller, Depends(gate.project())],
+        dimension: str = Query(...),
+        after: str | None = None,
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
         days: int = Query(30, ge=1, le=SPEND_DAYS_MAX),
     ) -> dict[str, Any] | JSONResponse:
         try:
             return await asyncio.to_thread(
-                attribution, request.app.state.factory, caller.project.id, days=days
+                attribution,
+                request.app.state.factory,
+                caller.project.id,
+                days=days,
+                dimension=dimension,
+                after=after,
+                limit=limit,
             )
+        except AttributionPageError as exc:
+            return _refusal(400, "invalid_input", str(exc))
         except KpiHistoryLimitError as exc:
             return _refusal(409, "kpi_history_limit", str(exc))

@@ -163,9 +163,8 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
     assert sum(row["value"] for row in rows["tickets_shipped"]["by_day"]) == 2
 
 
-@pytest.mark.parametrize("closed_source", ["cost_day", "stage_moves"])
 def test_spend_ratio_windows_and_target_trends(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, closed_source: str
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = uuid.uuid4().hex
     runtime.beta.add_to_totals(
@@ -197,29 +196,32 @@ def test_spend_ratio_windows_and_target_trends(
     empty = values(runtime, project, days=1, now=(TODAY - 1) * DAY)["kpis"][1]
     assert empty["value"] is None and empty["status"] == "no_data"
     read = runtime.beta.list_docs
-    closed_reads = []
+    for closed_source in ("cost_day", "stage_moves"):
+        closed_reads = []
 
-    def disabled_during_scan(*args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("kind") == closed_source:
-            closed_reads.append(closed_source)
-            with monkeypatch.context() as patch:
-                patch.setattr(runtime.beta, "_gate", lambda _: False)
-                with recorded_statements(engines=[runtime.beta._engine]) as sql:
-                    try:
-                        return read(*args, **kwargs)
-                    finally:
-                        assert sql == []
-        return read(*args, **kwargs)
+        def disabled_during_scan(
+            *args: Any, source: str = closed_source, reads: list[str] = closed_reads, **kwargs: Any
+        ) -> Any:
+            if kwargs.get("kind") == source:
+                reads.append(source)
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime.beta, "_gate", lambda _: False)
+                    with recorded_statements(engines=[runtime.beta._engine]) as sql:
+                        try:
+                            return read(*args, **kwargs)
+                        finally:
+                            assert sql == []
+            return read(*args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "list_docs", disabled_during_scan)
-        with pytest.raises(BetaStoreError, match="Factory is off"):
-            values(runtime, project, days=1, now=NOW)
-        if closed_source == "cost_day":
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.beta, "list_docs", disabled_during_scan)
             with pytest.raises(BetaStoreError, match="Factory is off"):
-                attribution(runtime, project, days=2, now=NOW)
-    assert closed_reads
-    assert values(runtime, project, days=1, now=NOW) == result
+                values(runtime, project, days=1, now=NOW)
+            if closed_source == "cost_day":
+                with pytest.raises(BetaStoreError, match="Factory is off"):
+                    attribution(runtime, project, dimension="ticket", days=2, now=NOW)
+        assert closed_reads
+        assert values(runtime, project, days=1, now=NOW) == result
     define(runtime, project, "spend_usd", target=8, direction="at_most")
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
     define(runtime, project, "tickets_shipped", target=2)
@@ -316,6 +318,7 @@ def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
 def test_unavailable_metrics_and_unmeasured_definitions(
     runtime: FactoryRuntime, project: str
 ) -> None:
+    assert kpis.current(runtime, project) == {"revision": 0, "kpis": []}
     define(runtime, project, "changes_landed", "daily_active_humans", "none")
     rows = values(runtime, project, now=NOW)["kpis"]
     assert [row["status"] for row in rows] == ["unavailable", "unavailable", "not_measured"]
@@ -328,6 +331,17 @@ def test_unavailable_metrics_and_unmeasured_definitions(
     assert result["kpis"] == []
     assert result["partial"] is True and result["skipped"] == 1
     assert result["skipped_by_source"] == {"kpi_rev": 1}
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    assert kpis.current(runtime, project) == {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    result = values(runtime, project, now=NOW)
+    assert result["revision"] is None and result["kpis"] == []
+    assert result["readable"] is False and result["unreadable_reason"] == "unsupported_head"
+    assert result["partial"] is False
 
 
 def product_assigned_ticket(
@@ -525,7 +539,12 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
         runtime, project, monkeypatch, [(day + 1, OPEN), (day + 2, REVIEW)], session=child.id
     )
     second = ticket(runtime, project, monkeypatch, [(day + 3, OPEN)], session=root.id)
-    linked = conversations.create_conversation(project_id=project)
+    lead = conversations.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    linked = conversations.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: "b" * 32}
+    )
     runtime.tickets.link_session(project, first, linked.id)
     runtime.tickets.link_session(project, second, linked.id)
     runtime.beta.add_to_totals(
@@ -533,25 +552,59 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
         "cost_day",
         {
             total_key(TODAY, root.id): 10,
+            total_key(TODAY, lead.id): 4,
             total_key(TODAY, linked.id): 5,
             total_key(TODAY, uuid.uuid4().hex): 7,
         },
         field="micros",
     )
-    result = attribution(runtime, project, days=1, now=NOW)
-    assert result["total_micros"] == 22
-    assert result["by_role"] == [{"identity_id": "a" * 32, "micros": 10}]
-    assert result["unattributed_role_micros"] == 12
-    amounts = {row["ticket_id"]: row["micros"] for row in result["by_ticket"]}
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["total_micros"] == 26
+    role_result = attribution(runtime, project, dimension="role", days=1, now=NOW)
+    assert role_result["items"] == [
+        {"identity_id": "a" * 32, "micros": 10},
+        {"identity_id": "b" * 32, "micros": 5},
+        {"identity_id": "orchestrator", "micros": 4},
+    ]
+    assert result["unattributed_role_micros"] == 7
+    amounts = {row["ticket_id"]: row["micros"] for row in result["items"]}
     # Activity splits 10 as 7/3. Two equally weighted fallback links split 5
     # as 2/3, with the remainder going to the lexicographically larger ID.
     fallback = {first: 2, second: 2}
     fallback[max(first, second)] += 1
     assert amounts == {first: 7 + fallback[first], second: 3 + fallback[second]}
-    assert result["unattributed_ticket_micros"] == 7
+    assert result["unattributed_ticket_micros"] == 11
     assert sum(amounts.values()) + result["unattributed_ticket_micros"] == result["total_micros"]
+    for dimension, complete in (("ticket", result), ("role", role_result)):
+        page = attribution(runtime, project, dimension=dimension, days=1, now=NOW, limit=1)
+        items = []
+        while True:
+            items.extend(page["items"])
+            assert {
+                key: value for key, value in page.items() if key not in {"items", "next_cursor"}
+            } == {
+                key: value
+                for key, value in complete.items()
+                if key not in {"items", "next_cursor"}
+            }
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+            for wrong in (
+                {"dimension": "role" if dimension == "ticket" else "ticket", "days": 1},
+                {"dimension": dimension, "days": 2},
+            ):
+                with pytest.raises(BetaStoreError, match="cursor"):
+                    attribution(runtime, project, now=NOW, after=cursor, **wrong)
+            page = attribution(
+                runtime, project, dimension=dimension, days=1, now=NOW, after=cursor, limit=1
+            )
+        assert items == complete["items"]
+        with pytest.raises(BetaStoreError, match="cursor"):
+            attribution(runtime, project, dimension=dimension, days=1, now=NOW, after="broken")
+
     assert (
-        sum(row["micros"] for row in result["by_role"]) + result["unattributed_role_micros"]
+        sum(row["micros"] for row in role_result["items"]) + result["unattributed_role_micros"]
         == result["total_micros"]
     )
 
@@ -591,6 +644,19 @@ def test_source_paging_caps_and_corrupt_rows(
     assert result["skipped"] == 1
     assert result["skipped_by_source"] == {"cost_day": 1}
 
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
+    read_links = runtime.tickets.ticket_sessions
+
+    def excessive_links(*args: Any, **kwargs: Any) -> Any:
+        raise BetaCapError("ticket links", 2)
+
+    monkeypatch.setattr(runtime.tickets, "ticket_sessions", excessive_links)
+    define(runtime, project, "tickets_shipped")
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 0
+    with pytest.raises(BetaCapError, match="ticket links"):
+        attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+    monkeypatch.setattr(runtime.tickets, "ticket_sessions", read_links)
+
     # The budget covers lifetime history, even when none falls in this window.
     monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
     monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
@@ -601,7 +667,7 @@ def test_source_paging_caps_and_corrupt_rows(
         project, "cost_day", {total_key(TODAY, "a" * 32): 1}, field="micros"
     )
     with pytest.raises(kpi_values.KpiHistoryLimitError, match="full history is too large"):
-        attribution(runtime, project, days=1, now=NOW)
+        attribution(runtime, project, dimension="ticket", limit=1, days=1, now=NOW)
 
 
 def test_cache_fallback_and_project_cleanup(
@@ -626,7 +692,7 @@ def test_cache_fallback_and_project_cleanup(
     assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
     assert cleanup.delete_project(runtime.beta, project, max_batches=20)
     assert values(runtime, project, now=clock.now)["kpis"] == []
-    assert attribution(runtime, project, now=clock.now)["total_micros"] == 0
+    assert attribution(runtime, project, dimension="ticket", now=clock.now)["total_micros"] == 0
     for kind in ("kpi_rev", "kpi_head", "stage_moves", "cost_day"):
         assert runtime.beta.list_docs(project, kind).items == []
 
@@ -645,28 +711,57 @@ def test_completed_links_and_future_links_do_not_take_daily_spend(
     runtime.beta.add_to_totals(
         project, "cost_day", {total_key(TODAY, root.id): 11}, field="micros"
     )
-    result = attribution(runtime, project, days=1, now=NOW)
-    assert result["by_ticket"] == []
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["items"] == []
     assert result["unattributed_ticket_micros"] == 11
 
 
 def test_missing_or_foreign_sessions_stay_unattributed(
-    runtime: FactoryRuntime, project: str
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = runtime.conversation_store.create_conversation(
         project_id=uuid.uuid4().hex, labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
     )
     runtime.beta.add_to_totals(
-        project, "cost_day", {total_key(TODAY, root.id): 11}, field="micros"
+        project,
+        "cost_day",
+        {
+            total_key(TODAY, root.id): 11,
+            total_key(TODAY, uuid.uuid4().hex): 7,
+            total_key(TODAY, "opaque-root"): 13,
+        },
+        field="micros",
     )
-    result = attribution(runtime, project, days=1, now=NOW)
-    assert result["by_role"] == result["by_ticket"] == []
-    assert result["unattributed_role_micros"] == result["unattributed_ticket_micros"] == 11
+    hydrated = []
+    hydrate = runtime.conversation_store.get_conversations
+
+    def track_hydration(ids: Any, **kwargs: Any) -> Any:
+        hydrated.extend(ids)
+        return hydrate(ids, **kwargs)
+
+    monkeypatch.setattr(runtime.conversation_store, "get_conversations", track_hydration)
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["items"] == []
+    assert attribution(runtime, project, dimension="role", days=1, now=NOW)["items"] == []
+    assert (
+        result["total_micros"]
+        == result["unattributed_role_micros"]
+        == result["unattributed_ticket_micros"]
+        == 31
+    )
+    assert "opaque-root" not in hydrated
+    assert result["partial"] is False
 
 
 @pytest.mark.parametrize(
     "kind,role_scope",
-    [("cost_day", False), ("merged_prs", False), ("merged_prs", True), ("stage_moves", False)],
+    [
+        ("cost_day", False),
+        ("cost_day", True),
+        ("merged_prs", False),
+        ("merged_prs", True),
+        ("stage_moves", False),
+    ],
 )
 def test_document_sources_skip_damage_and_new_versions(
     runtime: FactoryRuntime,
@@ -691,6 +786,15 @@ def test_document_sources_skip_damage_and_new_versions(
     monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
     if kind == "cost_day":
         keys = [total_key(TODAY - 1, character * 32) for character in ("1", "2", "3")]
+        if root is not None:
+            keys[2] = total_key(TODAY - 1, root.id)
+        # This is a supported cost token, but it cannot identify a session.
+        runtime.beta.add_to_totals(
+            project,
+            "cost_day",
+            {total_key(TODAY - 1, "opaque-cost-root"): 1_000_000},
+            field="micros",
+        )
         payload = {"v": 1, "micros": 1_000_000}
         metric = "spend_usd"
     elif kind == "merged_prs":
@@ -768,12 +872,12 @@ def test_document_sources_skip_damage_and_new_versions(
         assert hydrated == [root.id]
     else:
         result = values(runtime, project, now=NOW)
-        assert result["kpis"][0]["value"] == 1
+        assert result["kpis"][0]["value"] == (2 if kind == "cost_day" else 1)
     assert result["partial"] is True and result["skipped"] == expected_skips
     assert result["skipped_by_source"] == {kind: expected_skips}
     if kind == "cost_day":
-        spend = attribution(runtime, project, days=2, now=NOW)
-        assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 1_000_000
+        spend = attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+        assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 2_000_000
         assert spend["partial"] is True and spend["skipped"] == 2
         assert spend["skipped_by_source"] == {kind: 2}
 
@@ -867,4 +971,4 @@ def test_source_cipher_outages_remain_failures(
             values(runtime, project, now=NOW)
         if metric == "spend_usd":
             with pytest.raises(EnvelopeCipherUnavailableError):
-                attribution(runtime, project, days=2, now=NOW)
+                attribution(runtime, project, dimension="ticket", days=2, now=NOW)

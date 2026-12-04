@@ -166,6 +166,14 @@ class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
 
 
+class BetaUnreadableDocumentError(BetaStoreError):
+    """A present document cannot be decoded safely."""
+
+
+class BetaKpiDefinitionsUnreadableError(BetaStoreError):
+    """An unreadable KPI head prevents a safe append."""
+
+
 class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
 
@@ -899,11 +907,12 @@ class SqlAlchemyBetaFactoryStore:
                 doc = self._doc(project, "kpi_head", row)
                 if (
                     doc is None
-                    or doc.payload.get("v") != 1
+                    or type(doc.payload.get("v")) is not int
+                    or doc.payload["v"] != 1
                     or type(doc.payload.get("revision")) is not int
                     or not 1 <= doc.payload["revision"] < 10**18
                 ):
-                    raise BetaStoreError("The KPI head cannot be read safely")
+                    raise BetaKpiDefinitionsUnreadableError("The KPI head cannot be read safely")
                 revision = doc.payload["revision"]
             if base_revision is not None and base_revision != revision:
                 raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
@@ -962,9 +971,12 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("append_kpi_revision", write)
 
-    def get_doc(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """The document, or ``None`` when missing, permanently damaged or gated off.
 
+        :param require_readable: Refuse a present damaged document instead of returning ``None``.
         :raises EnvelopeCipherUnavailableError: A temporary cipher outage prevents the read.
         """
         project = _project(project_id)
@@ -972,9 +984,11 @@ class SqlAlchemyBetaFactoryStore:
         _key(spec, key)
         if not self._gate(project):
             return None
-        return self.get_doc_after_gate(project, kind, key)
+        return self.get_doc_after_gate(project, kind, key, require_readable=require_readable)
 
-    def get_doc_after_gate(self, project_id: str, kind: str, key: str) -> Doc | None:
+    def get_doc_after_gate(
+        self, project_id: str, kind: str, key: str, *, require_readable: bool = False
+    ) -> Doc | None:
         """Read one primary key after the caller has freshly checked availability.
 
         Forwarding checks core opt-in before these reads and resolves the router
@@ -988,7 +1002,10 @@ class SqlAlchemyBetaFactoryStore:
         )
         with self._session("select_doc") as session:
             row = session.execute(stmt).first()
-        return self._doc(project, kind, row) if row is not None else None
+        doc = self._doc(project, kind, row) if row is not None else None
+        if row is not None and doc is None and require_readable:
+            raise BetaUnreadableDocumentError("The document cannot be read safely")
+        return doc
 
     def get_docs(self, project_id: str, kind: str, keys: Sequence[str]) -> dict[str, Doc]:
         """Read at most one page of exact keys in one query and cipher call.
