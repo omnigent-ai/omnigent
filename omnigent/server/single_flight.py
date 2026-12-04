@@ -107,6 +107,22 @@ _IDENTITY_HEADERS = frozenset(
 # Writes that can change who may read what; every kept read depends on them.
 _ACCESS_WRITE = re.compile(r"/(shares|sharing|permissions|owner|transfer)(/|$)")
 _PROJECT_PATH = re.compile(r"^/v1/projects/([^/]+)")
+# The parts of a project a kept read can depend on. Every read depends on the record,
+# so a write outside the routes named below marks all of them, as one key used to.
+_PROJECT_PARTS = ("record", "roles", "stages", "tickets")
+_PROJECT_READS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"^/v1/projects/[^/]+$"), ("record", "roles", "stages")),
+    (re.compile(r"^/v1/projects/[^/]+/identities$"), ("record", "roles")),
+    (re.compile(r"^/v1/projects/[^/]+/tickets/stages$"), ("record", "stages")),
+)
+_PROJECT_WRITES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"^/v1/projects/[^/]+/tickets/stages(/|$)"), ("stages", "tickets")),
+    (re.compile(r"^/v1/projects/[^/]+/tickets(/|$)"), ("tickets",)),
+    (re.compile(r"^/v1/projects/[^/]+/identities(/|$)"), ("roles",)),
+)
+# With usage, the stage list also says which stages hold tickets. Only the values the
+# route reads as true count: the web sends ``include_usage=false`` on every plain read.
+_STAGES_WITH_USAGE = re.compile(rb"(^|&)include_usage=(1|t|true|y|yes|on)(&|$)", re.IGNORECASE)
 _SESSION_PATH = re.compile(r"^/v1/sessions/([^/]+)")
 # A session's steady runner and agent traffic: it changes that session, not the list.
 _SESSION_CHANNEL_WRITE = re.compile(r"^/v1/sessions/[^/]+/(events|mcp|policies/evaluate)(/|$)")
@@ -134,15 +150,27 @@ def _viewer(scope: Scope) -> tuple[tuple[bytes, bytes], ...]:
     )
 
 
-def _read_scopes(path: str) -> tuple[tuple[str, ...], ...]:
-    """The data a polled read depends on: the session list, one session or one project."""
+def _project_scopes(
+    path: str, rules: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...], default: tuple[str, ...]
+) -> tuple[tuple[str, ...], ...]:
+    project = _PROJECT_PATH.match(path)
+    if project is None:
+        return ()
+    parts = next((parts for pattern, parts in rules if pattern.match(path)), default)
+    return tuple(("project", project.group(1), part) for part in parts)
+
+
+def _read_scopes(path: str, query: bytes = b"") -> tuple[tuple[str, ...], ...]:
+    """The data a polled read depends on: the session list, one session or parts of a project."""
     if path == "/v1/sessions":
         return (("sessions",),)
     session = _SESSION_PATH.match(path)
     if session:
         return (("session", session.group(1)),)
-    project = _PROJECT_PATH.match(path)
-    return (("project", project.group(1)),) if project else ()
+    scopes = _project_scopes(path, _PROJECT_READS, _PROJECT_PARTS)
+    if scopes and path.endswith("/tickets/stages") and _STAGES_WITH_USAGE.search(query):
+        scopes = (*scopes, (*scopes[0][:2], "tickets"))
+    return scopes
 
 
 def _write_scopes(path: str) -> tuple[tuple[str, ...], ...]:
@@ -154,8 +182,7 @@ def _write_scopes(path: str) -> tuple[tuple[str, ...], ...]:
         return (("sessions",), ("session", session.group(1)))
     if path == "/v1/sessions":
         return (("sessions",),)
-    project = _PROJECT_PATH.match(path)
-    return (("project", project.group(1)),) if project else ()
+    return _project_scopes(path, _PROJECT_WRITES, ("record",))
 
 
 def _etag(messages: Iterable[Message]) -> bytes:
@@ -274,7 +301,8 @@ class PollSingleFlightMiddleware:
         return any(route.match(path) for route in self._routes)
 
     def _read_keys(self, scope: Scope) -> tuple[Any, ...]:
-        return (("viewer", _viewer(scope)), ("access",), *_read_scopes(scope.get("path", "")))
+        scopes = _read_scopes(scope.get("path", ""), scope.get("query_string", b""))
+        return (("viewer", _viewer(scope)), ("access",), *scopes)
 
     def _fresh(self, kept: _Kept, scope: Scope) -> bool:
         return kept.expires_at > self._clock() and all(

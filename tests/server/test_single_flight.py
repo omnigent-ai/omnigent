@@ -190,8 +190,17 @@ def _cached_app(
 
     app = Starlette(
         routes=[
-            Route("/v1/projects/{project}/identities", read),
+            Route("/v1/projects/{project}", read, methods=["GET"]),
+            Route("/v1/projects/{project}", write, methods=["PATCH"]),
+            Route("/v1/projects/{project}/identities", read, methods=["GET"]),
+            Route("/v1/projects/{project}/identities", write, methods=["POST"]),
+            Route("/v1/projects/{project}/identities/{identity}", write, methods=["PATCH"]),
+            Route("/v1/projects/{project}/tickets", read, methods=["GET"]),
             Route("/v1/projects/{project}/tickets", write, methods=["POST"]),
+            Route("/v1/projects/{project}/tickets/summary", read),
+            Route("/v1/projects/{project}/tickets/stages", read, methods=["GET"]),
+            Route("/v1/projects/{project}/tickets/stages", write, methods=["PUT"]),
+            Route("/v1/projects/{project}/tickets/{ticket}/comments", write, methods=["POST"]),
             Route("/v1/sessions/{session}/events", write, methods=["POST"]),
             Route("/v1/sessions", read),
             Route("/v1/sessions/{session}", read, methods=["GET"]),
@@ -241,12 +250,15 @@ def test_writes_from_the_same_caller_or_project_make_kept_reads_stale() -> None:
             # Bob writes to an unrelated project: Alice's kept read still holds.
             await client.post("/v1/projects/p2/tickets", headers=BOB)
             seen.append((await read(ALICE)).json()["n"])  # kept
-            # Bob writes to the same project: Alice's kept read is stale.
+            # Bob adds a ticket to the same project: the team list doesn't show tickets.
             await client.post("/v1/projects/p1/tickets", headers=BOB)
+            seen.append((await read(ALICE)).json()["n"])  # kept
+            # Bob changes the project itself: every kept read of it is stale.
+            await client.patch("/v1/projects/p1", headers=BOB)
             seen.append((await read(ALICE)).json()["n"])  # recomputed
             return seen
 
-    assert asyncio.run(run()) == [1, 2, 2, 3]
+    assert asyncio.run(run()) == [1, 2, 2, 2, 3]
 
 
 def test_a_sessions_channel_traffic_marks_only_that_session() -> None:
@@ -284,7 +296,46 @@ def test_a_sessions_channel_traffic_marks_only_that_session() -> None:
         ("/v1/sessions/s1/mcp", [("session", "s1")], [("session", "s1")]),
         ("/v1/sessions/s1/policies/evaluate", [("session", "s1")], [("session", "s1")]),
         ("/v1/sessions/s1/policies", [("session", "s1")], [("sessions",), ("session", "s1")]),
-        ("/v1/projects/p1/tickets", [("project", "p1")], [("project", "p1")]),
+        (
+            "/v1/projects/p1",
+            [("project", "p1", part) for part in ("record", "roles", "stages")],
+            [("project", "p1", "record")],
+        ),
+        (
+            "/v1/projects/p1/identities",
+            [("project", "p1", "record"), ("project", "p1", "roles")],
+            [("project", "p1", "roles")],
+        ),
+        (
+            "/v1/projects/p1/identities/i1/session",
+            [("project", "p1", part) for part in ("record", "roles", "stages", "tickets")],
+            [("project", "p1", "roles")],
+        ),
+        (
+            "/v1/projects/p1/tickets",
+            [("project", "p1", part) for part in ("record", "roles", "stages", "tickets")],
+            [("project", "p1", "tickets")],
+        ),
+        (
+            "/v1/projects/p1/tickets/summary",
+            [("project", "p1", part) for part in ("record", "roles", "stages", "tickets")],
+            [("project", "p1", "tickets")],
+        ),
+        (
+            "/v1/projects/p1/tickets/t1/comments",
+            [("project", "p1", part) for part in ("record", "roles", "stages", "tickets")],
+            [("project", "p1", "tickets")],
+        ),
+        (
+            "/v1/projects/p1/tickets/stages",
+            [("project", "p1", "record"), ("project", "p1", "stages")],
+            [("project", "p1", "stages"), ("project", "p1", "tickets")],
+        ),
+        (
+            "/v1/projects/p1/mandate/proposals",
+            [("project", "p1", part) for part in ("record", "roles", "stages", "tickets")],
+            [("project", "p1", "record")],
+        ),
         ("/v1/hosts", [], []),
     ],
 )
@@ -293,6 +344,63 @@ def test_what_reads_depend_on_and_writes_mark(
 ) -> None:
     assert list(_read_scopes(path)) == reads
     assert list(_write_scopes(path)) == writes
+
+
+def test_stage_usage_also_depends_on_tickets() -> None:
+    path = "/v1/projects/p1/tickets/stages"
+    assert ("project", "p1", "tickets") not in _read_scopes(path, b"")
+    assert ("project", "p1", "tickets") in _read_scopes(path, b"include_usage=true")
+    assert ("project", "p1", "tickets") in _read_scopes(path, b"x=1&include_usage=1")
+    assert ("project", "p1", "tickets") not in _read_scopes(path, b"not_include_usage=1")
+    # The board's plain read sends the parameter as false.
+    for plain in (b"include_usage=false", b"x=1&include_usage=false", b"include_usage=0"):
+        assert ("project", "p1", "tickets") not in _read_scopes(path, plain), plain
+    assert ("project", "p1", "tickets") in _read_scopes(path, b"include_usage=True&x=1")
+
+
+def test_a_project_write_marks_only_the_kept_reads_it_can_change() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+    reads = {
+        "record": "/v1/projects/p1",
+        "team": "/v1/projects/p1/identities",
+        # As the board asks for it.
+        "stages": "/v1/projects/p1/tickets/stages?include_usage=false",
+        "stage usage": "/v1/projects/p1/tickets/stages?include_usage=true",
+        "lanes": "/v1/projects/p1/tickets",
+        "summary": "/v1/projects/p1/tickets/summary",
+    }
+
+    async def run() -> list[set[str]]:
+        async with _client(_cached_app(calls, clock)) as client:
+
+            async def recomputed_after(method: str, path: str) -> set[str]:
+                for read in reads.values():
+                    await client.get(read, headers=ALICE)
+                before = len(calls)
+                await client.request(method, path, headers=BOB)
+                fresh = set()
+                for name, read in reads.items():
+                    await client.get(read, headers=ALICE)
+                    if len(calls) > before:
+                        fresh.add(name)
+                        before = len(calls)
+                return fresh
+
+            return [
+                await recomputed_after("POST", "/v1/projects/p1/tickets/t1/comments"),
+                await recomputed_after("PUT", "/v1/projects/p1/tickets/stages"),
+                await recomputed_after("PATCH", "/v1/projects/p1/identities/i1"),
+                await recomputed_after("PATCH", "/v1/projects/p1"),
+            ]
+
+    comment, stages, role, project = asyncio.run(run())
+    # A comment changes tickets: the lanes, summary and which stages hold tickets, never
+    # the team, the stage definitions or the record.
+    assert comment == {"lanes", "summary", "stage usage"}
+    assert stages == {"record", "stages", "stage usage", "lanes", "summary"}
+    assert role == {"record", "team", "lanes", "summary"}
+    assert project == set(reads)
 
 
 def test_kept_reads_never_cross_viewers() -> None:
@@ -360,8 +468,8 @@ def test_a_read_that_overlaps_a_write_is_not_kept_as_current() -> None:
                 client.get("/v1/projects/p1/identities", headers=BOB)
             )
             await asyncio.sleep(0.05)
-            # A write lands while the read is still building its answer.
-            await client.post("/v1/projects/p1/tickets", headers=ALICE)
+            # A write the read depends on lands while the read is still building its answer.
+            await client.post("/v1/projects/p1/identities", headers=ALICE)
             gate.set()
             await slow_read
             after = await client.get("/v1/projects/p1/identities", headers=BOB)
