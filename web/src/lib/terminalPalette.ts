@@ -1,45 +1,137 @@
 import type { CSSProperties } from "react";
 
-// Terminal colors in each scheme, shared by the xterm pane and the chat's
-// terminal-styled shell blocks so both read as the same terminal. The
-// backgrounds match the app's default `--card`.
-const TERMINAL_COLORS = {
-  light: {
-    background: "#ffffff",
-    foreground: "#18181b",
-    muted: "#f4f4f5",
-    mutedForeground: "#71717a",
-    border: "#e4e4e7",
-    destructive: "#c8324c",
-    selection: "#0891b233",
-  },
-  dark: {
-    background: "#0a0a0a",
-    foreground: "#e4e4e7",
-    muted: "#27272a",
-    mutedForeground: "#a1a1aa",
-    border: "#27272a",
-    destructive: "#e65b77",
-    selection: "#22d3ee33",
-  },
-} as const;
+import { deriveCustomTheme, readCustomTheme } from "./customTheme";
+import { getStyleRoot, getThemeRoots } from "./host";
+import {
+  DEFAULT_PALETTE,
+  isThemeSelection,
+  PALETTE_TOKEN_CSS_NAMES,
+  PALETTES,
+  type PaletteTokens,
+  type ThemeSelection,
+} from "./themePalette";
 
-/** The terminal's background, text and selection colors in the given scheme. */
-export function terminalSurfaceColors(isDark: boolean): {
+// Terminal colors come from the active theme, so the xterm pane and the chat's
+// terminal-styled shell blocks read as the app's own surface. The terminal theme
+// setting only picks which of the theme's appearances they use.
+
+/** The theme colors a terminal surface takes. */
+const SURFACE_TOKENS = [
+  "background",
+  "foreground",
+  "muted",
+  "mutedForeground",
+  "border",
+  "selectionBackground",
+] as const satisfies readonly (keyof PaletteTokens)[];
+
+type SurfaceTokens = Pick<PaletteTokens, (typeof SURFACE_TOKENS)[number]>;
+
+/** Errors keep a fixed red in each appearance, as no palette names one. */
+const DESTRUCTIVE = { light: "#c8324c", dark: "#e65b77" } as const;
+
+export interface TerminalSurfaceColors {
   background: string;
   foreground: string;
+  muted: string;
+  mutedForeground: string;
+  border: string;
+  destructive: string;
   selection: string;
-} {
-  return isDark ? TERMINAL_COLORS.dark : TERMINAL_COLORS.light;
+}
+
+/** The palette on screen: the theme root's `data-theme`, which previews set too. */
+function activeThemeSelection(): ThemeSelection {
+  const selection = getThemeRoots()[0]?.getAttribute("data-theme");
+  return isThemeSelection(selection) ? selection : DEFAULT_PALETTE;
+}
+
+/** A custom theme's colors as painted, from the `--custom-*` variables its editor sets. */
+function customSurfaceTokens(scheme: "light" | "dark"): SurfaceTokens {
+  const style = getStyleRoot()?.style;
+  let derived: SurfaceTokens | null = null;
+  const painted = (token: keyof SurfaceTokens) =>
+    style?.getPropertyValue(`--custom-${scheme}-${PALETTE_TOKEN_CSS_NAMES[token]}`).trim() ||
+    (derived ??= deriveCustomTheme(readCustomTheme())[scheme])[token];
+  return Object.fromEntries(
+    SURFACE_TOKENS.map((token) => [token, painted(token)]),
+  ) as SurfaceTokens;
+}
+
+function surfaceTokens(scheme: "light" | "dark"): SurfaceTokens {
+  const selection = activeThemeSelection();
+  if (selection === "custom") return customSurfaceTokens(scheme);
+  const palette = PALETTES.find((candidate) => candidate.id === selection) ?? PALETTES[0];
+  return palette.tokens[scheme];
+}
+
+/** The terminal's colors in the given appearance of the theme on screen. */
+export function terminalSurfaceColors(isDark: boolean): TerminalSurfaceColors {
+  const scheme = isDark ? "dark" : "light";
+  const tokens = surfaceTokens(scheme);
+  return {
+    background: tokens.background,
+    foreground: tokens.foreground,
+    muted: tokens.muted,
+    mutedForeground: tokens.mutedForeground,
+    border: tokens.border,
+    destructive: DESTRUCTIVE[scheme],
+    selection: tokens.selectionBackground,
+  };
+}
+
+/** The terminal's colors in both appearances of one theme. */
+export interface TerminalSurfacePalette {
+  light: TerminalSurfaceColors;
+  dark: TerminalSurfaceColors;
+}
+
+let cachedPalette: { key: string; palette: TerminalSurfacePalette } | null = null;
+
+/**
+ * The terminal's colors in both appearances of the theme on screen, as one object that stays
+ * the same until the theme changes, so React can read it as an external store.
+ */
+export function readTerminalSurfacePalette(): TerminalSurfacePalette {
+  const selection = activeThemeSelection();
+  const key =
+    selection === "custom"
+      ? JSON.stringify([customSurfaceTokens("light"), customSurfaceTokens("dark")])
+      : selection;
+  if (cachedPalette?.key !== key) {
+    cachedPalette = {
+      key,
+      palette: { light: terminalSurfaceColors(false), dark: terminalSurfaceColors(true) },
+    };
+  }
+  return cachedPalette.palette;
+}
+
+/** Calls `listener` when the palette on screen, or a custom theme's colors, may have changed. */
+export function subscribeTerminalSurfaceColors(listener: () => void): () => void {
+  if (typeof MutationObserver === "undefined") return () => {};
+  // Standalone, one element is both the theme root and the style root; observing it twice
+  // would replace its first filter, so each element is observed once for all it carries.
+  const watched = new Map<HTMLElement, string[]>();
+  for (const root of getThemeRoots()) watched.set(root, ["data-theme"]);
+  const styleRoot = getStyleRoot();
+  if (styleRoot) watched.set(styleRoot, [...(watched.get(styleRoot) ?? []), "style"]);
+  const observer = new MutationObserver(listener);
+  for (const [element, attributeFilter] of watched) {
+    observer.observe(element, { attributes: true, attributeFilter });
+  }
+  return () => observer.disconnect();
 }
 
 /**
- * Style that repaints a DOM block in the terminal's scheme by overriding the
+ * Style that repaints a DOM block in the terminal's colors by overriding the
  * theme variables its utilities read, for when the terminal theme setting
  * differs from the app's.
  */
-export function terminalSurfaceStyle(isDark: boolean): CSSProperties {
-  const colors = isDark ? TERMINAL_COLORS.dark : TERMINAL_COLORS.light;
+export function terminalSurfaceStyle(
+  colors: TerminalSurfaceColors,
+  isDark: boolean,
+): CSSProperties {
   return {
     colorScheme: isDark ? "dark" : "light",
     "--background": colors.background,
@@ -48,8 +140,7 @@ export function terminalSurfaceStyle(isDark: boolean): CSSProperties {
     "--muted-foreground": colors.mutedForeground,
     "--border": colors.border,
     "--destructive": colors.destructive,
-    // The app theme's selection colors are tuned for the app's scheme and can
-    // vanish against the other one.
+    // The selection follows the terminal's appearance, which may not be the app's.
     "--selection-background": colors.selection,
     "--selection-foreground": colors.foreground,
   } as CSSProperties;
