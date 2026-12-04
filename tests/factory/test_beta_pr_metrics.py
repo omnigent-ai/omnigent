@@ -143,13 +143,35 @@ def test_urls_are_canonicalized_without_changing_repository_case(suffix: str) ->
     assert pr_key(mixed_case + suffix) == pr_key(mixed_case) != pr_key(URL)
 
 
-@pytest.mark.parametrize("host", ["example.com", "github.com"])
+@pytest.mark.parametrize(
+    ("url", "output_url", "canonical"),
+    [
+        pytest.param(URL, URL, URL, id="example.com"),
+        pytest.param(
+            "https://github.com/team/repo/pull/7",
+            "https://github.com/Team/Repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+            id="github.com",
+        ),
+        pytest.param(
+            "https://gitlab.com/Team/Repo/-/merge_requests/7",
+            "https://gitlab.com/team/repo/-/merge_requests/7",
+            "https://gitlab.com/team/repo/-/merge_requests/7",
+            id="gitlab.com",
+        ),
+        pytest.param(
+            "https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7",
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
+            id="dev.azure.com",
+        ),
+    ],
+)
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
-    runtime: FactoryRuntime, project: str, host: str
+    runtime: FactoryRuntime, project: str, url: str, output_url: str, canonical: str
 ) -> None:
-    url = f"https://{host}/team/repo/pull/7"
-    output_url = url if host == "example.com" else f"https://{host}/Team/Repo/pull/7"
-    attached = _session(runtime, project, url + "/files", relationship="attached")
+    suffix = "?_a=files" if "/pullrequest/" in url else "/files"
+    attached = _session(runtime, project, url + suffix, relationship="attached")
     created = _session(runtime, project, url)
     _session(runtime, project, url + "8", state="OPEN")
     first = _ticket(runtime, project, output_url)
@@ -158,9 +180,9 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     _ticket(runtime, project, None)
     entity = _project(runtime, project)
     items = derive(runtime, entity)
-    assert set(items) == {pr_key(url)}
-    item = items[pr_key(url)]
-    assert item["url"] == url
+    assert set(items) == {pr_key(canonical)}
+    item = items[pr_key(canonical)]
+    assert item["url"] == canonical
     assert item["session_id"] == created != attached
     assert set(item["ticket_ids"]) == {first, second}
     assert item["ticket_count"] == 2
@@ -175,7 +197,7 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     runtime.beta.put_doc(project, "merged_prs", old_key, {"v": 1, "url": output_url})
     assert refresh(runtime, entity)["count"] == 1
     assert [doc.key for doc in runtime.beta.list_docs(project, "merged_prs").items] == [
-        pr_key(url)
+        pr_key(canonical)
     ]
 
 
@@ -318,12 +340,19 @@ def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
 
 
 @pytest.mark.parametrize("source", ["session", "ticket"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param("https://#x", id="malformed"),
+        pytest.param("https://code.example.com/" + "\U0001f600" * 2_010 + "/pull/1", id="unicode"),
+        pytest.param("https://code.example.com/" + "\x01" * 2_010 + "/pull/1", id="control"),
+    ],
+)
 def test_refresh_skips_invalid_source_urls_accepted_by_host_reports(
-    runtime: FactoryRuntime, project: str, source: str
+    runtime: FactoryRuntime, project: str, source: str, invalid: str
 ) -> None:
     session = _session(runtime, project)
     ticket = _ticket(runtime, project)
-    invalid = "https://#x"
     reports = parse_reports(
         [
             {

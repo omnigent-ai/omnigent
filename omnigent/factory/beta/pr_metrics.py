@@ -50,8 +50,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import DONE, project_stages
-from omnigent.git_providers import EnvInstances
-from omnigent.git_providers.github import PROVIDER as GITHUB_PROVIDER
+from omnigent.git_providers import EnvInstances, provider, resolve_pr_url
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.session_pull_requests import open_store
 from omnigent.stores.session_pull_request_store import (
@@ -131,7 +130,7 @@ class MergedPrPage(BaseModel):
 
 
 def canonical_pr_url(url: str) -> str:
-    """Normalize recognized GitHub PRs, preserving repository case on other hosts."""
+    """Normalize recognized forges, preserving repository case on other hosts."""
     match = re.fullmatch(r"(https?)://([^/?#]+)([^?#]*)(?:[?#].*)?", url.strip(), re.I)
     if match is None:
         raise BetaStoreError("A PR output must have an HTTP or HTTPS URL")
@@ -139,9 +138,11 @@ def canonical_pr_url(url: str) -> str:
     pr = _PR_PATH.match(path)
     canonical = f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
     instances = EnvInstances()
-    if GITHUB_PROVIDER.matches_host(match[2].lower(), instances):
-        parsed = GITHUB_PROVIDER.parse_pr_url(canonical, instances)
-        if parsed is not None:
+    parsed = resolve_pr_url(canonical, instances)
+    # The resolver also accepts GitHub-style paths on unrecognized hosts.
+    if parsed is not None:
+        descriptor = provider(parsed.provider)
+        if descriptor is not None and descriptor.matches_host(match[2].lower(), instances):
             return parsed.url
     return canonical
 
@@ -204,14 +205,32 @@ def derive(
     if len(session_ids) > SOURCE_MAX:
         raise BetaCapError("PR source sessions per refresh", SOURCE_MAX)
     skipped_invalid_urls = 0
+    # Reserve serialized space for every bounded attribution field, including the
+    # longest signed timestamp, so later ticket attribution cannot overflow a row.
+    metadata_size = len(
+        json.dumps(
+            {
+                "v": 1,
+                "url": "",
+                "merged_at": -(2**63),
+                "session_id": "0" * 32,
+                "ticket_ids": ["0" * 32] * TICKET_SAMPLE_MAX,
+                "ticket_count": SOURCE_MAX,
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
 
     def source_url(value: object) -> str | None:
         nonlocal skipped_invalid_urls
         if isinstance(value, str):
             try:
                 normalized = canonical_pr_url(value)
-                normalized.encode("utf-8")
-                return normalized
+                # The empty URL's quotes are already counted in metadata_size.
+                url_size = len(json.dumps(normalized, ensure_ascii=False).encode("utf-8")) - 2
+                if metadata_size + url_size <= MERGED_PR_PAYLOAD_MAX_BYTES:
+                    return normalized
             except (BetaStoreError, UnicodeError):
                 pass
         skipped_invalid_urls += 1
