@@ -2236,6 +2236,22 @@ function ProjectFolder({
         </p>
       </div>
     );
+  } else if (query.isError) {
+    footer = (
+      <div className="pl-6">
+        <p className={cn(SIDEBAR_ROW, "flex w-full items-center gap-1 text-left text-destructive")}>
+          Couldn't load sessions.
+          <button
+            type="button"
+            className="font-medium underline-offset-4 hover:underline disabled:opacity-50"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            Retry
+          </button>
+        </p>
+      </div>
+    );
   } else if (pageSize === undefined) {
     footer = (
       <InfiniteScrollSentinel
@@ -2338,14 +2354,7 @@ function ProjectFolder({
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
           emptyMessage={
-            loadingFirstPage ? undefined : query.isError ? (
-              <span className="block text-destructive">
-                Couldn't load sessions.{" "}
-                <button type="button" onClick={() => void query.refetch()}>
-                  Retry
-                </button>
-              </span>
-            ) : archived ? (
+            loadingFirstPage || query.isError ? undefined : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"

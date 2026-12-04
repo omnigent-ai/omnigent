@@ -3145,7 +3145,7 @@ describe("Sidebar project sections", () => {
     projectsMock.push("Customer X");
     mockConversations([conv("conv_unfiled", "Claude Code")]);
     projectSessionsErrorRef.current = new Error("429 Too Many Requests");
-    renderSidebar();
+    const { refresh } = renderSidebar();
 
     fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
     const projectSection = screen.getByText("Customer X").closest("section")!;
@@ -3153,6 +3153,29 @@ describe("Sidebar project sections", () => {
     expect(within(projectSection).getByText(/Couldn't load sessions/)).toBeInTheDocument();
     fireEvent.click(within(projectSection).getByRole("button", { name: "Retry" }));
     expect(projectSessionsRefetch).toHaveBeenCalled();
+
+    projectSessionsErrorRef.current = null;
+    projectSessionsMock.current["Customer X"] = [
+      conv("conv_far", "Claude Code", { labels: { omni_project: "Customer X" } }),
+    ];
+    refresh();
+    expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
+    expect(within(projectSection).queryByText(/Couldn't load sessions/)).toBeNull();
+  });
+
+  it("keeps a folder's listed sessions alongside the retry when its fetch fails", () => {
+    projectsMock.push("Customer X");
+    mockConversations([
+      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+    ]);
+    projectSessionsErrorRef.current = new Error("503 Service Unavailable");
+    renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+    const projectSection = screen.getByText("Customer X").closest("section")!;
+    expect(within(projectSection).getByText("conv_filed")).toBeInTheDocument();
+    expect(within(projectSection).getByText(/Couldn't load sessions/)).toBeInTheDocument();
+    expect(within(projectSection).getByRole("button", { name: "Retry" })).toBeEnabled();
   });
 
   it("shows a window member inside the folder even when the folder's own fetch lacks it", () => {
