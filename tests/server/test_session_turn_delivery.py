@@ -4,7 +4,12 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
+import traceback
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -32,8 +37,41 @@ from tests.server.test_factory_lifecycle import client_for as client_for
 RUNNER = "runner-1"
 
 
-async def _settled(inputs: ManagedStartupInputs) -> None:
-    await poll_until_async(lambda: not inputs._drains, timeout_s=5)
+@contextmanager
+def _input_wait(
+    inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
+) -> Iterator[None]:
+    try:
+        yield
+    except (AssertionError, TimeoutError) as error:
+        details: list[str] = []
+        try:
+            state = {
+                name: list(getattr(inputs, name))
+                for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
+            }
+            details.extend([f"{state=}", f"{sent=}"])
+            pending = [
+                (item.status, item.id)
+                for item in inputs.conversations.list_pending_inputs(session_id)
+            ]
+            details.append(f"{pending=}")
+            names = {thread.ident: thread.name for thread in threading.enumerate()}
+            for ident, frame in sys._current_frames().items():
+                details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
+                details.extend(traceback.format_stack(frame))
+        except Exception as capture_error:
+            details.append(
+                f"State capture failed: {type(capture_error).__name__}: {capture_error}"
+            )
+        raise AssertionError(f"{type(error).__name__}: {error}\n" + "\n".join(details)) from error
+
+
+async def _settled(
+    inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
+) -> None:
+    with _input_wait(inputs, session_id, sent):
+        await poll_until_async(lambda: not inputs._drains, timeout_s=5)
 
 
 @pytest.mark.asyncio
@@ -82,7 +120,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             assert await deliver_turn(
                 here, inputs, session, text, user_id=None, stable_id=stable_id
             )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         assert await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
         entered = asyncio.Event()
 
@@ -101,7 +139,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         assert await deliver_turn(
             here, inputs, session, "After Stop", user_id=None, stable_id="f" * 32
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         submitted = asyncio.Event()
 
         async def delay_receipt(context, session_id, event):
@@ -118,7 +156,8 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "Submitted", user_id=None, stable_id=delayed_id
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
-        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+        with _input_wait(inputs, session.id, sent):
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
         assert conversations.get_labels(session.id, (STARTUP_LABEL,)) == {
             STARTUP_LABEL: "cancelled"
         }
@@ -145,7 +184,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 )
             ],
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         submitted.clear()
         inputs.dispatch = delay_receipt
         assert await deliver_turn(
@@ -158,7 +197,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             here, inputs, session, "After reconnect", user_id=None, stable_id="4" * 32
         )
         here.state.tunnel_registry.pop(RUNNER)
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         if "restart" in recovery:
             await inputs.shutdown()
             inputs = ManagedStartupInputs(conversations, HostRegistry())
@@ -181,10 +220,12 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             await inputs._recover_session(here, session.id, SimpleNamespace(host_id=host_id))
         else:
             inputs.runner_changed(here, RUNNER)
-            await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
         assert sent[-1] == "Before disconnect"
         if recovery.endswith("no-receipt"):
-            await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
             if not managed_recovery:
                 inputs.runner_changed(here, RUNNER)
             inputs._watch_receipt(session.id, "3" * 32)
@@ -207,16 +248,19 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 ],
             )
         if managed_recovery:
-            async with asyncio.timeout(5):
-                while sent[-1] != "After reconnect":
-                    await inputs._recover_session(
-                        here, session.id, SimpleNamespace(host_id=host_id)
-                    )
-                    await asyncio.sleep(0.01)
+            with _input_wait(inputs, session.id, sent):
+                async with asyncio.timeout(5):
+                    while sent[-1] != "After reconnect":
+                        await inputs._recover_session(
+                            here, session.id, SimpleNamespace(host_id=host_id)
+                        )
+                        await asyncio.sleep(0.01)
         else:
-            await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
-        await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
-        await _settled(inputs)
+            with _input_wait(inputs, session.id, sent):
+                await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+        with _input_wait(inputs, session.id, sent):
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+        await _settled(inputs, session.id, sent)
     finally:
         await inputs.shutdown()
     assert sent == [
@@ -261,6 +305,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     async def refuse(*_args: Any) -> dict[str, bool | str]:
         raise RuntimeError("the runner went away")
 
+    sent: list[str] = []
     inputs.dispatch = refuse
     runner = _stub_runner(monkeypatch)
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
@@ -268,7 +313,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
         assert await deliver_turn(
             app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id, sent)
         left = conversations.list_pending_inputs(session.id)
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
@@ -279,7 +324,6 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
             snapshot = await client.get(f"/v1/sessions/{session.id}")
             assert snapshot.status_code == 200, snapshot.text
             assert len(snapshot.json()["failed_inputs"]) == 1
-            sent: list[str] = []
 
             async def dispatch(
                 context: StartupInputContext, session_id: str, event: SessionEventInput
@@ -293,14 +337,14 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
                 f"/v1/sessions/{session.id}/events", json={"type": "retry_session"}
             )
             assert retried.status_code == 202, retried.text
-            await _settled(inputs)
+            await _settled(inputs, session.id, sent)
             assert sent == ["Update"]
             assert conversations.list_pending_inputs(session.id) == []
             inputs.dispatch = refuse
             assert await deliver_turn(
                 app, inputs, session, "Cancel this", user_id=None, stable_id="d" * 32
             )
-            await _settled(inputs)
+            await _settled(inputs, session.id, sent)
             stopped = await client.post(
                 f"/v1/sessions/{session.id}/events", json={"type": "interrupt"}
             )
@@ -349,7 +393,7 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
         assert await deliver_turn(
             app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32
         )
-        await _settled(inputs)
+        await _settled(inputs, session.id)
         entered = asyncio.Event()
 
         async def hold(*_args):
