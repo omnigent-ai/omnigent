@@ -206,6 +206,16 @@ jobs:
           path: web/vitest-reports/
           merge-multiple: true
 
+      - name: Require all coverage blobs
+        id: coverage-blobs
+        run: |
+          shopt -s nullglob
+          blobs=(web/vitest-reports/blob-*.json)
+          if [[ ${#blobs[@]} -ne 4 ]]; then
+            echo "::error::Expected 4 coverage blobs, found ${#blobs[@]}; refusing to publish incomplete coverage."
+            exit 1
+          fi
+
       - name: Merge coverage reports
         run: pnpm --filter web exec vitest --merge-reports=vitest-reports --coverage
 
@@ -213,7 +223,7 @@ jobs:
       # backend's coverage-report job. ui-code-coverage.yml (privileged
       # workflow_run) consumes this artifact and posts the report-only status.
       - name: Summarize coverage
-        if: always() && github.event_name == 'push'
+        if: always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'
         run: |
           cd web
           mkdir -p ui-coverage-summary
@@ -237,7 +247,7 @@ jobs:
           ' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload UI coverage summary
-        if: always() && github.event_name == 'push'
+        if: always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ui-coverage-summary-${{ github.run_id }}
