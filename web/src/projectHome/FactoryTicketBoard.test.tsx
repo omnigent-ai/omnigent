@@ -795,6 +795,7 @@ describe("Factory project insights", () => {
       "turn.ended": 80,
       "role.created": 3,
       "role.updated": 7,
+      "role.deleted": 2,
       "board.read": 1000,
     },
     by_day: [],
@@ -825,7 +826,7 @@ describe("Factory project insights", () => {
     const team = within(dialog).getByRole("region", { name: "Team" });
     expect(team).toHaveTextContent("Roles created3");
     expect(team).toHaveTextContent("Role edits7");
-    expect(team).toHaveTextContent("Roles deleted0");
+    expect(team).toHaveTextContent("Roles deleted2");
     expect(within(dialog).getByRole("region", { name: "Board activity" })).toHaveTextContent(
       "Board reads1,000",
     );
