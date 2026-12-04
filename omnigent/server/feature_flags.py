@@ -556,6 +556,11 @@ def factory_enabled(features: FeatureFlags) -> bool:
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
 
 
+def factory_may_be_enabled(features: FeatureFlags) -> bool:
+    """Whether Factory could be on for any identity in this deployment, failing closed."""
+    return deployment_gate_enabled(lambda: features.may_be_enabled(Feature.FACTORY), "factory")
+
+
 def harness_install_enabled(gate: HarnessInstallGate) -> bool:
     """Resolve the harness-install gate for the current request."""
     return deployment_gate_enabled(gate, "harness_install")
