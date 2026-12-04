@@ -2001,6 +2001,67 @@ describe("chatStore — a floating-panel launch shown on its routed page", () =>
     expect(eventPosts("conv_stopped")).toHaveLength(0);
     expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: "Fix the build" });
   });
+
+  it("keeps the shown prompt through a startup idle status, then sends it once", async () => {
+    seedSession("conv_startup");
+    const releaseSnapshot = holdNextSessionSnapshot("conv_startup");
+    showHandedOffPrompt("conv_startup", { text: "Fix the build", skill: null, files: [] });
+
+    // A native pane can report idle before the snapshot marks the session native.
+    handleSessionEvent(
+      { type: "session_status", conversationId: "conv_startup", status: "idle" },
+      "conv_startup",
+    );
+    expect(bubbleTexts()).toEqual(["Fix the build"]);
+
+    releaseSnapshot();
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    sendHandedOffPrompt("conv_startup", consumePendingInitialPrompt("conv_startup")!, "agent_xyz");
+
+    await vi.waitFor(() => expect(eventPosts("conv_startup")).toHaveLength(1));
+    expect(eventPosts("conv_startup")[0]!.type).toBe("message");
+    expect(bubbleTexts()).toEqual(["Fix the build"]);
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+  });
+
+  it("holds no draft after a handed-off /compact, so the next prompt sends", async () => {
+    const id = "conv_compact";
+    seedSession(id);
+    fetchMock.mockImplementation((input, init) =>
+      String(input).split("?")[0] === `/v1/sessions/${id}` && (init?.method ?? "GET") === "GET"
+        ? mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            status: "idle",
+            created_at: 0,
+            harness: "codex-native",
+            labels: { "omnigent.wrapper": "codex-native-ui" },
+          })
+        : defaultFetchHandler(input, init),
+    );
+    showHandedOffPrompt(id, { text: "/compact", skill: null, files: [] });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    expect(useChatStore.getState().isNativeTerminalSession).toBe(true);
+
+    sendHandedOffPrompt(id, consumePendingInitialPrompt(id)!, "agent_xyz");
+    await vi.waitFor(() => expect(eventPosts(id).map((e) => e.type)).toEqual(["compact"]));
+    expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+    expect(bubbleTexts()).toEqual([]);
+
+    handleSessionEvent(
+      { type: "session_status", conversationId: id, status: "running", responseId: "resp_c" },
+      id,
+    );
+    handleSessionEvent({ type: "compaction_completed", totalTokens: null }, id);
+    handleSessionEvent(
+      { type: "session_status", conversationId: id, status: "idle", responseId: "resp_c" },
+      id,
+    );
+    await useChatStore.getState().send("Next prompt", "agent_xyz");
+
+    expect(eventPosts(id).map((e) => e.type)).toEqual(["compact", "message"]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
+  });
 });
 
 describe("chatStore — cancel first message during session creation", () => {

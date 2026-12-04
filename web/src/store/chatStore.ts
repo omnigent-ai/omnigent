@@ -3335,6 +3335,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (compacts) {
         // Compact controls emit turn status edges, but no user
         // message acknowledgement. Keep the send latch without a pending bubble.
+        if (initialDraft) {
+          // A held first message's fence: a compact shows no bubble, so drop the one it took.
+          setterFor(sessionId)((s) => ({
+            pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          }));
+          initialDispatched = true;
+        }
         posting = true;
         await postEvent(sessionId, { type: "compact", data: {} });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
@@ -10180,8 +10187,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
-            patch.pendingUserMessages = [];
+          //
+          // A held first message (`initialDraft`) is not sent yet, so no turn
+          // edge settles it; only Stop takes it back.
+          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
+            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
           }
         }
         // Surface terminal-native failures carried only by session status.
