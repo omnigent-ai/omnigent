@@ -202,7 +202,7 @@ describe("New space", () => {
     expect(screen.queryByRole("dialog", { name: "Name your space" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("location")).toHaveAttribute(
       "data-state",
-      JSON.stringify({ keepSidebar: true }),
+      JSON.stringify({ keepSidebar: true, entry: "new" }),
     );
     expect(createSpace).toHaveBeenCalledWith("Where was I?");
     expect(createSpaceRevision).toHaveBeenCalledWith(

@@ -13,7 +13,7 @@ import { createSpaceFromTemplate, getSpaceTemplate } from "@/spaces/api/spaceApi
 import { spaceBoardPath } from "@/spaces/host/spacePages";
 import { useNavigate, useParams } from "@/lib/routing";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
+import { inAppSpaceOpen } from "./spaceNavigation";
 import { SPACES_KEY, invalidateSpaces } from "./spaceQueries";
 
 export function SpaceTemplatePage() {
@@ -35,7 +35,7 @@ export function SpaceTemplatePage() {
     try {
       const space = await createSpaceFromTemplate(templateId);
       invalidateSpaces(queryClient);
-      navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
+      navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("template") });
     } catch (error) {
       setFailed(error);
     } finally {

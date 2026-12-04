@@ -702,6 +702,20 @@ export async function recordSpaceActionDelivery(
   });
 }
 
+/**
+ * Sends one in-frame error report for the space. Only enumerated values go out; the server
+ * accepts nothing else and records the report with no content.
+ */
+export async function reportSpaceFrameError(
+  appId: string,
+  report: { category: string; detail?: string },
+): Promise<void> {
+  await spaceRequest(appPath(appId, "/frame-errors"), {
+    method: "POST",
+    body: JSON.stringify(report),
+  });
+}
+
 /** Renames the space for everyone; needs edit access to the space. */
 export async function renameSpace(appId: string, name: string): Promise<Space> {
   return parseSpace(

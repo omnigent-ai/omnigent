@@ -30,6 +30,7 @@ import {
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
+import { failBuildSpace } from "@/spaces/host/spaceTelemetry";
 
 export const SPACES_KEY = ["spaces"] as const;
 export const SPACE_LIST_KEY = [...SPACES_KEY, "list"] as const;
@@ -336,6 +337,7 @@ export function useDiscardDraftSpace() {
         invalidateSpaces(queryClient);
         return;
       }
+      failBuildSpace(spaceId);
       const without = (items: Space[] | undefined) => items?.filter((item) => item.id !== spaceId);
       queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, without);
       queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, without);

@@ -11,13 +11,14 @@ import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
 import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
-import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
+import { appPathFromUrl, spaceOpenEntry, spaceOpenKeepsSidebar } from "./spaceNavigation";
 import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
+  const entry = spaceOpenEntry(location);
   const space = useSpace(spaceId);
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
@@ -43,13 +44,13 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    openSpaceFullScreen(data, open, { keepSidebar }).catch((error: unknown) => {
+    openSpaceFullScreen(data, open, { keepSidebar, entry }).catch((error: unknown) => {
       if (!cancelled) setOpenError(error);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, attempt]);
+  }, [data, entry, go, keepSidebar, attempt]);
 
   const error = space.isError ? space.error : openError;
   if (error === undefined) {

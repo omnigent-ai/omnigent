@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -24,12 +25,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
+from omnigent.server.routes._oauth import SlidingWindowRateLimiter
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.scheduled_task_permissions import display_names_or_ids
 from omnigent.server.routes.space_permissions import register_space_permissions_routes
@@ -44,6 +48,7 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
+from omnigent.spaces.frame_errors import frame_error_fields
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.stores import ConversationStore
@@ -60,6 +65,8 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_RPC_BYTES = 64 * 1024
+# In-frame error reports one viewer may send per minute, across all their spaces.
+MAX_FRAME_ERROR_REPORTS_PER_MINUTE = 120
 # ``GET /spaces/{id}/revisions/published``: revision IDs are hex, so this never names one.
 PUBLISHED_REVISION = "published"
 _NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -273,6 +280,7 @@ def create_spaces_router(
         agent's call from a shared session, and names grantees; ``None`` skips those.
     """
     router = APIRouter(route_class=_SpaceRoute)
+    frame_error_limiter = SlidingWindowRateLimiter(MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, 4096)
 
     def _require_template_sharing(request: Request) -> None:
         """Refuse template routes where spaces can't be shared, as the share routes do."""
@@ -761,6 +769,28 @@ def create_spaces_router(
         if len(encoded) > MAX_RPC_BYTES:
             raise CapacityExceeded("RPC response exceeds its message limit")
         return Response(encoded, media_type="application/json", headers=_NO_STORE)
+
+    @router.post("/spaces/{app_id}/frame-errors", status_code=204)
+    async def report_frame_error(app_id: str, request: Request) -> Response:
+        """A space frame's error report, ``{"category", "detail"?}``: enumerated values only.
+
+        Answers 204 and records the category and detail on the request's audit row. A space the
+        viewer can't read answers 404, and reports beyond the per-minute limit answer 429.
+        """
+        category, detail = frame_error_fields(await _body(request, MAX_RPC_BYTES))
+        user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        key = json.dumps((current_workspace_id(), user_id))
+        if not frame_error_limiter.allow(key, time.monotonic()):
+            raise SpaceError(
+                "RESOURCE_EXHAUSTED", "Too many error reports; try again shortly", 429
+            )
+        await run(request, lambda service: service.get(app_id))
+        add_audit_attrs(
+            space_id=app_id,
+            space_frame_error_category=category,
+            space_frame_error_detail=detail,
+        )
+        return Response(status_code=204, headers=_NO_STORE)
 
     register_space_permissions_routes(
         router,

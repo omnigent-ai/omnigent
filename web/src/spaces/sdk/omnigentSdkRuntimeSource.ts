@@ -16,6 +16,7 @@ import {
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
   SPACE_PROTOCOL_VERSION,
+  SPACE_REPORT_MESSAGE_TYPE,
 } from "./spaceProtocol";
 
 export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
@@ -1584,6 +1585,33 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   window.addEventListener('beforeunload', function () {
     window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
   }, true);
+  // Errors in this document are reported to the host by enumerated value only: never a message,
+  // stack, URL or source text. The host checks each value again before it reaches the server.
+  var errorNames = ['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError'];
+  var policyDirectives = ['default-src', 'script-src', 'style-src', 'img-src', 'font-src', 'media-src', 'connect-src', 'frame-src', 'child-src', 'worker-src', 'object-src', 'form-action', 'manifest-src', 'base-uri'];
+  var reportsSent = 0;
+  function reportFrameError(category, detail) {
+    if (reportsSent >= 5) return;
+    reportsSent += 1;
+    var message = { type: config.reportType, frameId: config.frameId, nonce: config.nonce, category: category };
+    if (detail !== undefined) message.detail = detail;
+    window.parent.postMessage(message, '*');
+  }
+  function errorDetail(value) {
+    var name = value && typeof value.name === 'string' ? value.name : '';
+    return errorNames.indexOf(name) >= 0 ? name : 'other';
+  }
+  window.addEventListener('error', function (event) {
+    reportFrameError('script_error', errorDetail(event.error));
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    reportFrameError('script_error', errorDetail(event.reason));
+  });
+  window.addEventListener('securitypolicyviolation', function (event) {
+    // The directive's base name only, never the blocked URI.
+    var directive = String(event.violatedDirective || '').split(' ')[0].replace(/-(elem|attr)$/, '');
+    reportFrameError('policy_blocked', policyDirectives.indexOf(directive) >= 0 ? directive : 'other');
+  });
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1616,6 +1644,7 @@ export function buildOmnigentSdkBootstrapScript({
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
     leavingType: SPACE_LEAVING_MESSAGE_TYPE,
+    reportType: SPACE_REPORT_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,

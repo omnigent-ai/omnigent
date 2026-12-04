@@ -5,6 +5,7 @@
 
 import { SpaceApiError } from "../api/spaceApi";
 import type { SpaceWatchCache, SpaceWatchCacheContext } from "./spaceWatchCache";
+import { startSpaceActionTiming } from "./spaceTelemetry";
 import type {
   SpaceCapability,
   SpaceErrorCode,
@@ -125,6 +126,8 @@ export interface StartSpaceBridgeOptions {
    */
   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   onRevisionChanged?: () => void;
+  /** Receives the wire code of a data call the server refused or failed (not a revision change). */
+  onRpcFailed?: (code: string) => void;
   onClosed?: (reason: SpaceBridgeCloseReason) => void;
   now?: () => number;
 }
@@ -736,6 +739,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     pendingInput,
     watchCache,
     onRevisionChanged,
+    onRpcFailed,
     onClosed,
   } = options;
   const now = options.now ?? Date.now;
@@ -852,7 +856,16 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         if (!requestAction) {
           throw new BridgeError("UNSUPPORTED", "This host cannot run space actions.");
         }
-        const outcome = await requestAction(actionRequest, controller.signal);
+        // Timed from the accepted request to its outcome; names only the outcome, never the action.
+        const settleTiming = startSpaceActionTiming();
+        let outcome: Record<string, unknown>;
+        try {
+          outcome = await requestAction(actionRequest, controller.signal);
+        } catch (error) {
+          settleTiming("refused");
+          throw error;
+        }
+        settleTiming("delivered");
         if (stillCurrent()) {
           respond({
             v: SPACE_PROTOCOL_VERSION,
@@ -967,7 +980,16 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       const token = keeping ? keeping.cache.begin(keeping.context) : "";
       keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
-      const result = await callRpc(message.method, rpcParams, controller.signal);
+      const result = await callRpc(message.method, rpcParams, controller.signal).catch(
+        (error: unknown) => {
+          // A server answer that refused or failed the call; a cancel or deadline is not one.
+          if (error instanceof SpaceApiError) {
+            const code = toWireError(error).code;
+            if (code !== "REVISION_CHANGED") onRpcFailed?.(code);
+          }
+          throw error;
+        },
+      );
       answered = true;
       if (!stillCurrent()) {
         forgetKeptRead();

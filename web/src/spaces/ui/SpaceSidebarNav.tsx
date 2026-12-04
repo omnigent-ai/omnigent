@@ -12,7 +12,7 @@ import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "@/shell/sidebarStyles";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
-import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
+import { inAppSpaceOpen } from "./spaceNavigation";
 import { useSpaceStartId } from "./SpaceRailTabs";
 import { useLinkedSpacesSync, useSpacesEnabled, useSpaceShelf } from "./spaceQueries";
 
@@ -74,7 +74,7 @@ export function SpaceSidebarNav({
                 >
                   <Link
                     to={spaceBoardPath(pin.id)}
-                    state={IN_APP_SPACE_OPEN}
+                    state={inAppSpaceOpen("sidebar")}
                     onClick={onNavigate}
                     componentId="sidebar.spaces.pinned"
                     aria-current={current ? "page" : undefined}

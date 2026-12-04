@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { useLocation, useNavigate, useRebasePath, useReplaceSearchParams } from "@/lib/routing";
 import { readSessionWorkspaceState, saveSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -32,6 +33,7 @@ import { scrollTabIntoView } from "@/shell/WorkspaceTabsScroller";
 import { type Space, type SpaceContent, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
+import { beginBuildSpace, failBuildSpace } from "@/spaces/host/spaceTelemetry";
 import {
   mayHaveBeenDelivered,
   openSpaceSession,
@@ -208,6 +210,7 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     const abandoned = unfinished.current;
     unfinished.current = null;
     if (abandoned && !abandoned.maybeDelivered) {
+      failBuildSpace(abandoned.space.id);
       void deleteSpace(abandoned.space.id).catch(() => undefined);
     }
   };
@@ -219,6 +222,7 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     }
     const run = ++runs.run;
     const cancelled = () => run !== runs.run;
+    const startedAt = Date.now();
     let space = unfinished.current?.description === description ? unfinished.current.space : null;
     if (space === null) {
       // The description changed since the failed try: its space is not this one.
@@ -230,6 +234,7 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
       }
       space = created;
       unfinished.current = { description, space };
+      beginBuildSpace(space.id, startedAt);
     }
     await show(space);
     // Cancel already deleted the unfinished space.
@@ -708,6 +713,11 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
+  // A space tab the panel shows is a page view, once each time it becomes the shown tab.
+  const spaceTabShown = showing && selected !== null && spaceIdFromRailKey(selected) !== null;
+  useEffect(() => {
+    if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
+  }, [conversationId, selected, spaceTabShown]);
   const newItems = useMemo<SpaceRailNewItem[]>(() => {
     const create: SpaceRailNewItem[] =
       readOnly || spaces === undefined

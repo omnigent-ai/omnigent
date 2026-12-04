@@ -7,10 +7,13 @@ import { getOmnigentTransformShareLink } from "@/lib/host";
 import { useNavigate } from "@/lib/routing";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
 import type { SpaceNavigate } from "@/spaces/host/spaceSession";
+import type { SpaceOpenEntry } from "@/spaces/host/spaceTelemetry";
 
 /** Link state saying whether opening a space full screen leaves the sidebar as it is. */
 export interface SpaceOpenState {
   keepSidebar?: boolean;
+  /** Where the open came from, for timing; the page's own link when none is given. */
+  entry?: SpaceOpenEntry;
 }
 
 /**
@@ -19,6 +22,18 @@ export interface SpaceOpenState {
  * alone can't tell them apart.
  */
 export const IN_APP_SPACE_OPEN: SpaceOpenState = { keepSidebar: true };
+
+/** The state for an in-app open of a space from `entry`, which keeps the sidebar as it is. */
+export function inAppSpaceOpen(entry: SpaceOpenEntry): SpaceOpenState {
+  return { keepSidebar: true, entry };
+}
+
+/** Where a space was opened from: the link's entry, else from the sidebar or a fresh link. */
+export function spaceOpenEntry(location: { key: string; state: unknown }): SpaceOpenEntry {
+  const entry = (location.state as SpaceOpenState | null)?.entry;
+  if (entry !== undefined) return entry;
+  return spaceOpenKeepsSidebar(location) ? "sidebar" : "link";
+}
 
 /**
  * Whether a space opened full screen leaves the sidebar as it is: yes when the viewer opened it

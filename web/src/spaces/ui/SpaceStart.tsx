@@ -13,10 +13,11 @@ import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
+import { beginBuildSpace } from "@/spaces/host/spaceTelemetry";
 import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
+import { appPathFromUrl, inAppSpaceOpen } from "./spaceNavigation";
 import { invalidateSpaces } from "./spaceQueries";
 import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
 
@@ -70,6 +71,7 @@ function SpaceStartContent({
     [info, navigate, onLeave, queryClient],
   );
   const build = async (description: string) => {
+    const startedAt = Date.now();
     const space = await createSpace(spaceNameFrom(description), description);
     if (dismissed.current) {
       // Cancelled meanwhile: the list refreshes once the space is gone, never showing it.
@@ -78,6 +80,7 @@ function SpaceStartContent({
         .finally(() => invalidateSpaces(queryClient));
       return;
     }
+    beginBuildSpace(space.id, startedAt);
     openNewSession(space, composeSpaceBuildPrompt(space, description));
   };
   const onTemplateCreated = (space: Space, template: SpaceTemplate) => {
@@ -87,7 +90,7 @@ function SpaceStartContent({
       return;
     }
     if (template.revision) {
-      navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
+      navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("new") });
       onLeave?.();
     } else {
       // A blank space is built in a new session, which then shows it beside itself.
@@ -112,7 +115,7 @@ function SpaceStartContent({
           if (dismissed.current) return;
           // A space made from a shared template is complete and published, and its owner can
           // change it from its own space session.
-          navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
+          navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("template") });
           onLeave?.();
         }}
       />

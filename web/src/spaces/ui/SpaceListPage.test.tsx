@@ -89,7 +89,7 @@ describe("Space page", () => {
     // Opened from inside Omnigent, whatever key the host's router gives the entry.
     expect(screen.getByLabelText("location")).toHaveAttribute(
       "data-state",
-      JSON.stringify({ keepSidebar: true }),
+      JSON.stringify({ keepSidebar: true, entry: "list" }),
     );
   });
 

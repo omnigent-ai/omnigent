@@ -5,6 +5,7 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useRebasePath, useReplaceSearchParams } from "@/lib/routing";
 import { noteSpaceStartFailed, requestSpaceRailTab } from "@/lib/spaceRailTabs";
 import { discardUnbuiltSpace, getSpace, getSpaceSession } from "@/spaces/api/spaceApi";
+import { failBuildSpace } from "@/spaces/host/spaceTelemetry";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
 import {
   acknowledgeStartedSpaceInput,
@@ -91,7 +92,10 @@ async function discardIfUnbuilt(spaceId: string, queryClient: QueryClient): Prom
     if ((await getSpaceSession(spaceId)) !== null) return;
     if (!stillDiscarding()) return;
     // Checked again on the server with the delete: another tab may publish or adopt it.
-    if (await discardUnbuiltSpace(spaceId)) invalidateSpaces(queryClient);
+    if (await discardUnbuiltSpace(spaceId)) {
+      failBuildSpace(spaceId);
+      invalidateSpaces(queryClient);
+    }
   } catch {
     // It stays in the list, unpublished; the viewer can delete it there.
   } finally {

@@ -15,7 +15,7 @@ import { spaceBoardPath } from "@/spaces/host/spacePages";
 import { useNavigate } from "@/lib/routing";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, spaceErrorMessage } from "./spaceNavigation";
+import { inAppSpaceOpen, spaceErrorMessage } from "./spaceNavigation";
 import { useCopySpace } from "./spaceQueries";
 
 /** Makes a copy the viewer owns of a published space, then opens it. */
@@ -44,7 +44,7 @@ export function CopySpaceDialog({
       {
         onSuccess: (copied) => {
           onClose();
-          navigate(spaceBoardPath(copied.id), { state: IN_APP_SPACE_OPEN });
+          navigate(spaceBoardPath(copied.id), { state: inAppSpaceOpen("new") });
         },
       },
     );

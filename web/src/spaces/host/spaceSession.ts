@@ -17,6 +17,7 @@ import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceCompo
 import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
+import { beginOpenSpace, cancelOpenSpace, type SpaceOpenEntry } from "./spaceTelemetry";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
@@ -123,6 +124,7 @@ export async function openSpaceInSession(
   navigate: SpaceNavigate,
   options: { handlesActions?: boolean } = {},
 ): Promise<void> {
+  beginOpenSpace(appId, "session_panel");
   // The side panel lists only the spaces linked to the session, so link it first. A failed link
   // still opens the session; the space stays on its own page.
   await showSpaceInSession(appId, sessionId, options).catch(() => undefined);
@@ -139,12 +141,16 @@ export async function openSpaceInSession(
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  { keepSidebar = false }: { keepSidebar?: boolean } = {},
+  {
+    keepSidebar = false,
+    entry = keepSidebar ? "sidebar" : "link",
+  }: { keepSidebar?: boolean; entry?: SpaceOpenEntry } = {},
 ): Promise<void> {
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
     : null;
   if (sessionId !== null) {
+    beginOpenSpace(app.id, entry);
     try {
       await showSpaceInSession(app.id, sessionId);
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
@@ -154,6 +160,7 @@ export async function openSpaceFullScreen(
       navigate(spaceSessionUrl(sessionId));
       return;
     } catch (error) {
+      cancelOpenSpace(app.id);
       if (!sessionGone(error)) {
         throw error;
       }
