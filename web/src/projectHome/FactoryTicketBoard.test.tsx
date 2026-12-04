@@ -1011,6 +1011,11 @@ describe("Factory project KPI definitions", () => {
     await act(async () => {
       finishRead([200, { revision: 2, kpis: [{ ...measured, name: "A newer definition" }] }]);
     });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
     expect(screen.getByRole("heading", { name: "My next draft" })).toBeInTheDocument();
     expect(screen.getByText("Target: At least 0 count")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "A newer definition" })).toBeNull();
