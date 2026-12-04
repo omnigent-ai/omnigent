@@ -3,7 +3,13 @@
 // everyone else reads.
 
 import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type MutationKey,
+} from "@tanstack/react-query";
 import { PencilIcon, RotateCcwIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -51,7 +57,14 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import { submitOnCommandEnter } from "./factoryFormKeys";
-import { dropDraftsOnRefusal, dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
+import {
+  clearSentFactoryDrafts,
+  dropDraftsOnRefusal,
+  dropFactoryDrafts,
+  factoryDraftSender,
+  useFactoryDraft,
+  type FactoryDraftSender,
+} from "./factoryTicketDrafts";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -432,10 +445,14 @@ function useTicketWrite<TVariables>(
   projectId: string,
   ticketId: string,
   write: (variables: TVariables) => Promise<unknown>,
-  onDone?: (variables: TVariables) => void,
+  {
+    onDone,
+    mutationKey,
+  }: { onDone?: (variables: TVariables) => void; mutationKey?: MutationKey } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey,
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -464,7 +481,7 @@ function useTicketEditor(projectId: string, ticketId: string) {
     projectId,
     ticketId,
     (changes: TicketEdit) => updateTicket(projectId, ticketId, changes),
-    () => setEditing(false),
+    { onDone: () => setEditing(false) },
   );
   const changeStage = useTicketWrite(projectId, ticketId, (stageId: string) =>
     updateTicket(projectId, ticketId, { stage_id: stageId }),
@@ -521,16 +538,28 @@ function TicketActivity({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const queryClient = useQueryClient();
+  // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
+  // made twice.
+  const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
+  const posting = useIsMutating({ mutationKey }) > 0;
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    (body: string) => commentOnTicket(projectId, ticketId, body),
-    (posted) => setText((current) => (current.trim() === posted ? "" : current)),
+    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+      commentOnTicket(projectId, ticketId, sent.trim()),
+    {
+      mutationKey,
+      onDone: ({ sent, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+    },
   );
   function post(event: FormEvent) {
     event.preventDefault();
     // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
-    if (text.trim() && !comment.isPending) comment.mutate(text.trim());
+    if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
+      comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
   }
   return (
     <div className="flex flex-col gap-3">
@@ -557,13 +586,8 @@ function TicketActivity({
             onKeyDown={submitOnCommandEnter}
           />
           {comment.isError && <WriteError error={comment.error} />}
-          <Button
-            type="submit"
-            size="sm"
-            className="self-end"
-            disabled={!text.trim() || comment.isPending}
-          >
-            {comment.isPending ? "Posting…" : "Comment"}
+          <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>
+            {posting ? "Posting…" : "Comment"}
           </Button>
         </form>
       )}

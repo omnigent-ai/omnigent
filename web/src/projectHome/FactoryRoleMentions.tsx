@@ -25,7 +25,10 @@ const MAX_SUGGESTIONS = 8;
 const FENCED_CODE = /```[\s\S]*?```/g;
 const INLINE_CODE = /`[^`\n]*`/g;
 
-/** Whether *at* sits inside code, including a fence or span someone hasn't closed yet. */
+/**
+ * Whether *at* sits inside code, including a fence or span someone hasn't closed yet. Only
+ * closed code hides a mention from the server; an open one just stops suggestions while typing.
+ */
 export function inCode(text: string, at: number): boolean {
   const outsideFences = text.slice(0, at).replace(FENCED_CODE, " ");
   if (outsideFences.includes("```")) return true;

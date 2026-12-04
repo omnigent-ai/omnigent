@@ -583,7 +583,7 @@ describe("Factory ticket details", () => {
     expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
   });
 
-  it("suggests the project's roles after @, and Escape closes only the suggestions", async () => {
+  it("suggests the project's roles after @, and picks one with Enter", async () => {
     serve({});
     await renderPanel(true);
     const box = await screen.findByRole("textbox", { name: "Comment" });
@@ -595,33 +595,13 @@ describe("Factory ticket details", () => {
         .map((option) => option.textContent),
     ).toEqual(["EEngineer"]);
     expect(box).toHaveAttribute("aria-activedescendant", within(roles).getByRole("option").id);
+    // Enter picks the role rather than posting the comment.
     fireEvent.keyDown(box, { key: "Enter" });
     expect(box).toHaveValue("Ask @Engineer ");
     expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.change(box, { target: { value: "Ask @Engineer and @l" } });
-    expect(await screen.findByRole("option", { name: /Lead/ })).toBeInTheDocument();
-    fireEvent.keyDown(box, { key: "Escape" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-    expect(box).toHaveValue("Ask @Engineer and @l");
-    // Arrow keys move through the roles, and Tab picks one too.
-    fireEvent.change(box, { target: { value: "@e" } });
-    const options = within(await screen.findByRole("listbox")).getAllByRole("option");
-    expect(options.map((option) => option.textContent)).toEqual(["EEngineer", "LLead"]);
-    expect(screen.getByText("2 roles to mention")).toHaveAttribute("role", "status");
-    fireEvent.keyDown(box, { key: "ArrowDown" });
-    expect(box).toHaveAttribute("aria-activedescendant", options[1].id);
-    fireEvent.keyDown(box, { key: "Tab" });
-    expect(box).toHaveValue("@Lead ");
-    // So does a click.
-    fireEvent.change(box, { target: { value: "@Lead and @en" } });
-    fireEvent.click(await screen.findByRole("option", { name: /Engineer/ }));
-    expect(box).toHaveValue("@Lead and @Engineer ");
-    // In code the server reads no mentions, so none are suggested.
-    fireEvent.change(box, { target: { value: "Quote `code @en" } });
-    expect(screen.queryByRole("listbox")).toBeNull();
   });
 
-  it("posts a comment once, however often Ctrl+Enter is pressed while it's posting", async () => {
+  it("posts a comment once, however often Ctrl+Enter is pressed while it's posting, even after reopening", async () => {
     let finish!: (reply: Reply) => void;
     const recorded = serve({}, (method, path) =>
       method === "POST" && path === `${TICKET}/comments`
@@ -630,12 +610,18 @@ describe("Factory ticket details", () => {
           })
         : undefined,
     );
-    await renderPanel(true);
-    const box = await screen.findByRole("textbox", { name: "Comment" });
-    fireEvent.change(box, { target: { value: "Only once" } });
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    const client = await renderPanel(true);
+    const first = await screen.findByRole("textbox", { name: "Comment" });
+    fireEvent.change(first, { target: { value: "Only once" } });
+    fireEvent.keyDown(first, { key: "Enter", ctrlKey: true });
     await waitFor(() => expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1));
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(first, { key: "Enter", ctrlKey: true });
+    // Closing and reopening the panel brings the comment back, still posting.
+    cleanup();
+    await renderPanel(true, client);
+    const box = await screen.findByRole("textbox", { name: "Comment" });
+    expect(box).toHaveValue("Only once");
+    expect(screen.getByRole("button", { name: "Posting…" })).toBeDisabled();
     fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
     // Long enough for a second post's request to go out, had one been made.
     await act(async () => {

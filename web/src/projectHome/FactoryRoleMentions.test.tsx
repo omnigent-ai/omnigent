@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import {
@@ -67,7 +67,7 @@ describe("role mentions", () => {
     expect(mentionRest("Ask @Engineer 2 now", 4, 8, names)).toBe(7);
   });
 
-  it("finds code, closed or still open, where the server reads no mentions", () => {
+  it("finds code, closed or still being typed, where no roles are suggested", () => {
     expect(inCode("Ask @eng", 4)).toBe(false);
     expect(inCode("Run `npm test` then ask @eng", 24)).toBe(false);
     expect(inCode("Quote `@eng", 7)).toBe(true);
@@ -134,6 +134,27 @@ describe("the role mention box", () => {
     // The same mention outside code is suggested.
     fireEvent.change(box, { target: { value: "Run `npm test` @en" } });
     expect(screen.getByRole("listbox", { name: "Roles to mention" })).toBeInTheDocument();
+  });
+
+  it("moves through the roles with the arrow keys, and says how many there are", () => {
+    render(<Box roles={roles} />);
+    const box = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "@e" } });
+    const options = within(screen.getByRole("listbox", { name: "Roles to mention" })).getAllByRole(
+      "option",
+    );
+    expect(options).toHaveLength(3);
+    expect(options[2]).toHaveTextContent("Lead");
+    expect(screen.getByText("3 roles to mention")).toHaveAttribute("role", "status");
+    expect(box).toHaveAttribute("aria-activedescendant", options[0].id);
+    fireEvent.keyDown(box, { key: "ArrowDown" });
+    expect(box).toHaveAttribute("aria-activedescendant", options[1].id);
+    // Up from the first role goes round to the last.
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box).toHaveAttribute("aria-activedescendant", options[2].id);
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("@Lead ");
   });
 
   it("picks with Tab, but lets Shift+Tab move focus back", () => {

@@ -1,8 +1,8 @@
 // Unsent Factory ticket text, kept in this window's sessionStorage per signed-in person, project
-// and ticket. Others' drafts are never read; a window's go when it closes, and a ticket's or
-// project's once the viewer is refused it.
+// and ticket. Every open form shows the same draft. Others' drafts are never read; a window's go
+// when it closes, and a ticket's or project's once the viewer is refused it.
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { getIdentityStatus, subscribeIdentity } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
@@ -10,15 +10,24 @@ import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { createWindowDrafts } from "@/pullRequestReviews/reviewDraftStorage";
 
 const NEW_TICKET = "new";
-/** Orders every draft change in this window, so an older one can tell a newer one came. */
-let lastVersion = 0;
 const drafts = createWindowDrafts({ namespace: "factory-tickets", schema: z.string() });
+/** Text shown but not stored: blank, refused by storage, or typed *early*, before sign-in. */
+const unstored = new Map<string, { text: string; early: boolean }>();
+const listeners = new Set<() => void>();
+/** Counts drops, so a writer made before one can tell its drafts went. */
+let drops = 0;
+/** The latest drop of each owner's project, or of one of its tickets. */
+const droppedAt = new Map<string, number>();
 
 /** What a draft is for: a ticket's comment, or a new ticket's title or description. */
 export type FactoryDraftField = "comment" | "title" | "description";
 
 /** Whose draft it is, and for what: a project, a ticket (or the new-ticket form) and a field. */
 type DraftScope = [owner: string, projectId: string, ticket: string, field: string];
+
+function keyOf(owner: string, projectId: string, ticketId: string | null, field: string) {
+  return JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET, field]);
+}
 
 function scopeOf(key: string): DraftScope | null {
   try {
@@ -33,26 +42,138 @@ function scopeOf(key: string): DraftScope | null {
   }
 }
 
-function readDraft(key: string): string {
-  return drafts.loadAll().find((draft) => draft.key === key)?.value ?? "";
+function subscribeDrafts(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
-/** Keep *text* under *key*; blank text removes the draft. */
-function writeDraft(key: string, text: string) {
-  drafts.save(key, text.trim() ? text : null);
+function changed() {
+  for (const listener of listeners) listener();
+}
+
+/** The draft under *key*, which is stored only once sign-in is *known*. */
+function textOf(key: string, known: boolean): string {
+  const shown = unstored.get(key);
+  if (shown) return shown.text;
+  return known ? (drafts.loadAll().find((draft) => draft.key === key)?.value ?? "") : "";
+}
+
+function save(key: string, text: string, known: boolean) {
+  if (textOf(key, known) === text) return;
+  const stored = known && text.trim() !== "" && drafts.save(key, text) === "saved";
+  if (known && !stored) drafts.save(key, null);
+  if (stored || text === "") unstored.delete(key);
+  else unstored.set(key, { text, early: !known });
+  changed();
+}
+
+/** Move text typed before sign-in was known to the person's draft, unless they have one. */
+function settleEarlyText() {
+  const owner = draftOwner();
+  let moved = false;
+  for (const [key, { text, early }] of unstored) {
+    const scope = scopeOf(key);
+    if (!early || !scope) continue;
+    unstored.delete(key);
+    const [, projectId, ticket, field] = scope;
+    const target = keyOf(owner, projectId, ticket, field);
+    if (!textOf(target, true)) save(target, text, true);
+    moved = true;
+  }
+  if (moved) changed();
+}
+
+/** Whether *key*'s project or ticket was dropped after drop number *since*. */
+function droppedSince(key: string, since: number): boolean {
+  const scope = scopeOf(key);
+  if (!scope) return false;
+  const [owner, projectId, ticket] = scope;
+  const latest = Math.max(
+    droppedAt.get(JSON.stringify([owner, projectId])) ?? 0,
+    droppedAt.get(JSON.stringify([owner, projectId, ticket])) ?? 0,
+  );
+  return latest > since;
+}
+
+interface DraftWriter {
+  key: string;
+  known: boolean;
+  /** The drops made before the writer, which it can outlive but not undo. */
+  since: number;
+}
+
+function updateDraft(writer: DraftWriter, next: string | ((current: string) => string)) {
+  let { key, known } = writer;
+  const scope = scopeOf(key);
+  if (!known && scope && signInKnown()) {
+    // Text typed before sign-in settled went to the person's draft, and so does this update.
+    settleEarlyText();
+    key = keyOf(draftOwner(), scope[1], scope[2], scope[3]);
+    known = true;
+  }
+  // A post that lands after its drafts were dropped can't bring them back.
+  if (droppedSince(key, writer.since)) return;
+  save(key, typeof next === "function" ? next(textOf(key, known)) : next, known);
+}
+
+/** Whose drafts a form sent, taken when it's sent, for clearing them once the server has them. */
+export interface FactoryDraftSender {
+  owner: string;
+  known: boolean;
+}
+
+export function factoryDraftSender(): FactoryDraftSender {
+  return { owner: draftOwner(), known: signInKnown() };
+}
+
+/**
+ * Clear *sender*'s drafts for the fields a form *sent*, once sent, unless any changed meanwhile,
+ * in that form or another one opened since. Changes to surrounding space alone don't count.
+ */
+export function clearSentFactoryDrafts(
+  projectId: string,
+  ticketId: string | null,
+  sent: Partial<Record<FactoryDraftField, string>>,
+  sender: FactoryDraftSender,
+) {
+  let { owner, known } = sender;
+  if (!known && signInKnown()) {
+    // Text sent before sign-in settled has moved to the person's draft.
+    settleEarlyText();
+    owner = draftOwner();
+    known = true;
+  }
+  const fields = Object.entries(sent).map(([field, text]) => ({
+    key: keyOf(owner, projectId, ticketId, field),
+    text,
+  }));
+  if (fields.every(({ key, text }) => textOf(key, known).trim() === text.trim())) {
+    for (const { key } of fields) save(key, "", known);
+  }
 }
 
 /** Drop *owner*'s drafts for *projectId*, or for one of its tickets. */
 export function dropFactoryDrafts(projectId: string, ticketId?: string, owner = draftOwner()) {
-  for (const { key } of drafts.loadAll()) {
+  drops += 1;
+  droppedAt.set(
+    JSON.stringify(ticketId === undefined ? [owner, projectId] : [owner, projectId, ticketId]),
+    drops,
+  );
+  // Text typed before sign-in was known goes too, whoever it would have moved to.
+  const matches = (key: string, early = false) => {
     const scope = scopeOf(key);
-    const matches =
+    return (
       scope !== null &&
-      scope[0] === owner &&
+      (early || scope[0] === owner) &&
       scope[1] === projectId &&
-      (ticketId === undefined || scope[2] === ticketId);
-    if (matches) drafts.save(key, null);
-  }
+      (ticketId === undefined || scope[2] === ticketId)
+    );
+  };
+  for (const { key } of drafts.loadAll()) if (matches(key)) drafts.save(key, null);
+  for (const [key, { early }] of unstored) if (matches(key, early)) unstored.delete(key);
+  changed();
 }
 
 /**
@@ -73,6 +194,8 @@ export function dropDraftsOnRefusal(
 /** Removes every Factory draft this window kept, for tests starting afresh. */
 export function clearFactoryDraftsForTests() {
   drafts.clearForTests();
+  unstored.clear();
+  changed();
 }
 
 /** Whether the server has said who's signed in, so drafts can be kept for that person. */
@@ -81,21 +204,12 @@ function signInKnown(): boolean {
   return kind === "signedIn" || kind === "signedOut";
 }
 
-interface Draft {
-  key: string;
-  place: string;
-  known: boolean;
-  text: string;
-  /** When this text was set, so a save queued for an older one can tell it's been overtaken. */
-  version: number;
-  /** Text typed before sign-in was known, still to be saved for the person. */
-  moved?: boolean;
-}
+const noDrops = () => 0;
 
 /**
- * Text kept as a draft for the viewer's *field* on *projectId*'s ticket *ticketId* (or the
- * new-ticket form), read again whenever the person, project or ticket changes. Until sign-in
- * is known the text lives only in the form, and then moves to the person's draft.
+ * The viewer's draft for *field* on *projectId*'s ticket *ticketId* (or the new-ticket form),
+ * shared by every form showing it. Until sign-in is known it isn't stored, and then it moves
+ * to the person's draft.
  */
 export function useFactoryDraft(
   projectId: string,
@@ -106,54 +220,21 @@ export function useFactoryDraft(
   // The owner can stay the same when sign-in settles, as on a single-user server, so the
   // settling itself is heard here.
   const known = useSyncExternalStore(subscribeIdentity, signInKnown, () => false);
-  const place = JSON.stringify([projectId, ticketId ?? NEW_TICKET, field]);
-  const key = JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET, field]);
-  const [draft, setDraft] = useState<Draft>(() => ({
-    key,
-    place,
-    known,
-    text: known ? readDraft(key) : "",
-    version: ++lastVersion,
-  }));
-  if (draft.key !== key || draft.known !== known) {
-    const stored = known ? readDraft(key) : "";
-    // Only text typed before sign-in was known moves, and only to the same form.
-    const moved = !draft.known && known && draft.place === place && !stored ? draft.text : "";
-    const kept = !known && draft.key === key ? draft.text : stored;
-    // Moved text keeps the age of what was typed, so an edit made after it still counts as newer.
-    const version = moved ? draft.version : ++lastVersion;
-    setDraft({ key, place, known, text: moved || kept, version, moved: moved !== "" });
-  }
-  // The latest text, for updates that come after a render or once the form has closed.
-  const latest = useRef(draft);
-  useEffect(() => {
-    // An edit made before this effect ran is newer, and has saved itself already.
-    if (latest.current.version > draft.version) return;
-    latest.current = draft;
-    if (draft.moved && draft.known) writeDraft(draft.key, draft.text);
-  }, [draft]);
-  const current = draft.key === key && draft.known === known;
-  const text = current ? draft.text : known ? readDraft(key) : "";
+  const key = keyOf(owner, projectId, ticketId, field);
+  const text = useSyncExternalStore(
+    subscribeDrafts,
+    () => textOf(key, known),
+    () => "",
+  );
+  const since = useSyncExternalStore(subscribeDrafts, () => drops, noDrops);
+  useLayoutEffect(() => {
+    if (known) settleEarlyText();
+  }, [known, owner]);
+  // Applied to the draft as it stands when called, so a setter kept past its form can't undo
+  // edits made in a form opened since, nor bring back drafts dropped after it was made.
   const update = useCallback(
-    (next: string | ((current: string) => string)) => {
-      const state = latest.current;
-      // An update made just before sign-in settled lands where the text went: the person's draft.
-      const target = state.place === place && state.known && !known ? state : { key, known };
-      const base =
-        state.key === target.key ? state.text : target.known ? readDraft(target.key) : "";
-      const value = typeof next === "function" ? next(base) : next;
-      // Saved here rather than in a render, so a post that lands after the form closed still clears it.
-      if (target.known) writeDraft(target.key, value);
-      latest.current = {
-        key: target.key,
-        place,
-        known: target.known,
-        text: value,
-        version: ++lastVersion,
-      };
-      setDraft(latest.current);
-    },
-    [key, place, known],
+    (next: string | ((current: string) => string)) => updateDraft({ key, known, since }, next),
+    [key, known, since],
   );
   return [text, update];
 }

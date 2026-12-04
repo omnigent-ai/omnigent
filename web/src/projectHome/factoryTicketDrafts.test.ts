@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/sessionsApi";
 import {
   clearFactoryDraftsForTests,
+  clearSentFactoryDrafts,
   dropDraftsOnRefusal,
   dropFactoryDrafts,
+  factoryDraftSender,
   useFactoryDraft,
 } from "./factoryTicketDrafts";
 
@@ -37,6 +39,7 @@ afterEach(() => {
   person.owner = "ann@example.com";
   person.known = true;
   person.listeners.clear();
+  vi.restoreAllMocks();
   clearFactoryDraftsForTests();
 });
 
@@ -59,17 +62,91 @@ describe("Factory ticket drafts", () => {
     const reloaded = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     expect(reloaded.result.current[0]).toBe("Half a thought");
     expect(Object.keys(localStorage)).toEqual([]);
+    // Blank text stays in the form but isn't kept.
     act(() => result.current[1]("   "));
+    expect(result.current[0]).toBe("   ");
     expect(stored()).toEqual([]);
   });
 
-  it("saves a change made after the form closed, as a post that lands late does", () => {
-    const { result, unmount } = renderHook(() =>
-      useFactoryDraft("project-1", "ticket-1", "comment"),
-    );
-    act(() => result.current[1]("Posting this"));
-    unmount();
-    result.current[1]((current) => (current === "Posting this" ? "" : current));
+  it("keeps text in the form when this window can't store it", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => result.current[1]("Not stored"));
+    expect(result.current[0]).toBe("Not stored");
+    expect(stored()).toEqual([]);
+  });
+
+  it("applies a closed form's late change to the draft as it stands, keeping a newer form's edits", () => {
+    const draft = () => renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    const posted = (current: string) => (current === "Posting this" ? "" : current);
+    const closed = draft();
+    act(() => closed.result.current[1]("Posting this"));
+    closed.unmount();
+    closed.result.current[1](posted);
+    expect(stored()).toEqual([]);
+    // Edits made in a form opened while the post was pending outlast it.
+    const first = draft();
+    act(() => first.result.current[1]("Posting this"));
+    first.unmount();
+    const reopened = draft();
+    expect(reopened.result.current[0]).toBe("Posting this");
+    act(() => reopened.result.current[1]("Posting this, and more"));
+    act(() => first.result.current[1](posted));
+    expect(reopened.result.current[0]).toBe("Posting this, and more");
+    reopened.unmount();
+    expect(draft().result.current[0]).toBe("Posting this, and more");
+  });
+
+  it("clears what a form sent, once sent, only while every field still holds it", () => {
+    const title = renderHook(() => useFactoryDraft("project-1", null, "title"));
+    const description = renderHook(() => useFactoryDraft("project-1", null, "description"));
+    act(() => {
+      title.result.current[1]("Add an audit log");
+      description.result.current[1]("Who changed what");
+    });
+    const sent = { title: "Add an audit log", description: "Who changed what" };
+    const sender = factoryDraftSender();
+    act(() => description.result.current[1]("Who changed what, and when"));
+    act(() => clearSentFactoryDrafts("project-1", null, sent, sender));
+    expect(title.result.current[0]).toBe("Add an audit log");
+    expect(stored()).toHaveLength(2);
+    act(() => description.result.current[1]("Who changed what"));
+    // Space added around the text alone isn't a change.
+    act(() => title.result.current[1]("Add an audit log "));
+    act(() => clearSentFactoryDrafts("project-1", null, sent, sender));
+    expect(title.result.current[0]).toBe("");
+    expect(description.result.current[0]).toBe("");
+    expect(stored()).toEqual([]);
+  });
+
+  it("clears the drafts of whoever sent them, even once someone else is signed in", () => {
+    const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => anns.result.current[1]("Done"));
+    const ann = factoryDraftSender();
+    person.owner = "sam@example.com";
+    const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => sams.result.current[1]("Done"));
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { comment: "Done" }, ann));
+    expect(sams.result.current[0]).toBe("Done");
+    expect(stored()).toHaveLength(1);
+    person.owner = "ann@example.com";
+    expect(
+      renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
+    ).toBe("");
+  });
+
+  it("clears text sent before sign-in was known from the person it moved to", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => result.current[1]("Typed early"));
+    const early = factoryDraftSender();
+    signInSettles("ann@example.com");
+    expect(stored()).toHaveLength(1);
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { comment: "Typed early" }, early));
+    expect(result.current[0]).toBe("");
     expect(stored()).toEqual([]);
   });
 
@@ -79,7 +156,7 @@ describe("Factory ticket drafts", () => {
     person.owner = "sam@example.com";
     const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => sams.result.current[1]("Sam's draft"));
-    dropFactoryDrafts("project-1");
+    act(() => dropFactoryDrafts("project-1"));
     expect(stored()).toHaveLength(1);
     person.owner = "ann@example.com";
     expect(
@@ -94,13 +171,19 @@ describe("Factory ticket drafts", () => {
     const sams = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => sams.result.current[1]("Sam's draft"));
     // Ann's read was refused after Sam signed in in this window.
-    dropDraftsOnRefusal(new ApiError("No", 403, null), "ann@example.com", "project-1");
+    act(() => dropDraftsOnRefusal(new ApiError("No", 403, null), "ann@example.com", "project-1"));
     expect(
       renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
     ).toBe("Sam's draft");
-    // An expired sign-in keeps the drafts.
-    dropDraftsOnRefusal(new ApiError("Expired", 401, null), "sam@example.com", "project-1");
+    // An expired sign-in keeps the drafts; a project that's gone drops them.
+    act(() =>
+      dropDraftsOnRefusal(new ApiError("Expired", 401, null), "sam@example.com", "project-1"),
+    );
     expect(stored()).toHaveLength(1);
+    act(() =>
+      dropDraftsOnRefusal(new ApiError("Not found", 404, null), "sam@example.com", "project-1"),
+    );
+    expect(stored()).toEqual([]);
   });
 
   it("doesn't let a queued save of moved text undo a newer edit", () => {
@@ -143,16 +226,23 @@ describe("Factory ticket drafts", () => {
 
   it("drops a ticket's or a whole project's drafts once the viewer is refused them", () => {
     const write = (projectId: string, ticketId: string | null) => {
-      const { result } = renderHook(() => useFactoryDraft(projectId, ticketId, "comment"));
+      const { result, unmount } = renderHook(() => useFactoryDraft(projectId, ticketId, "comment"));
       act(() => result.current[1](`Draft for ${projectId}/${ticketId}`));
+      unmount();
+      return result.current[1];
     };
-    write("project-1", "ticket-1");
+    const ticket1 = write("project-1", "ticket-1");
     write("project-1", "ticket-2");
-    write("project-1", null);
+    const newTicket = write("project-1", null);
     write("project-2", "ticket-1");
-    dropFactoryDrafts("project-1", "ticket-1");
+    act(() => dropFactoryDrafts("project-1", "ticket-1"));
     expect(stored()).toHaveLength(3);
-    dropFactoryDrafts("project-1");
+    // A post that lands after the drop, keeping text it wasn't sent with, doesn't bring it back.
+    act(() => ticket1((current) => current || "Typed while posting"));
+    act(() => ticket1("Typed while posting"));
+    expect(stored()).toHaveLength(3);
+    act(() => dropFactoryDrafts("project-1"));
+    act(() => newTicket("Typed while filing"));
     expect(stored()).toHaveLength(1);
     expect(
       renderHook(() => useFactoryDraft("project-2", "ticket-1", "comment")).result.current[0],
@@ -172,7 +262,7 @@ describe("Factory ticket drafts", () => {
     ).toBe("");
   });
 
-  it("keeps text typed before sign-in is known in the form only, then moves it to the person", () => {
+  it("keeps text typed before sign-in is known out of storage, then moves it to the person", () => {
     person.owner = "(signed out)";
     person.known = false;
     const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
@@ -196,6 +286,20 @@ describe("Factory ticket drafts", () => {
     act(() => result.current[1]("Typed early"));
     signInSettles("ann@example.com");
     expect(result.current[0]).toBe("Ann's draft");
+  });
+
+  it("drops text typed before sign-in was known along with a refused project's drafts", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const early = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    act(() => early.result.current[1]("Typed early"));
+    early.unmount();
+    signInSettles("ann@example.com");
+    // The person's read is refused before any form moves the early text to them.
+    act(() => dropFactoryDrafts("project-1", undefined, "ann@example.com"));
+    const { result } = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    expect(result.current[0]).toBe("");
+    expect(stored()).toEqual([]);
   });
 
   it("keeps early text once a single-user server answers, though the owner stays the same", () => {
