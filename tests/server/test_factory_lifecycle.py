@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,7 +18,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlPreference, SqlProjectShare, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProject, SqlProjectShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -32,7 +34,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -63,7 +65,7 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=SqlAlchemyProjectStore(db_uri),
+        project_store=overrides.pop("project_store", None) or SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
         **overrides,
@@ -74,8 +76,8 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
 async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    def make(features: str) -> tuple[FastAPI, httpx.AsyncClient]:
-        app = _app(db_uri, tmp_path, features)
+    def make(features: str, **overrides: Any) -> tuple[FastAPI, httpx.AsyncClient]:
+        app = _app(db_uri, tmp_path, features, **overrides)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         return app, client
@@ -146,6 +148,87 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
     )
     assert response.status_code == 200, response.text
     return response.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
+    _app, client = client_for("")
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "project_delete_statements.json").read_text()
+    )
+    dialect = "postgresql" if engine.dialect.name == "cockroachdb" else engine.dialect.name
+    assert statements == expected[dialect]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
+@pytest.mark.parametrize("initially_ready", [False, True])
+async def test_project_delete_reads_table_readiness_once(
+    client_for: Any, db_uri: str, features: str, initially_ready: bool
+) -> None:
+    reads: list[bool] = []
+
+    def ready() -> bool:
+        value = initially_ready if not reads else not initially_ready
+        reads.append(value)
+        return value
+
+    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=ready)
+    app, client = client_for(features, project_store=projects)
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    assert reads == [initially_ready]
+    assert statements
+    tables = {
+        table
+        for sql in statements
+        for table in re.findall(r"(?:FROM|JOIN|UPDATE|INTO) (\w+)", sql)
+    }
+    if initially_ready:
+        assert {"project_tickets", "project_shares", "project_identities"} <= tables
+    else:
+        assert tables == {"projects"}
+        assert app.state.factory._stores == {}
+    assert projects.factory_tables_ready() is not initially_ready
+
+
+def test_direct_project_cleanup_skips_unready_tables(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: False)
+    app = _app(db_uri, tmp_path, "factory", project_store=projects)
+    project = Project(
+        id=uuid.uuid4().hex, name="Cleanup", user_id=None, created_at=0, config={"factory": {}}
+    )
+    factory = app.state.factory
+    try:
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+            assert factory.project_cleanup_users(project) == [RESERVED_USER_LOCAL]
+            assert factory.prepare_project_deletion(project)
+            assert factory.delete_project_data(project)
+    finally:
+        factory.close()
+    assert statements == []
 
 
 @pytest.mark.asyncio

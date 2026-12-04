@@ -3045,6 +3045,7 @@ def create_app(
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
             ),
+            factory_tables_ready=project_store.factory_tables_ready,
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,

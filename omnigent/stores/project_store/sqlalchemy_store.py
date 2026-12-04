@@ -5,7 +5,9 @@ from __future__ import annotations
 import builtins
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import zstandard
@@ -178,6 +180,9 @@ class SqlAlchemyProjectStore(ProjectStore):
         super().__init__(storage_location)
         self._access_provider = access_provider
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
+        self._deletion_tables_ready: ContextVar[bool | None] = ContextVar(
+            "project_deletion_tables_ready", default=None
+        )
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine,
@@ -191,6 +196,20 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         self._access_provider = provider
+
+    def factory_tables_ready(self) -> bool:
+        """Return the current readiness, or this deletion's saved decision."""
+        ready = self._deletion_tables_ready.get()
+        return self._factory_tables_ready() if ready is None else ready
+
+    @contextmanager
+    def project_deletion_scope(self) -> Iterator[None]:
+        """Share one readiness decision across the route and its worker-thread calls."""
+        token = self._deletion_tables_ready.set(self.factory_tables_ready())
+        try:
+            yield
+        finally:
+            self._deletion_tables_ready.reset(token)
 
     def _name_taken(
         self,
@@ -382,7 +401,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             if row is None or row.user_id != user_id:
                 return False
-            if FACTORY_CONFIG_KEY in decode_config(row.config) and self._factory_tables_ready():
+            if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
                 from omnigent.factory.seen import seen_key
                 from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets

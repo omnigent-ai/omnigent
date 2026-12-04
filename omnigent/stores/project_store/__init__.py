@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 if TYPE_CHECKING:
@@ -48,6 +49,15 @@ class ProjectStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+
+    def factory_tables_ready(self) -> bool:
+        """Stores without a Factory-table gate keep their existing deletion behavior."""
+        return True
+
+    @contextmanager
+    def project_deletion_scope(self) -> Iterator[None]:
+        """Allow stores with a readiness gate to snapshot it for a project deletion."""
+        yield
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         """Bind the server's provider for stores that clean up grants during deletion."""

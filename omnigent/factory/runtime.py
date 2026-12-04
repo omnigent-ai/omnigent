@@ -244,6 +244,8 @@ class FactoryRuntime:
         path on top of the flag and the project's opt-in; ``None`` is always ready.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
+    :param factory_tables_ready: Whether project deletion may use Factory tables.
+        The server shares the project store's readiness snapshot. None means True.
     """
 
     def __init__(
@@ -265,8 +267,10 @@ class FactoryRuntime:
         beta_ready: Callable[[], bool] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
+        factory_tables_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._storage_location = storage_location
+        self._tables_ready = factory_tables_ready or (lambda: True)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.agent_store = agent_store
         self.agent_cache = agent_cache
@@ -310,6 +314,10 @@ class FactoryRuntime:
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
         return self._enabled_for(owner_id)
+
+    def tables_ready(self) -> bool:
+        """Whether project deletion may use Factory tables."""
+        return self._tables_ready()
 
     def record_usage(
         self,
@@ -1280,7 +1288,7 @@ class FactoryRuntime:
     def prepare_project_deletion(self, project: Project) -> bool:
         """Drain files, folders and file comments while the project still exists so
         incomplete cleanup can retry."""
-        if FACTORY_CONFIG_KEY not in project.config:
+        if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
@@ -1301,7 +1309,7 @@ class FactoryRuntime:
         :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
-        if FACTORY_CONFIG_KEY not in project.config:
+        if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
@@ -1406,6 +1414,8 @@ class FactoryRuntime:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]
+        if not self.tables_ready():
+            return users
         after: str | None = None
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
             page = self._access_provider.grants(project, after=after, limit=SHARED_PROJECT_PAGE)

@@ -75,7 +75,7 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
     lock = "" if dialect == "sqlite" else " FOR UPDATE"
     limit = " LIMIT ? OFFSET ?" if dialect == "sqlite" else " LIMIT ?"
     hint = " FORCE INDEX (PRIMARY)" if dialect == "mysql" else ""
-    preference_key = "key" if dialect == "postgresql" else '"key"'
+    preference_key = "key" if dialect in {"postgresql", "cockroachdb"} else '"key"'
     expected = (
         ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"]
         if dialect == "sqlite"
