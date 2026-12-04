@@ -330,6 +330,30 @@ async def test_multipart_create_host_id_requires_workspace(
     assert "workspace required" in resp.text
 
 
+@pytest.mark.parametrize("flag", ["is_meta", "user_authored"])
+async def test_multipart_create_refuses_server_only_initial_flags(
+    client: httpx.AsyncClient, flag: str
+) -> None:
+    """Multipart create metadata refuses server-only message flags with 400."""
+    resp = await _multipart_create(
+        client,
+        {
+            "host_type": "managed",
+            "initial_input": {
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                    flag: True,
+                },
+            },
+        },
+        agent_name="bundle-server-flag-agent",
+    )
+    assert resp.status_code == 400, resp.text
+    assert flag in resp.text, resp.text
+
+
 @pytest.mark.parametrize(
     ("bundle", "capable", "readiness", "expected_status"),
     [

@@ -595,6 +595,41 @@ async def test_client_message_cannot_set_server_only_flags(
 
 
 @pytest.mark.asyncio
+async def test_explicit_false_server_only_flags_are_accepted(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that always sends the flags as false still posts a normal message."""
+    from omnigent.server.routes import sessions as sessions_mod
+
+    async def _stub(*_: Any, **__: Any) -> _CaptureRunnerClient:
+        return _CaptureRunnerClient()
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub)
+    monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", _noop_relay_ready)
+    session_id = _seed_shared_session(db_uri, {"alice@example.com": LEVEL_EDIT})
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "is_meta": False,
+                "user_authored": False,
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        },
+        headers={"X-Forwarded-Email": "alice@example.com"},
+    )
+    assert resp.status_code == 202, resp.text
+    items = await asyncio.to_thread(SqlAlchemyConversationStore(db_uri).list_items, session_id)
+    [persisted] = items.data
+    assert persisted.data.is_meta is False
+
+
+@pytest.mark.asyncio
 async def test_bound_runner_message_keeps_internal_meta_flag(
     auth_client: httpx.AsyncClient,
     db_uri: str,
@@ -633,6 +668,7 @@ async def test_bound_runner_message_keeps_internal_meta_flag(
     [persisted] = items.data
     assert persisted.data.is_meta is True
     assert persisted.data.user_authored is False
+    assert [event["is_meta"] for event in forwarded] == [True]
 
 
 @pytest.mark.asyncio
