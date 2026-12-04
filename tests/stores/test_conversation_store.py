@@ -53,6 +53,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 _SEARCHER = "searcher@example.com"
 
@@ -4009,16 +4010,8 @@ def test_cascade_delete_removes_descendants(
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
     )
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", record)
-    try:
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         asyncio.run(conversation_store.delete_conversation(parent.id))
-    finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", record)
     # MySQL 8.4 fails a recursive CTE whose temporary table is created on disk.
     assert not [statement for statement in statements if "RECURSIVE" in statement.upper()]
     assert conversation_store.get_conversation(parent.id) is None
