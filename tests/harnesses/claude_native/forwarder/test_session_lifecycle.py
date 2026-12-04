@@ -1001,9 +1001,13 @@ async def test_forwarder_mirrors_external_session_id_after_hook_event(
 @pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_a_failing_external_session_id_patch_backs_off_instead_of_retrying_every_poll(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A slow server got the PATCH every poll; it now waits out a backoff between tries."""
+    # The backoff runs on a clock only this test moves: rendering the failure's traceback
+    # can take longer than the 1 s backoff, which would make the next poll due on its own.
+    now = [1000.0]
+    monkeypatch.setattr(forwarder.time, "monotonic", lambda: now[0])
     bridge_dir = tmp_path / "bridge"
     record_hook_event(
         bridge_dir, {"hook_event_name": "StopFailure", "session_id": "claude-sid-backoff"}
@@ -1022,7 +1026,7 @@ async def test_a_failing_external_session_id_patch_backs_off_instead_of_retrying
     key = forwarder._EXTERNAL_SESSION_ID_RETRY_KEY
 
     def make_due() -> None:
-        retries._entries[key].next_attempt_at = 0.0
+        now[0] = retries._entries[key].next_attempt_at
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), base_url="http://server.test"
