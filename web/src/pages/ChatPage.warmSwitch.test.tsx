@@ -56,8 +56,25 @@ import * as alwaysSteer from "@/lib/alwaysSteerPreferences";
 import { resetStreamSlotManager } from "@/store/streamSlots";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
+import type * as NativeBridgeModule from "@/lib/nativeBridge";
+import { acceptLaunchOffer } from "@/shell/floatingComposer/floatingLaunch";
 import { setSplitOnScreen } from "@/shell/chatPaneToolbarHost";
 import { ChatPage } from "./ChatPage";
+
+// The desktop shell's floating-panel bridge, present only in the launch hand-off test.
+const launchShell = vi.hoisted(() => ({
+  current: undefined as
+    | {
+        takeLaunchOffer: ReturnType<typeof vi.fn>;
+        confirmLaunchOffer: ReturnType<typeof vi.fn>;
+        declineLaunchOffer: ReturnType<typeof vi.fn>;
+      }
+    | undefined,
+}));
+vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof NativeBridgeModule>()),
+  floatingComposerBridge: () => launchShell.current,
+}));
 
 // Observe the committed menu destination without replacing its real actions.
 vi.mock("@/shell/HeaderConversationMenu", async (importOriginal) => {
@@ -441,6 +458,7 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   consumePendingInitialPrompt("conv_a");
+  launchShell.current = undefined;
   useChatStore.setState(initialStoreState);
   commitLog.length = 0;
   if (vi.isFakeTimers()) vi.clearAllTimers();
@@ -1002,6 +1020,76 @@ describe("ChatPage warm switch", () => {
     expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
     expect(transcriptNode()).not.toBe(surfaceBefore);
   });
+
+  it.each([false, true])(
+    "shows a floating-panel launch's prompt and Working until its send (route committed first: %s)",
+    async (routeFirst) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      initChatStore(qc);
+      seedLiveEntry("conv_a", "alpha transcript");
+      // conv_c is the launched session, never opened here; its snapshot never lands, so the
+      // page would show the hydrating placeholder for it.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise<Response>(() => {})),
+      );
+      const send = vi.fn().mockResolvedValue(undefined);
+      useChatStore.setState({ send });
+      renderPage(qc, { deferNavigation: true });
+      await screen.findByText("alpha transcript");
+      launchShell.current = {
+        takeLaunchOffer: vi
+          .fn()
+          .mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
+        confirmLaunchOffer: vi.fn().mockResolvedValue(true),
+        declineLaunchOffer: vi.fn().mockResolvedValue(true),
+      };
+
+      // The shell routes the page, then offers it the launch's message, usually while the route
+      // still renders, so no page is listening for conv_c yet.
+      window.history.pushState({}, "", "/c/conv_c");
+      const commitRoute = () =>
+        fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+      if (routeFirst) {
+        commitRoute();
+        expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
+      }
+      await act(() => acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" }));
+
+      expect(launchShell.current.declineLaunchOffer).not.toHaveBeenCalled();
+      expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
+      expect(useChatStore.getState()).toMatchObject({
+        conversationId: "conv_c",
+        loadingConversation: true,
+      });
+      expect(screen.queryByText("Loading conversation…")).toBeNull();
+      expect(screen.getByText("Fix the build")).toBeInTheDocument();
+      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+
+      if (!routeFirst) commitRoute();
+      expect(commitLog.at(-1)).toMatchObject({
+        urlConvId: "conv_c",
+        activeConversationId: "conv_c",
+      });
+      expect(screen.queryByText("Loading conversation…")).toBeNull();
+      expect(screen.getByText("Fix the build")).toBeInTheDocument();
+      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+
+      // Once the session loads, the page sends the prompt once, under the bubble showing it.
+      act(() =>
+        conversationRegistry
+          .peek("conv_c")!
+          .setState({ loadingConversation: false, boundAgentId: "agent_example" }),
+      );
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      const [bubble] = useChatStore.getState().pendingUserMessages;
+      expect(send).toHaveBeenCalledWith("Fix the build", "agent_example", [], {
+        pinnedConversationId: "conv_c",
+        reusePendingTempId: bubble!.tempId,
+      });
+    },
+  );
 
   it("keeps C mounted through two warm clicks before the router commits", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });

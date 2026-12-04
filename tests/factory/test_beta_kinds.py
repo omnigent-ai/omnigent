@@ -24,7 +24,15 @@ DOC_KINDS = {
     "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
     "slack_binding": (105, 50, "id", "project", 2.0, 20, None),
     "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
-    "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30),
+    "slack_msg": (
+        107,
+        30000,
+        "'r':reply_id | hour:slack_id:slack_ts:reply_id",
+        "project",
+        2.0,
+        20,
+        30,
+    ),
     "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
     "memory": (110, 1000, "hash", "project", 2.0, 20, None),
     "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
@@ -152,3 +160,31 @@ def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
         ).ttl_days
         == ttl
     )
+
+
+def test_reply_keys_hold_only_an_hour_a_channel_a_thread_timestamp_and_a_reply_id() -> None:
+    key = kinds.DOC_KINDS["slack_msg"].key
+    assert key.matches("r:" + "a" * 64)
+    assert key.matches("h0500000:C0123ABC:1700000000.000100:r-1")
+    longest = f"h9999999:{'C' * 32}:{'9' * 12}.{'9' * 8}:{'a' * 64}"
+    assert key.matches(longest)
+    assert len(longest.encode()) == BETA_FACTORY_DOC_KEY_MAX_BYTES == 128
+    for wrong in (
+        "r:Reply",
+        "r:" + "a" * 65,
+        "r:a:b",
+        "r:",
+        "h500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:r1",
+        "h0500000:C0123ABC:1700000000.000100:",
+        "h:0500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:1700000000.000100:r1",
+        f"h0500000:{'C' * 33}:1700000000.000100:r1",
+        "h0500000:channel:1700000000.000100:r1",
+        "h0500000:C0123ABC:1700000000:r1",
+        f"h0500000:C0123ABC:{'9' * 13}.000100:r1",
+        f"h0500000:C0123ABC:1700000000.{'9' * 9}:r1",
+        "h0500000:C0123ABC:1700000000.000100:" + "a" * 65,
+        "x:r1",
+    ):
+        assert not key.matches(wrong), wrong

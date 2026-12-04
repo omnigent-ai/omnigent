@@ -1649,7 +1649,7 @@ async def test_registration_timeout_fences_prompt_before_provider_hint(
         name="late-host",
         user_id="local",
         token="launch-token",
-        token_expires_at=2**31,
+        token_expires_at=2**31 - 1,
         provider=fake.provider,
         sandbox_id="late-sandbox",
     )

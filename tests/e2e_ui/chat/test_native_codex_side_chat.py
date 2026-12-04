@@ -157,18 +157,37 @@ def test_native_codex_side_chat_inherits_context_and_closes_independently(
     expect(settings).to_be_visible(timeout=30_000)
     settings.click()
     page.get_by_test_id("side-chat-model-edit").click()
-    option = page.locator('[data-model-id$="gpt-6-sol"]')
+    option = page.locator(
+        f"[data-model-id]:not([data-model-id={json.dumps(first_requests[0]['model'])}])"
+    ).first
     selected_model = option.get_attribute("data-model-id")
     assert selected_model and selected_model != first_requests[0]["model"]
     with page.expect_response(f"**/v1/sessions/{child_id}") as picked_model:
-        option.click()
+        page.locator(f"[data-model-id={json.dumps(selected_model)}]").click()
     assert picked_model.value.ok
+    selected_model_option = next(
+        model for model in parent["model_options"] if model["id"] == selected_model
+    )
+    checked_effort = page.locator('[data-effort-level][data-state="checked"]')
+    current_effort = (
+        checked_effort.get_attribute("data-effort-level")
+        if checked_effort.count()
+        else selected_model_option["defaultReasoningEffort"]
+    )
+    selected_effort = next(
+        effort["reasoningEffort"]
+        for effort in reversed(selected_model_option["supportedReasoningEfforts"])
+        if effort["reasoningEffort"] != current_effort
+    )
+    assert selected_effort
+    effort_option = page.locator(f"[data-effort-level={json.dumps(selected_effort)}]")
+    selected_effort_label = effort_option.inner_text()
     with page.expect_response(f"**/v1/sessions/{child_id}") as picked_effort:
-        page.locator('[data-effort-level="max"]').click()
+        effort_option.click()
     assert picked_effort.value.ok
     page.keyboard.press("Escape")
-    expect(settings).to_contain_text("Max")
-    expected_followup_effort = "max"
+    expect(settings).to_contain_text(selected_effort_label)
+    expected_followup_effort = selected_effort
     if mobile:
         # A cleared pick must reset the thread's effort rather than inherit the previous turn.
         reset = httpx.patch(
@@ -178,11 +197,7 @@ def test_native_codex_side_chat_inherits_context_and_closes_independently(
         )
         reset.raise_for_status()
         assert reset.json()["reasoning_effort"] is None
-        expected_followup_effort = next(
-            model["defaultReasoningEffort"]
-            for model in parent["model_options"]
-            if model["id"] == selected_model
-        )
+        expected_followup_effort = selected_model_option["defaultReasoningEffort"]
     page.get_by_test_id("side-chat-input").fill(followup)
     expect(page.get_by_test_id("side-chat-send")).to_be_enabled(timeout=30_000)
     page.get_by_test_id("side-chat-send").click()

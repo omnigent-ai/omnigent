@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
     EVENT_PAGE_MAX,
@@ -28,6 +29,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
 )
+from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT
 
 #: Default page of the ticket and activity listings.
@@ -67,6 +69,18 @@ class Label(BaseModel):
     value: str = Field(default="", max_length=tickets.LABEL_VALUE_MAX_CHARS)
 
 
+class Output(BaseModel):
+    """A pull request the ticket's work opened, listed on the ticket with its live state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["pull_request"]
+    url: str = Field(min_length=1, max_length=OUTPUT_URL_MAX_CHARS)
+
+
+_OUTPUTS = "Pull requests to list on the ticket; add each one the work opens once."
+
+
 class TicketCreate(BaseModel):
     """A new ticket; it starts in the project's first stage unless another is named."""
 
@@ -97,6 +111,9 @@ class TicketEdit(BaseModel):
     comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
+    outputs: list[Output] = Field(
+        default_factory=list, max_length=OUTPUTS_MAX, description=_OUTPUTS
+    )
 
 
 class CommentCreate(BaseModel):
@@ -107,6 +124,9 @@ class CommentCreate(BaseModel):
     text: str = Field(min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
+    outputs: list[Output] = Field(
+        default_factory=list, max_length=OUTPUTS_MAX, description=_OUTPUTS
+    )
 
 
 class SeenMark(BaseModel):
@@ -360,6 +380,34 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             newest_first=newest_first,
         )
         return _listing(page)
+
+    @router.get(ticket_path + "/pull-requests")
+    async def list_pull_requests(
+        request: Request, ticket_id: TicketId, caller: reader, after: Cursor = None
+    ) -> dict[str, Any]:
+        """One page of the ticket's linked pull requests, newest first, without reading
+        GitHub; ``next_cursor`` continues with older ones."""
+        page = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
+        return _listing(page)
+
+    @router.get(ticket_path + "/pull-requests/status")
+    async def pull_request_statuses(
+        request: Request, ticket_id: TicketId, caller: person, after: Cursor = None
+    ) -> dict[str, Any]:
+        """Live GitHub state and CI of the ticket's linked pull requests, read-only, for a
+        person: agents don't read GitHub through it with their user's account.
+
+        Read as the caller's connected GitHub account, else without credentials, and
+        cached per account, for the listing page at the same ``after``. A PR GitHub won't
+        show is left out; its link stays.
+        """
+        linked = await run(request, caller, tickets.pull_requests, ticket_id, after=after)
+        urls = [pr["url"] for pr in linked["data"]]
+        if not any(github_pr_status.is_github_pull_request(url) for url in urls):
+            return {"object": "list", "data": []}
+        scope, token = await github_pr_status.viewer_credential(request.app.state, caller.user_id)
+        statuses = await github_pr_status.pull_request_statuses(urls, scope=scope, token=token)
+        return {"object": "list", "data": statuses}
 
     @router.get(ticket_path + "/sessions")
     async def list_sessions(

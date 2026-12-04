@@ -47,7 +47,7 @@ def _claim_key(project: str) -> str:
 
 
 def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
-    """One document of every kind, an event of every stream and an item of every queue.
+    """Every key shape of every kind, an event of every stream and an item of every queue.
 
     Each claim is written with the document that holds it, through the paired write.
     """
@@ -58,7 +58,9 @@ def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
             payload = {"v": 1, holder.key_field: _claim_key(project)}
             assert store.put_with_claim(project, holder.kind, key, payload, claim_kind=name)
         elif name not in paired_kinds():
-            assert store.put_doc(scopes[kind.scope], name, kind.key.example(), {"v": 1}) is True
+            for shape in kind.key.shapes:
+                key = ":".join(part.example for part in shape)
+                assert store.put_doc(scopes[kind.scope], name, key, {"v": 1}) is True
     for stream in kinds.EVENT_STREAMS:
         assert store.append_events(project, stream, [{"v": 1}]) == 1
     for queue in kinds.QUEUES:
