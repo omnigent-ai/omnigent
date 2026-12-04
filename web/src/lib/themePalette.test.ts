@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { UNFOCUSED_SELECTION_STRENGTH } from "@/shell/codeMirror/codeMirrorTheme";
 import { setEmbedRoot, setEmbedScopeRoot } from "./host";
 import {
   applyThemePalette,
@@ -16,7 +17,7 @@ const STORAGE_KEY = "omnigent:ui-theme-palette";
 
 type Rgb = [number, number, number];
 
-/** Parses the `#rrggbb` and `rgba(r, g, b, a)` forms the palettes use. */
+/** Parses the `#rrggbb`, `rgba(r, g, b, a)` and `rgb(r g b / a%)` forms the palettes use. */
 function parseColor(value: string): { rgb: Rgb; alpha: number } {
   const hex = /^#([0-9a-f]{6})$/i.exec(value);
   if (hex) {
@@ -24,10 +25,17 @@ function parseColor(value: string): { rgb: Rgb; alpha: number } {
     return { rgb: rgb as Rgb, alpha: 1 };
   }
   const rgba = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(value);
-  if (!rgba) throw new Error(`unsupported color: ${value}`);
+  if (rgba) {
+    return {
+      rgb: [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])],
+      alpha: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    };
+  }
+  const spaced = /^rgb\(([\d.]+) ([\d.]+) ([\d.]+) \/ ([\d.]+)%\)$/.exec(value);
+  if (!spaced) throw new Error(`unsupported color: ${value}`);
   return {
-    rgb: [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])],
-    alpha: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    rgb: [Number(spaced[1]), Number(spaced[2]), Number(spaced[3])],
+    alpha: Number(spaced[4]) / 100,
   };
 }
 
@@ -244,6 +252,20 @@ describe("themePalette", () => {
     }
   });
 
+  // A muted session's sidebar title differs from other titles only in this colour
+  // while a status badge hides its bell, so it must stay visibly dimmer.
+  it.each(PALETTES)("keeps $label muted sidebar titles visibly dimmer", (palette) => {
+    for (const mode of ["light", "dark"] as const) {
+      const { background, sidebar, sidebarForeground, mutedForeground } = palette.tokens[mode];
+      const label = `${palette.label} ${mode}`;
+      const surface = composite(parseColor(sidebar), parseColor(background).rgb);
+      const title = composite(parseColor(sidebarForeground), surface);
+      const muted = composite(parseColor(mutedForeground), surface);
+      expect(contrast(muted, surface), label).toBeLessThan(contrast(title, surface));
+      expect(contrast(title, muted), label).toBeGreaterThanOrEqual(1.5);
+    }
+  });
+
   it("keeps Solarized menu highlights distinct from popover surfaces", () => {
     const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
 
@@ -272,6 +294,48 @@ describe("themePalette", () => {
         label,
       ).toBeGreaterThanOrEqual(4.5);
       expect(deltaE(highlight, page), label).toBeGreaterThanOrEqual(8);
+    }
+  });
+
+  // The viewer paints its selection as a layer under the text, so the wash must show on its own.
+  // Focused, the page's text selection also recolours the text; unfocused, the wash fades and
+  // the code keeps its own colour.
+  it.each(PALETTES)("keeps $label code selection visible and its code readable", (palette) => {
+    for (const mode of ["light", "dark"] as const) {
+      const { background, foreground, primary, selectionForeground, codeSelection } =
+        palette.tokens[mode];
+      const label = `${palette.label} ${mode}`;
+      const page = parseColor(background).rgb;
+      const wash = parseColor(codeSelection);
+      expect(wash.rgb, label).toEqual(parseColor(primary).rgb);
+      expect(wash.alpha, label).toBeLessThan(1);
+      const states = [
+        {
+          state: "focused",
+          alpha: wash.alpha,
+          text: selectionForeground,
+          minDeltaE: 10,
+          kept: 0.6,
+        },
+        {
+          state: "unfocused",
+          alpha: wash.alpha * UNFOCUSED_SELECTION_STRENGTH,
+          text: foreground,
+          minDeltaE: 8,
+          kept: 0.7,
+        },
+      ];
+      for (const { state, alpha, text, minDeltaE, kept } of states) {
+        const highlight = composite({ rgb: wash.rgb, alpha }, page);
+        const textColor = parseColor(text).rgb;
+        const where = `${label} ${state}`;
+        expect(deltaE(highlight, page), where).toBeGreaterThanOrEqual(minDeltaE);
+        expect(contrast(highlight, page), where).toBeGreaterThanOrEqual(1.12);
+        expect(
+          contrast(textColor, highlight) / contrast(textColor, page),
+          where,
+        ).toBeGreaterThanOrEqual(kept);
+      }
     }
   });
 });

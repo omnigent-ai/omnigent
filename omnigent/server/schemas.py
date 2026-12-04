@@ -842,6 +842,30 @@ class SessionResourcePaginatedList(BaseModel):
     has_more: bool = False
 
 
+class TerminalShellState(BaseModel):
+    """Whether a session terminal runs anything besides its login shell.
+
+    Only what a close confirmation needs: never a pid, an argument or another process.
+    """
+
+    state: Literal["idle", "busy", "unknown"] = Field(
+        description="`idle`: only the login shell runs, with no other process; a loop of "
+        "shell builtins still reads idle. `busy`: something else does. `unknown`: it "
+        "couldn't be told in time, or the terminal doesn't run a shell; treat it as busy."
+    )
+    foreground: str | None = Field(
+        default=None,
+        description="When busy, the foreground job's command name, e.g. `vim`; cleaned and "
+        "at most 32 characters. Null when it can't be told.",
+    )
+    background_jobs: int | None = Field(
+        default=None,
+        ge=0,
+        description="When busy, how many other jobs run. Null when jobs can't be told apart, "
+        "as in a sandboxed pane.",
+    )
+
+
 # ── Conversations ───────────────────────────────────────────────
 
 
@@ -1780,6 +1804,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     # main's ordering. Concrete public models narrow the wire type below.
     agent_id: Any
     project_id: str | None = None
+    # A role in a Factory project to start this session as; ignored where Factory is off.
+    project_identity_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
     workflow_id: str | None = None
@@ -2440,6 +2466,12 @@ class SessionResponse(BaseModel):
         family instead of inferring it from the model string (which
         is wrong when the agent declares no model). ``None`` when
         the agent cannot be looked up.
+    :param permission_mode: The permission mode the session is in, in its
+        harness's vocabulary, e.g. ``"auto"`` or ``"approve-for-me"`` (the
+        names ``sys_session_create`` takes). Follows a switch made while it
+        runs to a mode that keeps approval; a mode that skips approval shows
+        only when the session's launch settings select it. ``None`` when the
+        harness has no permission modes or the mode cannot be told.
     :param model_override: Per-session LLM model override,
         e.g. ``"claude-opus-4-7"``. ``None`` means no override is
         active (the agent's ``llm_model`` applies). Set via
@@ -2502,9 +2534,10 @@ class SessionResponse(BaseModel):
         them with a separate ``GET /v1/sessions/{id}`` using
         ``include_usage=true``, ``include_items=false``,
         ``include_liveness=false``, and ``refresh_state=false``.
-    :param native_usage_baseline: Own cumulative token baseline for Pi and Codex
-        side chats, excluding descendants. Available even when display usage
-        aggregation is skipped; ``None`` for other harnesses or older servers.
+    :param native_usage_baseline: Own cumulative usage baseline for Pi, Claude
+        native and Codex side chats, excluding descendants. Available even when
+        display usage aggregation is skipped; ``None`` for other harnesses or
+        older servers.
     :param last_task_error: Error details from the most recently
         failed task. Only present when ``status == "failed"`` and
         the task stored an error. Lets clients display the failure
@@ -2545,8 +2578,10 @@ class SessionResponse(BaseModel):
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks
-        keep ids that still resolve under this session. Empty when nothing
-        failed.
+        keep ids that still resolve under this session. Each also carries
+        ``preceding_item_ids`` and ``following_item_ids``: up to 20 ids each
+        of the transcript items saved just before it (newest first) and just
+        after it (oldest first). Empty when nothing failed.
     :param workspace: Absolute path on disk where the runner cd's,
         e.g. ``"/Users/corey/universe/src/foo"``. Set when the
         session was bound to a host workspace at create-time, or
@@ -2632,6 +2667,7 @@ class SessionResponse(BaseModel):
     root_conversation_id: str | None = None
     llm_model: str | None = None
     harness: str | None = None
+    permission_mode: str | None = None
     model_override: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
@@ -3571,6 +3607,18 @@ class WorkflowRunStarter(BaseModel):
     title: str
 
 
+class WorkflowRunAutomation(BaseModel):
+    """
+    The automation whose scheduled run started a workflow run.
+
+    :param id: The automation's ID, e.g. ``"0123456789abcdef0123456789abcdef"``.
+    :param name: Its name, e.g. ``"Nightly triage"``.
+    """
+
+    id: str
+    name: str
+
+
 class WorkflowRun(BaseModel):
     """
     One run of a saved workflow: a session that started it.
@@ -3597,6 +3645,8 @@ class WorkflowRun(BaseModel):
         ``None`` for someone else's workflow or a deleted one.
     :param started_by: The session that started it, when another session did
         and the caller can read that session.
+    :param automation: The automation whose scheduled run started its session,
+        when the caller owns that automation or it is shared with them.
     :param descendant_runs: The first page of the workflow runs below this one:
         those of the sessions its session started while it was current, then
         theirs, each right after the run that started it. Empty on the runs
@@ -3626,6 +3676,7 @@ class WorkflowRun(BaseModel):
     statuses: list[SessionJournalEntry] = Field(default_factory=list)
     workflow_name: str | None = None
     started_by: WorkflowRunStarter | None = None
+    automation: WorkflowRunAutomation | None = None
     descendant_runs: list[WorkflowRun] = Field(default_factory=list)
     descendant_run_count: int = 0
     descendant_runs_cursor: str | None = None
@@ -3823,6 +3874,10 @@ class SessionListItem(BaseModel):
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
         outstanding elicitations.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -3905,6 +3960,10 @@ class SessionListItem(BaseModel):
     external_session_id: str | None = None
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None
@@ -4029,6 +4088,8 @@ class SessionMessageItem(_SessionItemCommon):
         transcripts; omitted when ``False``.
     :param user_authored: ``True`` for confirmed or conservatively
         preserved user input; omitted when ``False``.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"``
+        for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
@@ -4047,6 +4108,7 @@ class SessionMessageItem(_SessionItemCommon):
     model: str | None = None
     is_meta: bool = False
     user_authored: bool = False
+    origin: str | None = None
     subagent_return_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
@@ -6480,6 +6542,13 @@ class ProjectObject(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SharedProjectObject(ProjectObject):
+    """A shared project with the caller's permission level."""
+
+    shared: Literal[True] = True
+    permission_level: int
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
@@ -6489,6 +6558,8 @@ class ProjectList(BaseModel):
 
     object: Literal["list"] = "list"
     data: list[ProjectObject]
+    shared_projects: list[SharedProjectObject] | None = None
+    shared_next_cursor: str | None = None
 
 
 class SessionProjectSummary(BaseModel):
@@ -6503,11 +6574,14 @@ class SessionProjectSummary(BaseModel):
     :param icon: The project's chosen emoji icon (a unicode grapheme), read
         from its ``config``; ``None`` when unset or for a label-only folder,
         so the sidebar falls back to the default folder glyph.
+    :param muted: Whether the owner muted notifications for every session in
+        the project, read from its ``config``; ``False`` for a label-only folder.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
+    muted: bool = False
 
 
 class CreateProjectRequest(BaseModel):

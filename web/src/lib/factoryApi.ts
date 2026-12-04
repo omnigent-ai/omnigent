@@ -1,0 +1,528 @@
+// Typed client for Factory board routes. Callers must pass the server feature and project gates.
+
+import { authenticatedFetch } from "./identity";
+import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
+import { ApiError, apiErrorFromResponse } from "./sessionsApi";
+
+/**
+ * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
+ * Editors and Managers, including the project owner, may edit the board.
+ */
+export function canEditBoard(level: number): boolean {
+  return level >= LEVEL_EDIT;
+}
+
+/** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
+export type StageOutcome = "done" | "cancelled";
+
+export interface FactoryStage {
+  id: string;
+  name: string;
+  instructions?: string;
+  color?: string | null;
+  icon?: string | null;
+  /** An end stage, which finishes a ticket. Older servers mark only the last stage. */
+  is_complete?: boolean;
+  /** An end stage's outcome, null on active stages; servers without end stages omit it. */
+  outcome?: StageOutcome | null;
+}
+
+/** `PUT /v1/projects/{id}/factory/stages`: the new stages, and where removed stages' tickets go. */
+export interface StageEdit {
+  stages: FactoryStage[];
+  moves: Record<string, string>;
+}
+
+/** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
+export interface FactorySettings {
+  enabled: boolean;
+  mandate: string;
+  stages: { stages: FactoryStage[] };
+  permission_level: number;
+}
+
+export interface TicketLabel {
+  key: string;
+  value: string;
+  /** On a role assignee, as reads show it: the role's id, and whether it's retired or removed. */
+  identity_id?: string;
+  retired?: boolean;
+  removed?: boolean;
+}
+
+/** The open ask on a ticket: why it waits on a person, who it's routed to, and its question. */
+export interface TicketAsk {
+  /** `question`, or the sign-off it waits on. */
+  reason: string;
+  question: string | null;
+  /** The people the server routed it to. */
+  responders?: string[];
+  /** Where its `ask` event sits in the ticket's activity. */
+  position?: number | null;
+  raised_at?: number | null;
+  /** The person who raised it; null when an agent did. */
+  raised_by_user_id?: string | null;
+  raised_by_session_id?: string | null;
+}
+
+export interface Ticket {
+  id: string;
+  title: string;
+  description: string;
+  stage_id: string;
+  labels: TicketLabel[];
+  latest_update: string | null;
+  requested_by: string | null;
+  comment_count: number;
+  last_position: number;
+  updated_at: number;
+  /** The tickets this one lists as related, by id. */
+  related_ids?: string[];
+  /** Present on single-ticket reads and writes. */
+  ask?: TicketAsk | null;
+  /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
+  completed_at?: number | null;
+}
+
+export interface TicketEvent {
+  id: string;
+  position: number;
+  kind: string;
+  user_id: string | null;
+  session_id: string | null;
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface TicketSession {
+  session_id: string;
+  involvement: string | null;
+}
+
+export interface TicketReadState {
+  ticket_id: string;
+  unread: boolean;
+}
+
+export interface StageCount {
+  id: string;
+  count: number;
+  more: boolean;
+}
+
+export interface Page<T> {
+  data: T[];
+  next_cursor: string | null;
+}
+
+export interface TicketEdit {
+  title?: string;
+  description?: string;
+  stage_id?: string;
+  /** Labels to add, replacing same-key ones; the server guards sign-offs and caps the count. */
+  add_labels?: TicketLabel[];
+  remove_labels?: string[];
+}
+
+/** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
+export const factoryKeys = {
+  identities: (projectId: string) => ["factory", projectId, "identities"] as const,
+  settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  board: (projectId: string) => ["factory", projectId, "board"] as const,
+  ticket: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId] as const,
+  /** Every ticket's query, as a prefix of each `ticket` key. */
+  tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
+};
+
+/** A refused write, said plainly: the server stays the judge of who may do what. */
+export function writeErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : "Something went wrong";
+  if (error instanceof ApiError && error.status === 403) return `You can't do this: ${message}`;
+  if (error instanceof ApiError && error.status === 409) return `Not saved: ${message}`;
+  return message;
+}
+
+const PAGE = 50;
+
+function projectPath(projectId: string, rest = ""): string {
+  return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
+}
+
+function ticketPath(projectId: string, ticketId: string, rest = ""): string {
+  return projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}${rest}`);
+}
+
+function query(params: Record<string, string | number | null | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null && value !== undefined) search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await authenticatedFetch(path, init);
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as T;
+}
+
+function send<T>(path: string, method: string, body: unknown): Promise<T> {
+  return request<T>(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function getFactorySettings(projectId: string): Promise<FactorySettings> {
+  return request(projectPath(projectId, "/factory"));
+}
+
+export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
+  return request(projectPath(projectId, "/tickets/summary"));
+}
+
+/** Replace the project's stages, moving removed stages' tickets (Editor). */
+export function editStages(projectId: string, edit: StageEdit): Promise<FactorySettings["stages"]> {
+  return send(projectPath(projectId, "/factory/stages"), "PUT", edit);
+}
+
+/** One page of a stage's tickets, newest first. */
+export function listTickets(
+  projectId: string,
+  stageId: string,
+  after: string | null,
+): Promise<Page<Ticket>> {
+  return request(
+    projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
+  );
+}
+
+/** Which of the same page of a stage's tickets have activity the caller hasn't read. */
+export function getReadState(
+  projectId: string,
+  stageId: string,
+  after: string | null,
+): Promise<Page<TicketReadState>> {
+  return request(
+    projectPath(projectId, `/read-state${query({ stage_id: stageId, after, limit: PAGE })}`),
+  );
+}
+
+/** Tickets whose title or description holds every word of *q*, newest first. */
+export function searchTickets(
+  projectId: string,
+  q: string,
+  after: string | null,
+): Promise<Page<Ticket>> {
+  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`));
+}
+
+export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
+  return request(ticketPath(projectId, ticketId));
+}
+
+/** One page of activity in the requested direction; after continues that direction. */
+export function listTicketEvents(
+  projectId: string,
+  ticketId: string,
+  after: string | null,
+  newestFirst = false,
+  sincePosition?: number,
+): Promise<Page<TicketEvent>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+    ),
+  );
+}
+
+export function listTicketSessions(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<TicketSession>> {
+  return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+/** File a ticket in the project's first stage. */
+export function createTicket(
+  projectId: string,
+  ticket: { title: string; description: string },
+): Promise<Ticket> {
+  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+}
+
+/** Edit or move a ticket (Editor). */
+export function updateTicket(
+  projectId: string,
+  ticketId: string,
+  edit: TicketEdit,
+): Promise<Ticket> {
+  return send(ticketPath(projectId, ticketId), "PATCH", edit);
+}
+
+export function commentOnTicket(
+  projectId: string,
+  ticketId: string,
+  text: string,
+): Promise<{ ticket: Ticket; comment: TicketEvent }> {
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+}
+
+/** Record that the caller has read *ticketId* up to *position*. */
+export function markTicketSeen(
+  projectId: string,
+  ticketId: string,
+  position: number,
+): Promise<{ ticket_id: string; seen_position: number }> {
+  return send(ticketPath(projectId, ticketId, "/seen"), "POST", { position });
+}
+
+/** One page of projects shared with the caller while Factory is enabled. */
+export function listSharedFactoryProjects(
+  after: string | null,
+): Promise<Page<{ id: string; name: string }>> {
+  return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
+}
+
+/** The levels a Factory project is shared at, lowest first, as its share routes name them. */
+export const FACTORY_SHARE_LEVELS = ["viewer", "editor", "manager"] as const;
+export type FactoryShareLevel = (typeof FACTORY_SHARE_LEVELS)[number];
+
+/** A person the project is shared with; its owner always manages it and is never listed. */
+export interface FactoryShare {
+  user_id: string;
+  level: FactoryShareLevel;
+  /** Listed shares only: who granted the current level. */
+  granted_by?: string | null;
+  /** Whether their own Factory flag is on; off, they still use the project at their level. */
+  factory_enabled: boolean;
+}
+
+/** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
+export function canManageShares(level: number): boolean {
+  return level >= LEVEL_MANAGE;
+}
+
+/** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
+export function factorySharesKey(projectId: string) {
+  return ["factory", projectId, "shares"] as const;
+}
+
+/** The share route's page cap. */
+const SHARE_PAGE = 100;
+
+function sharePath(projectId: string, userId?: string): string {
+  const base = projectPath(projectId, "/factory/shares");
+  return userId === undefined ? base : `${base}/${encodeURIComponent(userId)}`;
+}
+
+/** One page of the project's shares, by user id (Manager, in person). */
+export function listFactoryShares(
+  projectId: string,
+  after: string | null,
+): Promise<Page<FactoryShare>> {
+  return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
+}
+
+/** Share the project with a person at *level*, replacing their earlier level (Manager). */
+export function shareFactoryProject(
+  projectId: string,
+  userId: string,
+  level: FactoryShareLevel,
+): Promise<FactoryShare> {
+  return send(sharePath(projectId, userId), "PUT", { level });
+}
+
+/** Take a person's share away; it answers 204 with no body (Manager). */
+export async function revokeFactoryShare(projectId: string, userId: string): Promise<void> {
+  const res = await authenticatedFetch(sharePath(projectId, userId), { method: "DELETE" });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+/** A project identity: a named role whose sessions do the project's work. */
+export interface ProjectIdentity {
+  /** `orchestrator` for the Lead. */
+  id: string;
+  name: string;
+  is_lead: boolean;
+  /** What this identity does in this project. */
+  instructions: string;
+  agent_id?: string | null;
+  /** A sparse overlay on the project's session defaults. */
+  session_overrides: Record<string, unknown>;
+  /** The session bound to the identity; it may have ended since. */
+  active_session_id: string | null;
+  /** Set when an agent created the identity. */
+  created_by_session_id: string | null;
+  /** Whether it receives the project's routed events. */
+  router: boolean;
+  /** Whether it's the Reviewer the owner chose. */
+  reviewer?: boolean;
+  /**
+   * The owner-only settings that are set, the agent reference included. Only the owner
+   * and the owner's agents see their values; everyone else gets these names only.
+   */
+  owner_set?: string[];
+  retired: { retired_at: number; reason: string } | null;
+}
+
+export interface IdentityPage extends Page<ProjectIdentity> {
+  router_identity_id: string | null;
+  reviewer_identity_id?: string | null;
+}
+
+/** A change to an identity; `session_overrides` replaces the whole overlay. */
+export interface IdentityEdit {
+  agent_id?: string | null;
+  name?: string;
+  instructions?: string;
+  session_overrides?: Record<string, unknown>;
+}
+
+/** What the start route answers: the identity's session, and whether it just started. */
+export interface IdentitySessionStart {
+  identity_id: string;
+  session_id: string;
+  created: boolean;
+}
+
+/** The Lead's id in the API. */
+export const LEAD_IDENTITY_ID = "orchestrator";
+/** Most identities a project lists at once; the server caps a project well below it. */
+const IDENTITY_PAGE = 100;
+
+/** Change the project's mandate (Manager or owner, in person). */
+export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Turn Factory on or off for the project: the owner only, in person. */
+export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory"), "PUT", { enabled });
+}
+
+function identityPath(projectId: string, identityId: string, rest = ""): string {
+  return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
+}
+
+/** The project's identities, oldest first; one page holds them all. */
+export async function listIdentities(projectId: string): Promise<IdentityPage> {
+  const page = await request<IdentityPage>(
+    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+  );
+  return { ...page, data: page.data.map(normalizeIdentity) };
+}
+
+function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
+  if (identity.agent_id !== null && typeof identity.agent_id !== "string") return identity;
+  // New servers resolve the legacy alias; older servers still require it in the overlay.
+  return {
+    ...identity,
+    session_overrides: Object.fromEntries(
+      Object.entries(identity.session_overrides).filter(([key]) => key !== "agent_id"),
+    ),
+  };
+}
+
+/** Add an identity (Manager or owner). */
+export async function createIdentity(
+  projectId: string,
+  identity: {
+    name: string;
+    instructions: string;
+    agent_id?: string | null;
+    session_overrides?: Record<string, unknown>;
+  },
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
+  );
+}
+
+/** Managers edit roles; only the owner changes agent and credential-bearing settings. */
+export async function updateIdentity(
+  projectId: string,
+  identityId: string,
+  edit: IdentityEdit,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId), "PATCH", edit),
+  );
+}
+
+/** Retire a non-Lead role (Manager in person). */
+export async function retireIdentity(
+  projectId: string,
+  identityId: string,
+  reason: string,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await send<ProjectIdentity>(identityPath(projectId, identityId, "/retire"), "POST", { reason }),
+  );
+}
+
+/** Restore a retired role (Manager in person). */
+export async function restoreIdentity(
+  projectId: string,
+  identityId: string,
+): Promise<ProjectIdentity> {
+  return normalizeIdentity(
+    await request<ProjectIdentity>(identityPath(projectId, identityId, "/restore"), {
+      method: "POST",
+    }),
+  );
+}
+
+/** Delete a non-Lead role (Manager in person); its sessions stay in the project. */
+export function deleteIdentity(
+  projectId: string,
+  identityId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(identityPath(projectId, identityId), { method: "DELETE" });
+}
+
+/**
+ * Open the identity's live session, or start one when it has none (the owner).
+ * The route takes no body: the identity is in the path, and the server applies
+ * only the identity's own settings.
+ */
+export function startIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<IdentitySessionStart> {
+  return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+}
+
+/** Route project events to a role; null restores the server's default. */
+export function setFactoryRouter(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
+  return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
+}
+
+/** Only the owner chooses which role may review changes on their behalf. */
+export function setFactoryReviewer(
+  projectId: string,
+  identityId: string | null,
+): Promise<{ identity_id: string | null }> {
+  return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
+}
+
+/** Most labels a ticket holds; the server refuses more. */
+export const TICKET_LABELS_MAX = 20;
+
+/** One page of the existing tickets *ticketId* lists as related, by id. */
+export function listRelatedTickets(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<Ticket>> {
+  return request(ticketPath(projectId, ticketId, `/related${query({ after, limit: PAGE })}`));
+}

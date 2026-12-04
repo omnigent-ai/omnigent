@@ -21,6 +21,25 @@ import {
 
 afterEach(cleanup);
 
+describe("exact command match ranking", () => {
+  const skills = { "/team-1on1s": "Plan 1:1s", "/team": "Orchestrate a team" };
+
+  it("puts an exact name ahead of longer names that start with it", () => {
+    expect(rankedSlashCommandNames(skills, "team", new Set())).toEqual(["/team", "/team-1on1s"]);
+    expect(rankedSlashCommandNames(skills, "TEAM", new Set())).toEqual(["/team", "/team-1on1s"]);
+  });
+
+  it("keeps the exact name first within its group, and built-ins above skills", () => {
+    const commands = { "/teams-sync": "", "/team-1on1s": "", "/team": "", "/teammate": "" };
+    expect(rankedSlashCommandNames(commands, "team", new Set(["/teammate"]))).toEqual([
+      "/teammate",
+      "/team",
+      "/teams-sync",
+      "/team-1on1s",
+    ]);
+  });
+});
+
 describe("builtin command matching", () => {
   it("matches /new by its command name rather than a display alias", () => {
     expect(rankedSlashCommandNames(BUILTIN_SLASH_COMMANDS, "n")).toContain("/new");
@@ -647,5 +666,20 @@ describe("/mcp panel connection state", () => {
     renderPanel({ mcpServers: [{ name: "wiki", live: { status: "failed" }, liveName: "wiki" }] });
     expect(screen.getByTestId("mcp-live-status-wiki")).toHaveTextContent("Failed");
     expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  });
+});
+
+describe("placement", () => {
+  it("opens above the prompt by default and below its first line when placed below", () => {
+    const { rerender } = render(<SlashCommandMenu {...props} />);
+    expect(screen.getByTestId("slash-command-menu").className).toContain("bottom-full");
+
+    rerender(<SlashCommandMenu {...props} placement="below" />);
+    const menu = screen.getByTestId("slash-command-menu");
+    expect(menu.className).toContain("top-11");
+    expect(menu.className).not.toContain("bottom-full");
+    // Capped to the window, it clips rather than scrolls, leaving its list the only scroller.
+    expect(menu.className).toContain("overflow-hidden");
+    expect(menu.className).not.toContain("overflow-y-auto");
   });
 });

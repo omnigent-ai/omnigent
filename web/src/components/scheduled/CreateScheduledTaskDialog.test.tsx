@@ -50,6 +50,7 @@ import {
   renderTriggerPrompt,
   splitTriggerPrompt,
   stripTriggerHeader,
+  TRIGGER_SOURCES,
   triggerPromptSource,
   updateTriggerWorkerSettings,
   type TriggerSource,
@@ -115,9 +116,11 @@ const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
 const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+const setConversationMuted = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useConversations", () => ({
   useProjects: () => projectsQuery.current,
   useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
   isNavigablePath: (path: string) => path.startsWith("/"),
@@ -344,6 +347,7 @@ beforeEach(() => {
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
   resolveOrCreateProjectId.mockReset();
+  setConversationMuted.mockReset().mockResolvedValue(undefined);
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
   } as unknown as ReturnType<typeof agentsHook.useAvailableAgents>);
@@ -575,6 +579,229 @@ describe("cost limit", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Enter a cost limit greater than zero");
     fireEvent.change(screen.getByLabelText("Cost limit per run (USD)"), { target: { value: "" } });
     expect(submit).toBeEnabled();
+  });
+});
+
+describe("notifications", () => {
+  const supportsNotifications = { info: { scheduled_task_notifications: true } };
+
+  it.each([false, true])(
+    "creates with notifications off only when switched off (%s)",
+    async (off) => {
+      render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, supportsNotifications);
+      const toggle = screen.getByRole("switch", { name: "Notifications" });
+      expect(toggle).toBeChecked();
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "Review new issues" },
+      });
+      if (off) fireEvent.click(toggle);
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      const input = mutateAsync.mock.calls[0][0];
+      if (off) expect(input.notifications).toBe(false);
+      else expect(input).not.toHaveProperty("notifications");
+    },
+  );
+
+  describe("the session the automation keeps", () => {
+    const keptTask = (notifications: boolean) =>
+      scheduledTask({ sessionMode: "continue", sessionId: "conv_kept", notifications });
+    const editing = (notifications: boolean, onOpenChange = vi.fn()) =>
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={onOpenChange}
+          editingTask={keptTask(notifications)}
+        />,
+        supportsNotifications,
+      );
+    const switchControl = () => screen.getByRole("switch", { name: "Notifications" });
+    const save = () => fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    const sentInput = (call = 0) => updateMutateAsync.mock.calls[call][0].input;
+
+    it.each([
+      ["off", true],
+      ["on", false],
+    ])("is muted or unmuted like its menu does when notifications go %s", async (_, before) => {
+      updateMutateAsync.mockResolvedValue(keptTask(!before));
+      editing(before);
+      expect(switchControl()).toHaveAttribute("aria-checked", String(before));
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() =>
+        expect(setConversationMuted).toHaveBeenCalledWith({ id: "conv_kept", muted: before }),
+      );
+      expect(sentInput().notifications).toBe(!before);
+    });
+
+    it("is left alone when the switch is unchanged", async () => {
+      updateMutateAsync.mockResolvedValue(keptTask(false));
+      const onOpenChange = vi.fn();
+      editing(false, onOpenChange);
+      expect(switchControl()).toHaveAttribute("aria-checked", "false");
+      save();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(sentInput()).not.toHaveProperty("notifications");
+      expect(setConversationMuted).not.toHaveBeenCalled();
+    });
+
+    it("is left alone when the update no longer keeps one", async () => {
+      updateMutateAsync.mockResolvedValue({ ...keptTask(false), sessionId: null });
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(setConversationMuted).not.toHaveBeenCalled();
+    });
+
+    it("is waited for before the dialog closes", async () => {
+      let finishMute: () => void = () => {};
+      setConversationMuted.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishMute = resolve;
+        }),
+      );
+      updateMutateAsync.mockResolvedValue(keptTask(false));
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() => expect(setConversationMuted).toHaveBeenCalledTimes(1));
+      expect(onOpenChange).not.toHaveBeenCalled();
+      finishMute();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    });
+
+    describe("when its mute fails after the task saved", () => {
+      // The parent's task stays as it was, so Save compares against what was saved.
+      const failFirstMute = async (onOpenChange = vi.fn()) => {
+        setConversationMuted.mockRejectedValueOnce(
+          new Error("Still saving. Try again in a moment."),
+        );
+        updateMutateAsync.mockResolvedValueOnce(keptTask(false));
+        editing(true, onOpenChange);
+        fireEvent.click(switchControl());
+        save();
+        expect(await screen.findByTestId("create-error")).toHaveTextContent(
+          "Saved, but couldn't update the notifications of the session this automation keeps",
+        );
+        expect(onOpenChange).not.toHaveBeenCalled();
+      };
+
+      it("keeps the dialog open, and Save retries just the mute", async () => {
+        const onOpenChange = vi.fn();
+        await failFirstMute(onOpenChange);
+        save();
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(updateMutateAsync).toHaveBeenCalledTimes(1);
+        expect(setConversationMuted).toHaveBeenCalledTimes(2);
+        expect(setConversationMuted).toHaveBeenLastCalledWith({ id: "conv_kept", muted: true });
+      });
+
+      it("saves and unmutes the final choice when the switch goes back on", async () => {
+        const onOpenChange = vi.fn();
+        await failFirstMute(onOpenChange);
+        updateMutateAsync.mockResolvedValueOnce(keptTask(true));
+        fireEvent.click(switchControl());
+        save();
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(updateMutateAsync).toHaveBeenCalledTimes(2);
+        expect(sentInput(1).notifications).toBe(true);
+        expect(setConversationMuted).toHaveBeenLastCalledWith({ id: "conv_kept", muted: false });
+      });
+
+      it("saves a change made since before it retries the mute", async () => {
+        const onOpenChange = vi.fn();
+        await failFirstMute(onOpenChange);
+        updateMutateAsync.mockResolvedValueOnce({ ...keptTask(false), name: "Renamed" });
+        fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+        save();
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(updateMutateAsync).toHaveBeenCalledTimes(2);
+        expect(sentInput(1)).toMatchObject({ name: "Renamed" });
+        expect(sentInput(1)).not.toHaveProperty("notifications");
+        expect(setConversationMuted).toHaveBeenLastCalledWith({ id: "conv_kept", muted: true });
+      });
+    });
+
+    it.each([
+      ["fails", "before"],
+      ["fails", "during"],
+      ["succeeds", "before"],
+      ["succeeds", "during"],
+    ])(
+      "that %s after Cancel, %s the next automation's Save, leaves that automation alone",
+      async (outcome, when) => {
+        let settleMute: () => void = () => {};
+        setConversationMuted.mockReturnValueOnce(
+          new Promise<void>((resolve, reject) => {
+            settleMute = () =>
+              outcome === "fails"
+                ? reject(new Error("Still saving. Try again in a moment."))
+                : resolve();
+          }),
+        );
+        updateMutateAsync.mockResolvedValueOnce(keptTask(false));
+        const onOpenChange = vi.fn();
+        const view = editing(true, onOpenChange);
+        fireEvent.click(switchControl());
+        save();
+        await waitFor(() => expect(setConversationMuted).toHaveBeenCalledTimes(1));
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        const other = scheduledTask({
+          id: "st_2",
+          sessionMode: "continue",
+          sessionId: "conv_other",
+          notifications: true,
+        });
+        const dialog = (open: boolean, task: typeof other) => (
+          <CreateScheduledTaskDialog open={open} onOpenChange={onOpenChange} editingTask={task} />
+        );
+        view.rerender(dialog(false, keptTask(true)));
+        view.rerender(dialog(true, other));
+        onOpenChange.mockClear();
+        const settleUnseen = async () => {
+          await act(async () => settleMute());
+          expect(screen.queryByTestId("create-error")).toBeNull();
+          expect(onOpenChange).not.toHaveBeenCalled();
+        };
+
+        if (when === "before") await settleUnseen();
+        let finishUpdate: () => void = () => {};
+        updateMutateAsync.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishUpdate = () => resolve({ ...other, name: "Renamed" });
+          }),
+        );
+        fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+        save();
+        await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(2));
+        if (when === "during") await settleUnseen();
+        expect(screen.getByTestId("create-scheduled-task-submit")).toBeDisabled();
+        finishUpdate();
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(updateMutateAsync.mock.calls[1][0].id).toBe("st_2");
+        expect(setConversationMuted).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("is never started by an update that fails", async () => {
+      updateMutateAsync.mockRejectedValue(new Error("The update failed."));
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      expect(await screen.findByTestId("create-error")).toHaveTextContent("The update failed.");
+      expect(setConversationMuted).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+    });
+  });
+
+  it("is hidden from a server that predates it", () => {
+    renderDialog();
+    expect(screen.queryByTestId("task-notifications-field")).toBeNull();
   });
 });
 
@@ -911,6 +1138,29 @@ describe("prompt-first automation setup", () => {
     expect(screen.getByLabelText("Timezone", { exact: true })).toHaveTextContent("Asia/Singapore");
     expect(screen.queryByTestId("schedule-time-picker")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("create-scheduled-task-dialog")).toBeVisible();
+  });
+
+  it("closes the time picker and the Schedule popover together on a click outside both", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, { expandAdvanced: false });
+    openAutomationSection("Schedule");
+    const scheduleTrigger = screen.getByTestId("task-schedule-trigger");
+    expect(scheduleTrigger).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(screen.getByLabelText("Time", { exact: true }));
+    const timePicker = screen.getByTestId("schedule-time-picker");
+    const hours = within(timePicker).getByRole("listbox", { name: "Hours" });
+    // Picking an option lands inside the nested popper: the parent stays open.
+    await userEvent.click(within(hours).getByRole("option", { name: "17" }));
+    expect(screen.getByLabelText("Time", { exact: true })).toHaveValue("05:00 PM");
+    expect(screen.getByTestId("schedule-time-picker")).toBeVisible();
+    expect(scheduleTrigger).toHaveAttribute("aria-expanded", "true");
+    // One click on the form, outside every popper, closes both layers at once.
+    const prompt = screen.getByTestId("task-prompt-input");
+    await userEvent.click(prompt);
+    expect(screen.queryByTestId("schedule-time-picker")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("schedule-fields")).not.toBeInTheDocument();
+    expect(scheduleTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(prompt).toHaveFocus();
     expect(screen.getByTestId("create-scheduled-task-dialog")).toBeVisible();
   });
 });
@@ -1261,6 +1511,19 @@ describe("CreateScheduledTaskDialog prefill (seed-on-open + reset)", () => {
     );
   });
 
+  it("says a prefilled schedule it can't show is unsupported instead of using the default", () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        initialName="Once"
+        initialPrompt="Check it"
+        initialSchedule="FREQ=DAILY;COUNT=1"
+      />,
+    );
+    expect(screen.getByText(/This schedule can.t be edited in this form yet/)).toBeVisible();
+  });
+
   it("starts EMPTY when opened with no initial values (manual path)", () => {
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect((screen.getByTestId("task-name-input") as HTMLInputElement).value).toBe("");
@@ -1434,7 +1697,7 @@ describe("CreateScheduledTaskDialog edit mode", () => {
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
-        editingTask={scheduledTask({ rrule: "FREQ=DAILY;BYHOUR=9,17;BYMINUTE=0" })}
+        editingTask={scheduledTask({ rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=1" })}
       />,
       { collapseAdvanced: true },
     );
@@ -1454,7 +1717,7 @@ describe("CreateScheduledTaskDialog edit mode", () => {
         <CreateScheduledTaskDialog
           open
           onOpenChange={vi.fn()}
-          editingTask={scheduledTask({ rrule: "FREQ=DAILY;BYHOUR=9,17;BYMINUTE=0" })}
+          editingTask={scheduledTask({ rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=1" })}
         />,
       );
       expect(screen.getByRole("alert")).toHaveTextContent("This schedule can't be edited");
@@ -1482,6 +1745,45 @@ describe("CreateScheduledTaskDialog edit mode", () => {
       expect(updateMutateAsync.mock.calls[0][0].input.rrule).toBe(expectedRules[frequency]);
     },
   );
+});
+
+describe("CreateScheduledTaskDialog edit mode for agent-written rules", () => {
+  it("opens a lower-case rule with COUNT first under Ends and keeps it on save", async () => {
+    const rrule = "rrule:count=3;freq=daily;byhour=9;byminute=0";
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ rrule })}
+      />,
+    );
+    expect(screen.getByTestId("task-ending-trigger")).toHaveTextContent("After 3 occurrences");
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.rrule).toBe(rrule);
+  });
+
+  it("opens a rule the visual controls can't show as RRULE text and keeps it on save", async () => {
+    // Reordered, lower-case and zero-padded, so a rebuilt rule would differ byte for byte.
+    const rrule = "byminute=00;FREQ=WEEKLY;BYHOUR=09,10,11,12,13,14,15,16,17;byday=MO,TU,WE,TH,FR";
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ rrule })}
+      />,
+    );
+    expect(screen.queryByText(/can't be edited/)).not.toBeInTheDocument();
+    openAutomationSection("Schedule");
+    expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("RRULE string")).toHaveValue(rrule.toUpperCase());
+    expect(screen.queryByTestId("schedule-error")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.rrule).toBe(rrule);
+  });
 });
 
 describe("CreateScheduledTaskDialog sandbox mode", () => {
@@ -2078,12 +2380,13 @@ describe("CreateScheduledTaskDialog submit", () => {
   );
 
   it.each([
-    { sandbox: false, subhour: true, minimum: 10 },
-    { sandbox: true, subhour: true, minimum: 60 },
-    { sandbox: false, subhour: false, minimum: 60 },
+    { sandbox: false, subhour: true, newSandbox: false, minimum: 10 },
+    { sandbox: true, subhour: true, newSandbox: false, minimum: 60 },
+    { sandbox: true, subhour: true, newSandbox: true, minimum: 10 },
+    { sandbox: false, subhour: false, newSandbox: false, minimum: 60 },
   ])(
-    "offers minutes directly through Interval (sandbox=$sandbox, subhour=$subhour)",
-    async ({ sandbox, subhour, minimum }) => {
+    "offers minutes directly through Interval (sandbox=$sandbox, subhour=$subhour, newSandbox=$newSandbox)",
+    async ({ sandbox, subhour, newSandbox, minimum }) => {
       render(
         <CapabilitiesProvider
           info={{
@@ -2091,6 +2394,7 @@ describe("CreateScheduledTaskDialog submit", () => {
             features: { automations_v2: true },
             managed_sandboxes_enabled: sandbox,
             scheduled_task_subhour: subhour,
+            scheduled_task_subhour_new_sandbox: newSandbox,
           }}
         >
           <CreateScheduledTaskDialog open onOpenChange={vi.fn()} />
@@ -2167,6 +2471,60 @@ describe("CreateScheduledTaskDialog submit", () => {
       "Monthly",
       "Yearly",
     ]);
+  });
+
+  it("saves a schedule written as RRULE text", async () => {
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "T" } });
+    fireEvent.change(screen.getByLabelText("Instructions"), { target: { value: "P" } });
+    openAutomationSection("Schedule");
+    await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+    const rule = screen.getByLabelText("RRULE string");
+    expect(rule).toHaveValue("FREQ=DAILY;BYHOUR=9;BYMINUTE=0");
+    fireEvent.change(rule, { target: { value: "FREQ=DAILY;BYHOUR=9;COUNT=2" } });
+    expect(screen.getByTestId("schedule-error")).toHaveTextContent("under Ends");
+    expect(screen.getByTestId("create-scheduled-task-submit")).toBeDisabled();
+    fireEvent.change(rule, { target: { value: "freq=daily;byhour=9;byminute=30" } });
+    expect(screen.getByTestId("schedule-rule-summary")).toHaveTextContent("Every day at 9:30 AM");
+    fireEvent.change(rule, {
+      target: { value: "rrule:freq=weekly;byday=mo,tu,we,th,fr;byhour=9,10,11,12,13,14,15,16,17" },
+    });
+    expect(screen.queryByTestId("schedule-error")).not.toBeInTheDocument();
+    // No phrase states several hours, so the hint replaces a summary that would skip some.
+    expect(screen.getByTestId("schedule-rule-summary")).toHaveTextContent("RFC 5545 RRULE");
+    expect(screen.getByLabelText("Timezone")).toBeVisible();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].rrule).toBe(
+      "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,10,11,12,13,14,15,16,17",
+    );
+  });
+
+  it("returns to the matching visual schedule when leaving RRULE text", async () => {
+    renderDialog();
+    selectSchedulePreset("Every hour");
+    await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+    const rule = screen.getByLabelText("RRULE string");
+    expect(rule).toHaveValue("FREQ=HOURLY;BYMINUTE=0");
+    fireEvent.change(rule, {
+      target: { value: " rrule:freq=weekly;byday=fr,mo;byhour=8;byminute=30 " },
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+    expect(screen.getByRole("radio", { name: "Every week" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "Days of the week" })).toHaveTextContent("Mon, Fri");
+    await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+    fireEvent.change(screen.getByLabelText("RRULE string"), {
+      target: { value: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0" },
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+    // No visual control names "the first Monday", so the previous visual schedule returns.
+    expect(screen.getByRole("radio", { name: "Every week" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
   });
 
   it("applies custom weekdays, validates intervals and submits the selected timezone and end count", async () => {
@@ -3095,6 +3453,23 @@ describe("nested dropdowns do not dismiss the Dialog (isInsidePopper guard)", ()
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
+  it("keeps typed instructions open on a backdrop click until the X closes the dialog", async () => {
+    const onOpenChange = vi.fn();
+    const view = renderDialog(onOpenChange);
+    await userEvent.type(screen.getByTestId("task-prompt-input"), "Summarize new issues");
+    await userEvent.click(document.querySelector('[data-slot="dialog-overlay"]')!);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByTestId("task-prompt-input")).toHaveValue("Summarize new issues");
+
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    view.rerender(<CreateScheduledTaskDialog open={false} onOpenChange={onOpenChange} />);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={onOpenChange} />);
+    onOpenChange.mockClear();
+    await userEvent.click(document.querySelector('[data-slot="dialog-overlay"]')!);
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+
   it.each(["host", "model", "effort", "permission", "project"])(
     "Escape closes only the %s menu and keeps unsaved fields",
     (field) => {
@@ -3558,6 +3933,7 @@ describe("automation trigger type", () => {
     ["GitHub", "github", "acme/app"],
     ["Linear", "linear", "ENG"],
     ["PagerDuty", "pagerduty", "Checkout API"],
+    ["Google Calendar", "google_calendar", "team@example.com"],
   ])(
     "defaults to Schedule and creates a %s trigger from the selector",
     async (label, source, scope) => {
@@ -3781,7 +4157,7 @@ describe("automation trigger type", () => {
       );
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toHaveAttribute(
           "aria-disabled",
           "true",
@@ -3800,7 +4176,7 @@ describe("automation trigger type", () => {
     expect(trigger.querySelector("svg.lucide-clock")).not.toBeNull();
     fireEvent.keyDown(trigger, { key: "Enter" });
     await screen.findByRole("listbox");
-    for (const option of ["schedule", "jira", "slack", "github", "linear", "pagerduty"]) {
+    for (const option of ["schedule", ...TRIGGER_SOURCES]) {
       expect(screen.getByTestId(`task-trigger-type-${option}`).querySelector("svg")).not.toBeNull();
     }
     fireEvent.click(screen.getByRole("option", { name: "PagerDuty" }));
@@ -3840,9 +4216,20 @@ describe("automation trigger type", () => {
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
       expect(screen.queryByRole("option", { name: "Schedule" })).not.toBeInTheDocument();
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
       }
+    });
+
+    it("saves a trigger the server sends without a rule, leaving rrule out", async () => {
+      render(dialog({ editingTask: { ...slackTask, rrule: null } }));
+      expect(screen.queryByTestId("task-trigger-schedule-replacement")).not.toBeInTheDocument();
+      type("task-prompt-input", "Answer every question.");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.prompt).toContain("Answer every question.");
+      expect(input.rrule).toBeUndefined();
     });
 
     it("saves the new source's trigger with the saved instructions and worker, in a new polling session", async () => {
@@ -4897,6 +5284,51 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
   });
 
+  it("builds a Google Calendar trigger on the primary calendar, with link-back off", async () => {
+    renderTrigger("google_calendar");
+    expect(screen.getByTestId("task-name-input")).toHaveValue("Google Calendar events");
+    // The calendar is part of the event, so it has no operator and conditions open with "where".
+    expect(screen.getByTestId("task-trigger-builder")).toHaveTextContent(
+      "Invite receivedon calendar",
+    );
+    expect(screen.queryByTestId("task-trigger-scope-operator")).not.toBeInTheDocument();
+    // Most owners watch their own calendar, and a description is shared with guests.
+    expect(screen.getByTestId("task-trigger-scope")).toHaveValue("primary");
+    expect(screen.getByTestId("task-trigger-link-back")).not.toBeChecked();
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can invite you to an event on this calendar may direct the agent",
+    );
+    expectWarningMessage(
+      "task-trigger-tools-note",
+      "This only works if the agent has a Google Calendar MCP server where this task runs.",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    expect(screen.getByTestId("task-trigger-condition-0")).toHaveTextContent(/^whereTitlecontains/);
+    expect(screen.getByTestId("task-trigger-condition-1")).toHaveTextContent(/^andTitlecontains/);
+    fireEvent.click(screen.getByTestId("task-trigger-condition-1-remove"));
+    pick("task-trigger-condition-0-field", "task-trigger-condition-0-field-external");
+    expect(screen.queryByTestId("task-trigger-condition-0-value")).not.toBeInTheDocument();
+    // Switching to the other event keeps the calendar and the condition.
+    pick("task-trigger-event", "task-trigger-event-ended");
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can add an event to this calendar may direct the agent",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    type("task-trigger-instructions", "Draft a follow-up email.");
+
+    const prompt = await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].templateId).toBe("google_calendar");
+    expect(prompt).toContain(
+      "Watch: Google Calendar meetings on your primary calendar that have an attendee outside your email domain, once each one ends",
+    );
+    expect(prompt).toContain(
+      'add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description',
+    );
+  });
+
   it("matches PagerDuty services by name with contains, which other sources don't offer", async () => {
     function scopeOperatorOptions() {
       const scopeOperator = screen.getByTestId("task-trigger-scope-operator");
@@ -5164,6 +5596,24 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       instructions: "Fix it.",
     });
     expect(mutateAsync.mock.calls[0][0].templateId).toBe("github");
+  });
+
+  it.each([
+    [true, 0],
+    [false, undefined],
+  ])("creates a trigger with no retries (server has retries=%s)", async (supported, sent) => {
+    renderTrigger("github", {
+      scheduled_task_retries: supported,
+      scheduled_task_overlap_modes: ["allow", "skip"],
+    });
+    // A trigger has no Retries row, since it polls again within minutes.
+    expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
+    // Nor an overlap control: it has its own check of a busy polling session.
+    expect(screen.queryByTestId("task-overlap-trigger")).toBeNull();
+    type("task-trigger-scope", "acme/app");
+    type("task-trigger-instructions", "Fix it.");
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
   });
 });
 
@@ -6042,6 +6492,9 @@ describe("scheduler capabilities", () => {
           .getAllByRole("radio")
           .map((option) => option.textContent),
       ).toEqual(["Every hour", "Every day", "Every weekday", "Every week"]);
+      expect(screen.getByRole("tab", { name: "RRULE" })).toBeDisabled();
+      await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+      expect(screen.queryByLabelText("RRULE string")).not.toBeInTheDocument();
       selectSchedulePreset("Every hour");
       openTopLevelPopover("task-ending-trigger");
       expect(
@@ -7258,6 +7711,47 @@ describe("CreateScheduledTaskDialog workflow", () => {
     });
   });
 
+  it("saves a workflow's ten-minute schedule in a new sandbox each run", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({
+          prompt: run(""),
+          rrule: "FREQ=MINUTELY;INTERVAL=10",
+          executionTarget: "managed_sandbox",
+        })}
+      />,
+      {
+        info: {
+          ...SESSION_MODE_INFO,
+          scheduled_task_subhour: true,
+          scheduled_task_subhour_new_sandbox: true,
+          managed_sandboxes_enabled: true,
+        },
+      },
+    );
+    expect(screen.getByTestId("task-session-mode-trigger")).toHaveTextContent(
+      "New session each run",
+    );
+    openAutomationSection("Schedule");
+    expect(screen.getByLabelText("Repeat every")).toHaveValue(10);
+    expect(screen.queryByTestId("schedule-error")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Automation title"), {
+      target: { value: "Frequent triage" },
+    });
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const { input } = updateMutateAsync.mock.calls[0][0];
+    expect(input).toMatchObject({ name: "Frequent triage", rrule: "FREQ=MINUTELY;INTERVAL=10" });
+    // Unchanged fields stay out of the PATCH, so the run target stays the sandbox.
+    expect(input).not.toHaveProperty("executionTarget");
+    expect(input).not.toHaveProperty("sessionMode");
+  });
+
   it("keeps instructions an automation already saved with its workflow editable", async () => {
     renderWithWorkflows(
       <CreateScheduledTaskDialog
@@ -7275,6 +7769,224 @@ describe("CreateScheduledTaskDialog workflow", () => {
 
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input.prompt).toBe(run("The download tests"));
+  });
+
+  // A server that stores the saved workflow a schedule runs, and writes its prompt.
+  const STORED_WORKFLOW_INFO = {
+    features: { automations_v2: true, workflows: true },
+    scheduled_task_workflow_id: true,
+  };
+  const storedWorkflowTask = () =>
+    scheduledTask({
+      prompt: run("The upload tests"),
+      workflowId: WORKFLOW.id,
+      workflowDetails: "The upload tests",
+    });
+
+  it("sends a schedule's saved workflow as itself to a server that stores it", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: STORED_WORKFLOW_INFO,
+    });
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Nightly" } });
+    chooseWorkflow();
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    const created = mutateAsync.mock.calls[0][0];
+    expect(created).toMatchObject({ workflowId: WORKFLOW.id, workflowDetails: "" });
+    expect(created.prompt).toBeUndefined();
+  });
+
+  it("edits the details of a stored workflow's runs, not its prompt", async () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.change(screen.getByLabelText("Additional instructions (optional)"), {
+      target: { value: "The download tests" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    expect(edited).toMatchObject({
+      workflowId: WORKFLOW.id,
+      workflowDetails: "The download tests",
+    });
+    expect(edited.prompt).toBeUndefined();
+  });
+
+  it("stops running a stored workflow only by clearing it", async () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.pointerDown(screen.getByTestId("task-workflow-trigger"), { button: 0 });
+    fireEvent.click(screen.getByTestId("workflow-picker-clear"));
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    // Its instructions become the prompt every run sends.
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
+      workflowId: null,
+      prompt: "The upload tests",
+    });
+  });
+
+  it("reads a stored workflow run with another harness's skill prefix", async () => {
+    const editingTask = { ...storedWorkflowTask(), prompt: "$" + run("The upload tests").slice(1) };
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={editingTask} />, {
+      info: STORED_WORKFLOW_INFO,
+    });
+    expect(screen.getByTestId("task-workflow-trigger")).toHaveTextContent("Triage flaky tests");
+    expect(screen.getByLabelText("Additional instructions (optional)")).toHaveValue(
+      "The upload tests",
+    );
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    // Neither the workflow nor its details changed, so the update leaves them be.
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    expect(edited).not.toHaveProperty("workflowId");
+    expect(edited.prompt).toBeUndefined();
+  });
+
+  it.each([
+    ["keeps an unchanged prompt's workflow", null],
+    ["stops the workflow when the prompt is replaced", "Summarize the day."],
+  ])("with workflows off, %s", async (_label, replacement) => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: { scheduled_task_workflow_id: true } },
+    );
+    expect(screen.queryByTestId("task-workflow-trigger")).toBeNull();
+    if (replacement !== null) {
+      fireEvent.change(screen.getByTestId("task-prompt-input"), {
+        target: { value: replacement },
+      });
+    }
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    if (replacement === null) {
+      expect(edited).not.toHaveProperty("workflowId");
+      expect(edited.prompt).toBe(run("The upload tests"));
+    } else {
+      expect(edited).toMatchObject({ workflowId: null, prompt: replacement });
+    }
+  });
+
+  it("saves a workflow run after a trigger header as the prompt it shows", async () => {
+    const editingTask = {
+      ...storedWorkflowTask(),
+      prompt: `<!-- omnigent-trigger v1 {} -->\n${run("The upload tests")}`,
+    };
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={editingTask} />, {
+      info: STORED_WORKFLOW_INFO,
+    });
+    fireEvent.change(screen.getByLabelText("Additional instructions (optional)"), {
+      target: { value: "The download tests" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    // The server can't rewrite a run below a header, so the prompt goes as the form shows it.
+    expect(edited).not.toHaveProperty("workflowId");
+    expect(edited.prompt).toBe(run("The download tests"));
+  });
+
+  it("saves a workflow run inside template text as the whole prompt", async () => {
+    // Template text around the run that no trigger opening marks, so it saves as typed.
+    const wrapped = renderTriggerPrompt(
+      "jira",
+      {
+        event: "created",
+        scope: "ES",
+        conditions: [],
+        instructions: run("The upload tests"),
+        linkBack: true,
+      },
+      { placement: "same_host", sessionLink: "https://omni.example.com/c/CONVERSATION_ID" },
+    ).replace("and starts one Omnigent session", "and opens one Omnigent session");
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={{ ...storedWorkflowTask(), prompt: wrapped }}
+      />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.change(screen.getByLabelText("Additional instructions (optional)"), {
+      target: { value: "The download tests" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    expect(edited).not.toHaveProperty("workflowId");
+    expect(edited.prompt).toBe(wrapped.replace("The upload tests", "The download tests"));
+  });
+
+  it("saves other edits to a stored workflow's schedule once the workflow is gone", async () => {
+    savedWorkflowsList.current = [];
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    // Unchanged, so the server needn't load the workflow to save the rest.
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    expect(edited.name).toBe("Renamed");
+    expect(edited).not.toHaveProperty("workflowId");
+    expect(edited).not.toHaveProperty("workflowDetails");
+    expect(edited.prompt).toBeUndefined();
+  });
+
+  it("saves the workflow a typed run message runs after the field is cleared", async () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.pointerDown(screen.getByTestId("task-workflow-trigger"), { button: 0 });
+    fireEvent.click(screen.getByTestId("workflow-picker-clear"));
+    fireEvent.change(screen.getByTestId("task-prompt-input"), {
+      target: { value: run("The download tests") },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const edited = updateMutateAsync.mock.calls[0][0].input;
+    expect(edited).not.toHaveProperty("workflowId");
+    expect(edited.prompt).toBe(run("The download tests"));
+  });
+
+  it("stops running a stored workflow when its schedule becomes a trigger's prompt", async () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={storedWorkflowTask()} />,
+      { info: STORED_WORKFLOW_INFO },
+    );
+    fireEvent.pointerDown(screen.getByTestId("task-workflow-trigger"), { button: 0 });
+    fireEvent.click(screen.getByTestId("workflow-picker-clear"));
+    const triggerPrompt =
+      "This automation watches Jira and starts one Omnigent session for each new issue.";
+    fireEvent.change(screen.getByTestId("task-prompt-input"), {
+      target: { value: triggerPrompt },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
+      workflowId: null,
+      prompt: triggerPrompt,
+    });
   });
 
   it("stops showing saved instructions once they're saved empty", async () => {
@@ -7474,7 +8186,10 @@ describe("CreateScheduledTaskDialog workflow", () => {
   );
 
   it("starts a session for each match of a workflow trigger, as a run of the workflow", async () => {
-    renderGithubTrigger(true, { session_create_workflow_id: true });
+    renderGithubTrigger(true, {
+      session_create_workflow_id: true,
+      scheduled_task_workflow_id: true,
+    });
     fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "acme/app" } });
     chooseTriggerSessionMode("One task session");
     const sessionMode = screen.getByTestId("task-trigger-session-mode");
@@ -7504,6 +8219,8 @@ describe("CreateScheduledTaskDialog workflow", () => {
     expect(prompt).toContain(`workflow_id "${WORKFLOW.id}"`);
     // The polling session still continues; each match gets its own session.
     expect(mutateAsync.mock.calls[0][0]).toMatchObject({ sessionMode: "continue" });
+    // A trigger's workflow lives in its rendered prompt, not on the task.
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("workflowId");
   });
 
   it("reads typed trigger instructions as the server reads the prompt they'd save", async () => {
@@ -7958,5 +8675,131 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect(await screen.findByTestId("task-mcp-services-trigger")).toBeInTheDocument();
     expect(screen.queryByTestId("task-mcp-services-menu")).not.toBeInTheDocument();
+  });
+});
+
+describe("CreateScheduledTaskDialog retries", () => {
+  it.each([false, true])("offers retries only on a server that has them=%s", async (supported) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 2 })}
+      />,
+      { info: { scheduled_task_retries: supported } },
+    );
+    expect(screen.queryByTestId("task-retries-trigger") !== null).toBe(supported);
+
+    // An unrelated edit leaves the saved retries alone, shown or not.
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input).toMatchObject({ name: "Renamed" });
+    expect(input).not.toHaveProperty("maxRetries");
+  });
+
+  it.each([
+    ["its starting count, 2", null, 2],
+    ["0 once they are turned off", 0, 0],
+    ["the count picked", 4, 4],
+  ] as const)("creates an automation with %s", async (_, picked, sent) => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: true },
+    });
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("2 retries");
+    if (picked !== null) {
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(screen.getByTestId(`task-retries-count-${picked}`));
+    }
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // Stated even when it is 0 or untouched, so the server doesn't pick its own default.
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
+  });
+
+  it("leaves retries out of a create on a server without them, which would refuse the field", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: false },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("maxRetries");
+  });
+
+  it("saves the retry count picked on an edit", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 0 })}
+      />,
+      { info: { scheduled_task_retries: true } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("Off");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId("task-retries-count-2"));
+    expect(trigger).toHaveTextContent("2 retries");
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ maxRetries: 2 });
+  });
+});
+
+describe("CreateScheduledTaskDialog overlap mode", () => {
+  // An older server lists none, and one with the release feature off only the default.
+  it.each([[[]], [["allow"]], [["allow", "skip"]]])(
+    "offers overlap modes the server accepts (%j)",
+    (modes) => {
+      render(
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+        { info: { scheduled_task_overlap_modes: modes } },
+      );
+      expect(screen.queryByTestId("task-overlap-trigger") !== null).toBe(modes.length > 1);
+    },
+  );
+
+  it.each([
+    ["skip", "Skip it"],
+    ["queue", "Queue it"],
+  ] as const)("saves the picked overlap mode %s", async (mode, label) => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_overlap_modes: ["allow", "skip", "queue"] } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-overlap-trigger");
+    expect(trigger).toHaveTextContent("Start it anyway");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId(`task-overlap-${mode}`));
+    expect(trigger).toHaveTextContent(label);
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ overlapMode: mode });
+  });
+
+  it("offers queuing only on a server that accepts it", () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_overlap_modes: ["allow", "skip"] } },
+    );
+    closeTopLevelPopovers();
+    fireEvent.keyDown(screen.getByTestId("task-overlap-trigger"), { key: "Enter" });
+    expect(screen.getByTestId("task-overlap-skip")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-overlap-queue")).not.toBeInTheDocument();
   });
 });

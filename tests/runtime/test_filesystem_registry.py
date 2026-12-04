@@ -999,31 +999,127 @@ def test_skip_dir_pathspecs_anchored_to_workspace_subdir(tmp_path: Path) -> None
     assert ":(exclude)node_modules" not in specs
 
 
-def test_untracked_cache_enable_helper_sets_repo_config(tmp_path: Path) -> None:
-    """The background helper enables ``core.untrackedCache`` when supported.
+def test_git_list_changed_files_scopes_git_reads_to_workspace_subdir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A workspace below the repo root runs ``git status`` and numstat on its own subtree.
 
-    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8); the
-    The runner invokes it asynchronously after constructing the registry.
+    Exclude-only pathspecs still scan the whole repository even though only
+    workspace records are returned. Failure means a status or numstat call ran
+    without the workspace pathspec.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / "sub" / "ws"
+    workspace.mkdir(parents=True)
+    (workspace / "tracked.py").write_text("a\n")
+    (tmp_path / "elsewhere.py").write_text("a\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    (workspace / "tracked.py").write_text("a\nb\n")
+    (workspace / "new.py").write_text("new\n")
+    (tmp_path / "elsewhere.py").write_text("a\nb\n")
+    (tmp_path / "outside_new.py").write_text("x\n")
+
+    git_reads: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _record(argv, *args, **kwargs):
+        if isinstance(argv, list) and ("status" in argv or "diff" in argv):
+            git_reads.append(list(argv))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _record)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {r["path"]: r for r in reg.list_changed_files("any-conv", limit=100)}
+
+    assert set(records) == {"tracked.py", "new.py"}, (
+        f"Expected only the workspace's own changes, got {sorted(records)}."
+    )
+    assert (records["tracked.py"]["lines_added"], records["tracked.py"]["lines_removed"]) == (1, 0)
+    assert {"status", "diff"} <= {word for argv in git_reads for word in argv}, git_reads
+    unscoped = [argv for argv in git_reads if ":(literal)sub/ws" not in argv]
+    assert not unscoped, f"Expected every git read scoped to sub/ws, got {unscoped}."
+
+
+def test_workspace_pathspecs_cover_root_and_outside_workspaces(tmp_path: Path) -> None:
+    """Only a workspace strictly below the git root gets a scoping pathspec.
+
+    At the root there is nothing to narrow, and a workspace outside the repo
+    has no git-relative prefix, so both keep the unscoped status.
+    """
+    repo = tmp_path / "repo"
+    nested = repo / "sub"
+    nested.mkdir(parents=True)
+
+    assert GitFilesystemRegistry(watch_path=nested, git_root=repo)._workspace_pathspecs() == [
+        ":(literal)sub"
+    ]
+    assert GitFilesystemRegistry(watch_path=repo, git_root=repo)._workspace_pathspecs() == []
+    assert GitFilesystemRegistry(watch_path=tmp_path, git_root=repo)._workspace_pathspecs() == []
+
+
+def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
+    tmp_path: Path,
+) -> None:
+    """A staged rename across the workspace boundary shows as the workspace's add or delete.
+
+    With status scoped to the workspace, git cannot pair the two sides of the
+    rename, so a file moved in is ``created`` and a file moved out is
+    ``deleted``, each with its full line count.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    workspace = tmp_path / "sub" / "ws"
+    workspace.mkdir(parents=True)
+    (workspace / "leaving.py").write_text("a\nb\n")
+    (tmp_path / "arriving.py").write_text("x\ny\nz\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    for src, dst in (("arriving.py", "sub/ws/arrived.py"), ("sub/ws/leaving.py", "left.py")):
+        subprocess.run(["git", "mv", src, dst], cwd=tmp_path, check=True, capture_output=True)
+
+    reg = GitFilesystemRegistry(watch_path=workspace, git_root=tmp_path)
+    records = {
+        r["path"]: (r["status"], r["lines_added"], r["lines_removed"])
+        for r in reg.list_changed_files("any-conv", limit=100)
+    }
+
+    assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
+
+
+def test_untracked_cache_enable_helper_sets_repo_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The background helper enables ``core.untrackedCache`` when the probe passes.
+
+    This is the large-repo ``git status`` speedup (upstream git ≥ 2.8). The
+    runner invokes it asynchronously after constructing the registry. The test
+    answers the probe itself, because git's real probe can fail on a busy machine.
+    """
+    from omnigent.runtime import filesystem_registry as fsr
+
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    real_run = subprocess.run
+
+    def _probe_passes_run(args, *a, **kw):
+        if "--test-untracked-cache" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+        return real_run(args, *a, **kw)
+
+    monkeypatch.setattr(fsr.subprocess, "run", _probe_passes_run)
 
     registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    # The probe runs git in this process; a repository's fsmonitor hook (which
-    # an agent can configure) must not run with it.
-    marker = tmp_path / "hook_ran"
-    hook = tmp_path / "hook.sh"
-    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
-    hook.chmod(0o755)
-    subprocess.run(
-        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=_git_env()
-    )
-
     registry._enable_untracked_cache()
 
-    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
-
-    result = subprocess.run(
+    result = real_run(
         ["git", "config", "--get", "core.untrackedCache"],
         cwd=tmp_path,
         capture_output=True,
@@ -1032,6 +1128,66 @@ def test_untracked_cache_enable_helper_sets_repo_config(tmp_path: Path) -> None:
     )
     assert result.stdout.strip() == "true", (
         f"Expected core.untrackedCache=true after init, got {result.stdout.strip()!r}."
+    )
+
+
+def test_untracked_cache_follows_the_real_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The helper runs git's real probe without the fsmonitor hook and follows its answer.
+
+    Git compares directory times in whole seconds, so on a busy machine its
+    probe can report no support on a filesystem that works. This test accepts
+    either answer and checks that the repository config matches it.
+    """
+    from omnigent.runtime import filesystem_registry as fsr
+
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    # The probe runs git in this process; a repository's fsmonitor hook (which
+    # an agent can configure) must not run with it.
+    marker = tmp_path / "hook_ran"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", str(hook)], cwd=tmp_path, check=True, env=env
+    )
+
+    # Each probe run's exit code, or None if it timed out.
+    probe_answers: list[int | None] = []
+    real_run = subprocess.run
+
+    def _recording_run(args, *a, **kw):
+        if "--test-untracked-cache" not in args:
+            return real_run(args, *a, **kw)
+        try:
+            probe = real_run(args, *a, **kw)
+        except subprocess.TimeoutExpired:
+            probe_answers.append(None)
+            raise
+        probe_answers.append(probe.returncode)
+        return probe
+
+    monkeypatch.setattr(fsr.subprocess, "run", _recording_run)
+
+    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    registry._enable_untracked_cache()
+
+    assert not marker.exists(), "the untracked-cache probe ran the repository's fsmonitor hook"
+    assert len(probe_answers) == 1, f"Expected one probe run, got {probe_answers}."
+    expected = "true" if probe_answers[0] == 0 else ""
+    result = real_run(
+        ["git", "config", "--get", "core.untrackedCache"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.stdout.strip() == expected, (
+        f"Expected core.untrackedCache={expected!r} after the probe answered "
+        f"{probe_answers[0]}, got {result.stdout.strip()!r}."
     )
 
 
@@ -1072,6 +1228,9 @@ def test_untracked_cache_config_written_once_per_root(tmp_path: Path, monkeypatc
     real_run = subprocess.run
 
     def _counting_run(args, *a, **kw):
+        # The probe passes here, so the test checks only the once-per-root guard.
+        if "--test-untracked-cache" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
         if args[:3] == ["git", "config", "core.untrackedCache"]:
             config_calls.append(tuple(args))
             return subprocess.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
@@ -1204,12 +1363,17 @@ def test_untracked_cache_logs_probe_and_config_timings(
     ]
 
 
-def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatch) -> None:
+def test_untracked_cache_not_enabled_when_probe_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """When ``--test-untracked-cache`` fails, the cache config is not written.
 
     On mtime-unreliable filesystems git's probe exits non-zero; enabling the
     cache there risks a newly-untracked file missing from the panel, so the
-    registry must leave ``core.untrackedCache`` unset.
+    registry must leave ``core.untrackedCache`` unset. The log says which of
+    git's checks failed.
     """
     from omnigent.runtime import filesystem_registry as fsr
 
@@ -1224,7 +1388,11 @@ def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatc
     def _probe_fails_run(args, *a, **kw):
         if "update-index" in args:
             return subprocess.CompletedProcess(
-                args=args, returncode=1, stdout=b"", stderr=b"mtime unreliable"
+                args=args,
+                returncode=1,
+                stdout=b"",
+                stderr=b"Testing mtime in '/repo' ..\n"
+                b"directory stat info does not change after adding a new directory\n",
             )
         if args[:3] == ["git", "config", "core.untrackedCache"]:
             config_calls.append(tuple(args))
@@ -1232,9 +1400,14 @@ def test_untracked_cache_not_enabled_when_probe_fails(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(fsr.subprocess, "run", _probe_fails_run)
 
-    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
-    registry._enable_untracked_cache()
+    with caplog.at_level(logging.INFO, logger=fsr.__name__):
+        registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+        registry._enable_untracked_cache()
 
+    assert (
+        f"git untracked-cache probe reported no support: git_root={tmp_path} "
+        "reason=directory stat info does not change after adding a new directory"
+    ) in caplog.messages, caplog.messages
     assert config_calls == [], (
         f"Expected no config write when the probe fails, got {config_calls}."
     )

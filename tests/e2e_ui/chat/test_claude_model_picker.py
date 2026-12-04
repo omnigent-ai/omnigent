@@ -1005,8 +1005,9 @@ def test_claude_native_permission_mode_switch_persists(
     expect(perm).to_contain_text("Auto")
 
 
+# Pin the context explicitly: Claude Code reports this Sonnet generation as 1M.
 _PINNED_CLAUDE_MODELS = {
-    "sonnet": "claude-sonnet-4-20250514",
+    "sonnet": "claude-sonnet-4-20250514[1m]",
     "opus": "system.ai.claude-opus-4-8[1m]",
 }
 
