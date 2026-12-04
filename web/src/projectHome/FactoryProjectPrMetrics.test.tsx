@@ -165,22 +165,42 @@ it.each([null, { complete: false, generation: "A" }, { complete: true }])(
   },
 );
 
-it.each([401, 403, 404])(
-  "hides cached content and the trigger after a %i read refusal",
-  async (status) => {
+it.each([
+  [401, "prs"],
+  [403, "prs"],
+  [404, "prs"],
+  [403, "stats"],
+  [403, "rebuild"],
+] as const)(
+  "hides cached content and the trigger after a %i refusal from %s",
+  async (status, source) => {
     const { client } = setup(
-      (url) =>
-        url.pathname === PR
-          ? [status, { error: { code: "forbidden", message: "Unavailable" } }]
-          : emptyStats,
-      LEVEL_READ,
+      (url, method) => {
+        const refused =
+          method === "POST"
+            ? source === "rebuild"
+            : source === "prs"
+              ? url.pathname === PR
+              : source === "stats" && url.pathname === STATS;
+        if (refused) return [status, { error: { code: "forbidden", message: "Unavailable" } }];
+        return url.pathname === PR ? [200, page([FIRST])] : emptyStats;
+      },
+      source === "rebuild" ? LEVEL_EDIT : LEVEL_READ,
       true,
     );
     fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
     expect(await screen.findByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: factoryKeys.mergedPrs(PROJECT), exact: true });
-    });
+    if (source === "rebuild") {
+      fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+    } else {
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey:
+            source === "stats" ? factoryKeys.lineStats(PROJECT) : factoryKeys.mergedPrs(PROJECT),
+          exact: true,
+        });
+      });
+    }
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();

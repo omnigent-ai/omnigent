@@ -192,6 +192,11 @@ the header menu), and each place is a separate entry point.
   from zero; collection limits are shown and permission refusals hide cached
   values. A lifetime-history limit has its own visible refusal and hides cached
   metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  With beta availability, **PR metrics · Beta** lets
+  Viewers read recorded merged PRs and separate commit line counts; Editors can
+  rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
+  and permission refusals hide cached content
+  (`web/src/projectHome/FactoryProjectPrMetrics.test.tsx`).
   Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
