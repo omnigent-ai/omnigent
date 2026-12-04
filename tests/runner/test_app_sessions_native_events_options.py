@@ -4977,6 +4977,7 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
     monkeypatch.setattr(registry, "note_session_turn_started", observed_turn_started)
     session_id = uuid.uuid4().hex
     cancel_task = None
+    repeated_cancel_task = None
     message_task = None
     held_cond: asyncio.Condition | None = None
     async with _runner_client(app) as client:
@@ -5006,6 +5007,11 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
             if cancel_phase == "dispatch":
                 with pytest.raises(TimeoutError):
                     await asyncio.wait_for(asyncio.shield(cancel_task), timeout=0.05)
+                repeated_cancel_task = asyncio.create_task(
+                    app.state.session_compaction.cancel(session_id)
+                )
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(repeated_cancel_task), timeout=0.05)
                 late = await client.post(
                     f"/v1/sessions/{session_id}/mcp/execute",
                     json={
@@ -5036,6 +5042,8 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
                 held_cond.release()
                 held_cond = None
             await asyncio.wait_for(cancel_task, timeout=2)
+            if repeated_cancel_task is not None:
+                await asyncio.wait_for(repeated_cancel_task, timeout=2)
             delivered = await asyncio.wait_for(message_task, timeout=2)
             assert delivered.status_code == 202, delivered.text
             await poll_until_async(lambda: session_id not in app.state.active_turns, timeout_s=3)
@@ -5046,7 +5054,11 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
             if held_cond is not None:
                 held_cond.release()
             await asyncio.gather(
-                *(task for task in (cancel_task, message_task) if task is not None),
+                *(
+                    task
+                    for task in (cancel_task, repeated_cancel_task, message_task)
+                    if task is not None
+                ),
                 return_exceptions=True,
             )
             await app.state.session_compaction.cancel_all()

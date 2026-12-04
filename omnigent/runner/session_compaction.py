@@ -121,7 +121,8 @@ class SessionCompactionQueue:
         """Cancel and await a session's queued or dispatching compaction."""
         task = self._tasks.get(session_id)
         if task is not None:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             if self._tasks.get(session_id) is task:
                 self._tasks.pop(session_id, None)
@@ -130,7 +131,8 @@ class SessionCompactionQueue:
         """Cancel and await every retained compaction task during shutdown."""
         tasks = dict(self._tasks)
         for task in tasks.values():
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
         for session_id, task in tasks.items():
             if self._tasks.get(session_id) is task:
