@@ -1170,6 +1170,88 @@ async def test_a_filed_agent_cannot_pull_an_unfiled_session_of_another_project_i
     assert _filed_in(db_uri, unfiled) is None
 
 
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_an_agent_forks_only_within_its_own_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """A filed agent forks its project's sessions. Another project's session is a 404 when the
+    agent can't see it, and a 403 when the agent started it. A person's fork is unchanged."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+    own_session = _session(db_uri, agent_id, project_id=own)
+    foreign = _session(db_uri, agent_id, project_id=other)
+    started = _session(
+        db_uri, agent_id, project_id=other, labels={CREATED_BY_SESSION_LABEL_KEY: source}
+    )
+
+    async def fork(session_id: str, headers: dict[str, str]) -> httpx.Response:
+        return await client.post(f"/v1/sessions/{session_id}/fork", json={}, headers=headers)
+
+    _clears_scope(await fork(own_session, filed))
+    hidden = await fork(foreign, filed)
+    assert hidden.status_code == 404, hidden.text
+    refused = await fork(started, filed)
+    assert refused.status_code == 403, refused.text
+    _clears_scope(await fork(started, _as_user(ALICE)))
+
+
+async def test_with_factory_off_forks_outside_any_project_are_unaffected(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An unfiled session is no project's, and an unfiled agent is held to no project."""
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    unfiled = _session(db_uri, agent_id)
+    _clears_scope(await client.post(f"/v1/sessions/{unfiled}/fork", json={}, headers=filed))
+
+    foreign = _session(db_uri, agent_id, project_id=other)
+    unrelated = _unfiled_agent_headers(db_uri, ALICE)
+    _clears_scope(await client.post(f"/v1/sessions/{foreign}/fork", json={}, headers=unrelated))
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_fork_of_a_worker_counts_as_the_project_of_the_session_that_created_it(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """An unfiled worker takes its creator's project, so a worker of another project's session
+    is refused even when the agent reaches it through a session it started."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+    started = _session(db_uri, agent_id, labels={CREATED_BY_SESSION_LABEL_KEY: source})
+    other_creator = _session(db_uri, agent_id, project_id=other)
+    worker = _session(
+        db_uri,
+        agent_id,
+        parent_conversation_id=started,
+        labels={CREATED_BY_SESSION_LABEL_KEY: other_creator},
+    )
+
+    refused = await client.post(f"/v1/sessions/{worker}/fork", json={}, headers=filed)
+    assert refused.status_code == 403, refused.text
+
+
 def test_only_the_routes_agents_use_across_projects_on_purpose_skip_the_project_scope(
     multi_user_app: FastAPI,
 ) -> None:

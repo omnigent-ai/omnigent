@@ -55,6 +55,7 @@ from omnigent.server.scheduled.workflow_automations import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
 )
@@ -6922,6 +6923,132 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
             run = store.get_run(response.json()["run_id"])
             snapshot, _ = store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
             assert snapshot.session_id == target
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_filed_agent_schedules_only_into_its_own_project(
+    auth_app, auth_client, db_uri, factory
+):
+    """A filed agent's task continues a session in its project, or with Factory off files
+    into it by ``project_id``. Other projects are refused: a 404 for a session the agent can't
+    see, a 403 otherwise. An unfiled agent and a person are unchanged."""
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2" if factory else "automations_v2"}
+    )
+    # A filed agent with Factory on may only schedule one-time automations on a session.
+    auth_app.state.one_time_automations_enabled = True
+    project = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    filed = _agent_headers(db_uri)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(source, project)
+    own_session = _owned_session(db_uri, project_id=project)
+    foreign_session = _owned_session(db_uri, project_id=other_project)
+    started_elsewhere = _owned_session(
+        db_uri, project_id=other_project, labels={CREATED_BY_SESSION_LABEL_KEY: source}
+    )
+
+    async def create(headers: dict[str, str], **overrides: object) -> httpx.Response:
+        body = _create_body(**{"rrule": "FREQ=DAILY;COUNT=1", **overrides})
+        return await auth_client.post("/v1/scheduled-tasks", json=body, headers=headers)
+
+    continued = await create(filed, session_mode="continue", session_id=own_session)
+    assert continued.status_code == 200, continued.text
+    for overrides, status in (
+        ({"session_mode": "continue", "session_id": "e" * 32}, 404),
+        ({"session_mode": "continue", "session_id": foreign_session}, 404),
+        ({"session_mode": "continue", "session_id": started_elsewhere}, 403),
+        ({"project_id": other_project}, 403),
+        ({}, 403),
+    ):
+        refused = await create(filed, **overrides)
+        assert refused.status_code == status, (overrides, refused.text)
+    by_project = await create(filed, project_id=project)
+    if factory:
+        assert by_project.status_code == 403, by_project.text
+    else:
+        assert by_project.status_code == 200, by_project.text
+        assert by_project.json()["project_id"] == project
+
+    for headers in (_headers(), _agent_headers(db_uri)):
+        created = await create(headers, project_id=other_project)
+        assert created.status_code == 200, created.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_filed_agent_changes_only_its_own_projects_automations(
+    auth_app, auth_client, db_uri, monkeypatch, factory
+):
+    """Update, run and delete check the task as stored, and update also as it would save it."""
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2" if factory else "automations_v2"}
+    )
+    project = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    filed = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        filed[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    foreign_task = await _create_task(auth_client, project_id=other_project)
+    own_task = await _create_task(auth_client, project_id=project)
+    store = auth_app.state.scheduled_task_store
+    trigger = AsyncMock()
+    monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
+
+    foreign = await auth_client.patch(
+        f"/v1/scheduled-tasks/{foreign_task}", json={"prompt": "Changed"}, headers=filed
+    )
+    assert foreign.status_code == 403, foreign.text
+    own = await auth_client.patch(
+        f"/v1/scheduled-tasks/{own_task}", json={"prompt": "Changed"}, headers=filed
+    )
+    # Factory on refuses any task that doesn't continue a session, so only off allows this.
+    assert own.status_code == (403 if factory else 200), own.text
+    moved = await auth_client.patch(
+        f"/v1/scheduled-tasks/{own_task}", json={"project_id": other_project}, headers=filed
+    )
+    assert moved.status_code == 403, moved.text
+    assert store.get(own_task).project_id == project
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{foreign_task}", headers=filed)
+    assert deleted.status_code == 403, deleted.text
+    run = await auth_client.post(f"/v1/scheduled-tasks/{foreign_task}/run", headers=filed)
+    assert run.status_code == 403, run.text
+    trigger.assert_not_called()
+    assert store.get(foreign_task) is not None
+    # A person's change to the same task is unchanged.
+    person = await auth_client.patch(
+        f"/v1/scheduled-tasks/{foreign_task}", json={"prompt": "Person"}, headers=_headers()
+    )
+    assert person.status_code == 200, person.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_with_factory_off_a_filed_agents_delete_rechecks_a_task_retargeted_meanwhile(
+    auth_app, auth_client, db_uri, monkeypatch
+):
+    project = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    target = _owned_session(db_uri, project_id=project)
+    replacement = _owned_session(db_uri, project_id=other_project)
+    task_id = await _create_task(auth_client, session_mode="continue", session_id=target)
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "automations_v2"})
+    store = auth_app.state.scheduled_task_store
+    delete = store.delete
+
+    def retarget_then_delete(task_id, **kwargs):
+        store.update(task_id, session_id=replacement)
+        return delete(task_id, **kwargs)
+
+    monkeypatch.setattr(store, "delete", retarget_then_delete)
+    response = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=headers)
+    assert response.status_code == 404, response.text
+    assert store.get(task_id).session_id == replacement
 
 
 @_SHARING

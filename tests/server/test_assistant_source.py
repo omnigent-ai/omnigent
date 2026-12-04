@@ -32,7 +32,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.agent_session_scope import AgentSource
+from omnigent.server.agent_session_scope import AgentSource, require_automation_scope
 from omnigent.server.app import create_app
 from omnigent.server.assistant_sessions import set_assistant_label
 from omnigent.server.assistant_source import assistant_may_use_project, assistant_source
@@ -418,6 +418,68 @@ async def test_an_automation_for_a_shared_project_is_refused_for_an_otto(world: 
     with pytest.raises(OmnigentError) as refused:
         scope.require_automation(connection, None, world.theirs)
     assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_an_otto_schedules_only_into_its_owners_projects(
+    world: Any, factory_on: bool
+) -> None:
+    """A task may name only the owner's projects and unfiled sessions, Factory on or off.
+
+    With Factory on a shared session is hidden (404); with it off the refusal names the project.
+    """
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+    connection = _connection(world.app, _runner_headers(world.db_uri, world.alice_otto, ALICE))
+    owned_session = _session(world.db_uri, ALICE, project_id=world.own)
+    unfiled_session = _session(world.db_uri, ALICE)
+
+    for session_id, project_id in (
+        (None, None),
+        (None, world.own),
+        (owned_session, None),
+        (unfiled_session, None),
+    ):
+        assert await require_automation_scope(connection, session_id, project_id) is False
+    with pytest.raises(OmnigentError) as shared_project:
+        await require_automation_scope(connection, None, world.theirs)
+    assert shared_project.value.code == ErrorCode.FORBIDDEN
+    assert "its owner owns" in shared_project.value.message
+    if factory_on:
+        return
+    shared_session = _session(world.db_uri, ALICE, project_id=world.theirs)
+    with pytest.raises(OmnigentError) as shared_session_refused:
+        await require_automation_scope(connection, shared_session, None)
+    assert shared_session_refused.value.code == ErrorCode.FORBIDDEN
+    assert "its owner owns" in shared_session_refused.value.message
+
+
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_an_otto_forks_only_within_its_owners_projects(world: Any, factory_on: bool) -> None:
+    """A fork keeps its source's project, so Otto forks its owned and unfiled sessions only.
+
+    With Factory on a session in a shared project is hidden (404); with it off the refusal
+    names the project (403).
+    """
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+
+    async def fork(session_id: str) -> httpx.Response:
+        return await world.client.post(f"/v1/sessions/{session_id}/fork", json={}, headers=otto)
+
+    for session_id in (
+        _session(world.db_uri, ALICE, project_id=world.own),
+        _session(world.db_uri, ALICE),
+    ):
+        allowed = await fork(session_id)
+        assert allowed.status_code not in (403, 404), allowed.text
+    refused = await fork(_session(world.db_uri, ALICE, project_id=world.theirs))
+    if factory_on:
+        assert refused.status_code == 404, refused.text
+    else:
+        assert refused.status_code == 403, refused.text
+        assert "its owner owns" in refused.json()["error"]["message"]
 
 
 # --- Factory's project-equality checks ----------------------------------------------

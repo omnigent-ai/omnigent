@@ -12,6 +12,7 @@ its ordinary permissions.
 A verified Otto request (see ``assistant_source``) reaches only the projects its owner
 owns, and unfiled sessions as any unfiled agent does. On ``/projects/{project_id}/…`` it
 changes only a project its owner owns, Factory on or off; reads keep each route's rule.
+Its forks and scheduled tasks stay within those projects too, with Factory off as well.
 
 A project route (``/projects/{project_id}/…``) refuses an agent whose session is filed in
 another project, on either board. The routes agents use across projects on purpose
@@ -19,8 +20,9 @@ another project, on either board. The routes agents use across projects on purpo
 
 With Factory off, a filed agent (one whose session, or the session that started it, is in a
 project) can't create a session in another project or under a session there, nor move or nest
-a session into another project, nor move one that lives in another project. An unfiled agent is
-unchanged.
+a session into another project, nor move one that lives in another project. It also can't fork
+a session filed in another project, and its scheduled tasks must name its own project or a
+session there. An unfiled agent is unchanged.
 """
 
 from __future__ import annotations
@@ -218,6 +220,13 @@ def _assistant_write_refusal() -> OmnigentError:
 def _unverified_project_refusal() -> OmnigentError:
     return OmnigentError(
         "An agent's session could not be verified for this project", code=ErrorCode.FORBIDDEN
+    )
+
+
+def _unfiled_automation_refusal() -> OmnigentError:
+    return OmnigentError(
+        "An agent's scheduled task must name its project or a session in it",
+        code=ErrorCode.FORBIDDEN,
     )
 
 
@@ -482,6 +491,52 @@ class AgentSessionScope:
             current = _filed_project(self._conversations, session)
             if current is not None and current not in source[1]:
                 raise _other_project_refusal()
+
+    def refuse_factory_off_automation(
+        self, connection: HTTPConnection, session_id: str | None, project_id: str | None
+    ) -> None:
+        """Refuse a scheduled target outside the agent's project, Factory off.
+
+        A filed agent's task must name its own project or a session filed there. A session it
+        can't see gets the same 404 as elsewhere. Otto's task may name only its owner's projects
+        and unfiled sessions. Persons and unfiled agents are left alone.
+        """
+        if not is_agent_connection(connection):
+            return
+        owner = assistant_source(connection)
+        if owner is not None:
+            self._refuse_assistant_automation(owner, session_id, project_id)
+            return
+        source = agent_source(connection, self._conversations)
+        if source is None:
+            return
+        target = self._automation_target(session_id)
+        destination = normalize_uuid(project_id) or None
+        if session_id is None and destination is None:
+            raise _unfiled_automation_refusal()
+        if target is not None:
+            if hidden_from_agent(self._conversations, target, source):
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+            project = _filed_project(self._conversations, target)
+            if project is None or any(own != project for own in source[1]):
+                raise _other_project_refusal()
+        self._refuse_factory_off_filing(source, destination)
+
+    def _automation_target(self, session_id: str | None) -> Any | None:
+        """The scheduled task's session, or ``None`` when it names none; missing is a 404."""
+        target = _conversation(self._conversations, session_id)
+        if session_id is not None and target is None:
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        return target
+
+    def _refuse_assistant_automation(
+        self, owner: str, session_id: str | None, project_id: str | None
+    ) -> None:
+        """Otto's scheduled target stays in its owner's projects, and unfiled sessions."""
+        target = self._automation_target(session_id)
+        if target is not None:
+            self._refuse_assistant_filing(owner, [_filed_project(self._conversations, target)])
+        self._refuse_assistant_filing(owner, [normalize_uuid(project_id) or None])
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
         if ORCHESTRATION_SOURCE_HEADER in connection.headers:
@@ -784,12 +839,27 @@ class AgentSessionScope:
             if isinstance(body, dict) and {"project_id", "nest_source_id"}.intersection(body):
                 await asyncio.to_thread(self.refuse_factory_off_move, connection, session_id, body)
 
+        async def refuse_factory_off_fork(connection: HTTPConnection) -> None:
+            # A fork keeps its source's project, so it's a create under the source.
+            source_id = connection.path_params.get("source_id")
+            if (
+                not isinstance(source_id, str)
+                or connection.scope.get("method") != "POST"
+                or not connection.url.path.endswith("/fork")
+                or not is_agent_connection(connection)
+            ):
+                return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
+            await asyncio.to_thread(self.refuse_factory_off_create, connection, source_id, None)
+
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             await refuse_assistant_shared_project_write(connection)
             await refuse_other_project_route(connection)
             if not agent_scope_enabled(connection):
                 await refuse_while_factory_off(connection)
                 await refuse_factory_off_move(connection)
+                await refuse_factory_off_fork(connection)
                 return
             if self._auth_provider is not None and self._owner(connection) is None:
                 return  # Preserve the route's authentication response before scope lookup.
@@ -898,7 +968,10 @@ async def require_automation_scope(
     *,
     rrule: str | None = None,
 ) -> bool:
-    """Check a scheduled target, including tasks that would create a new session."""
+    """Check a scheduled target, including tasks that would create a new session.
+
+    With Factory off only the project and session rules apply, and the result stays False.
+    """
     if agent_scope_enabled(connection):
         return await asyncio.to_thread(
             connection.app.state.agent_session_scope.require_automation,
@@ -906,6 +979,13 @@ async def require_automation_scope(
             session_id,
             project_id,
             rrule=rrule,
+        )
+    if is_agent_connection(connection):
+        await asyncio.to_thread(
+            connection.app.state.agent_session_scope.refuse_factory_off_automation,
+            connection,
+            session_id,
+            project_id,
         )
     return False
 

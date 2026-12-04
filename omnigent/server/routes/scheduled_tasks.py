@@ -3061,6 +3061,17 @@ def create_scheduled_tasks_router(
                     request.app.state.agent_session_scope.require_automation(
                         request, target, destination, rrule=rule
                     )
+            else:
+                for target, destination in (
+                    (locked.session_id, locked.project_id),
+                    (
+                        fields.get("session_id", locked.session_id),
+                        fields.get("project_id", locked.project_id),
+                    ),
+                ):
+                    request.app.state.agent_session_scope.refuse_factory_off_automation(
+                        request, target, destination
+                    )
             if shared_target_guard is not None:
                 shared_target_guard(locked)
             # Checked on the snapshot: if the prompt or workflow changed since, refuse what
@@ -3166,6 +3177,10 @@ def create_scheduled_tasks_router(
         def guard(locked: ScheduledTask) -> None:
             if agent_scope_enabled(request):
                 request.app.state.agent_session_scope.require_automation(
+                    request, locked.session_id, locked.project_id
+                )
+            else:
+                request.app.state.agent_session_scope.refuse_factory_off_automation(
                     request, locked.session_id, locked.project_id
                 )
 
