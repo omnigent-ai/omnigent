@@ -1553,10 +1553,8 @@ class ImmutableDocumentStore:
                 owner = self._read_claim(path, collection)
                 if owner is not None and owner["id"] == doc_id:
                     return path
-        raise CapacityExceeded(
-            f"collection is full: it holds at most {self._limits.max_records_per_collection} "
-            "records"
-        )
+        # No number here: a create can be refused before the collection reaches its record limit.
+        raise CapacityExceeded("collection has no free slot for this record")
 
     def _release_abandoned_claims(self, collection: str, doc_id: str) -> bool:
         """Free the slots in *doc_id*'s probe run whose record was never written.

@@ -468,7 +468,7 @@ the header menu), and each place is a separate entry point.
   tests and fix PRs through review. **Find queues** suggests queries from recent
   sessions; suggestion **Dismiss** removes one from the open suggestions, while
   **Use this queue** selects one and **Evaluate** checks feasibility and proposes
-  a plan. **Revise plan** sends feedback before starting; **Go: start the
+  a plan. When an evaluation stops before a verdict, its failure stays on the page after a reload, with **Evaluate again** (**Check again** in KPI keeper and Bug burndown) once it has finished and the target still shows it evaluating. While it runs, or its status has not loaded, these wait. **Pick a different target** (KPI, or queue) is not offered while a target is evaluating. Another editor's evaluation of the same target is not visible to this page, so **Evaluate again** or **Check again** can start a second evaluation while the first runs; Discard stays off while the target is evaluating. **Revise plan** sends feedback before starting; **Go: start the
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
@@ -512,7 +512,7 @@ the header menu), and each place is a separate entry point.
   session's own question or approval card in a popover beside it (a sheet along the bottom
   on a phone); answering there updates the session, the Inbox and the space at once, and an
   answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
-  **Answer** on its session cards while live status is on.
+  **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
@@ -1828,6 +1828,7 @@ its discoverability.
   `OMNIGENT_FEATURES=spaces`, follow the Where was I path above with a session waiting on a
   question or an approval, answer it from **Answer**, and check the session and the Inbox;
   then answer another from the session and check **Answer** goes from the space.
+- **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
 - **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
