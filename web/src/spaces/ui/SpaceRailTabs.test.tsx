@@ -712,6 +712,31 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
   });
 
+  it("stays out of full screen when the viewer closed the phone sheet before widening", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const sheet = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(sheet).toHaveAttribute("data-state", "open"));
+    fireEvent.click(within(sheet).getByRole("button", { name: "Close" }));
+    expect(sheet).toHaveAttribute("data-state", "closed");
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
+
+    // Narrowing again does not bring back the sheet the viewer closed.
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const sheetAgain = await screen.findByTestId("space-panel-drawer");
+    expect(sheetAgain).toHaveAttribute("data-state", "closed");
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
+  });
+
   it("reopens the session composer's sheet from a badge in the phone's space header", async () => {
     renderWithSpaces(<Rail conversationId="conv_1" mobile />);
     await screen.findByRole("tab", { name: "Board" });

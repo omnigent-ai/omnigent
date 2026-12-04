@@ -565,14 +565,13 @@ export function useSpaceRailTabState(
       choose(requested.key, true);
       return undefined;
     }
-    choose(requested.key);
+    const entersFullScreen = requested.maximize && !attemptsRef.current.maximized;
+    if (entersFullScreen) fullScreenKeepsSidebarRef.current = requested.keepSidebar;
+    choose(requested.key, entersFullScreen ? true : undefined);
     onShowRef.current();
     onRevealRef.current?.();
-    if (requested.maximize && !attemptsRef.current.maximized) {
-      fullScreenKeepsSidebarRef.current = requested.keepSidebar;
-      choose(requested.key, true);
+    if (entersFullScreen)
       onMaximizedChangeRef.current?.(true, { keepSidebar: requested.keepSidebar });
-    }
     return undefined;
   }, [requested, conversationId, tabs, showing, chosen, maximized, mobile, choose]);
 
