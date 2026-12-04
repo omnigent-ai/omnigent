@@ -321,8 +321,8 @@ def test_a_claim_that_doesn_t_say_who_holds_it_is_refused_until_it_expires(
     assert _expiry(db_uri, "C0DAMAGED") == expires
 
     clock.now += CLAIM_TTL_DAYS * 86_400
-    assert run_purge(store, holder="worker") == 1
-    assert run_purge(store, holder="worker") == 2
+    # The claim and its scope's two counters are deleted together.
+    assert run_purge(store, holder="worker") == 3
     assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 0
     assert _link(store, taker, uuid.uuid4().hex, "C0DAMAGED") == Claimed(took_over=False)
 
@@ -802,8 +802,7 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
 
     # Without the sweep, a claim expires 30 days after its last renewal.
     clock.now += (CLAIM_TTL_DAYS + 1) * 86_400
-    assert run_purge(store, holder="worker") == 1
-    assert run_purge(store, holder="worker") == 2
+    assert run_purge(store, holder="worker") == 3
     assert _claims(store) == {} and _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 0
 
 
