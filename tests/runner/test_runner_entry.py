@@ -34,7 +34,6 @@ from omnigent.inner.datamodel import (
     WritePathSpec,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.native import native_terminal
 from omnigent.policies.registry import (
     LOCAL_SINGLE_USER_HEADER,
     POLICY_MODULES_HEADER,
@@ -98,6 +97,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
 from omnigent.spec.tar_utils import ExtractionError
 from omnigent.spec.types import AgentSpec
 from omnigent.util import event_loop_watchdog as watchdog
+from omnigent.util import http_retry
 from tests._helpers.session import bundle_files
 from tests.budgets import budget
 from tests.runner.helpers import make_test_terminal_instance
@@ -3883,19 +3883,21 @@ async def test_cancelled_spec_worker_cannot_recreate_closed_cache(
 
 
 @pytest.mark.asyncio
-async def test_resolve_agent_spec_from_server_retries_a_throttled_fetch(
+@pytest.mark.parametrize("status_code", [429, 499])
+async def test_resolve_agent_spec_from_server_retries_a_transient_fetch(
+    status_code: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rate-limited fetch is retried inside the server's init timeout, not failed.
+    """A transient bundle read is retried inside the existing init retry budget.
 
     :param tmp_path: Temporary spec cache root.
     :param monkeypatch: Pytest patch fixture for the retry sleep.
     :returns: None.
     """
     responses = [
-        httpx.Response(429, headers={"Retry-After": "30"}),
-        httpx.Response(429),
+        httpx.Response(status_code, headers={"Retry-After": "30"}),
+        httpx.Response(status_code),
         httpx.Response(200, content=_spec_bundle("throttled-agent")),
     ]
     sleeps: list[float] = []
@@ -3903,7 +3905,7 @@ async def test_resolve_agent_spec_from_server_retries_a_throttled_fetch(
     async def _fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr(native_terminal, "_sleep", _fake_sleep)
+    monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: responses.pop(0)),
         base_url="http://server.test",
@@ -3939,7 +3941,7 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
     async def _fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr(native_terminal, "_sleep", _fake_sleep)
+    monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler),
         base_url="http://server.test",
@@ -3954,10 +3956,11 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [401, 403, 500, 502, None])
+@pytest.mark.parametrize("status_code", [401, 403, 499, 500, 502, None])
 async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     tmp_path: Path,
     status_code: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Auth and server failures are not reported as missing agents.
 
@@ -3967,6 +3970,14 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
     :returns: None.
     """
 
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def pause(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+
     def _handler(request: httpx.Request) -> httpx.Response:
         """
         Return the parametrized server failure.
@@ -3974,6 +3985,8 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
         :param request: Incoming mocked HTTP request.
         :returns: A response with ``status_code``.
         """
+        nonlocal attempts
+        attempts += 1
         assert request.url.path == "/v1/sessions/conv_test/agent/contents"
         if status_code is None:
             raise httpx.ConnectError("connection unavailable", request=request)
@@ -3989,9 +4002,10 @@ async def test_resolve_agent_spec_from_server_raises_for_non_404_errors(
             )
 
     message = str(exc_info.value)
-    assert isinstance(exc_info.value, AgentSpecFetchError) is (
-        status_code is None or status_code >= 500
-    )
+    transient = status_code is None or status_code == 499 or status_code >= 500
+    assert attempts == (4 if transient else 1)
+    assert sleeps == ([0.5, 1.0, 2.0] if transient else [])
+    assert isinstance(exc_info.value, AgentSpecFetchError) is transient
     if status_code is None:
         assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
     else:

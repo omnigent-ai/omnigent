@@ -43,6 +43,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     _reset_recoverable_decline,
 )
 from omnigent.util.event_loop_watchdog import monitor_event_loop
+from omnigent.util.http_retry import get_with_transient_retry
 from omnigent.util.threaded_auth import ThreadedAuth
 from omnigent.version import VERSION
 
@@ -1537,7 +1538,7 @@ class _SessionSpecWorkdirs:
 
 
 # The server waits 10s for session init, so throttled spec fetches retry well inside that.
-_SPEC_FETCH_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
+_SPEC_FETCH_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
 _SPEC_FETCH_MAX_RETRY_AFTER_S = 2.0
 
 
@@ -1710,7 +1711,7 @@ async def _resolve_agent_spec_from_server(
     :returns: The parsed :class:`AgentSpec` plus its extracted bundle
         directory, or ``None`` when the server returns 404 for the
         requested agent.
-    :raises AgentSpecFetchError: For transport errors, 5xx responses or exhausted throttling.
+    :raises AgentSpecFetchError: For transport errors or exhausted transient responses.
     :raises RuntimeError: For other non-200 responses except 404.
     """
     from omnigent.automations_availability import (
@@ -1718,7 +1719,6 @@ async def _resolve_agent_spec_from_server(
         NEGOTIATED_TOOL_GROUPS,
     )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
-    from omnigent.native.native_terminal import request_with_429_retry
 
     if session_id is None:
         _logger.warning(
@@ -1731,16 +1731,15 @@ async def _resolve_agent_spec_from_server(
     # Every runner re-initializes its sessions when the server restarts, and the
     # resulting burst gets throttled; a failed fetch here fails the session's init.
     try:
-        resp = await request_with_429_retry(
-            lambda: server_client.get(
-                path,
-                headers={
-                    MCP_SELECTION_HEADER: "1",
-                    # This runner parses every group, so the bundle comes as written.
-                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-                },
-            ),
-            delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
+        resp = await get_with_transient_retry(
+            server_client,
+            path,
+            headers={
+                MCP_SELECTION_HEADER: "1",
+                # This runner parses every group, so the bundle comes as written.
+                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+            },
+            delays_s=_SPEC_FETCH_RETRY_DELAYS_S,
             max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
         )
     except httpx.TransportError as error:
@@ -1756,7 +1755,7 @@ async def _resolve_agent_spec_from_server(
         return None
     if resp.status_code != 200:
         message = f"spec_resolver: GET {path} failed with HTTP {resp.status_code}"
-        if resp.is_server_error or resp.status_code == 429:
+        if resp.is_server_error or resp.status_code in {408, 429, 499}:
             raise AgentSpecFetchError(message)
         raise RuntimeError(message)
     return await spec_cache.resolve(resp, agent_id)
