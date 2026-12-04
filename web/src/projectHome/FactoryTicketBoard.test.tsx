@@ -2389,6 +2389,41 @@ describe("Factory board groups", () => {
     expect(screen.queryByTestId("factory-lane-finished")).toBeNull();
   });
 
+  it("shows search results instead of a selected grouping", async () => {
+    serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket()]] },
+      level: LEVEL_MANAGE,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [
+              200,
+              {
+                data: [
+                  {
+                    ...ticket(),
+                    match: { field: "description", snippet: "The login redirect is broken" },
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    expect(await screen.findByTestId("factory-ticket-groups")).toBeInTheDocument();
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+  });
+
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
     let nextPageDown = true;
     const patNext = cellCursor("owner", "pat@example.com|open", 1);

@@ -572,12 +572,12 @@ function FactoryTicketBoard({
           ref={laneRow}
           data-testid="factory-ticket-board"
           className={
-            phone && searchTerm === ""
+            phone
               ? "flex min-h-0 flex-1 flex-col"
               : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
           }
         >
-          {phone && searchTerm === "" && phoneLane !== null ? (
+          {phone && phoneLane !== null ? (
             <LaneTabs
               lanes={stages.map((stage) => {
                 const count = counts.get(stage.id);

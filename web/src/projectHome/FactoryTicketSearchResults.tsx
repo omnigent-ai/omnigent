@@ -14,6 +14,14 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { StageBadge } from "./FactoryStageAppearance";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
+function searchStatus(pending: boolean, failed: boolean, count: number, more: boolean): string {
+  if (pending) return "Searching…";
+  if (failed) return "Search failed.";
+  const suffix = more ? "+" : "";
+  const noun = count === 1 && !more ? "ticket" : "tickets";
+  return `${count}${suffix} matching ${noun}`;
+}
+
 /** Plain text with every case-insensitive search term highlighted. */
 function SearchMatch({ text, query }: { text: string; query: string }) {
   return <HighlightedText text={text} ranges={occurrenceRanges(query, text)} highlight="strong" />;
@@ -82,11 +90,69 @@ export function FactoryTicketSearchResults({
   const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter(
     (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
   );
-  const status = search.isPending
-    ? "Searching…"
-    : search.isError && search.data === undefined
-      ? "Search failed."
-      : `${results.length}${search.hasNextPage ? "+" : ""} matching ${results.length === 1 && !search.hasNextPage ? "ticket" : "tickets"}`;
+  const initialFailure = search.isError && search.data === undefined;
+  const status = searchStatus(search.isPending, initialFailure, results.length, search.hasNextPage);
+  let content = (
+    <>
+      {results.length === 0 && (
+        <p className="text-sm text-muted-foreground">
+          {search.hasNextPage ? "No matching tickets yet" : `No tickets match “${query}”`}
+        </p>
+      )}
+      <ul className="flex max-w-3xl flex-col gap-3">
+        {results.map((ticket) => (
+          <li key={ticket.id}>
+            <SearchResult
+              ticket={ticket}
+              query={query}
+              stage={stageById.get(ticket.stage_id)}
+              selected={ticket.id === selectedTicketId}
+            />
+          </li>
+        ))}
+      </ul>
+      {search.isError && (
+        <div role="alert" className="pt-3 text-sm text-muted-foreground">
+          {search.isFetchNextPageError
+            ? "Couldn’t search more tickets."
+            : "Couldn’t refresh search results."}
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() =>
+              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+            }
+          >
+            Try again
+          </Button>
+        </div>
+      )}
+      {search.hasNextPage && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3 self-start"
+          disabled={search.isFetchingNextPage}
+          onClick={() => void search.fetchNextPage()}
+        >
+          {search.isFetchingNextPage ? "Searching…" : "Search more tickets"}
+        </Button>
+      )}
+    </>
+  );
+  if (initialFailure) {
+    content = (
+      <div role="alert" className="flex flex-col items-start gap-2 text-sm">
+        <span className="text-muted-foreground">Couldn’t search tickets.</span>
+        <Button variant="outline" size="xs" onClick={() => void search.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (search.isPending) {
+    content = <Spinner className="size-4 text-muted-foreground" aria-label="Searching tickets" />;
+  }
   return (
     <section
       aria-label="Ticket search results"
@@ -97,63 +163,7 @@ export function FactoryTicketSearchResults({
       <p className="pb-3 text-sm text-muted-foreground" aria-live="polite">
         {status}
       </p>
-      {search.isPending ? (
-        <Spinner className="size-4 text-muted-foreground" aria-label="Searching tickets" />
-      ) : search.isError && search.data === undefined ? (
-        <div role="alert" className="flex flex-col items-start gap-2 text-sm">
-          <span className="text-muted-foreground">Couldn’t search tickets.</span>
-          <Button variant="outline" size="xs" onClick={() => void search.refetch()}>
-            Try again
-          </Button>
-        </div>
-      ) : (
-        <>
-          {results.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              {search.hasNextPage ? "No matching tickets yet" : `No tickets match “${query}”`}
-            </p>
-          )}
-          <ul className="flex max-w-3xl flex-col gap-3">
-            {results.map((ticket) => (
-              <li key={ticket.id}>
-                <SearchResult
-                  ticket={ticket}
-                  query={query}
-                  stage={stageById.get(ticket.stage_id)}
-                  selected={ticket.id === selectedTicketId}
-                />
-              </li>
-            ))}
-          </ul>
-          {search.isError && search.data !== undefined && (
-            <div role="alert" className="pt-3 text-sm text-muted-foreground">
-              {search.isFetchNextPageError
-                ? "Couldn’t search more tickets."
-                : "Couldn’t refresh search results."}
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() =>
-                  void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-                }
-              >
-                Try again
-              </Button>
-            </div>
-          )}
-          {search.hasNextPage && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="mt-3 self-start"
-              disabled={search.isFetchingNextPage}
-              onClick={() => void search.fetchNextPage()}
-            >
-              {search.isFetchingNextPage ? "Searching…" : "Search more tickets"}
-            </Button>
-          )}
-        </>
-      )}
+      {content}
     </section>
   );
 }
