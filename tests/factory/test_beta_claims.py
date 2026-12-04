@@ -260,6 +260,24 @@ def test_a_claim_is_taken_over_only_once_its_holder_is_gone(
         _link(store, taker, uuid.uuid4().hex, "C0VAGUE")
     assert _claims(store)["C0VAGUE"]["project_id"] == vague
 
+    # Unsupported and malformed binding versions leave ownership undecidable.
+    for version in (2, None):
+        for matching in (True, False):
+            future = uuid.uuid4().hex
+            _live(db_uri, future)
+            channel = "C0FUTURE" + str(version or 0) + str(int(matching))
+            _link(store, future, uuid.uuid4().hex, channel)
+            _damage(
+                db_uri,
+                future,
+                BINDING,
+                {"v": version, "channel_id": channel if matching else "C0ELSEWHERE"},
+            )
+            before = _claims(store)[channel]
+            with pytest.raises(BetaClaimTakenError):
+                _link(store, taker, uuid.uuid4().hex, channel)
+            assert _claims(store)[channel] == before
+
 
 @pytest.mark.parametrize("damage", ["undecodable", "malformed", "unsupported-version"])
 def test_a_claim_that_doesn_t_say_who_holds_it_is_refused_until_it_expires(
@@ -496,7 +514,18 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
         return result
 
     monkeypatch.setattr(store, "sweep_queue", queue_swept)
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    pages = []
+    sweep_claims = store.sweep_claims
+
+    def page_swept(*args: Any, **kwargs: Any) -> Any:
+        pages.append(beta_store.current_workspace_id())
+        return sweep_claims(*args, **kwargs)
+
+    monkeypatch.setattr(store, "sweep_claims", page_swept)
     _sweep(store)
+    if down in ("decrypt", "encrypt"):
+        assert pages[:2] == [4, 9] and pages.count(4) == 1
     assert _expiry(db_uri, "C0GONE", 9) is None
     assert (_expiry(db_uri, "C0GONE", 4) is not None) == (down is not None)
     for workspace in (4, 9):
@@ -660,15 +689,29 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     _damage(db_uri, damaged, BINDING)
     # A binding that can be read but doesn't say which channel it names.
     _damage(db_uri, vague, BINDING, {"v": 1})
+    future_channels = []
+    for version in (2, None):
+        for matching in (True, False):
+            future = uuid.uuid4().hex
+            _live(db_uri, future)
+            channel = "C0FUTURE" + str(version or 0) + str(int(matching))
+            _link(store, future, uuid.uuid4().hex, channel)
+            _damage(
+                db_uri,
+                future,
+                BINDING,
+                {"v": version, "channel_id": channel if matching else "C0ELSEWHERE"},
+            )
+            future_channels.append(channel)
     written = day_of(clock.now) + CLAIM_TTL_DAYS
 
     # The same day, a held claim's expiry is already current, so nothing is written for it.
     # The sweep also clears the deleted project's own rows: its binding and two counters.
     with _statements([store._engine]) as statements:
         assert _sweep(store) == 4 + 3
-    assert list(_claims(store)) == ["C0LIVE", "C0VAGUE"]
+    assert list(_claims(store)) == sorted(["C0LIVE", "C0VAGUE", *future_channels])
     assert _expiry(db_uri, "C0LIVE") == written
-    assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 2
+    assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 6
     renewals = [s for s in statements if s.startswith("UPDATE beta_factory_docs SET expires_day")]
     assert renewals == []
 
@@ -678,11 +721,12 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     clock.now += 86_400
     assert _sweep(store) == 0
     assert _expiry(db_uri, "C0LIVE") == written + 1 and _expiry(db_uri, "C0VAGUE") == written
+    assert all(_expiry(db_uri, channel) == written for channel in future_channels)
     counters = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
     assert len(counters) == 2
-    assert all(row == ({"v": 1, "n": 2}, written + 1) for row in counters.values())
+    assert all(row == ({"v": 1, "n": 6}, written + 1) for row in counters.values())
     clock.now += (CLAIM_TTL_DAYS + 5) * 86_400
-    assert _sweep(store) == 0 and run_purge(store, holder="worker") == 1
+    assert _sweep(store) == 0 and run_purge(store, holder="worker") == 5
     assert list(_claims(store)) == ["C0LIVE"]
 
     # Without the sweep, a claim expires 30 days after its last renewal.

@@ -579,10 +579,7 @@ def _open_page(workspace: int, stored: Sequence[bytes]) -> list[dict[str, Any] |
         max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
         domain=FACTORY_ENVELOPE_DOMAIN,
     )
-    return [
-        value if isinstance(value, dict) and type(value.get("v")) is int else None
-        for value in opened
-    ]
+    return [value if isinstance(value, dict) else None for value in opened]
 
 
 #: The payload field of a claim that names the document holding it, next to its ``project_id``.
@@ -599,7 +596,8 @@ def _claim_holder(pair: _Pair, claim: dict[str, Any]) -> tuple[str, str] | None:
     """
     project, key = claim.get("project_id"), claim.get(CLAIM_HOLDER_KEY)
     if (
-        claim.get("v") == 1
+        type(claim.get("v")) is int
+        and claim["v"] == 1
         and isinstance(project, str)
         and _PROJECT_ID.matches(project)
         and isinstance(key, str)
@@ -1990,7 +1988,8 @@ class SqlAlchemyBetaFactoryStore:
 
         :param after: The hex key the previous page's cursor returned.
         :returns: The claims released and scanned; ``cursor`` is ``[hex key]`` while the
-            workspace has more claims.
+            workspace has more claims. A cipher outage leaves the page unchanged and
+            clears the cursor so the walk moves to the next workspace.
         """
         claim = _doc_kind(claim_kind, WORKSPACE_SCOPE)
         pair = _Pair(DOC_KINDS[_held_by(claim).kind], claim, _held_by(claim).key_field)
@@ -2022,7 +2021,7 @@ class SqlAlchemyBetaFactoryStore:
             rows = list(session.execute(page))
             more = len(rows) == DELETE_BATCH
             cursor = [rows[-1].doc_key.hex()] if more else None
-            skipped = PurgeBatch(0, len(rows), cursor)
+            skipped = PurgeBatch(0, len(rows))
             payloads = _open_page(workspace, [row[1] for row in rows])
             named = {
                 row.doc_key: holder
@@ -2087,8 +2086,8 @@ class SqlAlchemyBetaFactoryStore:
         ) as error:
             if not cipher_unavailable(error):
                 raise
-            # The transaction has rolled back. Advance past the untouched page so an
-            # unavailable workspace does not hold up the rest of this walk.
+            # The transaction has rolled back. Skip the rest of this workspace so
+            # later workspaces and queue cleanup can still run.
             _logger.warning(
                 "Left a page of %s claims unchanged while the cipher is unavailable "
                 "in workspace %d (%s)",
@@ -2119,8 +2118,8 @@ class SqlAlchemyBetaFactoryStore:
         """The claim key each of *holders* (project, document key) names now.
 
         ``None`` means the holder is gone: its project no longer exists, or its document
-        is missing or damaged for good. A holder whose document can be read but names no
-        claim key is left out, since it can't be told what it holds. Reads the projects
+        is missing or damaged for good. A holder with an unsupported version or no
+        readable claim key is left out, since it can't be told what it holds. Reads the projects
         in one query and the documents in another, both by primary key, and opens the
         documents with one cipher call.
 
@@ -2157,7 +2156,12 @@ class SqlAlchemyBetaFactoryStore:
             if payload is None:
                 continue
             holder, target = (row.project_id, row.doc_key.decode()), payload.get(pair.key_field)
-            if isinstance(target, str) and pair.claim.key.matches(target):
+            if (
+                type(payload.get("v")) is int
+                and payload["v"] == 1
+                and isinstance(target, str)
+                and pair.claim.key.matches(target)
+            ):
                 targets[holder] = target
             else:
                 del targets[holder]
