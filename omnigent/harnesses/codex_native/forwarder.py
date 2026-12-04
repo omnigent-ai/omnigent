@@ -89,6 +89,7 @@ from omnigent.native._native_supersession import (
     post_clear_supersession,
     unfiled_clear_replacement_body,
 )
+from omnigent.native.input_diagnostics import input_attributes
 from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
@@ -122,6 +123,9 @@ _POST_RETRY_DELAY_SECONDS = 0.1
 _POST_RETRY_MAX_DELAY_SECONDS = 30.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _DURABLE_ITEM_POST_TIMEOUT_SECONDS = 5.0
+_TERMINAL_RECEIPT_RECOVERY_TIMEOUT_SECONDS = 5.0
+_TERMINAL_RECEIPT_PAGE_SIZE = 64
+_TERMINAL_RECEIPT_MAX_PAGES = 4
 _SOURCE_ID_MAX_CHARS = 256
 # Startup dead-letter replay budget (#1579). Bounded so a large dead-letter file
 # or a slow/hung server cannot stall forwarder startup: each re-POST is a single
@@ -576,6 +580,17 @@ _RECENT_USAGE_FRAMES_PER_THREAD = 64
 
 
 @dataclass
+class _TerminalReceiptSnapshot:
+    """Ordered native history progress retained between bounded recovery attempts."""
+
+    owner: CodexNativeBridgeState
+    cursor: str | None = None
+    seen_cursors: set[str] = field(default_factory=set)
+    user_items: list[_JsonObject] = field(default_factory=list)
+    complete: bool = False
+
+
+@dataclass
 class _CodexForwarderState:
     """
     Mutable state for one long-lived Codex forwarder connection.
@@ -656,6 +671,8 @@ class _CodexForwarderState:
         assistant reply, the forwarder recovers and posts the turn's user
         message if the live stream missed it (see
         :func:`_ensure_user_message_posted`).
+    :param pending_receipt_turns: Metadata-only terminal turns awaiting their
+        native user records, recovered in order before later receipt writes.
     :param user_message_copy_balance: Unmatched user-message copies of
         unfinished turns keyed by (thread, turn, content digest): positive
         counts live copies and negative counts resumed copies with positional
@@ -775,6 +792,12 @@ class _CodexForwarderState:
     surfaced_terminal_error_turns: set[str] = field(default_factory=set)
     safety_blocked_turns: set[str] = field(default_factory=set)
     posted_user_turns: set[str] = field(default_factory=set)
+    pending_receipt_turns: dict[str, deque[str]] = field(default_factory=dict)
+    receipt_bridge_dirs: dict[str, Path] = field(default_factory=dict)
+    receipt_snapshots: dict[tuple[str, str], _TerminalReceiptSnapshot] = field(
+        default_factory=dict
+    )
+    receipt_recovery_needed: asyncio.Event = field(default_factory=asyncio.Event)
     user_message_copy_balance: dict[tuple[str, str, str], int] = field(default_factory=dict)
     resume_echo_thread_ids: set[str] = field(default_factory=set)
     posted_tool_calls: set[str] = field(default_factory=set)
@@ -1114,6 +1137,10 @@ class _CodexForwarderState:
         self.parent_session_id = session_id
         self.pending_child_threads.clear()
         self.lineage_checked_threads.clear()
+        self.pending_receipt_turns.clear()
+        self.receipt_bridge_dirs.clear()
+        self.receipt_snapshots.clear()
+        self.receipt_recovery_needed.clear()
         # The new thread has its own goal and terminals, read when it is
         # subscribed. Its sidebar flag is unknown until that sync posts it, and
         # a read still in flight for the old thread must not land on the new one.
@@ -2984,6 +3011,12 @@ async def supervise_forwarder(
             ),
             name="codex-native-forwarder-side-chat",
         )
+        receipt_recovery_task = asyncio.create_task(
+            _continue_terminal_receipt_recovery(
+                ap_client, client, bridge_dir=bridge_dir, forwarder_state=forwarder_state
+            ),
+            name="codex-native-terminal-receipts",
+        )
         await _sleep(0)
         stream_error: BaseException | None = None
         try:
@@ -3093,7 +3126,7 @@ async def supervise_forwarder(
         finally:
             side_chat.unregister_side_chat_forwarder(bridge_dir, client)
             # Stop producers before draining their output while the HTTP client is open.
-            background_tasks = [subscribe_task, side_chat_task]
+            background_tasks = [subscribe_task, side_chat_task, receipt_recovery_task]
             if mcp_settle_timer is not None:
                 background_tasks.append(mcp_settle_timer)
             if forwarder_state.background_terminal_poll is not None:
@@ -5769,6 +5802,15 @@ async def _handle_terminal_turn_boundary_inner(
     preparation_error: Exception | None = None
     try:
         with _turn_status_publication_scope(session_id, terminal.edge, phase="before_status"):
+            if terminal.handled and method == "turn/completed":
+                await _recover_terminal_user_receipts(
+                    client,
+                    session_id=session_id,
+                    bridge_dir=bridge_dir,
+                    params=params,
+                    codex_client=codex_client,
+                    forwarder_state=forwarder_state,
+                )
             if delta_coalescer is not None:
                 await delta_coalescer.flush()
             # Safety net: if a compaction was reported in progress but Codex never
@@ -7443,7 +7485,7 @@ def _turn_items_are_empty(params: _JsonObject) -> bool:
     if not isinstance(turn, dict):
         return False
     items = turn.get("items")
-    return isinstance(items, list) and len(items) == 0
+    return isinstance(items, list) and len(items) == 0 and turn.get("itemsView") != "notLoaded"
 
 
 def _terminal_turn_id_from_params(params: _JsonObject) -> str | None:
@@ -7624,6 +7666,16 @@ async def _handle_completed_item_inner(
                 if forwarder_state is not None:
                     forwarder_state.compaction_item_persisted = True
         return
+    if item_type == "userMessage" and forwarder_state is not None:
+        await _recover_terminal_user_receipts(
+            client,
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            params=params,
+            codex_client=forwarder_state.codex_client,
+            forwarder_state=forwarder_state,
+            include_current_turn=False,
+        )
     source_id = _claim_completed_item(params, item, forwarder_state)
     if source_id is None:
         return
@@ -8758,6 +8810,231 @@ async def _handle_plan_delta(
     )
 
 
+async def _recover_terminal_user_receipts(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path | None,
+    params: _JsonObject,
+    codex_client: CodexAppServerClient | None,
+    forwarder_state: _CodexForwarderState | None,
+    include_current_turn: bool = True,
+) -> None:
+    """Recover actual web-input receipts omitted from a metadata-only completion."""
+    turn = params.get("turn")
+    thread_id = _thread_id_from_params(params)
+    turn_id = _terminal_turn_id_from_params(params)
+    if (
+        bridge_dir is None
+        or codex_client is None
+        or forwarder_state is None
+        or thread_id is None
+        or turn_id is None
+    ):
+        return
+    needs_snapshot = (
+        include_current_turn
+        and isinstance(turn, dict)
+        and turn.get("itemsView") != "full"
+        and turn.get("items") == []
+    )
+    pending = forwarder_state.pending_receipt_turns.get(thread_id)
+    if not needs_snapshot and not pending:
+        return
+    owner = read_bridge_state(bridge_dir)
+    if owner is None or owner.session_id != session_id or owner.thread_id != thread_id:
+        return
+    if pending is None:
+        pending = deque()
+        forwarder_state.pending_receipt_turns[thread_id] = pending
+    if needs_snapshot and turn_id not in pending:
+        pending.append(turn_id)
+    forwarder_state.receipt_bridge_dirs[thread_id] = bridge_dir
+
+    def still_owned() -> bool:
+        current = read_bridge_state(bridge_dir)
+        return current is not None and (
+            current.session_id,
+            current.thread_id,
+            current.socket_path,
+            current.codex_home,
+        ) == (owner.session_id, owner.thread_id, owner.socket_path, owner.codex_home)
+
+    outcome = "unavailable"
+    recovered = 0
+    page_count = 0
+    try:
+        async with asyncio.timeout(_TERMINAL_RECEIPT_RECOVERY_TIMEOUT_SECONDS):
+            async with _conversation_item_delivery_scope(session_id):
+                for recovery_turn_id in tuple(pending):
+                    snapshot_key = (thread_id, recovery_turn_id)
+                    snapshot = forwarder_state.receipt_snapshots.get(snapshot_key)
+                    if snapshot is None or (
+                        snapshot.owner.socket_path != owner.socket_path
+                        or snapshot.owner.codex_home != owner.codex_home
+                        or snapshot.owner.session_id != owner.session_id
+                    ):
+                        snapshot = _TerminalReceiptSnapshot(owner=owner)
+                        forwarder_state.receipt_snapshots[snapshot_key] = snapshot
+                    while not snapshot.complete and page_count < _TERMINAL_RECEIPT_MAX_PAGES:
+                        if not still_owned():
+                            outcome = "binding_changed"
+                            return
+                        request: _JsonObject = {
+                            "threadId": thread_id,
+                            "turnId": recovery_turn_id,
+                            "limit": _TERMINAL_RECEIPT_PAGE_SIZE,
+                            "sortDirection": "asc",
+                        }
+                        if snapshot.cursor is not None:
+                            request["cursor"] = snapshot.cursor
+                        response = await codex_client.request("thread/items/list", request)
+                        page_count += 1
+                        result = response.get("result")
+                        if not isinstance(result, dict):
+                            outcome = "invalid_page"
+                            return
+                        items = result.get("data")
+                        if not isinstance(items, list) or len(items) > _TERMINAL_RECEIPT_PAGE_SIZE:
+                            outcome = "invalid_page"
+                            return
+                        page_user_items: list[_JsonObject] = []
+                        for entry in items:
+                            if (
+                                not isinstance(entry, dict)
+                                or entry.get("turnId") != recovery_turn_id
+                            ):
+                                outcome = "invalid_page"
+                                return
+                            item = entry.get("item")
+                            if (
+                                isinstance(item, dict)
+                                and item.get("type") == "userMessage"
+                                and isinstance(item.get("id"), str)
+                                and item["id"]
+                                and isinstance(item.get("content"), list)
+                                and input_attributes({"delivery_attempt_id": item.get("clientId")})
+                                and not _is_codex_skill_wrapper(_user_message_text(item))
+                            ):
+                                page_user_items.append(item)
+                        next_cursor = result.get("nextCursor")
+                        if next_cursor is None:
+                            snapshot.user_items.extend(page_user_items)
+                            snapshot.complete = True
+                            break
+                        if (
+                            not isinstance(next_cursor, str)
+                            or not next_cursor
+                            or next_cursor in snapshot.seen_cursors
+                        ):
+                            outcome = "invalid_cursor"
+                            return
+                        snapshot.user_items.extend(page_user_items)
+                        snapshot.seen_cursors.add(next_cursor)
+                        snapshot.cursor = next_cursor
+                    if not snapshot.complete:
+                        outcome = "page_limit"
+                        return
+
+                    # Complete the snapshot before later receipts can skip older inputs.
+                    receipt_params: _JsonObject = {
+                        "threadId": thread_id,
+                        "turnId": recovery_turn_id,
+                    }
+                    for item in snapshot.user_items:
+                        if not still_owned():
+                            outcome = "binding_changed"
+                            return
+                        copy_key = (
+                            thread_id,
+                            recovery_turn_id,
+                            hashlib.sha256(
+                                json.dumps(item["content"], sort_keys=True).encode()
+                            ).hexdigest(),
+                        )
+                        prior_balance = forwarder_state.user_message_copy_balance.get(copy_key)
+                        source_id = _claim_completed_item(receipt_params, item, forwarder_state)
+                        if source_id is None:
+                            continue
+                        posted = False
+                        try:
+                            posted = await _post_user_message(
+                                client,
+                                session_id,
+                                receipt_params,
+                                item,
+                                source_id=source_id,
+                                native_receipt=True,
+                            )
+                        finally:
+                            if not posted:
+                                forwarder_state.synced_item_keys.discard(source_id)
+                                if prior_balance is None:
+                                    forwarder_state.user_message_copy_balance.pop(copy_key, None)
+                                else:
+                                    forwarder_state.user_message_copy_balance[copy_key] = (
+                                        prior_balance
+                                    )
+                        if not posted:
+                            outcome = "post_unconfirmed"
+                            return
+                        forwarder_state.note_user_message_posted(recovery_turn_id)
+                        recovered += 1
+                    if pending and pending[0] == recovery_turn_id:
+                        pending.popleft()
+                    forwarder_state.receipt_snapshots.pop(snapshot_key, None)
+            outcome = "recovered" if recovered else "no_missing_receipts"
+    except (TimeoutError, OSError, RuntimeError, httpx.HTTPError):
+        outcome = "unavailable"
+    finally:
+        if outcome == "page_limit":
+            forwarder_state.receipt_recovery_needed.set()
+        if not pending and forwarder_state.pending_receipt_turns.get(thread_id) is pending:
+            forwarder_state.pending_receipt_turns.pop(thread_id, None)
+            forwarder_state.receipt_bridge_dirs.pop(thread_id, None)
+        _logger.info(
+            "Codex terminal user-receipt recovery: %s",
+            outcome,
+            extra=debug_event(
+                "codex_native_terminal_receipt_recovery",
+                session_id=session_id,
+                native_turn_id=turn_id,
+                outcome=outcome,
+                receipt_count=recovered,
+                page_count=page_count,
+                pending_turn_count=len(pending),
+            ),
+        )
+
+
+async def _continue_terminal_receipt_recovery(
+    client: httpx.AsyncClient,
+    codex_client: CodexAppServerClient,
+    *,
+    bridge_dir: Path,
+    forwarder_state: _CodexForwarderState,
+) -> None:
+    """Continue page-limited snapshots without another native notification."""
+    while True:
+        await forwarder_state.receipt_recovery_needed.wait()
+        forwarder_state.receipt_recovery_needed.clear()
+        owner = read_bridge_state(bridge_dir)
+        if owner is None or owner.session_id != forwarder_state.parent_session_id:
+            continue
+        pending = forwarder_state.pending_receipt_turns.get(owner.thread_id or "")
+        if not pending:
+            continue
+        await _recover_terminal_user_receipts(
+            client,
+            session_id=owner.session_id,
+            bridge_dir=bridge_dir,
+            params={"threadId": owner.thread_id, "turnId": pending[0]},
+            codex_client=codex_client,
+            forwarder_state=forwarder_state,
+            include_current_turn=False,
+        )
+
+
 async def _ensure_user_message_posted(
     client: httpx.AsyncClient,
     session_id: str,
@@ -8790,6 +9067,17 @@ async def _ensure_user_message_posted(
     """
     if forwarder_state is None:
         return
+    thread_id = _thread_id_from_params(params)
+    if thread_id is not None and forwarder_state.pending_receipt_turns.get(thread_id):
+        await _recover_terminal_user_receipts(
+            client,
+            session_id=session_id,
+            bridge_dir=forwarder_state.receipt_bridge_dirs.get(thread_id),
+            params=params,
+            codex_client=forwarder_state.codex_client,
+            forwarder_state=forwarder_state,
+            include_current_turn=False,
+        )
     turn_id = _turn_id_from_payload(params)
     if not turn_id or forwarder_state.has_posted_user_message(turn_id):
         return
@@ -8868,6 +9156,7 @@ async def _post_user_message(
     item: _JsonObject,
     *,
     source_id: str | None = None,
+    native_receipt: bool = False,
 ) -> bool:
     """
     Persist a Codex user message observed from the TUI.
@@ -8904,6 +9193,9 @@ async def _post_user_message(
             session_id,
             _source_id(params, item),
         )
+    delivery_attempt_id = input_attributes({"delivery_attempt_id": item.get("clientId")}).get(
+        "delivery_attempt_id"
+    )
     return await _post_external_item(
         client,
         session_id,
@@ -8911,6 +9203,8 @@ async def _post_user_message(
         item_data=item_data,
         response_id=_response_id(params),
         source_id=source_id or _source_id(params, item),
+        delivery_attempt_id=delivery_attempt_id if isinstance(delivery_attempt_id, str) else None,
+        native_receipt=native_receipt,
     )
 
 
@@ -9542,6 +9836,8 @@ async def _post_external_item(
     response_id: str,
     message_id: str | None = None,
     source_id: str | None = None,
+    delivery_attempt_id: str | None = None,
+    native_receipt: bool = False,
 ) -> bool:
     """
     Post one external conversation item to AP.
@@ -9568,6 +9864,13 @@ async def _post_external_item(
         data["message_id"] = message_id
     if source_id is not None:
         data["source_id"] = _bounded_source_id(source_id)
+    if delivery_attempt_id is not None:
+        data["delivery_attempt_id"] = delivery_attempt_id
+    if native_receipt:
+        if delivery_attempt_id is None or source_id is None:
+            return False
+        # Retain the compatibility fence when an interrupted delivery is replayed.
+        data["_native_receipt_route"] = True
 
     async def _post() -> httpx.Response | None:
         return await _post_session_event(
@@ -9575,7 +9878,9 @@ async def _post_external_item(
             session_id,
             event_type="external_conversation_item",
             data=data,
-            max_attempts=None if source_id is not None else _POST_MAX_ATTEMPTS,
+            max_attempts=(
+                1 if native_receipt else None if source_id is not None else _POST_MAX_ATTEMPTS
+            ),
             timeout=_DURABLE_ITEM_POST_TIMEOUT_SECONDS if source_id is not None else None,
         )
 
@@ -10725,7 +11030,24 @@ async def _post_session_event_inner(
     idempotent = _session_event_is_idempotent(event_type, data)
     if max_attempts is None and not idempotent:
         raise ValueError("unbounded session-event retries require an idempotent source_id")
-    url = f"/v1/sessions/{url_component(session_id)}/events"
+    endpoint = "events"
+    if "_native_receipt_route" in data:
+        receipt_item = data.get("item_data")
+        if (
+            data["_native_receipt_route"] is not True
+            or event_type != "external_conversation_item"
+            or not idempotent
+            or not input_attributes({"delivery_attempt_id": data.get("delivery_attempt_id")})
+            or data.get("item_type") != "message"
+            or not isinstance(receipt_item, dict)
+            or receipt_item.get("role") != "user"
+            or receipt_item.get("is_meta") is True
+            or not isinstance(receipt_item.get("content"), list)
+        ):
+            return _PostResult(response=None, rejection_reason="invalid native receipt route")
+        endpoint = "native-user-receipts"
+        data = {key: value for key, value in data.items() if key != "_native_receipt_route"}
+    url = f"/v1/sessions/{url_component(session_id)}/{endpoint}"
     # The server's output cap runs after body validation; cap the mirror before
     # upload so a large tool result can reach that handler at all.
     item_data = data.get("item_data")

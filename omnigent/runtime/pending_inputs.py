@@ -419,6 +419,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    delivery_attempt_id: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -445,6 +446,7 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param delivery_attempt_id: Original receipt identity restored from a durable input.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -470,6 +472,11 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            delivery_attempt_id=(
+                delivery_attempt_id
+                if input_attributes({"delivery_attempt_id": delivery_attempt_id})
+                else uuid.uuid4().hex
+            ),
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -898,6 +905,7 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    delivery_attempt_id: str | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -927,6 +935,8 @@ def resolve_matching_text(
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
+    :param delivery_attempt_id: Exact native receipt identity; an unknown identity
+        never falls back to matching another input's text.
     :returns: Matched entry plus the older entries it jumped over — at most
         :data:`_MAX_ENTRIES_PER_CONVERSATION` of them, oldest first, split
         into ``skipped`` (known lost) and ``uncertain`` (queued when a
@@ -937,7 +947,15 @@ def resolve_matching_text(
         The matched entry is reported as such even when it was interrupted.
     """
     exact_needle = _collapse_whitespace(text)
-    if not exact_needle:
+    if (
+        delivery_attempt_id is not None
+        and input_attributes({"delivery_attempt_id": delivery_attempt_id}).get(
+            "delivery_attempt_id"
+        )
+        != delivery_attempt_id
+    ):
+        return MatchedDrain(matched=None, skipped=[])
+    if not exact_needle and delivery_attempt_id is None:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
         now = _now()
@@ -966,9 +984,22 @@ def resolve_matching_text(
         # of the text, so drop exactly that many from the mirror and compare
         # with the entry's own text — typed marker-like text still counts.
         interrupted = [entry.interrupted for _pid, entry in ordered]
-        match_index = _first_match(texts, exact_needle, interrupted)
-        match_method = "normalized_text"
-        if match_index is None:
+        match_index = (
+            next(
+                (
+                    index
+                    for index, (_pending_id, entry) in enumerate(ordered)
+                    if entry.delivery_attempt_id == delivery_attempt_id
+                ),
+                None,
+            )
+            if delivery_attempt_id is not None
+            else _first_match(texts, exact_needle, interrupted)
+        )
+        match_method = (
+            "delivery_attempt_id" if delivery_attempt_id is not None else "normalized_text"
+        )
+        if match_index is None and delivery_attempt_id is None:
             match_method = "attachment_normalized_text"
             marker_matches: list[int] = []
             for index, (_pid, entry) in enumerate(ordered):

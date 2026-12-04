@@ -108,6 +108,11 @@ def initial_input_id(session_id: str) -> str:
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
 
 
+def native_receipt_id(input_id: str) -> str:
+    """Bind a native receipt to its durable logical input, including after restart."""
+    return uuid5(NAMESPACE_URL, f"native-receipt:{input_id}").hex
+
+
 def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     """Render a saved message or skill invocation as a pending bubble."""
     data = item.data.model_dump()
@@ -137,6 +142,7 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                delivery_attempt_id=native_receipt_id(item.id),
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
@@ -152,6 +158,7 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    delivery_attempt_id: str | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -852,6 +859,7 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
+                delivery_attempt_id=native_receipt_id(item.id),
             )
             event = SessionEventInput(
                 type=item.type,

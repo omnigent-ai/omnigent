@@ -391,7 +391,10 @@ async def test_idempotent_conversation_items_keep_order_while_older_post_is_slow
 
 
 @pytest.mark.asyncio
-async def test_cancelled_idempotent_item_is_dead_lettered_for_safe_replay(tmp_path: Path) -> None:
+@pytest.mark.parametrize("native_receipt", [False, True])
+async def test_cancelled_idempotent_item_is_dead_lettered_for_safe_replay(
+    tmp_path: Path, native_receipt: bool
+) -> None:
     """Shutdown during an in-flight completion keeps a replayable disk record."""
 
     class _BlockingPostClient:
@@ -418,9 +421,11 @@ async def test_cancelled_idempotent_item_is_dead_lettered_for_safe_replay(tmp_pa
                 client,  # type: ignore[arg-type]
                 "conv_x",
                 item_type="message",
-                item_data={"role": "assistant", "content": []},
+                item_data={"role": "user" if native_receipt else "assistant", "content": []},
                 response_id="codex_turn_1",
                 source_id="thread_1:turn_1:item_1",
+                delivery_attempt_id="a" * 32 if native_receipt else None,
+                native_receipt=native_receipt,
             )
         )
         await asyncio.wait_for(client.entered.wait(), timeout=5.0)
@@ -436,6 +441,66 @@ async def test_cancelled_idempotent_item_is_dead_lettered_for_safe_replay(tmp_pa
     record = _json.loads((tmp_path / "dead_letter.jsonl").read_text().splitlines()[0])
     assert record["delivered_ambiguous"] is True
     assert record["payload"]["source_id"] == "thread_1:turn_1:item_1"
+    assert record["payload"].get("_native_receipt_route", False) == native_receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay_status", [202, 404])
+async def test_native_receipt_replay_keeps_the_private_route_after_restart(
+    tmp_path: Path, replay_status: int
+) -> None:
+    paths: list[str] = []
+    status = 503
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        assert "_native_receipt_route" not in json.loads(request.content)["data"]
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(
+        base_url="http://owned", transport=httpx.MockTransport(respond)
+    ) as client:
+        token = fwd._dead_letter_dir.set(tmp_path)
+        try:
+            assert not await fwd._post_external_item(
+                client,
+                "conv_x",
+                item_type="message",
+                item_data={"role": "user", "content": []},
+                response_id="codex_turn",
+                source_id="thread:turn:user",
+                delivery_attempt_id="a" * 32,
+                native_receipt=True,
+            )
+        finally:
+            fwd._dead_letter_dir.reset(token)
+        assert (tmp_path / "dead_letter.jsonl").exists()
+        # The new forwarder only has the retained disk record; an old server stays fail-closed.
+        status = replay_status
+        await fwd._replay_dead_letters_before_resume(client, tmp_path)
+        retained = tmp_path / "dead_letter.jsonl"
+        assert (retained.exists() and bool(retained.read_text().strip())) == (replay_status == 404)
+        assert paths == ["/v1/sessions/conv_x/native-user-receipts"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [False, "events", "https://other.invalid"])
+async def test_invalid_native_receipt_route_never_downgrades_to_events(marker: object) -> None:
+    client = _RecordingClient()
+    result = await fwd._post_session_event_inner(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        event_type="external_conversation_item",
+        data={
+            "_native_receipt_route": marker,
+            "source_id": "thread:turn:user",
+            "delivery_attempt_id": "a" * 32,
+            "item_type": "message",
+            "item_data": {"role": "user", "content": []},
+        },
+    )
+    assert result.rejection_reason == "invalid native receipt route"
+    assert client.posts == []
 
 
 @pytest.mark.asyncio

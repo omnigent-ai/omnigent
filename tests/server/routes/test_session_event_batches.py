@@ -15,6 +15,7 @@ from itertools import count
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -581,6 +582,48 @@ def test_created_by_without_authority_alone_is_forbidden() -> None:
 
     assert resp.status_code == 403, resp.text
     assert len(store.append_calls) == 0
+
+
+@pytest.mark.parametrize("endpoint", ["events", "native-user-receipts"])
+def test_native_user_receipts_require_normal_transcript_write_authority(endpoint: str) -> None:
+    body = _user_event()
+    body["data"].update(source_id="native:user", delivery_attempt_id="a" * 32)
+    store = _RecordingStore(_make_conv())
+    required_levels = []
+
+    async def deny(*args: Any, **kwargs: Any) -> None:
+        required_levels.append(args[2])
+        raise OmnigentError("not authorized", code=ErrorCode.FORBIDDEN)
+
+    with patch.object(routes_events_mod, "_require_access_and_level", deny):
+        response = _make_client(store).post(f"/sessions/{_SESSION_ID}/{endpoint}", json=body)
+    assert response.status_code == 403
+    assert required_levels == [routes_events_mod.LEVEL_OWNER]
+    assert store.append_calls == []
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [None, "missing_identity", "malformed_identity", "missing_source", "assistant", "batch"],
+)
+def test_native_user_receipt_route_requires_the_identity_contract(invalid: str | None) -> None:
+    body = _user_event()
+    body["data"].update(source_id="native:user", delivery_attempt_id="a" * 32)
+    if invalid == "missing_identity":
+        body["data"].pop("delivery_attempt_id")
+    elif invalid == "malformed_identity":
+        body["data"]["delivery_attempt_id"] = "invalid"
+    elif invalid == "missing_source":
+        body["data"].pop("source_id")
+    elif invalid == "assistant":
+        body["data"]["item_data"]["role"] = "assistant"
+    store = _RecordingStore(_make_conv())
+    response = _make_client(store).post(
+        f"/sessions/{_SESSION_ID}/native-user-receipts",
+        json=[body] if invalid == "batch" else body,
+    )
+    assert response.status_code == (202 if invalid is None else 400), response.text
+    assert sum(map(len, store.append_calls)) == int(invalid is None)
 
 
 def test_created_by_without_authority_after_valid_item_applies_earlier() -> None:
