@@ -1,5 +1,3 @@
-// Gate for the sidebar row kebab's "Stop session" item.
-
 const WRAPPER_LABEL_KEY = "omnigent.wrapper";
 const CLAUDE_NATIVE_WRAPPER_VALUE = "claude-code-native-ui";
 const DEVIN_NATIVE_WRAPPER_VALUE = "devin-native-ui";
@@ -29,4 +27,21 @@ export function isSessionStoppable(opts: {
   const isStoppableWrapper = STOPPABLE_WRAPPERS.has(opts.labels?.[WRAPPER_LABEL_KEY] ?? "");
   const isHostSpawned = Boolean(opts.hostId && opts.runnerId);
   return isStoppableWrapper || isHostSpawned;
+}
+
+export function isSessionResumable(opts: {
+  labels: Record<string, string> | undefined;
+  hostId: string | null | undefined;
+  runnerId: string | null | undefined;
+  archived: boolean;
+  runnerOnline: boolean | undefined;
+  hostOnline: boolean | null | undefined;
+}): boolean {
+  return (
+    !opts.archived &&
+    Boolean(opts.hostId) &&
+    isSessionStoppable(opts) &&
+    opts.runnerOnline === false &&
+    opts.hostOnline !== false
+  );
 }

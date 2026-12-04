@@ -18,6 +18,7 @@ export const SESSION_COMMAND_IDS = [
   "move-to-project",
   "move-to-nest",
   "stop",
+  "resume",
   "archive",
   "unarchive",
   "delete",

@@ -1,7 +1,27 @@
-// Unit tests for `isSessionStoppable` — each case pins one gate branch.
-
 import { describe, expect, it } from "vitest";
-import { isSessionStoppable } from "./sessionStop";
+import { isSessionResumable, isSessionStoppable } from "./sessionStop";
+
+describe("isSessionResumable", () => {
+  const stopped = {
+    labels: {},
+    hostId: "host_1",
+    runnerId: "runner_1",
+    archived: false,
+    runnerOnline: false,
+    hostOnline: true,
+  };
+  it.each([
+    [{}, true],
+    [{ runnerOnline: true }, false],
+    [{ runnerOnline: undefined }, false],
+    [{ archived: true }, false],
+    [{ hostOnline: false }, false],
+    [{ hostOnline: undefined }, true],
+    [{ hostId: null }, false],
+  ])("returns %s for lifecycle facts", (overrides, expected) => {
+    expect(isSessionResumable({ ...stopped, ...overrides })).toBe(expected);
+  });
+});
 
 describe("isSessionStoppable", () => {
   it("is true for a CLI-launched claude-native session (no host)", () => {

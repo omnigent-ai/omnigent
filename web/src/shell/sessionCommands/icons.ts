@@ -6,6 +6,7 @@ import {
   ArchiveRestoreIcon,
   BellIcon,
   BellOffIcon,
+  CirclePlayIcon,
   CircleStopIcon,
   ClockPlusIcon,
   FolderInputIcon,
@@ -41,6 +42,7 @@ export const SESSION_COMMAND_ICONS: Record<SessionCommandId, LucideIcon> = {
   // The row menu's Nests submenu.
   "move-to-nest": ListChevronsUpDownIcon,
   stop: CircleStopIcon,
+  resume: CirclePlayIcon,
   archive: ArchiveIcon,
   unarchive: ArchiveRestoreIcon,
   delete: Trash2Icon,

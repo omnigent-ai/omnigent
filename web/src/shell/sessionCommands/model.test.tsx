@@ -55,6 +55,7 @@ const FACTS: SessionCommandFacts = {
   currentProject: null,
   nestable: false,
   stoppable: true,
+  resumable: false,
   canOpenWindow: false,
   server: { singleUser: false, sharingOff: false, siblingSessions: true, sessionMute: true },
 };
@@ -253,6 +254,8 @@ function rowMenu(facts: SessionCommandFacts) {
                     sharingOff={facts.server.sharingOff}
                     isSingleUser={facts.server.singleUser}
                     canStop={facts.stoppable}
+                    canResume={facts.resumable}
+                    runResume={noop}
                     canMarkUnread={!facts.unread}
                     currentProject={facts.currentProject}
                     onTogglePinned={noop}
@@ -329,6 +332,11 @@ describe("sessionCommands against the sidebar row's menu", () => {
     ["the owner's session", FACTS],
     ["a session shared with the viewer", { ...FACTS, owner: false, canCreateAutomation: false }],
     ["an archived session", { ...FACTS, archived: true }],
+    ["a stopped session", { ...FACTS, stoppable: false, resumable: true }],
+    [
+      "a stopped shared session",
+      { ...FACTS, owner: false, canCreateAutomation: false, stoppable: false, resumable: true },
+    ],
     ["a session that can't be forked", { ...FACTS, forkDisabledReason: "Fork is off." }],
     ["a pinned, unread session", { ...FACTS, pinned: true, unread: true }],
     ["a full set of pins", { ...FACTS, atPinCapacity: true }],

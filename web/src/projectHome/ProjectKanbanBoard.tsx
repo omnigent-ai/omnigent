@@ -56,7 +56,7 @@ import {
   useProjects,
   type Conversation,
 } from "@/hooks/useConversations";
-import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -73,7 +73,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { fetchLastAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
-import { isSessionStoppable } from "@/lib/sessionStop";
+import { isSessionResumable, isSessionStoppable } from "@/lib/sessionStop";
 import { cn } from "@/lib/utils";
 import { RenameSessionDialog } from "@/shell/RenameSessionDialog";
 import { ConversationMenuItems } from "@/shell/Sidebar";
@@ -581,7 +581,7 @@ function DraggableKanbanCard({
 }
 
 /** The card's actions menu: the sidebar row's actions that change the board. */
-function KanbanCardMenu({
+export function KanbanCardMenu({
   card,
   projectName,
   alwaysShown,
@@ -599,6 +599,7 @@ function KanbanCardMenu({
   const serverInfo = useServerInfo();
   const moveToProject = useMoveToProject();
   const runnerOnline = useSessionRunnerOnline(conversation.id);
+  const hostOnline = useSessionHostOnline(conversation.id);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const label = conversationDisplayLabel(conversation);
@@ -610,12 +611,16 @@ function KanbanCardMenu({
     onLeave,
     componentIdPrefix: "project_kanban.card",
   });
-  const canStop =
-    isSessionStoppable({
-      labels: conversation.labels,
-      hostId: conversation.host_id,
-      runnerId: conversation.runner_id,
-    }) && runnerOnline !== false;
+  const lifecycle = {
+    labels: conversation.labels,
+    hostId: conversation.host_id,
+    runnerId: conversation.runner_id,
+    archived: conversation.archived === true,
+    runnerOnline,
+    hostOnline,
+  };
+  const canStop = isSessionStoppable(lifecycle) && runnerOnline !== false;
+  const canResume = isSessionResumable(lifecycle);
   return (
     <>
       <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
@@ -645,6 +650,9 @@ function KanbanCardMenu({
             sharingOff={serverInfo !== "loading" && serverInfo.sharing_mode === "off"}
             isSingleUser={isSingleUserMode(serverInfo)}
             canStop={canStop}
+            canResume={canResume}
+            resumePending={actions.resumePending}
+            runResume={actions.runResume}
             canMarkUnread={!card.members.some(isUnseen)}
             currentProject={projectName}
             onMarkUnread={() => markCardUnread(card)}

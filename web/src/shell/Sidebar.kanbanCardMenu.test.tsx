@@ -49,6 +49,8 @@ function renderMenu(
                   sharingOff={false}
                   isSingleUser={false}
                   canStop
+                  canResume={false}
+                  runResume={noop}
                   canMarkUnread={!unread}
                   currentProject="Payments"
                   onTogglePinned={noop}

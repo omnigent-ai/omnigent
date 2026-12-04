@@ -1,6 +1,4 @@
-// The session row actions that open a dialog or run in the background (share,
-// fork, automation, stop, archive, delete, leave), shared by the sidebar row and
-// the project board's cards so both menus confirm and act the same way.
+// Keep session actions consistent across the sidebar, board and palette.
 
 import {
   createContext,
@@ -33,6 +31,7 @@ import {
   useStopSession,
 } from "@/hooks/useConversations";
 import { automationDeletedWith, useDeleteSourceAutomations } from "@/lib/automationFromSession";
+import { retrySession } from "@/lib/sessionsApi";
 import type { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useNavigate } from "@/lib/routing";
 import { useArchivePrompt } from "./ArchivePrompt";
@@ -60,6 +59,8 @@ export interface SessionActions {
   setForkOpen: (open: boolean) => void;
   setAutomationOpen: (open: boolean) => void;
   setStopOpen: (open: boolean) => void;
+  runResume: () => void;
+  resumePending: boolean;
   setDeleteOpen: (open: boolean) => void;
   setLeaveOpen: (open: boolean) => void;
   /** Archives, after the worktree prompt, or unarchives an archived session. */
@@ -111,6 +112,8 @@ export function useSessionActions({
   // the server stops the session itself once the archived flag commits, so a
   // hidden session never keeps a runner alive.
   const stopSession = useStopSession();
+  const [resumePending, setResumePending] = useState(false);
+  const resuming = useRef(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [stopOpen, setStopOpen] = useState(false);
   // Opt-in "delete local branch" checkbox (worktree sessions only).
@@ -132,6 +135,25 @@ export function useSessionActions({
       mountedRef.current = false;
     };
   }, []);
+
+  async function runResume() {
+    if (resuming.current) return;
+    resuming.current = true;
+    setResumePending(true);
+    try {
+      const result = await retrySession(conversation.id);
+      if (result.denied) throw new Error("The request was blocked by a policy");
+      if (!result.recovered) showToast("The session is already connected.");
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      void queryClient.invalidateQueries({ queryKey: ["session", conversation.id] });
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
+      showToast(`Couldn't resume the session${detail}`);
+    } finally {
+      resuming.current = false;
+      setResumePending(false);
+    }
+  }
 
   function confirmDelete() {
     // Fire-and-forget: close the dialog and drop the row immediately so the
@@ -442,6 +464,8 @@ export function useSessionActions({
     setForkOpen,
     setAutomationOpen,
     setStopOpen,
+    runResume,
+    resumePending,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
