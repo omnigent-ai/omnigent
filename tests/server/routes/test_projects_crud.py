@@ -867,6 +867,16 @@ async def test_each_listed_project_matches_its_own_read_in_every_lead_state(
     await multi_user_client.post(
         f"/v1/projects/{shared['id']}/shares", json={"user_id": ALICE}, headers=bob
     )
+    # A Lead filed in the project that its owner holds no grant on.
+    foreign = await made("Foreign Lead", alice)
+    bobs_session = (await made("Bob's other", bob))["main_session_id"]
+    conversations.set_conversation_project(bobs_session, foreign["id"])
+    projects.update(
+        foreign["id"],
+        user_id=ALICE,
+        main_session_id=bobs_session,
+        expected_main_session_id=foreign["main_session_id"],
+    )
     identities = f"/v1/projects/{shared['id']}/identities"
     await multi_user_client.post(
         identities, json={"name": "PM", "instructions": "Plan."}, headers=bob
@@ -883,6 +893,7 @@ async def test_each_listed_project_matches_its_own_read_in_every_lead_state(
         "Absent": "absent",
         "Missing": "missing",
         "Bob's": "active",
+        "Foreign Lead": "unavailable",
     }
 
 
