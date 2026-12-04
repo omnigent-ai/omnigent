@@ -10,15 +10,20 @@ import {
   SAVED_SESSION_LIST_MAX_AGE_MS,
   SAVED_SESSION_LIST_MAX_ROWS,
   SAVED_SESSION_LIST_WRITE_DELAY_MS,
+  SERVER_SIGN_OUT_EVENT,
   saveSessionList,
   savedSessionListKey,
 } from "./savedSessionList";
 import { sessionRowsPage, type ScopeCacheData } from "./sidebarData";
 
-const server = vi.hoisted(() => ({ identity: "server-a" as string | null }));
+const server = vi.hoisted(() => ({ identity: "server-a" as string | null, apiBase: "" }));
 vi.mock("./host", async (importOriginal) => ({
   ...(await importOriginal<typeof HostModule>()),
   getOmnigentServerIdentity: () => server.identity,
+}));
+vi.mock("./basePath", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getApiBasePath: () => server.apiBase,
 }));
 
 const LIST_KEY = ["conversations", "", false, null, "mine"];
@@ -41,17 +46,22 @@ function listData(rows: Conversation[]): ScopeCacheData {
 }
 
 const savedIds = (userId = "alice") => readSavedSessionList(userId)?.map((saved) => saved.id);
+const savedListKeys = () =>
+  Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!).filter(
+    (key) => key.startsWith("omnigent:session-list:v1:"),
+  );
 const pageHidden = () => window.dispatchEvent(new Event("pagehide"));
 
 let client: QueryClient;
 const stops: (() => void)[] = [];
 function startSaving(userId: string | null = "alice") {
-  stops.push(saveSessionList(client, LIST_KEY, userId));
+  stops.push(saveSessionList(client, LIST_KEY, userId, "updated_at"));
 }
 
 beforeEach(() => {
   localStorage.clear();
   server.identity = "server-a";
+  server.apiBase = "";
   client = new QueryClient();
   resetSavedSessionListsForTests();
 });
@@ -101,11 +111,29 @@ describe("saving the session list", () => {
   it("leaves out rows still being created and keeps the newest rows up to the cap", () => {
     startSaving();
     const rows = Array.from({ length: SAVED_SESSION_LIST_MAX_ROWS + 5 }, (_, index) =>
-      row(`s${index}`),
+      row(`s${index}`, { updated_at: 1_000 - index }),
     );
     client.setQueryData(LIST_KEY, listData([row("temp:1", { provisional: true }), ...rows]));
     pageHidden();
     expect(savedIds()).toEqual(rows.slice(0, SAVED_SESSION_LIST_MAX_ROWS).map((saved) => saved.id));
+
+    // A streamed update moves a row from beyond the cap to the top, in place.
+    const bumped = rows.map((saved) =>
+      saved.id === "s104" ? { ...saved, updated_at: 2_000 } : saved,
+    );
+    client.setQueryData(LIST_KEY, listData(bumped));
+    pageHidden();
+    expect(savedIds()).toEqual(["s104", ...rows.slice(0, 99).map((saved) => saved.id)]);
+  });
+
+  it("keeps a created-order list in creation order", () => {
+    stops.push(saveSessionList(client, LIST_KEY, "alice", "created_at"));
+    client.setQueryData(
+      LIST_KEY,
+      listData([row("older", { created_at: 1, updated_at: 9 }), row("newer", { created_at: 5 })]),
+    );
+    pageHidden();
+    expect(savedIds()).toEqual(["newer", "older"]);
   });
 
   it("keeps the saved copy when the list loses its data", async () => {
@@ -137,6 +165,15 @@ describe("saved list scope", () => {
     server.identity = "server-b";
     expect(readSavedSessionList("alice")).toBeNull();
     server.identity = "server-a";
+    // Another deployment served under another API path on the same origin.
+    server.apiBase = "/team-b";
+    expect(readSavedSessionList("alice")).toBeNull();
+    stops.splice(0).forEach((stop) => stop());
+    startSaving("alice");
+    client.setQueryData(LIST_KEY, listData([row("b")]));
+    pageHidden();
+    expect(savedIds("alice")).toEqual(["b"]);
+    server.apiBase = "";
     expect(savedIds("alice")).toEqual(["a"]);
   });
 
@@ -160,9 +197,26 @@ describe("saved list scope", () => {
     const aliceElsewhere = savedSessionListKey("alice")!;
     localStorage.setItem(aliceElsewhere, "{}");
     server.identity = "server-a";
+    server.apiBase = "/team-b";
+    const bobOnOtherPath = savedSessionListKey("bob")!;
+    localStorage.setItem(bobOnOtherPath, "{}");
+    server.apiBase = "";
     startSaving("alice");
     expect(localStorage.getItem(bobHere)).toBeNull();
     expect(localStorage.getItem(aliceElsewhere)).toBe("{}");
+    expect(localStorage.getItem(bobOnOtherPath)).toBe("{}");
+  });
+
+  it("stops saving when the host switches servers, until saving starts again", () => {
+    vi.useFakeTimers();
+    startSaving();
+    client.setQueryData(LIST_KEY, listData([row("a")]));
+    server.identity = "server-b";
+    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
+    stops.pop()?.();
+    expect(localStorage.length).toBe(0);
+    server.identity = "server-a";
+    expect(readSavedSessionList("alice")).toBeNull();
   });
 });
 
@@ -253,6 +307,19 @@ describe("turning saving off", () => {
     expect(localStorage.getItem("unrelated")).toBe("kept");
   });
 
+  it("drops a pending write and the saved lists when the host turns saving off", () => {
+    vi.useFakeTimers();
+    startSaving();
+    client.setQueryData(LIST_KEY, listData([row("a")]));
+    pageHidden();
+    client.setQueryData(LIST_KEY, listData([row("b")]));
+    setOmnigentHostConfig({ persistSessionList: false });
+    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
+    expect(savedListKeys()).toEqual([]);
+  });
+});
+
+describe("signing out", () => {
   it("removes every saved list on sign-out and saves nothing more from the page", () => {
     startSaving();
     client.setQueryData(LIST_KEY, listData([row("a")]));
@@ -260,10 +327,63 @@ describe("turning saving off", () => {
     localStorage.setItem(savedSessionListKey("bob")!, "{}");
     localStorage.setItem("unrelated", "kept");
     forgetSavedSessionLists();
-    expect(localStorage.length).toBe(1);
+    expect(savedListKeys()).toEqual([]);
     client.setQueryData(LIST_KEY, listData([row("b")]));
     pageHidden();
     expect(readSavedSessionList("alice")).toBeNull();
     expect(localStorage.getItem("unrelated")).toBe("kept");
+  });
+
+  it("forgets saved lists, including a pending write, when the desktop shell signs out", () => {
+    vi.useFakeTimers();
+    startSaving();
+    client.setQueryData(LIST_KEY, listData([row("a")]));
+    pageHidden();
+    client.setQueryData(LIST_KEY, listData([row("b"), row("a")]));
+    window.dispatchEvent(new Event(SERVER_SIGN_OUT_EVENT));
+    expect(savedListKeys()).toEqual([]);
+    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
+    pageHidden();
+    expect(savedListKeys()).toEqual([]);
+  });
+
+  it("stops a pending write in another open page, and lets a page loaded later save", async () => {
+    vi.useFakeTimers();
+    startSaving();
+    client.setQueryData(LIST_KEY, listData([row("a")]));
+    // Another tab: a fresh copy of the module sharing this storage.
+    vi.resetModules();
+    const otherPage = await import("./savedSessionList");
+    otherPage.forgetSavedSessionLists();
+    vi.advanceTimersByTime(SAVED_SESSION_LIST_WRITE_DELAY_MS);
+    pageHidden();
+    stops.splice(0).forEach((stop) => stop());
+    expect(savedListKeys()).toEqual([]);
+
+    vi.resetModules();
+    const laterPage = await import("./savedSessionList");
+    const laterClient = new QueryClient();
+    stops.push(laterPage.saveSessionList(laterClient, LIST_KEY, "alice", "updated_at"));
+    laterClient.setQueryData(LIST_KEY, listData([row("b")]));
+    pageHidden();
+    expect(savedIds()).toEqual(["b"]);
+  });
+
+  it("removes this page's write that landed after another page signed out", async () => {
+    startSaving();
+    client.setQueryData(LIST_KEY, listData([row("a")]));
+    pageHidden();
+    const key = savedSessionListKey("alice")!;
+    const written = localStorage.getItem(key)!;
+    vi.resetModules();
+    (await import("./savedSessionList")).forgetSavedSessionLists();
+    localStorage.setItem(key, written);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "omnigent:session-list:sign-out",
+        storageArea: localStorage,
+      }),
+    );
+    expect(localStorage.getItem(key)).toBeNull();
   });
 });

@@ -3,16 +3,27 @@
 // reads it.
 
 import { hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Conversation } from "@/hooks/useConversations";
-import { getOmnigentPersistSessionList, getOmnigentServerIdentity } from "./host";
+import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
+import { durableServerScope } from "./durableServerScope";
+import { getOmnigentPersistSessionList } from "./host";
 import type { ConversationsInfiniteData } from "./sessionListCache";
+import { compareSessionRows } from "./sidebarData";
 
 const STORAGE_PREFIX = "omnigent:session-list:v1:";
 const SAVED_SESSION_LIST_VERSION = 1;
+// Changed by every sign-out on this origin. A page saves only while it still
+// holds the value it read when it loaded, so no open page can restore a list.
+const SIGN_OUT_GENERATION_KEY = "omnigent:session-list:sign-out";
+
+/**
+ * Dispatched on `window` to forget saved lists. The desktop shell sends it to a
+ * server's pages before it signs that server out (see `signOutOfServer` there).
+ */
+export const SERVER_SIGN_OUT_EVENT = "omnigent:server-sign-out";
 
 /** A saved list older than this is too stale to stand in for the real one. */
 export const SAVED_SESSION_LIST_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-/** Rows kept per saved list, newest first. */
+/** Rows kept per saved list, first in the list's order. */
 export const SAVED_SESSION_LIST_MAX_ROWS = 100;
 /** Streamed updates can change the list many times a second; save at most this often. */
 export const SAVED_SESSION_LIST_WRITE_DELAY_MS = 500;
@@ -24,8 +35,23 @@ interface SavedSessionList {
   rows: Conversation[];
 }
 
-// Set on sign-out, so a write still pending on this page can't restore a list.
+function readSignOutGeneration(): string | null {
+  try {
+    return window.localStorage.getItem(SIGN_OUT_GENERATION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let pageGeneration = typeof window === "undefined" ? null : readSignOutGeneration();
 let savingStopped = false;
+// Keys this page wrote, removed again if another page signs out.
+const writtenKeys = new Set<string>();
+
+function savingAllowed(): boolean {
+  if (!savingStopped && readSignOutGeneration() !== pageGeneration) savingStopped = true;
+  return !savingStopped;
+}
 
 /**
  * The storage key for `userId`'s list on this server, or null when the server
@@ -33,7 +59,7 @@ let savingStopped = false;
  */
 export function savedSessionListKey(userId: string | null): string | null {
   if (!getOmnigentPersistSessionList()) return null;
-  const server = getOmnigentServerIdentity();
+  const server = durableServerScope();
   if (!server || !userId) return null;
   return `${STORAGE_PREFIX}${JSON.stringify([server, userId])}`;
 }
@@ -132,12 +158,17 @@ export function readSavedSessionList(
   return entry.rows;
 }
 
-function writeSavedSessionList(key: string, data: ConversationsInfiniteData): void {
-  if (savingStopped) return;
+function writeSavedSessionList(
+  key: string,
+  data: ConversationsInfiniteData,
+  sortBy: SessionSortBy,
+): void {
+  // Streamed updates patch rows in place, so the cache isn't in display order.
   const rows = data.pages
     .flatMap((page) => page.data)
     // A row still being created has no server session to open.
     .filter((row) => !row.provisional)
+    .sort((a, b) => compareSessionRows(a, b, sortBy))
     .slice(0, SAVED_SESSION_LIST_MAX_ROWS);
   const entry: SavedSessionList = {
     version: SAVED_SESSION_LIST_VERSION,
@@ -146,6 +177,7 @@ function writeSavedSessionList(key: string, data: ConversationsInfiniteData): vo
   };
   try {
     window.localStorage.setItem(key, JSON.stringify(entry));
+    writtenKeys.add(key);
   } catch {
     // Quota exceeded or storage disabled: keep the previous copy, if any.
   }
@@ -156,15 +188,37 @@ export function clearSavedSessionLists(): void {
   for (const key of savedListKeys()) removeEntry(key);
 }
 
-/** On sign-out: remove every saved list, and save no more from this page. */
+/** On sign-out: remove every saved list, and stop every open page on this origin saving one. */
 export function forgetSavedSessionLists(): void {
   savingStopped = true;
+  try {
+    window.localStorage.setItem(
+      SIGN_OUT_GENERATION_KEY,
+      `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    );
+  } catch {
+    // Storage is unavailable, so other pages can't save either.
+  }
   clearSavedSessionLists();
 }
 
-/** Test-only: allow saving again after {@link forgetSavedSessionLists}. */
+if (typeof window !== "undefined") {
+  window.addEventListener(SERVER_SIGN_OUT_EVENT, forgetSavedSessionLists);
+  window.addEventListener("storage", (event) => {
+    if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+    if (savingAllowed()) return;
+    // Another page signed out; a write from here may have landed after its clear.
+    for (const key of writtenKeys) removeEntry(key);
+    writtenKeys.clear();
+  });
+}
+
+/** Test-only: forget sign-outs, so this page may save again. */
 export function resetSavedSessionListsForTests(): void {
+  removeEntry(SIGN_OUT_GENERATION_KEY);
+  pageGeneration = null;
   savingStopped = false;
+  writtenKeys.clear();
 }
 
 /**
@@ -174,19 +228,23 @@ export function resetSavedSessionListsForTests(): void {
  * A query without data never overwrites the saved copy. When the host turned
  * saving off, saved lists are removed instead.
  *
+ * The server scope and the host's setting are read when saving starts. If
+ * either changes later, this stops saving; a new call saves under the new scope.
+ *
  * @returns Stops saving, after writing any pending change.
  */
 export function saveSessionList(
   queryClient: QueryClient,
   queryKey: QueryKey,
   userId: string | null,
+  sortBy: SessionSortBy,
 ): () => void {
   if (!getOmnigentPersistSessionList()) {
     clearSavedSessionLists();
     return () => {};
   }
   const key = savedSessionListKey(userId);
-  if (key === null) return () => {};
+  if (key === null || !savingAllowed()) return () => {};
   // Leave nothing of another account that used this browser on this server.
   const server = serverOfKey(key);
   for (const other of savedListKeys()) {
@@ -198,10 +256,15 @@ export function saveSessionList(
   const save = () => {
     if (timer !== null) clearTimeout(timer);
     timer = null;
+    if (!savingAllowed()) return;
+    if (savedSessionListKey(userId) !== key) {
+      if (!getOmnigentPersistSessionList()) clearSavedSessionLists();
+      return;
+    }
     const data = queryClient.getQueryData<ConversationsInfiniteData>(queryKey);
     if (data === undefined || data === saved) return;
     saved = data;
-    writeSavedSessionList(key, data);
+    writeSavedSessionList(key, data, sortBy);
   };
   const schedule = () => {
     timer ??= setTimeout(save, SAVED_SESSION_LIST_WRITE_DELAY_MS);

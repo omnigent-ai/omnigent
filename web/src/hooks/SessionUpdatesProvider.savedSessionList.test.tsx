@@ -92,7 +92,7 @@ beforeEach(() => {
     pageParams: [undefined],
     windowSize: 1,
   });
-  saveSessionList(previous, MINE_KEY, "alice")();
+  saveSessionList(previous, MINE_KEY, "alice", "updated_at")();
   vi.stubGlobal("fetch", fetchMock);
 });
 
@@ -108,7 +108,8 @@ afterEach(() => {
 it("starts session updates and picks their host only from a fetched list", async () => {
   const { result } = renderHook(useSidebarData, { wrapper });
   await waitFor(() => expect(result.current.mine.isError).toBe(true));
-  expect(result.current.mine.data?.pages[0].data.map((item) => item.id)).toEqual(["saved"]);
+  const listed = () => result.current.sessionList.mine.data?.pages[0].data.map((item) => item.id);
+  expect(listed()).toEqual(["saved"]);
   expect(socket.start).not.toHaveBeenCalled();
   expect(isModalHostResolved()).toBe(false);
 
@@ -118,8 +119,8 @@ it("starts session updates and picks their host only from a fetched list", async
   });
   await waitFor(() => expect(socket.start).toHaveBeenCalledOnce());
   expect(modalHostId()).toBe("host_live");
-  expect(result.current.mine.isSavedData).toBe(false);
-  expect(result.current.mine.data?.pages[0].data.map((item) => item.id)).toEqual(["live"]);
+  expect(result.current.mine.savedData).toBeUndefined();
+  expect(listed()).toEqual(["live"]);
 });
 
 it("saves streamed changes and removals", async () => {

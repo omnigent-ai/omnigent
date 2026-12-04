@@ -3783,6 +3783,34 @@ function canSignOutOfServer(win) {
   return usesBrowserAuth(pinnedOrigin(win));
 }
 
+// Pages that keep data for the signed-in user listen for this and forget it
+// (web/src/lib/savedSessionList.ts); a page without a listener ignores it.
+const SERVER_SIGN_OUT_SCRIPT = 'window.dispatchEvent(new Event("omnigent:server-sign-out"))';
+// A hung page must not hold up the sign-out.
+const SERVER_SIGN_OUT_NOTICE_TIMEOUT_MS = 1000;
+
+/** Tell the pages on `origin` that it is signing out; resolves once each ran it or timed out. */
+function announceServerSignOut(origin) {
+  const pages = [...windows]
+    .filter(([w, state]) => !w.isDestroyed() && state.origin === origin)
+    .map(([w]) => w.webContents);
+  return Promise.all(
+    pages.map(
+      (contents) =>
+        new Promise((resolve) => {
+          const timer = setTimeout(resolve, SERVER_SIGN_OUT_NOTICE_TIMEOUT_MS);
+          Promise.resolve()
+            .then(() => contents.executeJavaScript(SERVER_SIGN_OUT_SCRIPT))
+            .catch(() => {})
+            .finally(() => {
+              clearTimeout(timer);
+              resolve();
+            });
+        }),
+    ),
+  );
+}
+
 /**
  * Sign the window's server out: forget its stored credentials and session, and
  * return every window on that server to the connect screen. The next Connect
@@ -3795,12 +3823,17 @@ async function signOutOfServer(win) {
   if (!origin || !canSignOutOfServer(win)) return false;
   // The server's floating panel goes too; the next open builds one for whoever signs in.
   floatingComposerController?.closePanels((serverUrl) => originOf(serverUrl) === origin);
-  if (usesOidcBrowserAuth(win)) return getOidcAuth().signOutWindow(win);
+  // Sent while the pages are still loaded; awaited before any window leaves them.
+  const announced = announceServerSignOut(origin);
+  if (usesOidcBrowserAuth(win)) {
+    await announced;
+    return getOidcAuth().signOutWindow(win);
+  }
   const existing = databricksSignOuts.get(origin);
   if (existing) return existing;
   // Registered before anything awaits, so a window that starts connecting to
   // this workspace meanwhile waits for the credentials to be gone.
-  const pending = signOutOfDatabricks(origin);
+  const pending = signOutOfDatabricks(origin, announced);
   databricksSignOuts.set(origin, pending);
   try {
     return await pending;
@@ -3810,7 +3843,7 @@ async function signOutOfServer(win) {
 }
 
 /** The Databricks half of {@link signOutOfServer}. */
-async function signOutOfDatabricks(origin) {
+async function signOutOfDatabricks(origin, announced) {
   // Leave the workspace in every window first, so no new renewal starts and
   // removing the cookie reads as a sign-out rather than an expiry.
   // A window behind the reconnect overlay is already unpinned, but its pending
@@ -3836,6 +3869,7 @@ async function signOutOfDatabricks(origin) {
   // after they are cleared, quietly signing the user back in.
   await databricksAuth?.whenSettled(origin);
   await whenDatabricksRefreshSettled(origin);
+  await announced;
   // Each step runs even if another fails, and a partial sign-out says so.
   let complete = true;
   try {

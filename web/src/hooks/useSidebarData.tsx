@@ -59,8 +59,6 @@ import {
 } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
 
-const NO_ROWS: Conversation[] = [];
-
 export type SidebarListQuery = Pick<
   ReturnType<typeof useConversations>,
   "data" | "error" | "isError" | "isLoading" | "isFetching" | "isFetchingNextPage" | "hasNextPage"
@@ -162,9 +160,6 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     });
   }, []);
   const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
-  // Saved rows only fill the session list. Notifications, read state, the inbox
-  // and live updates wait for fetched rows.
-  const fetchedMineRows = mine.isSavedData ? NO_ROWS : rawMineRows;
   const rawSharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
     [shared.data, sharedActive],
@@ -191,10 +186,10 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         ...(sharedActive
           ? [...folders.values()].flat()
           : filterSessionScope([...folders.values()].flat(), "mine", viewerId)),
-        ...fetchedMineRows,
+        ...rawMineRows,
         ...rawSharedRows,
       ]).filter((row) => !row.archived),
-    [fetchedMineRows, rawSharedRows, pinnedRows, folders, sharedActive, viewerId],
+    [rawMineRows, rawSharedRows, pinnedRows, folders, sharedActive, viewerId],
   );
   useEffect(() => {
     observeSessionPendingCounts(rawLoadedRows);
@@ -336,13 +331,48 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const mixed: SidebarListQuery = splitShared ? { ...all, data: mixedData } : all;
   const loadedData = useMemo(
     () =>
-      (mine.data !== undefined && !mine.isSavedData) || (sharedActive && shared.data !== undefined)
+      mine.data !== undefined || (sharedActive && shared.data !== undefined)
         ? { pages: [sessionRowsPage(loadedRows)], pageParams: [undefined] }
         : undefined,
-    [mine.data, mine.isSavedData, shared.data, sharedActive, loadedRows],
+    [mine.data, shared.data, sharedActive, loadedRows],
   );
   const mineView = { ...mine, data: mineData };
   const sharedView = { ...shared, data: sharedData };
+  // Only the session list shows the saved own list. Every other reader of the
+  // lists above (agents, directories, inbox, notifications) waits for fetched rows.
+  const savedMineData = useMemo(
+    () => overlayPageRows(mine.savedData, applyLocalResolutions),
+    [mine.savedData, applyLocalResolutions],
+  );
+  const savedAllData = useMemo(() => {
+    if (!savedMineData) return undefined;
+    const savedMerged = mergeScopeRows(
+      savedMineData.pages.flatMap((page) => page.data),
+      sharedRows,
+      false,
+      sharedActive && shared.hasNextPage,
+      undefined,
+      sharedCursor,
+      sortBy,
+      undefined,
+      sharedBoundary,
+    );
+    const rows = splitShared ? savedMerged.loaded : savedMerged.rows;
+    return { pages: [sessionRowsPage(rows, hasNextPage)], pageParams: [undefined] };
+  }, [
+    savedMineData,
+    sharedRows,
+    sharedActive,
+    shared.hasNextPage,
+    sharedCursor,
+    sortBy,
+    sharedBoundary,
+    splitShared,
+    hasNextPage,
+  ]);
+  const sessionList = savedMineData
+    ? { mine: { ...mineView, data: savedMineData }, all: { ...all, data: savedAllData } }
+    : { mine: mineView, all };
   return {
     config,
     view,
@@ -360,6 +390,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     mine: mineView,
     shared: sharedView,
     all,
+    /** The Mine and All lists the sidebar shows, with the saved list standing in. */
+    sessionList,
     splitShared,
     inbox: config.inboxIncludesShared ? mixed : mineView,
     pinned: { ...pinned, data: pinnedData },

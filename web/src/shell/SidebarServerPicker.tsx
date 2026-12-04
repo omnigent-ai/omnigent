@@ -183,7 +183,7 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
 
   const handleSignOut = () => {
     if (nativeServerPicker) {
-      // Before the call: a successful sign-out leaves this page.
+      // Here too, for shells that don't tell the page; a successful sign-out leaves it.
       forgetSavedSessionLists();
       void signOutOfServer().then((ok) => {
         if (!ok) toast.error(`Couldn't sign out of ${currentHost}`);

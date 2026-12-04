@@ -1822,8 +1822,13 @@ describe("Databricks auth mode wiring", () => {
     assert.equal(item.label, "Sign Out of Server");
     await h.api.loadServerUrl(h.win, workspace, undefined, { interactive: true });
     assert.equal(item.enabled, true);
+    const setupPagesBefore = h.calls.loadFile.length;
+    const noticed = [];
+    h.webContents.executeJavaScript = async () => noticed.push(h.calls.loadFile.length);
     item.click();
     await tick();
+    // The page heard about the sign-out before its window left it.
+    assert.deepEqual(noticed, [setupPagesBefore]);
     assert.deepEqual(h.calls.forgottenTokens, [new URL(workspace).origin]);
     assert.equal(new URLSearchParams(h.calls.loadFile.at(-1)[1].search).get("error"), null);
     // Back on the setup page, there's nothing to sign out of.
@@ -7179,6 +7184,51 @@ describe("OIDC system-browser sign-in wiring", () => {
     assert.equal(h.calls.oidc.signOut, 1);
     assert.equal(setupQuery(h).get("url"), server);
     assert.equal(setupQuery(h).get("error"), null);
+  });
+
+  it("tells the server's pages to forget the signed-in user before Sign Out leaves them", async (t) => {
+    const h = loadNavigationHarness({
+      serverUrl: server,
+      manifest: oidcManifest,
+      oidc: { refresh: minted("renewed") },
+      acceptedSessions: new Set(["renewed"]),
+    });
+    t.after(h.cleanup);
+    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+    h.api.buildMenu();
+    await h.api.loadServerUrl(h.win, server);
+    const scripts = [];
+    let finishNotice;
+    h.webContents.executeJavaScript = (script) => {
+      scripts.push(script);
+      return new Promise((resolve) => {
+        finishNotice = resolve;
+      });
+    };
+    h.calls.appMenu.getMenuItemById("sign_out_server").click();
+    await settle();
+    assert.deepEqual(scripts, ['window.dispatchEvent(new Event("omnigent:server-sign-out"))']);
+    assert.equal(h.calls.oidc.signOut ?? 0, 0, "signed out before the page forgot its data");
+    finishNotice();
+    await settle();
+    assert.equal(h.calls.oidc.signOut, 1);
+    assert.equal(setupQuery(h).get("url"), server);
+  });
+
+  it("signs out even when a page never answers the sign-out notice", async (t) => {
+    const h = loadNavigationHarness({
+      serverUrl: server,
+      manifest: oidcManifest,
+      oidc: { refresh: minted("renewed") },
+      acceptedSessions: new Set(["renewed"]),
+    });
+    t.after(h.cleanup);
+    await h.api.loadServerUrl(h.win, server);
+    h.webContents.executeJavaScript = () => new Promise(() => {});
+    assert.equal(await h.api.signOutOfServer(h.win), true);
+    await settle();
+    assert.equal(h.calls.oidc.signOut, 1);
+    assert.equal(setupQuery(h).get("url"), server);
   });
 
   it("still reports an incomplete sign-out when clearing the session cookie fails", async (t) => {

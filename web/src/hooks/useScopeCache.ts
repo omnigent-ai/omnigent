@@ -90,13 +90,13 @@ export function useScopeCache(
     refetchInterval: enabled ? refreshIntervalMs : false,
     enabled,
   });
-  // Only the viewer's own list is saved, and its copy is shown only once the
-  // first load has failed. The query itself never holds saved rows, so its
-  // status stays honest and first-success effects wait for a real fetch.
+  // Only the viewer's own list is saved, and its copy is offered only once the
+  // first load has failed. It stays out of the query and of `data`, so status,
+  // first-success effects and every reader of `data` wait for a real fetch.
   const savesList = visibility === "mine";
   useEffect(
-    () => (savesList ? saveSessionList(client, queryKey, viewerId) : undefined),
-    [savesList, client, queryKey, viewerId],
+    () => (savesList ? saveSessionList(client, queryKey, viewerId, sortBy) : undefined),
+    [savesList, client, queryKey, viewerId, sortBy],
   );
   // The failure count resets when a retry starts; the error count does not.
   const firstLoadFailed =
@@ -198,9 +198,8 @@ export function useScopeCache(
   }, [enabled, pageFailed, resetPage, refreshHead]);
   return {
     ...query,
-    data: query.data ?? savedData,
-    /** `data` is the saved list, standing in for a first load that failed. */
-    isSavedData: query.data === undefined && savedData !== undefined,
+    /** The saved list, for the session list to show while the first load has failed. */
+    savedData,
     refetch,
     fetchNextPage,
     hasNextPage: Boolean(query.data?.pages.at(-1)?.has_more),

@@ -12,7 +12,6 @@ import {
   clearRecentlyCreated,
   insertCreatedRowIntoCaches,
   overlayArchivedIntoCaches,
-  overlayTitleIntoCaches,
   PINNED_LABEL_KEY,
 } from "@/lib/sessionListCache";
 import { ApiError } from "@/lib/sessionsApi";
@@ -494,7 +493,7 @@ describe("the saved session list", () => {
       pageParams: [undefined],
       windowSize: saved.length,
     } satisfies ScopeCacheData);
-    saveSessionList(previous, key, "alice")();
+    saveSessionList(previous, key, "alice", "updated_at")();
   };
   const pageHidden = () => window.dispatchEvent(new Event("pagehide"));
   const saved = () => readSavedSessionList("alice") ?? [];
@@ -513,11 +512,11 @@ describe("the saved session list", () => {
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
     await waitFor(() => expect(finish).toBeDefined());
     expect(result.current.data).toBeUndefined();
-    expect(result.current.isSavedData).toBe(false);
+    expect(result.current.savedData).toBeUndefined();
     await act(async () => finish(sessionRowsPage(rows(1, 2))));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(shown(result.current.data)).toEqual(["Session 1", "Session 2"]);
-    expect(result.current.isSavedData).toBe(false);
+    expect(result.current.savedData).toBeUndefined();
   });
 
   it("stands in as soon as an attempt fails, while the retry runs", async () => {
@@ -526,8 +525,8 @@ describe("the saved session list", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockImplementationOnce(() => new Promise(() => {}));
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
-    await waitFor(() => expect(result.current.isSavedData).toBe(true));
-    expect(shown(result.current.data)).toEqual(["Saved"]);
+    await waitFor(() => expect(shown(result.current.savedData)).toEqual(["Saved"]));
+    expect(result.current.data).toBeUndefined();
     expect(result.current.isLoading).toBe(true);
     expect(result.current.isError).toBe(false);
   });
@@ -537,8 +536,9 @@ describe("the saved session list", () => {
     fetchPage.mockRejectedValue(new ApiError("Unavailable", 503, null));
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(shown(result.current.data)).toEqual(["Saved"]);
-    expect(result.current.isSavedData).toBe(true);
+    expect(shown(result.current.savedData)).toEqual(["Saved"]);
+    // `data` stays the fetched list, so readers that act on it wait for a fetch.
+    expect(result.current.data).toBeUndefined();
     expect(result.current.hasNextPage).toBe(false);
     // The query itself never holds the saved rows.
     expect(client.getQueryState(key)).toMatchObject({ status: "error", data: undefined });
@@ -554,11 +554,11 @@ describe("the saved session list", () => {
     );
     act(() => void result.current.refetch());
     await waitFor(() => expect(finish).toBeDefined());
-    expect(result.current.isSavedData).toBe(true);
+    expect(shown(result.current.savedData)).toEqual(["Saved"]);
     await act(async () => finish(sessionRowsPage(rows(1, 1))));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(shown(result.current.data)).toEqual(["Session 1"]);
-    expect(result.current.isSavedData).toBe(false);
+    expect(result.current.savedData).toBeUndefined();
     pageHidden();
     expect(titles(saved())).toEqual(["Session 1"]);
   });
@@ -578,13 +578,14 @@ describe("the saved session list", () => {
   it.each<[string, () => void, (list: Conversation[]) => void]>([
     [
       "a created session",
-      () => insertCreatedRowIntoCaches(client, { ...rows(1, 1)[0], id: "new", title: "New" }),
+      () =>
+        insertCreatedRowIntoCaches(client, {
+          ...rows(1, 1)[0],
+          id: "new",
+          title: "New",
+          updated_at: 20_000,
+        }),
       (list) => expect(list.slice(0, 2).map((row) => row.id)).toEqual(["new", "s1"]),
-    ],
-    [
-      "a rename",
-      () => overlayTitleIntoCaches(client, "s1", "Renamed"),
-      (list) => expect(list[0].title).toBe("Renamed"),
     ],
     [
       "an archive",
@@ -688,7 +689,7 @@ describe("the saved session list", () => {
     const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.data).toBeUndefined();
-    expect(result.current.isSavedData).toBe(false);
+    expect(result.current.savedData).toBeUndefined();
     expect(localStorage.length).toBe(0);
   });
 });

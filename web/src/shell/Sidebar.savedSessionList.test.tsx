@@ -3,7 +3,7 @@
 // fetch stub.
 
 import { QueryClient } from "@tanstack/react-query";
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { saveSessionList } from "@/lib/savedSessionList";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
@@ -32,7 +32,7 @@ beforeEach(() => {
     pageParams: [undefined],
     windowSize: saved.length,
   });
-  saveSessionList(previous, MINE_KEY, "alice")();
+  saveSessionList(previous, MINE_KEY, "alice", "updated_at")();
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -57,21 +57,17 @@ afterEach(() => {
 });
 
 describe("Sidebar saved session list", () => {
-  it("lists the saved sessions with a partial-load error when the list fails", async () => {
+  it("lists the saved sessions while the list fails, until a retry loads it", async () => {
     renderWithoutRetryDelay();
 
     expect(await screen.findByText("Saved session")).toBeInTheDocument();
     expect(await screen.findByText(/Some sessions could not be loaded/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.queryByText(/Failed to load/)).toBeNull();
-  });
 
-  it("never lists the saved sessions on a normal load", async () => {
     ownListUp = true;
-    renderWithoutRetryDelay();
-
-    expect(screen.queryByText("Saved session")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Live session")).toBeInTheDocument();
     expect(screen.queryByText("Saved session")).toBeNull();
+    expect(screen.queryByText(/could not be loaded/)).toBeNull();
   });
 });
