@@ -747,9 +747,11 @@ async def test_a_sessions_cap_stays_through_every_input_and_a_restart(
     await still_capped(restarted)
 
 
+@pytest.mark.parametrize("identity_session", [False, True], ids=["ordinary", "identity"])
 async def test_clients_cant_set_or_clear_a_sessions_cap(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    identity_session: bool,
 ) -> None:
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -783,6 +785,36 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         )
         assert created.status_code == 201, created.text
         assert _cap_label(db_uri, created.json()["id"]) is None
+
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.types import AgentSpec, GuardrailsSpec, LabelDef
+
+    if identity_session:
+        identity = await client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "project_identity_id": _identity},
+            headers=HEADERS,
+        )
+        assert identity.status_code == 201, identity.text
+        session_id = identity.json()["id"]
+    else:
+        session_id, _token = _session_of(uncapped)
+    app = client._transport.app
+    spec = AgentSpec(
+        spec_version=1,
+        name="client-labels",
+        guardrails=GuardrailsSpec(labels={_TURN_LEVEL_CAP_LABEL: LabelDef(initial="1")}),
+    )
+    # Also guard specs supplied directly, bypassing parser validation.
+    for features in ("factory", ""):
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        with pytest.raises(OmnigentError, match="server-internal"):
+            build_policy_engine(
+                spec=spec,
+                conversation_id=session_id,
+                conversation_store=SqlAlchemyConversationStore(db_uri),
+            )
+        assert _cap_label(db_uri, session_id) is None
 
 
 @pytest.mark.parametrize(

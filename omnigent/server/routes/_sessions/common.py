@@ -54,6 +54,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
@@ -863,10 +864,6 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
 
 
 _TURN_ACTOR_LABEL = "omnigent.turn_actor"
-# The most a session may do in its project, below its user's own level, as a level
-# number. The server writes it when it creates the session, and nothing changes or
-# removes it afterwards. Tools lower the turn actor's level to it.
-_TURN_LEVEL_CAP_LABEL = "omnigent.turn_level_cap"
 
 
 # Sessions whose in-flight turn's assistant output a PHASE_LLM_RESPONSE

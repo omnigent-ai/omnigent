@@ -431,6 +431,10 @@ _STOPPING_EVENT_TYPES = frozenset(
 )
 
 
+# These controls only publish prompts; verdicts that resume work remain restricted.
+_HOSTED_PROMPT_EVENT_TYPES = frozenset({_MCP_ELICITATION_TYPE})
+
+
 _CHILD_REGISTRATION_EVENT_TYPES = frozenset(
     {
         _EXTERNAL_SUBAGENT_START_TYPE,
@@ -1670,6 +1674,11 @@ def register_events_routes(
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES
             and body.type not in _STOPPING_EVENT_TYPES
+            and (
+                body.type not in _HOSTED_PROMPT_EVENT_TYPES
+                or not isinstance(request, Request)
+                or not hosted_by_requesting_runner(request, conv)
+            )
             and body.type != "compaction"
         )
         if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:

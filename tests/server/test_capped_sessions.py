@@ -584,7 +584,39 @@ async def test_a_capped_runner_cannot_start_an_independent_session_it_hosts(
         assert persisted[-1].type == "compaction"
         assert persisted[-1].data.summary == compaction["summary"]
         assert persisted[-1].data.last_item_id == compaction["last_item_id"]
-        for payload in (_message("Use the owner's authority"), {"type": "compact", "data": {}}):
+        from omnigent.server.routes import sessions
+
+        prompts: list[tuple[str, dict[str, Any]]] = []
+        publish = sessions.session_stream.publish
+
+        def record_prompt(session_id: str, event: dict[str, Any]) -> None:
+            prompts.append((session_id, event))
+            publish(session_id, event)
+
+        monkeypatch.setattr(sessions.session_stream, "publish", record_prompt)
+        own_id, _token = _session_of(capped)
+        elicitation = await client.post(
+            f"/v1/sessions/{own_id}/events",
+            json={
+                "type": "mcp_elicitation",
+                "data": {"message": "Which environment?", "requestedSchema": {"type": "object"}},
+            },
+            headers=_runner_of(capped),
+        )
+        assert elicitation.status_code in (200, 202), elicitation.text
+        elicitation_id = elicitation.json()["elicitation_id"]
+        assert any(
+            session_id == own_id
+            and event.get("type") == "response.elicitation_request"
+            and event.get("elicitation_id") == elicitation_id
+            and event["params"]["message"] == "Which environment?"
+            for session_id, event in prompts
+        )
+        for payload in (
+            _message("Use the owner's authority"),
+            {"type": "compact", "data": {}},
+            {"type": "future_control_event", "data": {}},
+        ):
             refused = await client.post(
                 f"/v1/sessions/{other_id}/events",
                 json=payload,
@@ -593,6 +625,32 @@ async def test_a_capped_runner_cannot_start_an_independent_session_it_hosts(
             assert refused.status_code == 403 and REFUSED in refused.text, refused.text
             assert store.list_items(other_id).data == persisted
         assert "Use the owner's authority" not in json.dumps(forwarded)
+        foreign = await _created_session(client, db_uri, project_id, None)
+        denied = await client.post(
+            f"/v1/sessions/{_session_of(foreign)[0]}/events",
+            json={"type": "mcp_elicitation", "data": {"message": "Not this session"}},
+            headers=_runner_of(capped),
+        )
+        assert denied.status_code in (403, 404), denied.text
+        verdict = await client.post(
+            f"/v1/sessions/{own_id}/events",
+            json={
+                "type": "approval",
+                "data": {"elicitation_id": elicitation_id, "action": "accept"},
+            },
+            headers=_runner_of(capped),
+        )
+        assert verdict.status_code == 403 and REFUSED in verdict.text, verdict.text
+        _set_features(client, "")
+        disabled = await client.post(
+            f"/v1/sessions/{own_id}/events",
+            json={
+                "type": "mcp_elicitation",
+                "data": {"message": "While Factory is off", "requestedSchema": {"type": "object"}},
+            },
+            headers=_runner_of(capped),
+        )
+        assert disabled.status_code == (409 if runner_history == "capped" else 202), disabled.text
     finally:
         await app.state.session_inputs.shutdown()
         await runner.aclose()
