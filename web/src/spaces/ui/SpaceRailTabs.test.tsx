@@ -252,7 +252,7 @@ describe("space tabs in a session's side panel", () => {
 
   it("leaves the session showing when the URL names a space the viewer can't read", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
-    vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Space not found", 404));
+    vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));
     renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=9" });
 
     await waitFor(() =>
