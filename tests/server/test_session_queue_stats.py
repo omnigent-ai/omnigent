@@ -26,14 +26,14 @@ def test_an_unknown_session_has_no_utilization(session_id: str) -> None:
         ([(1200, 1250)], [], ("ok", 50.0, 0.0)),
         ([(1000, 1220)], [], ("ok", 220.0, 0.0)),
         ([(1000, 1225)], [], ("busy", 225.0, 0.0)),
-        # Input waited 30 s while the session was busy: falling behind.
-        ([(1200, 1300)], [(1250, 1280)], ("over", 100.0, 30.0)),
+        # A short wait while busy isn't falling behind.
+        ([(1200, 1300)], [(1250, 1280)], ("ok", 100.0, 30.0)),
         # Waiting while idle doesn't count as falling behind.
         ([(1200, 1220)], [(1230, 1290)], ("ok", 20.0, 0.0)),
         # Time before the window is left out.
         ([(500, 1010)], [], ("ok", 10.0, 0.0)),
     ],
-    ids=["idle", "light", "just-under-75", "75-percent", "over", "waited-idle", "old-turn"],
+    ids=["idle", "light", "just-under-75", "75-percent", "short-wait", "waited-idle", "old-turn"],
 )
 def test_utilization_state_follows_turn_and_waiting_time(
     session_id: str,
@@ -52,6 +52,7 @@ def test_utilization_state_follows_turn_and_waiting_time(
     assert stats.utilization(session_id, now=1300.0) == {
         "busy_5m_s": busy_s,
         "queued_while_busy_5m_s": queued_s,
+        "queued_for_s": 0.0,
         "utilization_state": state,
     }
 
@@ -63,8 +64,37 @@ def test_a_turn_still_running_counts_up_to_now(session_id: str) -> None:
     assert stats.utilization(session_id, now=1300.0) == {
         "busy_5m_s": 300.0,
         "queued_while_busy_5m_s": 50.0,
-        "utilization_state": "over",
+        "queued_for_s": 50.0,
+        "utilization_state": "busy",
     }
+
+
+@pytest.mark.parametrize(
+    ("depths", "working", "expected"),
+    [
+        # (time, depth) reports up to t=1300; the session ran from t=800.
+        ([(990, 1)], True, ("over", 310.0)),
+        ([(1010, 3)], True, ("busy", 290.0)),
+        # The queue emptied in between, so the wait starts again.
+        ([(900, 1), (1100, 0), (1150, 2)], True, ("busy", 150.0)),
+        # Messages waited 5 minutes, but the session isn't working now.
+        ([(900, 1)], False, ("busy", 400.0)),
+    ],
+    ids=["five-minutes-while-working", "just-under", "queue-emptied", "not-working-now"],
+)
+def test_over_means_messages_waited_five_minutes_without_a_break_while_working(
+    session_id: str,
+    depths: list[tuple[float, int]],
+    working: bool,
+    expected: tuple[str, float],
+) -> None:
+    stats.record_status(session_id, "running", now=800.0)
+    for at, depth in depths:
+        stats.record_queue_depth(session_id, depth, now=at)
+    if not working:
+        stats.record_status(session_id, "idle", now=1250.0)
+    result = stats.utilization(session_id, now=1300.0) or {}
+    assert (result["utilization_state"], result["queued_for_s"]) == expected
 
 
 def test_counts_keep_15_minutes_per_class(session_id: str) -> None:

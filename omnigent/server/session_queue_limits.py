@@ -227,6 +227,7 @@ def queue_stats(conv: Conversation, saved: list[Any] | None) -> QueueStats:
         taken_15m=sum(counters["taken_15m"] for counters in recent.values()),
         busy_5m_s=busy.get("busy_5m_s"),
         queued_while_busy_5m_s=busy.get("queued_while_busy_5m_s"),
+        queued_for_s=busy.get("queued_for_s"),
         utilization_state=busy.get("utilization_state"),
     )
 
@@ -272,7 +273,7 @@ async def delivery_note(
         waiting=waiting.person + waiting.peer + waiting.automatic + waiting.timer,
         oldest_wait_s=None if oldest is None else time.time() - oldest,
         busy_s=busy.get("busy_5m_s") or 0.0,
-        queued_while_busy_s=busy.get("queued_while_busy_5m_s") or 0.0,
+        queued_for_s=busy.get("queued_for_s") or 0.0,
         window_s=session_queue_stats.UTILIZATION_WINDOW_S,
         people_limit=people_limit,
         one_person=people_limit is not None and queued.person < PERSON_CAP_ALL,

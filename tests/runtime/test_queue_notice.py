@@ -21,7 +21,7 @@ def _note(**overrides: object) -> str | None:
         "waiting": 3,
         "oldest_wait_s": 125.0,
         "busy_s": 240.0,
-        "queued_while_busy_s": 0.0,
+        "queued_for_s": 0.0,
         "window_s": 300.0,
     }
     values.update(overrides)
@@ -38,19 +38,17 @@ def test_a_busy_session_hears_what_waits_and_how_busy_it_has_been() -> None:
 
 
 def test_an_overloaded_session_is_pointed_at_the_guidance() -> None:
-    assert _note(state="over", waiting=17, oldest_wait_s=660.0, queued_while_busy_s=200.0) == (
+    assert _note(state="over", waiting=17, oldest_wait_s=660.0, queued_for_s=725.0) == (
         "You're falling behind: 17 waiting, the oldest for 11 min, and messages have waited "
-        "while you worked for 3 of the last 5 minutes. "
+        "for 12 min without a break. "
         'See "When you fall behind" in your instructions.'
     )
-    # Under a minute of waiting still reads as at least one.
-    assert "worked for 1 of the last 5" in (_note(state="over", queued_while_busy_s=31.0) or "")
 
 
 def test_a_people_cap_follows_the_state_line_or_stands_alone() -> None:
-    assert _note(state="over", people_limit=(20, 20), queued_while_busy_s=90.0) == (
+    assert _note(state="over", people_limit=(20, 20), queued_for_s=310.0) == (
         "You're falling behind: 3 waiting, the oldest for 2 min, and messages have waited "
-        'while you worked for 1 of the last 5 minutes. See "When you fall behind" in your '
+        'for 5 min without a break. See "When you fall behind" in your '
         "instructions. Messages from people are at the limit (20 of 20). "
         "New ones are refused until you catch up."
     )

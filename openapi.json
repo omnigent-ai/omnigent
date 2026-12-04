@@ -10031,6 +10031,19 @@
             "title": "Person By Sender",
             "type": "object"
           },
+          "queued_for_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds messages have waited without a break, up to now; `0` when none wait.",
+            "title": "Queued For S"
+          },
           "queued_while_busy_5m_s": {
             "anyOf": [
               {
@@ -10069,7 +10082,7 @@
                 "type": "null"
               }
             ],
-            "description": "`idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (messages waited 30 s or more while it worked).",
+            "description": "`idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (working, with messages waiting 5 minutes or more without a break).",
             "title": "Utilization State"
           }
         },

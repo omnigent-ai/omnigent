@@ -33,29 +33,28 @@ export function utilizationSummary(stats: SessionQueueStats): {
   const state = stats.utilizationState;
   if (!state) return null;
   const busy = stats.busy5mS ?? 0;
-  if (state === "idle" || busy <= 0) {
+  if (state === "idle" || (busy <= 0 && state !== "over")) {
     return { state: "idle", fill: 0, label: "Idle: no tasks in the last 5 minutes" };
   }
-  if (state === "over") {
-    const waited = stats.queuedWhileBusy5mS ?? busy;
-    return {
-      state,
-      fill: 1,
-      label: `Over 100% utilized (working with messages waiting for ${minutes(waited)} of the last 5)`,
-    };
-  }
+  // The fill is always the share of time working; red only adds how long messages waited.
   const fill = Math.min(busy / WINDOW_S, 1);
-  return {
-    state,
-    fill,
-    label: `${Math.round(fill * 100)}% utilized (running tasks for ${minutes(busy)} of the last 5)`,
-  };
+  const utilized = `${Math.round(fill * 100)}% utilized (running tasks for ${minutes(busy)} of the last 5)`;
+  if (state === "over") {
+    const waited = stats.queuedForS;
+    const behind =
+      waited == null
+        ? "Falling behind"
+        : `Falling behind: messages have waited ${minutes(waited)} without a break`;
+    return { state, fill, label: `${behind}. ${utilized}` };
+  }
+  return { state, fill, label: utilized };
 }
 
 /**
  * How busy a session's agent has been: a small ring that fills with its share of the last
  * 5 minutes spent working, grey when idle, green under 75%, yellow from 75% and red once
- * messages waited while it worked. Hidden when the server keeps no record of the session.
+ * messages have waited 5 minutes without a break while it works. Hidden when the server
+ * keeps no record of the session.
  */
 export function SessionUtilizationRing(props: { sessionId: string; className?: string }) {
   // Headers rendered outside the app's query client (some tests) simply leave it out.

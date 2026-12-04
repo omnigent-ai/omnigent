@@ -251,6 +251,7 @@ interface SessionResponseWire {
   queue_stats?: {
     busy_5m_s?: number | null;
     queued_while_busy_5m_s?: number | null;
+    queued_for_s?: number | null;
     utilization_state?: UtilizationState | null;
   } | null;
   /**
@@ -424,6 +425,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
           queueStats: {
             busy5mS: wire.queue_stats.busy_5m_s ?? null,
             queuedWhileBusy5mS: wire.queue_stats.queued_while_busy_5m_s ?? null,
+            queuedForS: wire.queue_stats.queued_for_s ?? null,
             utilizationState: wire.queue_stats.utilization_state ?? null,
           },
         }

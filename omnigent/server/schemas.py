@@ -2407,8 +2407,11 @@ class QueueStats(BaseModel):
     :param taken_15m: Messages the agent took in the last 15 minutes.
     :param busy_5m_s: Seconds spent in a turn over the last 5 minutes.
     :param queued_while_busy_5m_s: Seconds of that with messages waiting.
+    :param queued_for_s: Seconds messages have waited without a break, up to now;
+        ``0`` when none wait.
     :param utilization_state: ``idle``, ``ok`` (busy under 75%), ``busy`` (75% or
-        more) or ``over`` (messages waited 30 s or more while it worked).
+        more) or ``over`` (working, with messages waiting 5 minutes or more without
+        a break).
     """
 
     person: PersonQueueStats
@@ -2420,6 +2423,7 @@ class QueueStats(BaseModel):
     taken_15m: int = 0
     busy_5m_s: float | None = None
     queued_while_busy_5m_s: float | None = None
+    queued_for_s: float | None = None
     utilization_state: Literal["idle", "ok", "busy", "over"] | None = None
 
 

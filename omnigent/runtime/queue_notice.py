@@ -38,7 +38,7 @@ def queue_note(
     waiting: int,
     oldest_wait_s: float | None,
     busy_s: float,
-    queued_while_busy_s: float,
+    queued_for_s: float,
     window_s: float,
     people_limit: tuple[int, int] | None = None,
     one_person: bool = False,
@@ -51,7 +51,7 @@ def queue_note(
     :param waiting: Messages still waiting besides the one being handed over.
     :param oldest_wait_s: How long the oldest of them has waited, if known.
     :param busy_s: Seconds spent in turns over the utilization window.
-    :param queued_while_busy_s: Seconds of that with messages waiting.
+    :param queued_for_s: Seconds messages have waited without a break, up to now.
     :param window_s: The utilization window, e.g. 300 for the last 5 minutes.
     :param people_limit: ``(queued, cap)`` when people's messages are at a cap.
     :param one_person: The cap reached is one person's, not everyone's together.
@@ -64,10 +64,9 @@ def queue_note(
     oldest = "" if oldest_wait_s is None else f", the oldest for {wait_text(oldest_wait_s)}"
     parts: list[str] = []
     if state == "over":
-        waited_minutes = max(1, int(queued_while_busy_s // 60))
         parts.append(
             f"You're falling behind: {waiting} waiting{oldest}, and messages have waited "
-            f"while you worked for {waited_minutes} of the last {minutes} minutes. "
+            f"for {wait_text(queued_for_s)} without a break. "
             f'See "{FALLING_BEHIND_HEADING}" in your instructions.'
         )
     elif state == "busy":

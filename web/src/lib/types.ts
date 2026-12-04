@@ -290,7 +290,7 @@ export interface SessionFamily {
   pinned_at?: string | null;
 }
 
-/** `idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (messages waited while it worked). */
+/** `idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (working with messages waiting 5 minutes without a break). */
 export type UtilizationState = "idle" | "ok" | "busy" | "over";
 
 /** How busy a session's agent was over the last 5 minutes. */
@@ -299,6 +299,8 @@ export interface SessionQueueStats {
   busy5mS: number | null;
   /** Seconds of that with messages waiting. */
   queuedWhileBusy5mS: number | null;
+  /** Seconds messages have waited without a break, up to now; null from older servers. */
+  queuedForS: number | null;
   utilizationState: UtilizationState | null;
 }
 

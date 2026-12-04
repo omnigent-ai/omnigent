@@ -148,8 +148,8 @@ async def test_an_overloaded_session_hears_it_is_behind_and_which_cap_it_hit(
     from omnigent.server import session_queue_stats
 
     now = time.time()
-    session_queue_stats.record_status(queued_session.id, "running", now=now - 280)
-    session_queue_stats.record_queue_depth(queued_session.id, 11, now=now - 200)
+    session_queue_stats.record_status(queued_session.id, "running", now=now - 400)
+    session_queue_stats.record_queue_depth(queued_session.id, 11, now=now - 330)
     # Ann's tenth message, the cap, is the one being handed over: it still counts.
     saved = [_saved("ann", 250 - index) for index in range(10)]
     note = await session_queue_limits.delivery_note(
@@ -159,7 +159,7 @@ async def test_an_overloaded_session_hears_it_is_behind_and_which_cap_it_hit(
     )
     assert note == (
         "You're falling behind: 9 waiting, the oldest for 4 min, and messages have waited "
-        'while you worked for 3 of the last 5 minutes. See "When you fall behind" in your '
+        'for 5 min without a break. See "When you fall behind" in your '
         "instructions. One person's messages are at the limit (10 of 10). "
         "Their new ones are refused until you catch up."
     )

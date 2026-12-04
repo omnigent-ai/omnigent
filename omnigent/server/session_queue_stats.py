@@ -26,8 +26,8 @@ UTILIZATION_WINDOW_S = 300.0
 COUNTER_WINDOW_S = 900.0
 # A session at or above this share of the window in turns is busy.
 BUSY_SHARE = 0.75
-# Input waited this long while the session worked: it is falling behind.
-OVER_QUEUED_S = 30.0
+# Messages waited this long without a break while the session worked: it is falling behind.
+OVER_QUEUED_S = 300.0
 
 _BUSY_STATUSES = frozenset({"running", "waiting"})
 
@@ -250,10 +250,12 @@ def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] 
     """
     Turn time over the last 5 minutes, or ``None`` when this replica has no record.
 
-    :returns: ``{"busy_5m_s", "queued_while_busy_5m_s", "utilization_state"}``, where
-        the state is ``idle`` (no turn time and nothing waiting), ``ok`` (busy under
-        75% of the window), ``busy`` (75% or more) or ``over`` (input waited 30 s or
-        more while the session worked).
+    :returns: ``{"busy_5m_s", "queued_while_busy_5m_s", "queued_for_s",
+        "utilization_state"}``, where ``queued_for_s`` is how long messages have
+        waited without a break, up to now (``0`` when none wait), and the state is
+        ``idle`` (no turn time and nothing waiting), ``ok`` (busy under 75% of the
+        window), ``busy`` (75% or more) or ``over`` (working now, with messages
+        waiting for 5 minutes or more without a break).
     """
     at = time.time() if now is None else now
     start = at - UTILIZATION_WINDOW_S
@@ -263,10 +265,13 @@ def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] 
             return None
         busy = stats.busy.spans(at)
         waiting = stats.waiting_input.spans(at)
+        working = stats.busy.open_since is not None
+        queued_since = stats.waiting_input.open_since
     busy_s = _overlap(busy, start, at)
     queued_while_busy_s = _both(busy, waiting, start, at)
+    queued_for_s = 0.0 if queued_since is None else max(0.0, at - queued_since)
     state: UtilizationState
-    if queued_while_busy_s >= OVER_QUEUED_S:
+    if working and queued_for_s >= OVER_QUEUED_S:
         state = "over"
     elif busy_s >= BUSY_SHARE * UTILIZATION_WINDOW_S:
         state = "busy"
@@ -277,6 +282,7 @@ def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] 
     return {
         "busy_5m_s": round(busy_s, 1),
         "queued_while_busy_5m_s": round(queued_while_busy_s, 1),
+        "queued_for_s": round(queued_for_s, 1),
         "utilization_state": state,
     }
 
