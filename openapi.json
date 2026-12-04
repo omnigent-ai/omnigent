@@ -1002,12 +1002,13 @@
             "title": "Session Id"
           },
           "state": {
-            "description": "`ready`, `starting` (provisioning or launching), `working` (a turn is running) or `offline` (the host isn't reachable).",
+            "description": "`ready`, `starting` (provisioning or launching), `working` (a turn is running), `offline` (the host isn't reachable) or `not_started` (a read that doesn't provision, for a person without an Otto session yet).",
             "enum": [
               "ready",
               "starting",
               "working",
-              "offline"
+              "offline",
+              "not_started"
             ],
             "title": "State",
             "type": "string"
@@ -24619,6 +24620,18 @@
     "/v1/assistant": {
       "get": {
         "operationId": "read_assistant_v1_assistant_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "provision",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Provision",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -24629,6 +24642,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Assistant",
