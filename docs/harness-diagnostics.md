@@ -149,6 +149,18 @@ are merged. Values are redacted before logging: `NAME=value` environment
 assignments and every `-c` override outside the permission and model keys are
 masked, and URLs lose their userinfo and query string.
 
+With a configured `harness.codex-native.command`, a resume probes
+`<command> <args> --version` instead of the app-server's binary. The wrapper
+can pass `--version` through to Codex so it prints `codex-cli X.Y.Z`. When the
+version cannot be identified, the runner retains the previous app-server-based
+decision. An unprobeable wrapper can still differ from that binary; this legacy
+ambiguity remains unresolved.
+
+On Codex 0.154+, a wrapper can forward permission settings after `codex --`.
+Omnigent applies those settings when it loads the saved thread and omits them
+from the terminal's remote resume command. Arguments through `codex --` and
+wrapper arguments without this marker pass through verbatim.
+
 The TUI's private tmux server keeps its pane after the process exits
 (`keep_alive_after_exit`), so once the terminal has started, its exit is
 captured by the watcher's pane-dead path instead of collapsing into a bare "no

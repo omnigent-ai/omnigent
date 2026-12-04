@@ -11,9 +11,12 @@
 // Both should instead open the FileViewer, exactly as an inline-code path does.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
@@ -86,7 +89,7 @@ const FILE_VIEWER = {
   isChangedPath: (p: string) => changedPaths.includes(p),
   conversationId: undefined as string | undefined,
   workspaceRoot: WORKSPACE as string | null,
-  workspaceHome: "/home/u",
+  workspaceHome: "/home/u" as string | null,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -97,10 +100,16 @@ const FILE_VIEWER_WITH_SESSION = {
   conversationId: "conv_1",
 };
 
+/** A server with the tabs sidebar on, whose window-wide host runs file actions. */
+const TABS_SIDEBAR_SERVER = { features: { workspace_sidebar_v2: true } } as unknown as ServerInfo;
+
 function renderMarkdown(
   markdown: string,
   changed: string[] = [],
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
+  serverInfo: ServerInfo | "loading" = "loading",
+  // The window's file action host, as the app shell mounts it with the tabs sidebar.
+  { host = serverInfo !== "loading" }: { host?: boolean } = {},
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -109,9 +118,12 @@ function renderMarkdown(
   });
   render(
     <QueryClientProvider client={client}>
-      <FileViewerContext.Provider value={viewer}>
-        <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
-      </FileViewerContext.Provider>
+      <CapabilitiesContext.Provider value={serverInfo}>
+        <FileViewerContext.Provider value={viewer}>
+          {host && <FileActionHost />}
+          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </CapabilitiesContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -124,16 +136,35 @@ describe("markdown links to workspace files", () => {
     expect(
       await screen.findByRole("button", { name: "Play video: Screen recording" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Screen recording" })[0]);
     expect(openFile).toHaveBeenCalledWith("demo.webm");
   });
 
-  it("renders a workspace recording inline and keeps its file-viewer link", () => {
-    renderMarkdown("[Screen recording](demo.webm)", ["demo.webm"], FILE_VIEWER_WITH_SESSION);
-    expect(screen.getByRole("button", { name: "Play video: Screen recording" })).toBeVisible();
-    expect(screen.getAllByText("Screen recording")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
-    expect(openFile).toHaveBeenCalledWith("demo.webm");
+  it("keeps recording links in the text and plays them in one row after it", () => {
+    renderMarkdown(
+      "See the [before clip](before.webm) and the [after clip](after.webm) for details.",
+      ["before.webm", "after.webm"],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    // The sentence reads unbroken: both links stay where they were written.
+    const paragraph = screen.getByText(/^See the/);
+    expect(paragraph).toHaveTextContent("See the before clip and the after clip for details.", {
+      normalizeWhitespace: true,
+    });
+    const link = within(paragraph).getByRole("button", { name: "before clip" });
+    expect(link).toHaveAttribute("title", "before.webm");
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("before.webm");
+
+    const before = screen.getByRole("button", { name: "Play video: before clip" });
+    const after = screen.getByRole("button", { name: "Play video: after clip" });
+    const row = screen.getByTestId("message-videos");
+    expect(row).toContainElement(before);
+    expect(row).toContainElement(after);
+    expect(paragraph).not.toContainElement(before);
+    expect(paragraph.compareDocumentPosition(row)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(before.compareDocumentPosition(after)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it("renders direct remote video links but leaves ordinary links alone", () => {
@@ -142,6 +173,9 @@ describe("markdown links to workspace files", () => {
       "[Demo](https://example.com/demo.mp4?signature=abc) and [docs](https://example.com/page)",
     );
     expect(document.querySelectorAll("video")).toHaveLength(0);
+    const demo = screen.getByRole("link", { name: "Demo" });
+    expect(demo).toHaveAttribute("href", "https://example.com/demo.mp4?signature=abc");
+    expect(demo).toHaveAttribute("title", "https://example.com/demo.mp4?signature=abc");
     const docs = screen.getByRole("link", { name: "docs" });
     expect(docs).toHaveAttribute("href", "https://example.com/page");
     expect(docs).toHaveAttribute("target", "_blank");
@@ -831,5 +865,121 @@ describe("copying a file link's path", () => {
     // fireEvent returns false when a handler called preventDefault.
     expect(fireEvent.contextMenu(screen.getByRole("link", { name: "docs" }))).toBe(true);
     expect(screen.queryByRole("menuitem")).toBeNull();
+  });
+});
+
+describe("a file link's menu with the tabs sidebar", () => {
+  const menuItems = () => screen.getAllByRole("menuitem").map((item) => item.textContent);
+
+  it("opens the cited line, and copies the full and the workspace path", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md:21)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+    );
+    const link = screen.getByRole("button", { name: "Handoff" });
+
+    fireEvent.contextMenu(link);
+    const open = await screen.findByRole("menuitem", { name: "Open file" });
+    // A viewer with no session has no link to copy.
+    expect(menuItems()).toEqual(["Open file", "Copy path", "Copy relative path"]);
+    fireEvent.click(open);
+    expect(openFile).toHaveBeenCalledWith("docs/handoff.md", { line: 21 });
+
+    fireEvent.contextMenu(link);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy relative path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/handoff.md"));
+
+    fireEvent.contextMenu(link);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() =>
+      expect(copyTextMock).toHaveBeenLastCalledWith(`${WORKSPACE}/docs/handoff.md`),
+    );
+  });
+
+  it("offers one copy, of the workspace path, while the workspace location is unknown", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md)",
+      ["docs/handoff.md"],
+      { ...FILE_VIEWER, workspaceRoot: null },
+      TABS_SIDEBAR_SERVER,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Open file", "Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/handoff.md"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Copied relative path"));
+  });
+
+  it("offers no Open file for a link that can't open, and copies its full path", async () => {
+    renderMarkdown(`[Handoff](${WORKSPACE}/docs/missing.md)`, [], FILE_VIEWER, TABS_SIDEBAR_SERVER);
+    fireEvent.contextMenu(screen.getByText("Handoff"));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path", "Copy relative path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it("offers no Open file for a confirmed-missing link, and copies its path", async () => {
+    // The session's listing of docs/ answers, without the file.
+    fetchMock.mockResolvedValue(dirListing([`${WORKSPACE}/docs/other.md`]));
+    renderMarkdown(
+      `[missing](${WORKSPACE}/docs/gone.md)`,
+      [],
+      FILE_VIEWER_WITH_SESSION,
+      TABS_SIDEBAR_SERVER,
+    );
+
+    fireEvent.contextMenu(await screen.findByRole("button", { name: "missing" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path", "Copy relative path", "Copy link to file"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy relative path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/gone.md"));
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["climbs out of the workspace", `${WORKSPACE}/../../../etc/hosts`],
+    ["climbs out from a relative path", "docs/../../secret.md"],
+    ["starts at an unknown home", "~/notes.md"],
+  ])("offers only Copy path, of the text as cited, for a path that %s", async (_label, href) => {
+    renderMarkdown(
+      `[Elsewhere](${href})`,
+      [],
+      { ...FILE_VIEWER_WITH_SESSION, workspaceHome: null },
+      TABS_SIDEBAR_SERVER,
+    );
+    fireEvent.contextMenu(screen.getByText("Elsewhere"));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+    expect(copyTextMock.mock.calls[0][0]).toBe(href);
+  });
+
+  it("keeps a working Copy path where no host runs file actions, as on the approval page", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md:21)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+      {
+        host: false,
+      },
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/handoff.md`));
+  });
+
+  it("keeps the single Copy path item without the tabs sidebar", async () => {
+    renderMarkdown("[Handoff](docs/handoff.md:21)", ["docs/handoff.md"]);
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
   });
 });

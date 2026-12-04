@@ -9,6 +9,7 @@ import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
   nextPushedSession,
+  SessionUpdatesSocket,
   sessionUpdatesSocket,
 } from "./sessionUpdatesSocket";
 
@@ -36,8 +37,9 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  send(): void {
-    // The watch-set send is irrelevant to the watchdog; ignore it.
+  readonly sent: unknown[] = [];
+  send(message: string): void {
+    this.sent.push(JSON.parse(message));
   }
 
   close(): void {
@@ -82,17 +84,86 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     vi.useRealTimers();
   });
 
+  it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const ws = latestWs();
+    ws.open();
+    const before = ws.sent.length;
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: ["session"], tickets: [ticket] });
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    socket.setWatched(["session"], { tickets: [ticket], forceTickets: true });
+    expect(ws.sent).toHaveLength(before + 2);
+    socket.stop();
+  });
+
+  it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const first = latestWs();
+    first.open();
+    expect(first.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatchedTickets([ticket]);
+    socket.setWatched(["session"]);
+    expect(first.sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    first.close();
+    vi.advanceTimersByTime(1000);
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    socket.setWatchedTickets([]);
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [],
+    });
+    socket.stop();
+  });
+
   it("routes an OSS WebSocket by the same host key after reconnecting", async () => {
     vi.resetModules();
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
     const { resolveModalHost, setSessionHost } = await import("./sessionHost");
     const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
     setSessionHost("sess_oss", "host_oss");
-    resolveModalHost();
+    resolveModalHost(["host_oss"]);
     try {
       socket.start();
       const first = latestWs();
       expect(new URL(first.url).searchParams.get("omnigent_slice_key")).toBe("host_oss");
+      first.open();
+      first.close();
+      vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+      expect(latestWs()).not.toBe(first);
+      expect(latestWs().url).toBe(first.url);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("routes by the per-client key when no modal host was picked", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    resolveModalHost([]);
+    try {
+      socket.start();
+      const first = latestWs();
+      expect(new URL(first.url).searchParams.get("omnigent_slice_key")).toMatch(/^[0-9a-f]{32}$/);
       first.open();
       first.close();
       vi.advanceTimersByTime(RECONNECT_CEILING_MS);
@@ -395,5 +466,50 @@ describe("nextPushedSession", () => {
     // already committed to the authoritative id would be handed a second one.
     latestWs().emit({ type: "changed", items: [{ id: "conv_late" }] });
     await expect(mine).resolves.toBeNull();
+  });
+});
+
+describe("SessionUpdatesSocket.isWatching", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("follows the watch-set the server has reached, not the one last asked for", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.setWatched(["a"]);
+    socket.start();
+    // Opening sends the set once; nothing is watched until the server answers.
+    latestWs().open();
+    expect(socket.isWatching("a")).toBe(false);
+
+    // A second request goes out before the first is answered.
+    socket.setWatched(["b"]);
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("a")).toBe(true);
+    expect(socket.isWatching("b")).toBe(false);
+    // A delta between the two answers still comes from the first set.
+    latestWs().emit({ type: "changed", items: [] });
+    expect(socket.isWatching("a")).toBe(true);
+
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("a")).toBe(false);
+    expect(socket.isWatching("b")).toBe(true);
+
+    // A new connection starts over: the server watches nothing until it answers.
+    latestWs().close();
+    vi.advanceTimersByTime(60_000);
+    latestWs().open();
+    expect(socket.isWatching("b")).toBe(false);
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("b")).toBe(true);
+    socket.stop();
   });
 });
