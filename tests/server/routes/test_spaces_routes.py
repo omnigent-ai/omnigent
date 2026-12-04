@@ -1390,6 +1390,7 @@ async def test_no_request_content_reaches_any_audit_attribute(
         json={"name": "SECRETTITLE", "description": "SECRETDESCRIPTION"},
         headers=_as(ALICE),
     )
+    assert created.status_code == 201, created.text
     space_id = created.json()["id"]
     revision = await client.post(
         f"/v1/spaces/{space_id}/revisions",
@@ -1403,22 +1404,26 @@ async def test_no_request_content_reaches_any_audit_attribute(
         },
         headers=_as(ALICE),
     )
-    await client.post(
+    assert revision.status_code == 201, revision.text
+    published = await client.post(
         f"/v1/spaces/{space_id}/publish",
         json={"revision_id": revision.json()["id"], "if_version": None},
         headers=_as(ALICE),
     )
-    await client.post(
+    assert published.status_code == 200, published.text
+    record = await client.post(
         f"/v1/spaces/{space_id}/rpc",
         json=_rpc(
             {"published_revision": revision.json()["id"]},
             "create",
             id="card-1",
             value={"title": "SECRETRECORD"},
+            operation_id="card-create-1",
         ),
         headers=_as(ALICE),
     )
-    await client.post(
+    assert record.status_code == 200, record.text
+    comment = await client.post(
         f"/v1/spaces/{space_id}/comments",
         json={
             "body": "SECRETCOMMENT",
@@ -1427,7 +1432,8 @@ async def test_no_request_content_reaches_any_audit_attribute(
         },
         headers=_as(ALICE),
     )
-    await client.post(
+    assert comment.status_code == 201, comment.text
+    action = await client.post(
         f"/v1/spaces/{space_id}/actions",
         json={
             "action": "secretaction",
@@ -1436,8 +1442,11 @@ async def test_no_request_content_reaches_any_audit_attribute(
         },
         headers=_as(ALICE),
     )
+    assert action.status_code == 201, action.text
 
     rows = await audit.settled("request_action")
+    # The writes above succeeded, so their rows carry the attributes they would in use.
+    assert {row["attributes"]["space_rpc_result"] for row in _ends(rows, "rpc")} == {"ok"}
     assert {row["event_name"] for row in rows} >= {"create_space", "rpc", "request_action"}
     serialized = json.dumps(
         [row["attributes"] for row in rows] + [row["session_id"] for row in rows]
@@ -1517,7 +1526,7 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     assert first["attributes"]["space_action_created"] == "true"
     assert first["attributes"]["space_action_id"] == action["id"]
     assert first["attributes"]["space_merged"] == "false"
-    assert "space_action_created" not in second["attributes"]
+    assert second["attributes"]["space_action_created"] == "false"
     [update] = _ends(rows, "update_action")
     assert update["attributes"]["space_action_prior_state"] == "queued"
     assert update["attributes"]["space_action_state"] == "running"

@@ -72,6 +72,7 @@ from omnigent.spaces.documents import (
     CapacityExceeded,
     Conflict,
     CorruptData,
+    CreateOutcome,
     Document,
     ImmutableDocumentStore,
     InvalidInput,
@@ -2499,7 +2500,11 @@ class SpaceService:
             for record_id in progress
         }
 
-    def request_action(self, app_id: str, body: dict) -> dict:
+    def request_action(
+        self, app_id: str, body: dict, *, outcome: CreateOutcome | None = None
+    ) -> dict:
+        """Request an action. With *outcome*, its ``created`` says whether this call made
+        the action; a retry or a join does not."""
         space, permissions, revision, _ = self._active(app_id)
         self._require(permissions, "publish")
         operation_id = _operation_id(body.get("operation_id"))
@@ -2568,9 +2573,8 @@ class SpaceService:
             if self.viewer.registration is not None:
                 value["requester_registration"] = self.viewer.registration
             document = ledger.create(
-                "actions", record_id, value, operation_id, self.viewer.user_id
+                "actions", record_id, value, operation_id, self.viewer.user_id, outcome=outcome
             )
-            note(space_action_created=True)
         tracked = any(record.get("id") == document.id for record in open_records)
         if existing is not None and not tracked and _reached_a_session(existing.value):
             # A retry of a request whose action a session took and that has since finished

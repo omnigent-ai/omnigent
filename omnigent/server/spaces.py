@@ -25,11 +25,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
-from omnigent.debug_logging import (
-    add_audit_attrs,
-    current_request_audit_attrs,
-    mark_request_audit_suppressed,
-)
+from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
@@ -51,6 +47,7 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
+from omnigent.spaces.documents import CreateOutcome
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
@@ -767,14 +764,18 @@ def create_spaces_router(
         """Queue ``{"action", "params", "operation_id"}``; 201, or 200 when it joined an
         open request for the same action (``"merged": true``)."""
         body = await _body(request, MAX_RPC_BYTES)
-        result = await run(request, lambda service: service.request_action(app_id, body))
+        outcome = CreateOutcome()
+        result = await run(
+            request, lambda service: service.request_action(app_id, body, outcome=outcome)
+        )
         note(
             space_action_id=result.get("id"),
             space_merged=bool(result.get("merged")),
             space_delivered=bool(result.get("delivered")),
+            space_action_created=outcome.created,
         )
-        # Only a request the ledger just created counts; a retry or a join does not.
-        if current_request_audit_attrs().get("space_action_created") == "true":
+        # A retry or a join of an open action does not count as a new request.
+        if outcome.created:
             caller = _caller(request)
             _emit_space_event(
                 lambda installation_id, anon: _TelSpaceActionRequestedEvent(

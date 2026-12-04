@@ -841,7 +841,8 @@ _DEBBY_AGENT_NAME = "debby"
 _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
-# Per-poll Space routes. Their ``start`` row is noise; errors still log an end row.
+# Space RPC calls (reads and writes) and action progress polls. Their ``start`` row is
+# skipped, so a call that never finishes leaves only its end row; failures still log.
 _POLLED_ROUTE_TEMPLATES = frozenset(
     {"/v1/spaces/{app_id}/rpc", "/v1/spaces/{app_id}/actions/progress"}
 )
@@ -3491,8 +3492,8 @@ def create_app(
         # ``post_event`` is hit per streamed chunk (the harness echoes its own
         # output back), so a per-call ``start`` row is pure noise — emit only the
         # end row for it (and the handler suppresses even that for transient
-        # types). Space polls get the same treatment. Every other operation keeps
-        # its real-time ``start``.
+        # types). The Space routes in ``_POLLED_ROUTE_TEMPLATES`` skip it too. Every
+        # other operation keeps its real-time ``start``.
         if operation != "post_event" and audit_route not in _POLLED_ROUTE_TEMPLATES:
             _emit_audit_event(
                 operation,
