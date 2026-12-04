@@ -8,11 +8,14 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db import envelope
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background
 from omnigent.factory.beta import kinds, slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
@@ -93,11 +96,18 @@ async def test_a_same_project_link_conflict_returns_the_existing_link(
         return None if len(calls) == 1 else lookup(*args)
 
     monkeypatch.setattr(slack_link, "_link_for", missed_once)
-    assert (
-        slack_link.link(store, project, CHANNEL, team_id=None, channel_name="changed", actor=ALICE)
-        == existing
-    )
+    with _statements([store._engine]) as statements:
+        assert (
+            slack_link.link(
+                store, project, CHANNEL, team_id=None, channel_name="changed", actor=ALICE
+            )
+            == existing
+        )
     assert len(calls) == 2
+    pages = [
+        statement for statement in statements if "ORDER BY beta_factory_docs.doc_key" in statement
+    ]
+    assert len(pages) == 1
     assert {
         scope: _docs(db_uri, scope, code)
         for scope, code in (
@@ -105,6 +115,56 @@ async def test_a_same_project_link_conflict_returns_the_existing_link(
             (WORKSPACE_SCOPE, kinds.DOC_KINDS[slack_link.CLAIM_KIND].code),
         )
     } == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["first", "last", "missing"])
+async def test_channel_lookup_refuses_overflow_after_one_page_without_writes(
+    make: Any, db_uri: str, position: str
+) -> None:
+    app, _client, project, _ = await make("factory", opted_in=True, people=True)
+    store = app.state.factory.beta
+    workspace = current_workspace_id()
+    kind = kinds.DOC_KINDS[slack_link.BINDING_KIND].code
+    target = {"first": 0, "last": slack_link.PAGE_MAX, "missing": None}[position]
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryDoc),
+            [
+                {
+                    "workspace_id": workspace,
+                    "project_id": project,
+                    "kind": kind,
+                    "doc_key": f"{index:032x}".encode(),
+                    "payload": {
+                        "v": 1,
+                        "channel_id": CHANNEL if index == target else f"C0SEEDED{index}",
+                    },
+                    "updated_at": 0,
+                }
+                for index in range(slack_link.PAGE_MAX + 1)
+            ],
+        )
+    before = _docs(db_uri, project, kind, workspace)
+    assert len(before) == slack_link.PAGE_MAX + 1
+    with _statements([store._engine]) as statements:
+        with pytest.raises(
+            OmnigentError, match="more Slack links than a channel lookup can read"
+        ) as refused:
+            slack_link.link(store, project, CHANNEL, team_id=None, channel_name=None, actor=ALICE)
+    assert refused.value.code == ErrorCode.CONFLICT
+    pages = [
+        statement for statement in statements if "ORDER BY beta_factory_docs.doc_key" in statement
+    ]
+    assert len(pages) == 1 and "LIMIT" in pages[0]
+    assert not any(
+        statement.startswith(("INSERT", "UPDATE", "DELETE")) for statement in statements
+    )
+    assert _docs(db_uri, project, kind, workspace) == before
+    assert (
+        _docs(db_uri, WORKSPACE_SCOPE, kinds.DOC_KINDS[slack_link.CLAIM_KIND].code, workspace)
+        == {}
+    )
 
 
 @pytest.mark.asyncio

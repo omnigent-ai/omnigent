@@ -44,6 +44,9 @@ from omnigent.factory.ticket_store import parse_id
 _logger = logging.getLogger(__name__)
 
 BINDING_KIND, CLAIM_KIND, AUDIT_STREAM = "slack_binding", "slack_channel", "slack_audit"
+#: Keep lookup work independent of the link quota, so raising that quota cannot
+#: make a lookup read more pages.
+LINK_LOOKUP_LIMIT = 100
 #: A Slack channel id: ``C…`` for a public channel, ``G…`` for an older private one.
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,30}")
 #: A Slack workspace (team) id, ``T…``, or ``E…`` for an Enterprise Grid org.
@@ -110,17 +113,14 @@ def list_links(
 def _link_for(
     store: SqlAlchemyBetaFactoryStore, project_id: str, channel_id: str
 ) -> dict[str, Any] | None:
-    """The project's link to *channel_id*, looked for on every page of its links, which
-    the kind's cap bounds."""
-    after: str | None = None
-    while True:
-        page = list_links(store, project_id, after=after, limit=PAGE_MAX)
-        for found in page.items:
-            if found["channel_id"] == channel_id:
-                return found
-        after = page.next_cursor
-        if after is None:
-            return None
+    """Find the project's link to *channel_id* within one fixed-size page."""
+    page = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT)
+    if page.next_cursor is not None:
+        raise OmnigentError(
+            "This project has more Slack links than a channel lookup can read",
+            code=ErrorCode.CONFLICT,
+        )
+    return next((found for found in page.items if found["channel_id"] == channel_id), None)
 
 
 def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
