@@ -104,6 +104,7 @@ same conversation.
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import re
 import threading
@@ -111,7 +112,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
@@ -369,6 +370,39 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+DepthListener = Callable[[str, int], None]
+_depth_listener: DepthListener | None = None
+
+
+def set_depth_listener(listener: DepthListener | None) -> None:
+    """Install (or clear) the callback told how many messages wait after each change."""
+    global _depth_listener
+    _depth_listener = listener
+
+
+def _reports_depth(
+    function: Callable[Concatenate[str, _Params], _Result],
+) -> Callable[Concatenate[str, _Params], _Result]:
+    """Tell the depth listener how many messages wait for the session after ``function``."""
+
+    @functools.wraps(function)
+    def wrapper(conversation_id: str, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        try:
+            return function(conversation_id, *args, **kwargs)
+        finally:
+            listener = _depth_listener
+            if listener is not None:
+                try:
+                    listener(conversation_id, len(outstanding(conversation_id)))
+                except Exception:
+                    logging.getLogger(__name__).debug("Depth listener failed", exc_info=True)
+
+    return wrapper
+
+
+@_reports_depth
 def record(
     conversation_id: str,
     content: list[dict[str, Any]],
@@ -446,6 +480,11 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
+    logging.getLogger(__name__).warning(
+        "Dropped %d waiting message record(s) past the per-session cap of %d",
+        excess,
+        _MAX_ENTRIES_PER_CONVERSATION,
+    )
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
 
@@ -619,6 +658,7 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
+@_reports_depth
 def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
@@ -644,6 +684,7 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         return _drained_input(entry) if entry is not None else None
 
 
+@_reports_depth
 def resolve_oldest(
     conversation_id: str, *, hold: bool = False, only_if_alone: bool = False
 ) -> DrainedInput | None:
@@ -739,6 +780,7 @@ def pending_ids(conversation_id: str) -> list[str]:
         ]
 
 
+@_reports_depth
 def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
     """
     Flag entries the person cancelled by interrupting the session's turn.
@@ -762,6 +804,7 @@ def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
                 entry.interrupted = True
 
 
+@_reports_depth
 def restore(conversation_id: str, drained: DrainedInput) -> None:
     """
     Put a drained entry back into the pending queue.
@@ -807,6 +850,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         _pending[conversation_id] = {drained.pending_id: entry, **entries}
 
 
+@_reports_depth
 def release(conversation_id: str, drained: DrainedInput) -> None:
     """
     Drop a held entry whose persist landed.
@@ -848,6 +892,7 @@ def mirror_matches_content(text: str, content: list[dict[str, Any]]) -> bool:
     )
 
 
+@_reports_depth
 def resolve_matching_text(
     conversation_id: str,
     text: str,
@@ -1201,6 +1246,7 @@ def _shell_command_text(content: list[dict[str, Any]]) -> str:
     return text[1:].lstrip() if text.startswith("!") else ""
 
 
+@_reports_depth
 def resolve_shell_command(
     conversation_id: str, command: str, *, hold: bool = False
 ) -> DrainedInput | None:

@@ -18,6 +18,7 @@ from omnigent.entities.conversation import Conversation
 from omnigent.errors import QueueFullError
 from omnigent.runtime import pending_inputs
 from omnigent.server import session_queue_stats
+from omnigent.server.schemas import PersonQueueStats, QueueClassStats, QueueStats
 
 _logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class Waiting:
     person: int = 0
     peer: int = 0
     automatic: int = 0
+    timer: int = 0
     oldest_at: dict[str, float] = field(default_factory=dict)
 
     def _note(self, input_class: str, created_at: float) -> None:
@@ -60,9 +62,14 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
         if item.status == "failed":
             continue
         seen.add(pending_inputs.make_pending_id(conv.id, item.id))
-        if automatic_kind(item, conv.id) is not None:
-            waiting.automatic += 1
-            waiting._note("automatic", float(item.created_at))
+        kind = automatic_kind(item, conv.id)
+        if kind is not None:
+            input_class = session_queue_stats.input_class(kind)
+            if input_class == "timer":
+                waiting.timer += 1
+            else:
+                waiting.automatic += 1
+            waiting._note(input_class, float(item.created_at))
             continue
         sender = item.created_by or ""
         waiting.person += 1
@@ -158,3 +165,42 @@ async def check_room(
         details["limit"],
     )
     raise QueueFullError(message, details=details)
+
+
+def queue_stats(conv: Conversation, saved: list[Any] | None) -> QueueStats:
+    """
+    The session's ``queue_stats``: what waits now, by class, and the recent counters.
+
+    :param conv: The session.
+    :param saved: Its saved inputs as the caller just listed them, or ``None``.
+    """
+    waiting = count_waiting(conv, saved)
+    recent = session_queue_stats.counts(conv.id)
+    busy = session_queue_stats.utilization(conv.id) or {}
+
+    def class_stats(input_class: str, queued: int, cap: int | None) -> dict[str, Any]:
+        counters = recent[input_class]  # type: ignore[index]
+        return {
+            "queued": queued,
+            "cap": cap,
+            "oldest_queued_at": waiting.oldest_at.get(input_class),
+            "merged_15m": counters["merged_15m"],
+            "dropped_15m": counters["dropped_15m"],
+            "refused_15m": counters["refused_15m"],
+        }
+
+    return QueueStats(
+        person=PersonQueueStats(
+            **class_stats("person", waiting.person, PERSON_CAP_ALL),
+            cap_per_person=PERSON_CAP_PER_PERSON,
+        ),
+        peer=QueueClassStats(**class_stats("peer", waiting.peer, PEER_CAP)),
+        automatic=QueueClassStats(**class_stats("automatic", waiting.automatic, None)),
+        timer=QueueClassStats(**class_stats("timer", waiting.timer, None)),
+        person_by_sender={sender: n for sender, n in waiting.person_by_sender.items() if sender},
+        arrived_15m=sum(counters["arrived_15m"] for counters in recent.values()),
+        taken_15m=sum(counters["taken_15m"] for counters in recent.values()),
+        busy_5m_s=busy.get("busy_5m_s"),
+        queued_while_busy_5m_s=busy.get("queued_while_busy_5m_s"),
+        utilization_state=busy.get("utilization_state"),
+    )

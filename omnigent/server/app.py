@@ -2637,10 +2637,12 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
-        from omnigent.server import undelivered_notice
+        from omnigent.server import session_queue_stats, undelivered_notice
 
         # A session hears when a message it sent another session never reached that agent.
         undelivered_notice.install(app_inst)
+        # Waiting messages in the pending index count toward a session's queue time.
+        session_queue_stats.install()
         if scheduled_task_store is not None:
             from omnigent.server.scheduled import run_release
 

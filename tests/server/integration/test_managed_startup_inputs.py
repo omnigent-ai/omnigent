@@ -510,6 +510,12 @@ async def test_a_person_message_over_the_cap_is_refused_and_nothing_is_queued(
     assert error["details"] == {"class": "person", "limit": limit, "queued": cap, "cap": cap}
     assert "wait" in error["message"].lower()
     assert len(env.conv_store.list_pending_inputs(session_id)) == cap
+    session = await env.client.get(f"/v1/sessions/{session_id}")
+    assert session.status_code == 200, session.text
+    person = session.json()["queue_stats"]["person"]
+    assert (person["queued"], person["refused_15m"]) == (cap, 1)
+    assert (person["cap"], person["cap_per_person"]) == (all_people, per_person)
+    assert person["oldest_queued_at"] is not None
 
 
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
@@ -1485,7 +1491,7 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
         )
         await recover_until_idle()
         assert sent() == []
-        _, failed = await startup.snapshot(env.conv_store.get_conversation(session_id))
+        _, failed, _ = await startup.snapshot(env.conv_store.get_conversation(session_id))
         assert [entry["content"][-1]["text"] for entry in failed] == [
             _TEXT,
             "Typed by owner",

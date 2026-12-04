@@ -138,7 +138,12 @@ from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.project_instructions_notice import strip_instructions_update_content
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, session_queue_stats, shutdown_state
+from omnigent.server import (
+    session_live_state,
+    session_queue_limits,
+    session_queue_stats,
+    shutdown_state,
+)
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -1496,6 +1501,7 @@ def _build_session_list_item(
         project_id=conv.project_id,
         pull_request=pull_request,
         pull_requests_synced=pull_requests_synced,
+        utilization_state=session_queue_stats.utilization_state(conv.id),
     )
 
 
@@ -15699,10 +15705,12 @@ async def _get_session_snapshot(
     response.inference_error = inference_error
     response.usage_included = include_usage
     startup = getattr(request.app.state, "startup_inputs", None) if request is not None else None
+    saved = None
     if startup is not None and STARTUP_LABEL in conv.labels:
-        queued, response.failed_inputs = await startup.snapshot(conv)
+        queued, response.failed_inputs, saved = await startup.snapshot(conv)
         known = {item["pending_id"] for item in response.pending_inputs}
         response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)
+    response.queue_stats = session_queue_limits.queue_stats(conv, saved)
     return response
 
 

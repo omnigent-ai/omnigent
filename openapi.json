@@ -7134,6 +7134,70 @@
         "title": "PersonActivity",
         "type": "object"
       },
+      "PersonQueueStats": {
+        "description": "",
+        "properties": {
+          "cap": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cap"
+          },
+          "cap_per_person": {
+            "description": "The most one person may have waiting.",
+            "format": "int64",
+            "title": "Cap Per Person",
+            "type": "integer"
+          },
+          "dropped_15m": {
+            "default": 0,
+            "format": "int64",
+            "title": "Dropped 15M",
+            "type": "integer"
+          },
+          "merged_15m": {
+            "default": 0,
+            "format": "int64",
+            "title": "Merged 15M",
+            "type": "integer"
+          },
+          "oldest_queued_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Queued At"
+          },
+          "queued": {
+            "default": 0,
+            "format": "int64",
+            "title": "Queued",
+            "type": "integer"
+          },
+          "refused_15m": {
+            "default": 0,
+            "format": "int64",
+            "title": "Refused 15M",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cap_per_person"
+        ],
+        "title": "PersonQueueStats",
+        "type": "object"
+      },
       "PickerInfo": {
         "description": "How a deployment curates what the New Chat picker shows.\n\nDisplay only: it narrows the picker, never what exists. Every agent stays\nseeded, forkable and reachable through the API.",
         "properties": {
@@ -9863,6 +9927,159 @@
           "base_sha"
         ],
         "title": "PullRequestCommentAnchor",
+        "type": "object"
+      },
+      "QueueClassStats": {
+        "description": "Messages of one kind waiting for a session, and what became of them lately.",
+        "properties": {
+          "cap": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most that may wait, or `None` when merging and expiry bound it.",
+            "title": "Cap"
+          },
+          "dropped_15m": {
+            "default": 0,
+            "description": "Expired unread in the last 15 minutes.",
+            "format": "int64",
+            "title": "Dropped 15M",
+            "type": "integer"
+          },
+          "merged_15m": {
+            "default": 0,
+            "description": "Folded into a later message in the last 15 minutes.",
+            "format": "int64",
+            "title": "Merged 15M",
+            "type": "integer"
+          },
+          "oldest_queued_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix time the oldest waiting one arrived, if any.",
+            "title": "Oldest Queued At"
+          },
+          "queued": {
+            "default": 0,
+            "description": "How many wait now.",
+            "format": "int64",
+            "title": "Queued",
+            "type": "integer"
+          },
+          "refused_15m": {
+            "default": 0,
+            "description": "Refused at the cap in the last 15 minutes.",
+            "format": "int64",
+            "title": "Refused 15M",
+            "type": "integer"
+          }
+        },
+        "title": "QueueClassStats",
+        "type": "object"
+      },
+      "QueueStats": {
+        "description": "How far a session is behind its incoming messages, from this server's memory.\n\nCounts reset when the server restarts. The 5-minute fields are `None` on a\nserver that holds no record of the session's turns.",
+        "properties": {
+          "arrived_15m": {
+            "default": 0,
+            "description": "Messages that arrived in the last 15 minutes.",
+            "format": "int64",
+            "title": "Arrived 15M",
+            "type": "integer"
+          },
+          "automatic": {
+            "$ref": "#/components/schemas/QueueClassStats"
+          },
+          "busy_5m_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds spent in a turn over the last 5 minutes.",
+            "title": "Busy 5M S"
+          },
+          "peer": {
+            "$ref": "#/components/schemas/QueueClassStats"
+          },
+          "person": {
+            "$ref": "#/components/schemas/PersonQueueStats"
+          },
+          "person_by_sender": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "description": "Waiting messages per person, by user id.",
+            "title": "Person By Sender",
+            "type": "object"
+          },
+          "queued_while_busy_5m_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds of that with messages waiting.",
+            "title": "Queued While Busy 5M S"
+          },
+          "taken_15m": {
+            "default": 0,
+            "description": "Messages the agent took in the last 15 minutes.",
+            "format": "int64",
+            "title": "Taken 15M",
+            "type": "integer"
+          },
+          "timer": {
+            "$ref": "#/components/schemas/QueueClassStats"
+          },
+          "utilization_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "idle",
+                  "ok",
+                  "busy",
+                  "over"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`idle`, `ok` (busy under 75%), `busy` (75% or more) or `over` (messages waited 30 s or more while it worked).",
+            "title": "Utilization State"
+          }
+        },
+        "required": [
+          "person",
+          "peer",
+          "automatic",
+          "timer"
+        ],
+        "title": "QueueStats",
         "type": "object"
       },
       "QueuedEvent": {
@@ -14962,6 +15179,23 @@
             "title": "Updated At",
             "type": "integer"
           },
+          "utilization_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "idle",
+                  "ok",
+                  "busy",
+                  "over"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Utilization State"
+          },
           "viewer_last_seen": {
             "anyOf": [
               {
@@ -16784,6 +17018,16 @@
               }
             ],
             "title": "Project Side Chat Role"
+          },
+          "queue_stats": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueueStats"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "reasoning_effort": {
             "anyOf": [

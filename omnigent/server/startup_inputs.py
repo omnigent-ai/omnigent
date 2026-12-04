@@ -28,6 +28,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import pending_inputs
+from omnigent.server import session_queue_stats
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
@@ -360,6 +361,12 @@ class ManagedStartupInputs:
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
+        kind = automatic_kind(saved[0], session_id)
+        if kind is not None and not saved[0].deduplicated:
+            # A person's or peer's arrival is counted where the send is checked.
+            session_queue_stats.record(
+                session_id, session_queue_stats.input_class(kind), "arrived"
+            )
         if first:
             await asyncio.to_thread(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -503,29 +510,31 @@ class ManagedStartupInputs:
 
     async def snapshot(
         self, conv: Conversation
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[ConversationItem]]:
         """
         Render the session's saved inputs for its snapshot.
 
         :param conv: The session, as the caller just read it.
-        :returns: ``(queued, failed)``, each a list of
+        :returns: ``(queued, failed, saved)``: the first two each a list of
             ``{"pending_id", "content", "created_by"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
+            ``saved`` is the rows they came from.
         """
         if conv.labels.get(STARTUP_LABEL) == "cancelled":
-            return [], []
+            return [], [], []
         session_id = conv.id
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+        saved = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        for item in saved:
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
             (failed if item.status == "failed" else queued).append(entry)
-        return queued, failed
+        return queued, failed, saved
 
     async def has_unsent_automatic(self, session_id: str, kind: str) -> bool:
         """
@@ -797,6 +806,11 @@ class ManagedStartupInputs:
                 raise ValueError(str(response.get("reason", "Input denied by policy")))
             if context.submitted:
                 sent = True
+                session_queue_stats.record(
+                    session_id,
+                    session_queue_stats.input_class(automatic_kind(item, session_id)),
+                    "taken",
+                )
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
                 if not response.get("pending_id") and not response.get("item_id"):
@@ -955,6 +969,9 @@ class ManagedStartupInputs:
         input awaiting its echo holds back the ones behind it for :data:`_RECEIPT_HOLD_S`;
         after that they go out in order while its receipt watch carries on.
         """
+        session_queue_stats.record_queue_depth(
+            conv.id, sum(1 for item in items if item.status != "failed")
+        )
         for item in items:
             if item.status == "failed":
                 continue
@@ -1126,11 +1143,10 @@ class ManagedStartupInputs:
         ):
             return False
         pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
-        _logger.info(
-            "Expired automatic %s message %s for session %s",
-            automatic_kind(item, session_id),
-            item.id,
-            session_id,
+        kind = automatic_kind(item, session_id)
+        session_queue_stats.record(session_id, session_queue_stats.input_class(kind), "dropped")
+        _logger.warning(
+            "Expired automatic %s message %s for session %s", kind, item.id, session_id
         )
         if not counted or automatic_kind(item, session_id) == CATCH_UP:
             return True

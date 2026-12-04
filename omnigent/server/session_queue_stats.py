@@ -20,6 +20,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 InputClass = Literal["person", "peer", "automatic", "timer"]
 INPUT_CLASSES: tuple[InputClass, ...] = ("person", "peer", "automatic", "timer")
 Outcome = Literal["arrived", "taken", "merged", "dropped", "refused"]
+UtilizationState = Literal["idle", "ok", "busy", "over"]
 
 UTILIZATION_WINDOW_S = 300.0
 COUNTER_WINDOW_S = 900.0
@@ -61,6 +62,7 @@ class _Intervals:
 class _SessionStats:
     busy: _Intervals = field(default_factory=_Intervals)
     waiting_input: _Intervals = field(default_factory=_Intervals)
+    depth: dict[str, int] = field(default_factory=dict)
     events: dict[tuple[InputClass, Outcome], deque[float]] = field(default_factory=dict)
 
 
@@ -98,11 +100,35 @@ def record_status(session_id: str, status: str, *, now: float | None = None) -> 
         _stats(session_id, at).busy.set(status in _BUSY_STATUSES, at)
 
 
-def record_queue_depth(session_id: str, queued: int, *, now: float | None = None) -> None:
-    """Note how many inputs wait for the session after a change to its queue."""
+def record_queue_depth(
+    session_id: str,
+    queued: int,
+    *,
+    source: Literal["saved", "pending"] = "saved",
+    now: float | None = None,
+) -> None:
+    """Note how many inputs wait in one of the session's queues after a change to it."""
     at = time.time() if now is None else now
     with _lock:
-        _stats(session_id, at).waiting_input.set(queued > 0, at)
+        stats = _stats(session_id, at)
+        stats.depth[source] = queued
+        stats.waiting_input.set(any(stats.depth.values()), at)
+
+
+def install() -> None:
+    """Have the pending index report its depth, as the saved queue does."""
+    from omnigent.runtime import pending_inputs
+
+    pending_inputs.set_depth_listener(
+        lambda session_id, queued: record_queue_depth(session_id, queued, source="pending")
+    )
+
+
+def input_class(automatic: str | None) -> InputClass:
+    """The class of a saved input from its automatic kind (``None`` for a person's)."""
+    if automatic is None:
+        return "person"
+    return "timer" if automatic == "scheduled_prompt" else "automatic"
 
 
 def record(
@@ -156,6 +182,7 @@ def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] 
         waiting = stats.waiting_input.spans(at)
     busy_s = _overlap(busy, start, at)
     queued_while_busy_s = _both(busy, waiting, start, at)
+    state: UtilizationState
     if queued_while_busy_s >= OVER_QUEUED_S:
         state = "over"
     elif busy_s >= BUSY_SHARE * UTILIZATION_WINDOW_S:
@@ -169,6 +196,12 @@ def utilization(session_id: str, *, now: float | None = None) -> dict[str, Any] 
         "queued_while_busy_5m_s": round(queued_while_busy_s, 1),
         "utilization_state": state,
     }
+
+
+def utilization_state(session_id: str, *, now: float | None = None) -> UtilizationState | None:
+    """The session's ``utilization_state``, or ``None`` when this replica has no record."""
+    result = utilization(session_id, now=now)
+    return None if result is None else result["utilization_state"]
 
 
 def counts(session_id: str, *, now: float | None = None) -> dict[InputClass, dict[str, int]]:

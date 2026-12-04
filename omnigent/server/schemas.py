@@ -2369,6 +2369,60 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class QueueClassStats(BaseModel):
+    """
+    Messages of one kind waiting for a session, and what became of them lately.
+
+    :param queued: How many wait now.
+    :param cap: The most that may wait, or ``None`` when merging and expiry bound it.
+    :param oldest_queued_at: Unix time the oldest waiting one arrived, if any.
+    :param merged_15m: Folded into a later message in the last 15 minutes.
+    :param dropped_15m: Expired unread in the last 15 minutes.
+    :param refused_15m: Refused at the cap in the last 15 minutes.
+    """
+
+    queued: int = 0
+    cap: int | None = None
+    oldest_queued_at: float | None = None
+    merged_15m: int = 0
+    dropped_15m: int = 0
+    refused_15m: int = 0
+
+
+class PersonQueueStats(QueueClassStats):
+    """:param cap_per_person: The most one person may have waiting."""
+
+    cap_per_person: int
+
+
+class QueueStats(BaseModel):
+    """
+    How far a session is behind its incoming messages, from this server's memory.
+
+    Counts reset when the server restarts. The 5-minute fields are ``None`` on a
+    server that holds no record of the session's turns.
+
+    :param person_by_sender: Waiting messages per person, by user id.
+    :param arrived_15m: Messages that arrived in the last 15 minutes.
+    :param taken_15m: Messages the agent took in the last 15 minutes.
+    :param busy_5m_s: Seconds spent in a turn over the last 5 minutes.
+    :param queued_while_busy_5m_s: Seconds of that with messages waiting.
+    :param utilization_state: ``idle``, ``ok`` (busy under 75%), ``busy`` (75% or
+        more) or ``over`` (messages waited 30 s or more while it worked).
+    """
+
+    person: PersonQueueStats
+    peer: QueueClassStats
+    automatic: QueueClassStats
+    timer: QueueClassStats
+    person_by_sender: dict[str, int] = Field(default_factory=dict)
+    arrived_15m: int = 0
+    taken_15m: int = 0
+    busy_5m_s: float | None = None
+    queued_while_busy_5m_s: float | None = None
+    utilization_state: Literal["idle", "ok", "busy", "over"] | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2686,6 +2740,8 @@ class SessionResponse(BaseModel):
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # How far the session is behind its incoming messages.
+    queue_stats: QueueStats | None = None
     workspace: str | None = None
     git_branch: str | None = None
     archived: bool = False
@@ -3957,6 +4013,8 @@ class SessionListItem(BaseModel):
     runner_id: str | None = None
     host_id: str | None = None
     runner_online: bool | None = None
+    # This server's view of how far the session is behind; None when it holds no record.
+    utilization_state: Literal["idle", "ok", "busy", "over"] | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None

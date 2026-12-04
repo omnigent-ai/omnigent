@@ -84,3 +84,29 @@ def test_counts_keep_15_minutes_per_class(session_id: str) -> None:
     assert counts["peer"] == dict.fromkeys(
         ("arrived_15m", "taken_15m", "merged_15m", "dropped_15m", "refused_15m"), 0
     )
+
+
+def test_input_waiting_in_either_queue_counts_once(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.record_queue_depth(session_id, 1, source="saved", now=1200.0)
+    stats.record_queue_depth(session_id, 2, source="pending", now=1220.0)
+    stats.record_queue_depth(session_id, 0, source="saved", now=1240.0)
+    stats.record_queue_depth(session_id, 0, source="pending", now=1260.0)
+    assert stats.utilization(session_id, now=1300.0)["queued_while_busy_5m_s"] == 60.0  # type: ignore[index]
+
+
+def test_the_pending_index_reports_its_depth_after_each_change(session_id: str) -> None:
+    from omnigent.runtime import pending_inputs
+
+    seen: list[tuple[str, int]] = []
+    pending_inputs.set_depth_listener(
+        lambda conversation, queued: seen.append((conversation, queued))
+    )
+    try:
+        first = pending_inputs.record(session_id, [{"type": "input_text", "text": "one"}])
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "two"}])
+        pending_inputs.resolve(session_id, first)
+    finally:
+        pending_inputs.set_depth_listener(None)
+        pending_inputs.reset_for_tests()
+    assert seen == [(session_id, 1), (session_id, 2), (session_id, 1)]
