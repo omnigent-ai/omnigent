@@ -803,16 +803,16 @@ async def test_a_role_session_read_takes_its_role_from_one_team_read(
     ).json()
     await project_client.post(identities, json={"name": "QA", "instructions": "Test."})
     team_reads: list[str] = []
-    list_identities = SqlAlchemyProjectStore.list_identities
+    get_team = SqlAlchemyProjectStore.get_team
 
     def counted_team_read(self, project_id, *, user_id):  # type: ignore[no-untyped-def]
         team_reads.append(project_id)
-        return list_identities(self, project_id, user_id=user_id)
+        return get_team(self, project_id, user_id=user_id)
 
     def separate_role_read(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("the session read looked its role up separately")
 
-    monkeypatch.setattr(SqlAlchemyProjectStore, "list_identities", counted_team_read)
+    monkeypatch.setattr(SqlAlchemyProjectStore, "get_team", counted_team_read)
     monkeypatch.setattr(SqlAlchemyProjectStore, "get_identity", separate_role_read)
 
     role = await project_client.get(

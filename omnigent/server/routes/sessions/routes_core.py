@@ -2813,16 +2813,13 @@ def register_core_routes(
                 Project | None, ProjectIdentity | None, list[ProjectIdentity] | None
             ]:
                 with shared_read_scope():
-                    project = project_store.get(project_id, user_id=user_id)
-                    if project is None:
+                    kept = project_store.get_team(project_id, user_id=user_id)
+                    if kept is None:
                         return None, None, None
+                    project = kept[0]
                     is_main = project.main_session_id == conv.id and not conv.archived
                     may_hold_role = bool(identity_id) and not conv.archived
-                    team = (
-                        project_store.list_identities(project.id, user_id=project.user_id)
-                        if is_main or may_hold_role
-                        else None
-                    )
+                    team = kept[1] if is_main or may_hold_role else None
                     identity = (
                         next((row for row in team or () if row.id == identity_id), None)
                         if may_hold_role

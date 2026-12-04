@@ -78,7 +78,11 @@ from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.product_approval import APPROVERS_CONFIG_KEY
-from omnigent.server.project_status_cache import ROLE_INPUTS, invalidate_after_commit
+from omnigent.server.project_status_cache import (
+    ROLE_INPUTS,
+    invalidate_after_commit,
+    project_status_cache,
+)
 from omnigent.stores.project_store import (
     RETIRED_ROLES_CONFIG_KEY,
     ProjectOrderPreference,
@@ -89,6 +93,7 @@ from omnigent.stores.project_store.access import (
     SHARE_ROLES,
     ProjectRole,
     accessible_project_ids,
+    find_share,
     matching_shares,
     project_role,
     same_user_id,
@@ -654,6 +659,36 @@ class SqlAlchemyProjectStore(ProjectStore):
             if row is None or project_role(session, row, user_id) is None:
                 return None
             return _to_entity(row)
+
+    def _read_team(self, project_id: str) -> tuple[Project, builtins.list[ProjectIdentity]] | None:
+        with self._session("select_project_team") as session:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            if row is None:
+                return None
+            identities = [_identity_entity(item) for item in self._identity_rows(session, row.id)]
+            return _to_entity(row), identities
+
+    def get_team(
+        self, project_id: str, *, user_id: str | None
+    ) -> tuple[Project, builtins.list[ProjectIdentity]] | None:
+        """The project and its identities, kept per project until a write to either commits.
+
+        Whether *user_id* may read it is checked on every call, as :meth:`get` checks it:
+        the owner against the kept record, anyone else by their share.
+        """
+        team = project_status_cache.get_or_compute(
+            project_id, "record", None, lambda: self._read_team(project_id)
+        )
+        if team is None:
+            return None
+        project = team[0]
+        if project.user_id != user_id:
+            if user_id is None:
+                return None
+            with self._session("select_project_member") as session:
+                if find_share(session, current_workspace_id(), project.id, user_id) is None:
+                    return None
+        return team
 
     def list(self, *, user_id: str | None) -> list[Project]:
         """List owned and shared projects ordered by ``created_at ASC, id ASC``."""

@@ -457,6 +457,19 @@ class ProjectStore(ABC):
         """List an owned project's identities, oldest first; empty if not owned."""
         raise NotImplementedError
 
+    def get_team(
+        self, project_id: str, *, user_id: str | None
+    ) -> tuple[Project, builtins.list[ProjectIdentity]] | None:
+        """The project and its identities, for readers that need both; ``None`` without access.
+
+        The caller's access is checked as :meth:`get` checks it. Stores may keep the
+        record and identities between calls, as long as any write to them clears it.
+        """
+        project = self.get(project_id, user_id=user_id)
+        if project is None:
+            return None
+        return project, self.list_identities(project.id, user_id=project.user_id)
+
     def get_identity(
         self, project_id: str, identity_id: str, *, user_id: str | None
     ) -> ProjectIdentity | None:

@@ -1495,6 +1495,70 @@ def test_card_activity_is_kept_for_its_version_and_a_few_seconds(monkeypatch):
     assert ticket_routes._kept_card_activity(key, (3, 0)) is None
 
 
+async def test_ticket_cards_resolve_each_agents_harness_once_not_per_card(
+    multi_user_client, db_uri, monkeypatch
+):
+    """Cards on one agent bundle share one harness lookup, across reads; an override needs none."""
+    client = multi_user_client
+    headers = _as_user(ALICE)
+    project = (await client.post("/v1/projects", json={"name": "Harness"}, headers=headers)).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for index in range(4):
+        ticket = (await client.post(base, json={"title": f"T{index}"}, headers=headers)).json()
+        override = {"harness_override": "codex"} if index == 3 else {}
+        session = conversations.create_conversation(
+            project_id=project["id"], agent_id=PROJECT_AGENT_ID, **override
+        )
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+        linked = await client.post(
+            f"{base}/{ticket['id']}/sessions", json={"session_id": session.id}, headers=headers
+        )
+        assert linked.status_code == 200
+    resolve = ticket_routes._resolve_harness
+    lookups = []
+
+    def counted(row, **kwargs):
+        lookups.append(row.agent_id)
+        return resolve(row, **kwargs)
+
+    monkeypatch.setattr(ticket_routes, "_resolve_harness", counted)
+
+    def rebuild_cards() -> None:
+        # Shared card activity would otherwise answer from its own short-lived copy.
+        ticket_routes._card_activity.clear()
+        ticket_routes._card_harnesses.clear()
+
+    rebuild_cards()
+    first = (await client.get(base, headers=headers)).json()["data"]
+    harnesses = sorted(row["agents"][0]["harness"] or "" for row in first)
+    assert lookups == [PROJECT_AGENT_ID]
+    ticket_routes._card_activity.clear()  # rebuild the cards, keeping the harness memo
+    second = (await client.get(base, headers=headers)).json()["data"]
+    assert sorted(row["agents"][0]["harness"] or "" for row in second) == harnesses
+    assert lookups == [PROJECT_AGENT_ID]
+    assert "codex" in harnesses
+
+    # A bundle that fails to resolve is kept as failed briefly, not retried for every card.
+    def failing(row, **_kwargs):
+        lookups.append(row.agent_id)
+
+    monkeypatch.setattr(ticket_routes, "_resolve_harness", failing)
+    rebuild_cards()
+    lookups.clear()
+    for _ in range(2):
+        ticket_routes._card_activity.clear()
+        assert (await client.get(base, headers=headers)).status_code == 200
+    assert lookups == [PROJECT_AGENT_ID]
+    # Once that expires, it is tried again.
+    monkeypatch.setattr(ticket_routes, "_CARD_HARNESS_FAILURE_TTL_S", 0.0)
+    rebuild_cards()
+    lookups.clear()
+    assert (await client.get(base, headers=headers)).status_code == 200
+    assert lookups == [PROJECT_AGENT_ID] * 3
+
+
 async def test_board_cards_carry_a_stall_clock_and_who_is_working(
     project_client, db_uri, monkeypatch
 ):

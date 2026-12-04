@@ -52,9 +52,13 @@ async def project_identities(app: Any, project: Project) -> list[ProjectIdentity
     return await asyncio.to_thread(list_identities, project.id, user_id=project.user_id)
 
 
-async def project_router(app: Any, project: Project) -> RouterChoice:
-    """The project's router, read fresh from its personas."""
-    return choose_router(project, await project_identities(app, project))
+async def project_router(
+    app: Any, project: Project, identities: list[ProjectIdentity] | None = None
+) -> RouterChoice:
+    """The project's router, from *identities* when the caller has them, else read fresh."""
+    if identities is None:
+        identities = await project_identities(app, project)
+    return choose_router(project, identities)
 
 
 async def router_session_id(
@@ -83,8 +87,10 @@ async def router_session_id(
         return None
 
 
-async def router_session_ids(app: Any, project: Project) -> set[str]:
+async def router_session_ids(
+    app: Any, project: Project, identities: list[ProjectIdentity] | None = None
+) -> set[str]:
     """Sessions that hear about events as the router: the current one and the Lead's."""
-    choice = await project_router(app, project)
+    choice = await project_router(app, project, identities)
     ids = {project.main_session_id, *project.retired_main_session_ids, choice.session_id}
     return {session_id for session_id in ids if session_id}

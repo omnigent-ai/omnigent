@@ -2,7 +2,9 @@
 
 The Summary page, its KPI tiles and their drill-downs read the same expensive
 inputs: spend, merged PRs and ticket stage history. Ticket cards also read the
-project's role names through it, as the "roles" input. Each is cached per
+project's role names through it, as the "roles" input, and hot reads the project
+record with its roles, as the "record" input. Those two are cleared whenever a
+transaction that changed a project or role row commits, whatever wrote it. Each is cached per
 (workspace, project, input, arguments) so one page load, a window switch or a
 reopen computes it once. Permission checks stay per request, outside the cache.
 
@@ -36,11 +38,13 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 #: What an entry was computed from, so a write clears only what it changes.
-StatusInput = Literal["spend", "prs", "tickets", "roles"]
+StatusInput = Literal["spend", "prs", "tickets", "roles", "record"]
 #: The Summary inputs, which most writes clear.
 STATUS_INPUTS: tuple[StatusInput, ...] = ("spend", "prs", "tickets")
 #: What a write to the project's roles or its Lead sessions clears: the Summary too.
 ROLE_INPUTS: tuple[StatusInput, ...] = (*STATUS_INPUTS, "roles")
+#: What any change to a project's row or its role rows clears.
+TEAM_INPUTS: tuple[StatusInput, ...] = ("record", "roles")
 
 _TTL_S = 60.0
 _MAX_ENTRIES = 512
@@ -261,3 +265,28 @@ def cached_source(source: Any, cache: ProjectStatusCache | None = None) -> Any:
     if source is None or isinstance(source, CachedSource):
         return source
     return CachedSource(source, cache or project_status_cache)
+
+
+def _note_project_writes(session: Session, _flush_context: Any) -> None:
+    """Clear the kept record and roles of each project whose rows this flush changed."""
+    from omnigent.db.db_models import SqlProject, SqlProjectIdentity
+
+    for instance in (*session.new, *session.dirty, *session.deleted):
+        if isinstance(instance, SqlProject):
+            project_id = instance.id
+        elif isinstance(instance, SqlProjectIdentity):
+            project_id = instance.project_id
+        else:
+            continue
+        if instance in session.dirty and not session.is_modified(instance):
+            continue
+        invalidate_after_commit(session, project_id, TEAM_INPUTS)
+
+
+def watch_project_writes() -> None:
+    """Hear every session's flushes, so no project or role write leaves a stale copy kept."""
+    if not event.contains(Session, "after_flush", _note_project_writes):
+        event.listen(Session, "after_flush", _note_project_writes)
+
+
+watch_project_writes()

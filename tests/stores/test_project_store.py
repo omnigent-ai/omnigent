@@ -1045,3 +1045,63 @@ def test_role_and_lead_changes_clear_the_kept_role_names(store: SqlAlchemyProjec
         lambda: store.add_share(project.id, "bob@example.com", user_id=owner)
     )
     project_status_cache.invalidate(project.id, ("roles",))
+
+
+def test_get_team_is_kept_until_any_write_and_checks_access_every_call(
+    store: SqlAlchemyProjectStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The project and its roles, as get and list_identities give them, kept per project.
+
+    Any committed write to the project row or its roles, from any store, clears it, and
+    each call checks the caller's access live: the owner's, a member's and a stranger's.
+    """
+    from omnigent.entities.project_ticket import TicketActor, UpdateTicketStages
+    from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+    owner, member = "alice@example.com", "bob@example.com"
+    project = store.create(_uid("team"), "Team", owner)
+    role_id = uuid.uuid4().hex
+    store.create_identity(project.id, role_id, user_id=owner, name="Builder")
+    store.add_share(project.id, member, user_id=owner)
+    reads: list[str] = []
+    read_team = SqlAlchemyProjectStore._read_team
+
+    def counted(self: SqlAlchemyProjectStore, project_id: str):  # type: ignore[no-untyped-def]
+        reads.append(project_id)
+        return read_team(self, project_id)
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "_read_team", counted)
+
+    def team(user_id: str | None):  # type: ignore[no-untyped-def]
+        found = store.get_team(project.id, user_id=user_id)
+        return None if found is None else (found[0], [row.name for row in found[1]])
+
+    expected = (store.get(project.id, user_id=owner), ["Builder"])
+    assert team(owner) == expected
+    assert team(member) == expected
+    assert team("stranger@example.com") is None
+    assert team(None) is None
+    assert len(reads) == 1, "kept after the first read"
+
+    store.update(project.id, user_id=owner, name="Team two")
+    assert team(owner)[0].name == "Team two"
+    store.update_identity(project.id, role_id, user_id=owner, name="Shipper")
+    assert team(member)[1] == ["Shipper"]
+    store.create_identity(str(uuid.UUID(project.id)), uuid.uuid4().hex, user_id=owner, name="QA")
+    assert sorted(team(owner)[1]) == ["QA", "Shipper"]
+    # Another store's write to the project row clears it too.
+    team(owner)
+    reads_before_stages = len(reads)
+    stages = {"stages": [{"id": "open", "name": "New"}, {"id": "done", "name": "Done"}]}
+    ProjectTicketStore(db_uri).update_stages(
+        project.id, UpdateTicketStages(**stages), TicketActor(owner)
+    )
+    team(owner)
+    assert len(reads) == reads_before_stages + 1
+    reads_before_revoke = len(reads)
+    store.remove_share(project.id, member, user_id=owner)
+    # Access is checked live: a revoked member is refused at once, from the kept copy.
+    assert team(member) is None
+    assert len(reads) == reads_before_revoke
+    assert store.delete(project.id, user_id=owner)
+    assert team(owner) is None

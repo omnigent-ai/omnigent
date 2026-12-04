@@ -339,6 +339,36 @@ def _keep_card_activity(
             _card_activity.popitem(last=False)
 
 
+# The harness of each agent bundle, for card agents: a bundle's location names one version of it,
+# so an updated agent is read afresh. A bundle that fails to resolve, such as a missing one, is
+# kept as such only briefly, so it isn't retried on every card yet recovers on its own.
+_CARD_HARNESS_MAX = 1024
+_CARD_HARNESS_FAILURE_TTL_S = 60.0
+_card_harnesses: OrderedDict[tuple[str, str, str | None], tuple[str | None, float]] = OrderedDict()
+_card_harnesses_lock = threading.Lock()
+
+
+def _card_harness(row: Any, agent: Any, *, agent_cache: Any, agents_by_id: Any) -> str | None:
+    """*row*'s harness as :func:`_resolve_harness` gives it, resolved once per agent bundle."""
+    if row.harness_override:
+        return row.harness_override
+    key = (agent.id, agent.bundle_location, row.sub_agent_name)
+    now = time.monotonic()
+    with _card_harnesses_lock:
+        kept = _card_harnesses.get(key)
+        if kept is not None and kept[1] > now:
+            _card_harnesses.move_to_end(key)
+            return kept[0]
+    harness = _resolve_harness(row, agent_cache=agent_cache, agents_by_id=agents_by_id)
+    expires_at = float("inf") if harness is not None else now + _CARD_HARNESS_FAILURE_TTL_S
+    with _card_harnesses_lock:
+        _card_harnesses[key] = (harness, expires_at)
+        _card_harnesses.move_to_end(key)
+        while len(_card_harnesses) > _CARD_HARNESS_MAX:
+            _card_harnesses.popitem(last=False)
+    return harness
+
+
 def _has_running_agents(
     session_ids: list[str], sessions: dict[str, SessionActivity], *, has_more: bool
 ) -> bool | None:
@@ -1112,7 +1142,12 @@ def create_project_tickets_router(
             return {
                 session_id: (
                     row.sub_agent_name or known_agents[row.agent_id].name,
-                    _resolve_harness(row, agent_cache=agent_cache, agents_by_id=known_agents),
+                    _card_harness(
+                        row,
+                        known_agents[row.agent_id],
+                        agent_cache=agent_cache,
+                        agents_by_id=known_agents,
+                    ),
                     personas.get(session_id) or personas.get(row.identity_id or ""),
                 )
                 for session_id, row in rows.items()
@@ -1125,13 +1160,11 @@ def create_project_tickets_router(
             """Persona names keyed by identity id, plus the Lead's current and former sessions."""
             if projects is None:
                 return {}
-            record = projects.get(project, user_id=who.user_id)
-            if record is None:
+            team = projects.get_team(project, user_id=who.user_id)
+            if team is None:
                 return {}
-            names = {
-                identity.id: identity.name
-                for identity in projects.list_identities(project, user_id=who.user_id)
-            }
+            record, identities = team
+            names = {identity.id: identity.name for identity in identities}
             for session_id in [*record.retired_main_session_ids, record.main_session_id]:
                 if session_id:
                     names[session_id] = LEAD_NAME
@@ -1261,7 +1294,8 @@ def create_project_tickets_router(
         histories = store.stage_histories(
             project_id, user_id=user_id, ticket_ids=[row["id"] for row in rows]
         )
-        record = projects.get(project_id, user_id=user_id) if projects is not None else None
+        team = projects.get_team(project_id, user_id=user_id) if projects is not None else None
+        record = team[0] if team else None
         times = ticket_times(histories, page["stages"], (record.config if record else None) or {})
         for row in rows:
             row.update(times.get(row["id"], {"completed_at": None, "landed_at": None}))
@@ -1273,15 +1307,18 @@ def create_project_tickets_router(
         notifications = getattr(request.app.state, "project_ticket_notifications", None)
         if notifications is None or not page["data"]:
             return None
-        project = await asyncio.to_thread(
-            notifications.projects.get, page["data"][0]["project_id"], user_id=who.user_id
+        team = await asyncio.to_thread(
+            notifications.projects.get_team, page["data"][0]["project_id"], user_id=who.user_id
         )
-        if project is None:
+        if team is None:
             return None
+        project, identities = team
         return BoardStall(
             stages=page.get("stages") or [],
             settings=reliability_settings(project.config),
-            router_session_ids=frozenset(await router_session_ids(request.app, project)),
+            router_session_ids=frozenset(
+                await router_session_ids(request.app, project, identities)
+            ),
             project=project,
         )
 
