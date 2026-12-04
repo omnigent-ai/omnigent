@@ -5,12 +5,14 @@ import { afterEach, vi } from "vitest";
 
 import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
 import type * as GitHubPollIdleModule from "@/lib/githubPollIdle";
+import type * as MentionCopyModule from "@/lib/mentionCopy";
 import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedXhr";
 
 // The actual modules, so a file that mocks one keeps its mock and the real one still resets.
 // Loaded once here, so the reset below never waits between tests.
 const pollFocus = await vi.importActual<typeof GitHubPollFocusModule>("@/lib/githubPollFocus");
 const pollIdle = await vi.importActual<typeof GitHubPollIdleModule>("@/lib/githubPollIdle");
+const mentionCopy = await vi.importActual<typeof MentionCopyModule>("@/lib/mentionCopy");
 
 // Each test starts with a fresh window-focus pause and idle clock; both count from first use,
 // and jsdom's window is never focused. Unmount first, so a component's pending frame can't
@@ -19,6 +21,8 @@ afterEach(() => {
   cleanup();
   pollFocus.resetGitHubPollFocusForTests();
   pollIdle.resetGitHubPollIdleForTests();
+  // The copy record is module state too, so a copy never reaches the next test.
+  mentionCopy.clearMentionCopy();
 });
 
 // Tooltip surfaces intentionally wait 1s; leave enough margin for async queries

@@ -39,6 +39,7 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
 // tests don't open it, so stub the source like the workspace hooks above.
 vi.mock("@/hooks/useSessionMentionEntries", () => ({
   MENTION_SEARCH_DEBOUNCE_MS: 300,
+  useFindSessionMention: () => () => undefined,
   useSessionMentionEntries: () => [],
 }));
 

@@ -11,7 +11,8 @@ import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseSidebarDataModule from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createRef, type ComponentRef, type ReactElement } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createRef, type ComponentRef, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { handleSessionEvent, useChatStore } from "@/store/chatStore";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -72,6 +73,10 @@ vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
   useLoadedConversationsSelector: (
     select: Parameters<typeof UseSidebarDataModule.useLoadedConversationsSelector>[0],
   ) => select({ rows: sessions.loaded as UseConversationsModule.Conversation[], isLoading: false }),
+  useLoadedConversationsGetter: () => () => ({
+    rows: sessions.loaded as UseConversationsModule.Conversation[],
+    isLoading: false,
+  }),
 }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof UseConversationsModule>()),
@@ -177,6 +182,8 @@ import { insertComposerText } from "@/lib/composerText";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ATTACHMENT_SIZE_LIMITS_MB } from "@/lib/attachments";
+import { BubbleView } from "@/components/chat/chatBubbleParts";
+import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePreferences";
 
 function composerProps(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
   return {
@@ -219,6 +226,54 @@ function append(text: string) {
 /** Tokens the composer mirror currently paints as pills. */
 function tokens() {
   return screen.queryAllByTestId("composer-mention-token").map((token) => token.textContent);
+}
+
+/** A paste as the clipboard carries it: text and/or file entries. */
+function pasteOf({ text, files = [] }: { text?: string; files?: File[] }) {
+  const items = [
+    ...(text === undefined ? [] : [{ kind: "string", type: "text/plain", getAsFile: () => null }]),
+    ...files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
+  ];
+  return {
+    clipboardData: {
+      items,
+      getData: (format: string) => (format === "text/plain" ? (text ?? "") : ""),
+    },
+  };
+}
+
+// A sent message tagging a session and a file, as the transcript's user bubble shows it.
+const SENT_MESSAGE = `Ask [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`;
+
+/** A user bubble holding `text`, which shows the pills in it. */
+function sentMessageBubble(text = SENT_MESSAGE, itemId = "user_sent") {
+  return (
+    <QueryClientProvider client={new QueryClient()}>
+      <BubbleView
+        bubble={{ kind: "user", itemId, content: [{ type: "input_text", text }] }}
+        isLastAssistant={false}
+      />
+    </QueryClientProvider>
+  );
+}
+
+// The same pills in a message another session sent, which the transcript shows collapsed by default.
+const AGENT_SENT_MESSAGE = `[Message from session s_src]\nAsk [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`;
+
+/** Selects the sent message's text and copies it, returning what the clipboard then holds. */
+function copySentMessage(): string {
+  const content = screen.getByTestId("user-message-content");
+  const selection = window.getSelection()!;
+  const range = document.createRange();
+  range.selectNodeContents(content);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  try {
+    fireEvent.copy(content);
+    return selection.toString();
+  } finally {
+    selection.removeAllRanges();
+  }
 }
 
 function renderWithTooltips(ui: ReactElement) {
@@ -1452,6 +1507,7 @@ describe("Composer on the textarea engine with the flag off", () => {
   });
   afterEach(() => {
     cleanup();
+    resetCodeMirrorComposerLoadForTests();
     vi.restoreAllMocks();
   });
 
@@ -1482,6 +1538,27 @@ describe("Composer on the textarea engine with the flag off", () => {
       `Ask [Session: "Plan" id=s_plan subagent=no] and [Session: "Plan" id=s_plan subagent=no].png\n\n${SESSION_MENTION_HINT}`,
     );
   });
+
+  it("keeps a copied sent message's text plain when the CodeMirror flag is off", async () => {
+    // The CodeMirror chunk loads, so only the flag keeps the composer on the textarea.
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    const onSend = vi.fn();
+    renderWithTooltips(
+      <>
+        {sentMessageBubble()}
+        <Composer {...composerProps({ onSend })} />
+      </>,
+    );
+    await act(async () => {});
+    const copied = copySentMessage();
+
+    fireEvent.paste(textarea(), pasteOf({ text: copied }));
+
+    expect(document.querySelector('[data-composer-engine="codemirror"]')).toBeNull();
+    expect(textarea().value).toBe("Ask @Fix CI and @readme.md.");
+    fireEvent.submit(textarea().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toBe("Ask @Fix CI and @readme.md.");
+  });
 });
 
 describe("Composer pasted chips", () => {
@@ -1507,10 +1584,12 @@ describe("Composer pasted chips", () => {
   async function renderCodeMirrorComposer(
     onSend = vi.fn(),
     overrides: Partial<Parameters<typeof Composer>[0]> = {},
+    beside?: ReactNode,
   ) {
     render(
       <CapabilitiesProvider info={codeMirrorInfo}>
         <TooltipProvider>
+          {beside}
           <Composer {...composerProps({ onSend, ...overrides })} />
         </TooltipProvider>
       </CapabilitiesProvider>,
@@ -1525,21 +1604,6 @@ describe("Composer pasted chips", () => {
   const typeAt = (text: string, offset = valueOf().length) =>
     act(() => insertComposerText(composerTargetOf(composerInput())!, text, offset, offset));
   const editorView = () => EditorView.findFromDOM(composerInput())!;
-  /** A paste as the clipboard carries it: text and/or file entries. */
-  function pasteOf({ text, files = [] }: { text?: string; files?: File[] }) {
-    const items = [
-      ...(text === undefined
-        ? []
-        : [{ kind: "string", type: "text/plain", getAsFile: () => null }]),
-      ...files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
-    ];
-    return {
-      clipboardData: {
-        items,
-        getData: (format: string) => (format === "text/plain" ? (text ?? "") : ""),
-      },
-    };
-  }
   const paste = (payload: Parameters<typeof pasteOf>[0]) =>
     fireEvent.paste(composerInput(), pasteOf(payload));
   const sentFiles = (onSend: ReturnType<typeof vi.fn>) =>
@@ -1941,5 +2005,102 @@ describe("Composer pasted chips", () => {
     paste({ text: log });
     expect(textarea().value).toBe(log);
     expect(screen.queryByText("pasted-text.txt")).toBeNull();
+  });
+
+  it.each([
+    [
+      "file suffix",
+      "Tag session readme.md",
+      "Attach readme.md",
+      ["@readme.md", "@readme.md (file)"],
+      '[Session: "readme.md" id=s_readme subagent=no] [Attached: readme.md]',
+    ],
+    [
+      "session suffix",
+      "Attach readme.md",
+      "Tag session readme.md",
+      ["@readme.md", "@readme.md (s_read)"],
+      '[Attached: readme.md] [Session: "readme.md" id=s_readme subagent=no]',
+    ],
+  ])(
+    "keeps both identities through cut and paste with a %s",
+    async (_case, first, second, expectedTokens, sentText) => {
+      sessions.loaded = [sessionRow("s_readme", "readme.md")];
+      const onSend = await renderCodeMirrorComposer();
+      typeAt("@readme");
+      fireEvent.click(screen.getByTitle(first));
+      typeAt("@readme");
+      fireEvent.click(screen.getByTitle(second));
+      const copied = valueOf();
+      expect(tokens()).toEqual(expectedTokens);
+      act(() => composerTargetOf(composerInput())!.setSelectionRange(0, copied.length));
+      const setData = vi.fn();
+      fireEvent.cut(composerInput(), { clipboardData: { setData, clearData: vi.fn() } });
+      expect(setData).toHaveBeenLastCalledWith("text/plain", copied);
+      expect(valueOf()).toBe("");
+
+      paste({ text: copied });
+
+      expect(valueOf()).toBe(copied);
+      expect(tokens()).toEqual(expectedTokens);
+      fireEvent.submit(composerInput().closest("form")!);
+      expect(onSend.mock.calls[0]![0]).toBe(`${sentText}\n\n${SESSION_MENTION_HINT}`);
+    },
+  );
+
+  it("pastes the copied pills back as chips that send with their markers", async () => {
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
+    const onSend = await renderCodeMirrorComposer(vi.fn(), {}, sentMessageBubble());
+    const copied = copySentMessage();
+
+    paste({ text: copied });
+    expect(tokens()).toEqual(["@Fix CI", "@readme.md"]);
+
+    // The composer's own cut records its chips, so the text it removes pastes back as chips.
+    const drafted = valueOf();
+    act(() => composerTargetOf(composerInput())!.setSelectionRange(0, drafted.length));
+    fireEvent.cut(composerInput(), { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+    expect(valueOf()).toBe("");
+    paste({ text: drafted });
+
+    expect(tokens()).toEqual(["@Fix CI", "@readme.md"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toBe(
+      `Ask [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`,
+    );
+  });
+
+  it("keeps a copied mention of the current conversation plain", async () => {
+    useChatStore.setState({ conversationId: "s_fix" });
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
+    const onSend = await renderCodeMirrorComposer(vi.fn(), {}, sentMessageBubble());
+    const copied = copySentMessage();
+
+    paste({ text: copied });
+
+    expect(tokens()).toEqual(["@readme.md"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toBe("Ask @Fix CI and [Attached: readme.md].");
+  });
+
+  it("pastes the pills of a message another session sent as plain text", async () => {
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
+    localStorage.setItem(PEER_SESSION_MESSAGES_STORAGE_KEY, "show");
+    onTestFinished(() => localStorage.removeItem(PEER_SESSION_MESSAGES_STORAGE_KEY));
+    await renderCodeMirrorComposer(
+      vi.fn(),
+      {},
+      sentMessageBubble(AGENT_SENT_MESSAGE, "user_origin"),
+    );
+    const pills = screen
+      .getByTestId("user-message-content")
+      .querySelectorAll("[data-omnigent-mention]");
+    expect(Array.from(pills, (pill) => pill.textContent)).toEqual(["@Fix CI", "@readme.md"]);
+    const copied = copySentMessage();
+
+    paste({ text: copied });
+
+    expect(tokens()).toEqual([]);
+    expect(valueOf()).toBe(copied);
   });
 });

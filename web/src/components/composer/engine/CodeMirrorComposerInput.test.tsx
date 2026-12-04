@@ -193,6 +193,116 @@ describe("CodeMirrorComposerInput", () => {
     expect(sized).not.toContain("text-ui");
     expect(sized).toContain("text-foreground");
   });
+
+  /** A copy capability whose restore takes the paste when `restores`, and records every copy. */
+  function capability(restores: boolean) {
+    return { recordCopy: vi.fn(), restorePaste: vi.fn(() => restores) };
+  }
+  const clipboard = () => ({ getData: () => "@readme.md", files: [], items: [], types: [] });
+
+  it("leaves find-field copy, cut and paste to the field", () => {
+    const mentionCopy = capability(true);
+    const onPaste = vi.fn();
+    const { content, container, target } = mount({
+      value: "Read @readme.md",
+      mentionCopy,
+      onPaste,
+    });
+    const editor = EditorView.findFromDOM(content)!;
+    act(() => target().setSelectionRange(5, 15));
+    fireEvent.keyDown(content, { key: "f", code: "KeyF", ctrlKey: true });
+    const field = container.querySelector<HTMLInputElement>(".cm-composer-find-field")!;
+    expect(editor.dom.contains(field)).toBe(true);
+    expect(editor.contentDOM.contains(field)).toBe(false);
+    const clipboardData = { ...clipboard(), setData: vi.fn(), clearData: vi.fn() };
+
+    fireEvent.copy(content, { clipboardData });
+    fireEvent.paste(content, { clipboardData });
+    expect(mentionCopy.recordCopy).toHaveBeenCalledOnce();
+    expect(mentionCopy.restorePaste).toHaveBeenCalledOnce();
+    mentionCopy.recordCopy.mockClear();
+    mentionCopy.restorePaste.mockClear();
+
+    expect(fireEvent.copy(field, { clipboardData })).toBe(true);
+    expect(fireEvent.cut(field, { clipboardData })).toBe(true);
+    expect(fireEvent.paste(field, { clipboardData })).toBe(true);
+    expect(mentionCopy.recordCopy).not.toHaveBeenCalled();
+    expect(mentionCopy.restorePaste).not.toHaveBeenCalled();
+    expect(onPaste).not.toHaveBeenCalled();
+    expect(target().value).toBe("Read @readme.md");
+  });
+
+  it("records a copied slice, and leaves the editor's own copy to write the clipboard", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(5, 15));
+    const setData = vi.fn();
+
+    fireEvent.copy(content, { clipboardData: { setData, clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", {
+      from: 5,
+      to: 15,
+    });
+    expect(setData).toHaveBeenLastCalledWith("text/plain", "@readme.md");
+    expect(target().value).toBe("Read @readme.md now");
+  });
+
+  it("records a cut from the text before it leaves, and the cut still removes it", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(5, 15));
+
+    fireEvent.cut(content, { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", {
+      from: 5,
+      to: 15,
+    });
+    expect(target().value).toBe("Read  now");
+  });
+
+  it("passes a null range when the selection is empty", () => {
+    const mentionCopy = capability(false);
+    const { content, target } = mount({ value: "Read @readme.md now", mentionCopy });
+    act(() => target().focus());
+    act(() => target().setSelectionRange(3, 3));
+
+    fireEvent.copy(content, { clipboardData: { setData: vi.fn(), clearData: vi.fn() } });
+
+    expect(mentionCopy.recordCopy).toHaveBeenCalledWith("Read @readme.md now", null);
+  });
+
+  it("offers a paste to the copy restore, and keeps it when the restore takes it", () => {
+    const mentionCopy = capability(true);
+    const onPaste = vi.fn();
+    const { content, target } = mount({ value: "draft", onPaste, mentionCopy });
+    const clipboardData = clipboard();
+
+    const notPrevented = fireEvent.paste(content, { clipboardData });
+
+    expect(mentionCopy.restorePaste).toHaveBeenCalledWith(clipboardData, target());
+    expect(onPaste).not.toHaveBeenCalled();
+    expect(notPrevented).toBe(false);
+    // The restore inserts the chips itself; the editor's default paste must not insert the text too.
+    expect(target().value).toBe("draft");
+  });
+
+  it("gives a paste to the composer's own paste when the copy restore declines it", () => {
+    const mentionCopy = capability(false);
+    const onPaste = vi.fn();
+    const { content } = mount({ value: "draft", onPaste, mentionCopy });
+
+    fireEvent.paste(content, { clipboardData: clipboard() });
+
+    expect(mentionCopy.restorePaste).toHaveBeenCalledTimes(1);
+    expect(onPaste).toHaveBeenCalledTimes(1);
+    expect(mentionCopy.restorePaste.mock.invocationCallOrder[0]).toBeLessThan(
+      onPaste.mock.invocationCallOrder[0]!,
+    );
+  });
 });
 
 describe("CodeMirrorComposerInput change events", () => {
@@ -892,9 +1002,13 @@ describe("CodeMirrorComposerInput reply quotes", () => {
   });
 
   it("copies, drags and cuts quotes as markdown", () => {
-    const value = lines("Intro", b, "Reply");
-    const markdown = lines("Intro", "> Beta", "> more", "Reply");
-    const { content, caretAt, target, run } = mountQuotes(value);
+    const value = lines("Intro @readme.md", b, "Reply");
+    const markdown = lines("Intro @readme.md", "> Beta", "> more", "Reply");
+    const mentionCopy = { recordCopy: vi.fn(), restorePaste: vi.fn(() => false) };
+    const { content, caretAt, target, run } = mountQuotes(value, {
+      mentionCopy,
+      mentionTokens: ["@readme.md"],
+    });
     act(() => target().focus());
     caretAt(0, value.length);
     const setData = vi.fn();
@@ -904,6 +1018,7 @@ describe("CodeMirrorComposerInput reply quotes", () => {
     expect(setData).toHaveBeenLastCalledWith("Text", markdown);
     fireEvent.cut(content, { clipboardData: { setData, clearData: vi.fn() } });
     expect(setData).toHaveBeenLastCalledWith("text/plain", markdown);
+    expect(mentionCopy.recordCopy).toHaveBeenCalledTimes(2);
     expect(target().value).toBe("");
     run(undo);
     expect(target().value).toBe(value);

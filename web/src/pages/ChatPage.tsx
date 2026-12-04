@@ -177,6 +177,7 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
+import { useFindSessionMention } from "@/hooks/useSessionMentionEntries";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
@@ -3492,6 +3493,7 @@ function ComposerImpl(
   };
   // Sessions: this session's subagents, then sidebar-loaded rows, then search hits.
   const { children: childSessions } = useChildSessions(conversationId);
+  const findSession = useFindSessionMention(conversationId ?? null, childSessions);
   // The "@" menu's rows come from useMentionListings, shared with the grid cell composer.
   const { mentionDir, mentionFilter, mentionEntries, sessionEntries, mentionListingPending } =
     useMentionListings({
@@ -3526,6 +3528,7 @@ function ComposerImpl(
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention,
@@ -3539,6 +3542,9 @@ function ComposerImpl(
     textareaRef,
     isMobile,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
+    fileMentionsEnabled: mentionEnabled,
+    findSession,
+    hasReplyQuotes: draft.quotes.length > 0,
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.
@@ -5143,6 +5149,7 @@ function ComposerImpl(
           ref: bindTailTextarea,
           value: replyDocument ?? draft.text,
           replyQuotes: true,
+          mentionCopy,
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { writeClipboardText } from "@/lib/clipboard";
 
 /**
  * Copy `text` to the clipboard and flash a "copied" state for 2s.
@@ -22,7 +23,7 @@ function useCopy(text: string) {
   const copy = useCallback(async () => {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
     } catch {
       return;
     }

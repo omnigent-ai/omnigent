@@ -418,6 +418,7 @@ import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import {
   MENTION_SEARCH_DEBOUNCE_MS,
+  useFindSessionMention,
   useSessionMentionEntries,
 } from "@/hooks/useSessionMentionEntries";
 import {
@@ -5707,6 +5708,7 @@ function NewChatLandingContent({
     debouncedQuery: useDebouncedValue(mention?.query ?? "", MENTION_SEARCH_DEBOUNCE_MS),
     currentSessionId: null,
   });
+  const findSession = useFindSessionMention(null);
   // Closed-but-loading window: don't let Enter send the half-typed "@dir/".
   // ``isPlaceholderData`` covers the drill-down window where react-query is
   // still serving the previous directory's rows (``isLoading`` stays false).
@@ -5736,6 +5738,7 @@ function NewChatLandingContent({
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention,
@@ -5746,6 +5749,8 @@ function NewChatLandingContent({
     textareaRef,
     initialMentions:
       restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
+    fileMentionsEnabled: mentionEnabled,
+    findSession,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
@@ -7766,6 +7771,7 @@ function NewChatLandingContent({
                 value: message,
                 ...highlight.input,
                 mentionTokens,
+                mentionCopy,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   noteMentionTextChange(e);

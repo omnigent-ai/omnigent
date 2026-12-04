@@ -23,9 +23,11 @@ export function loadedRowsSelectorMocks(pages: () => LoadedPages) {
     }
     return cached.rows;
   };
+  const getSnapshot = (): LoadedRowsSnapshot => ({ rows: rows(), isLoading: false });
   return {
+    useLoadedConversationsGetter: () => getSnapshot,
     useLoadedConversationsSelector: <T>(select: (snapshot: LoadedRowsSnapshot) => T): T =>
-      select({ rows: rows(), isLoading: false }),
+      select(getSnapshot()),
     useLoadedConversation: (id: string | null | undefined): Conversation | undefined =>
       id ? rows()?.find((row) => row.id === id) : undefined,
   };

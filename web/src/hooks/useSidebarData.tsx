@@ -478,6 +478,11 @@ export function useLoadedConversationsSelector<T>(select: (snapshot: LoadedRowsS
   return useSyncExternalStore(store.subscribe, () => select(store.get()));
 }
 
+/** Read the latest loaded rows without subscribing to changes. */
+export function useLoadedConversationsGetter(): () => LoadedRowsSnapshot {
+  return useContext(LoadedRowsStoreContext).get;
+}
+
 /** One loaded row by id; re-renders only when that row changes. */
 export function useLoadedConversation(id: string | null | undefined): Conversation | undefined {
   return useLoadedConversationsSelector((snapshot) =>
