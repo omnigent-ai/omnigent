@@ -35,10 +35,21 @@ import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorCompos
 import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
+import { ApprovalCard } from "@/components/blocks/ApprovalCard";
+import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import type * as ComposerMicButtonModule from "@/components/ComposerMicButton";
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createElement,
@@ -56,7 +67,12 @@ import { setSessionHost } from "@/lib/sessionHost";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
+import {
+  bindConversationForTest,
+  handleSessionEvent,
+  useChatStore,
+  type ChatState,
+} from "@/store/chatStore";
 import { usePlanStops } from "@/store/planStops";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import {
@@ -11602,6 +11618,265 @@ describe("Composer model and effort in ⌘K", () => {
     expect(composerPaletteSettings.renders).toBe(0);
     expect(settingLabels()).not.toContain("Model");
     expect(settingLabels()).not.toContain("Reasoning Effort");
+  });
+});
+
+describe("Composer /model list in the CodeMirror editor", () => {
+  const codeMirrorInfo = codeMirrorServerInfo;
+  const modelConv = "conv_model_list";
+  let previous: ChatState;
+
+  beforeEach(() => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    clearSessionDrafts();
+    previous = useChatStore.getState();
+  });
+  afterEach(() => {
+    cleanup();
+    resetCodeMirrorComposerLoadForTests();
+    useChatStore.setState(previous, true);
+  });
+
+  /** A CodeMirror composer on a claude-native session whose catalog is loaded. */
+  async function renderModelComposer(
+    overrides: Partial<Parameters<typeof Composer>[0]> = {},
+    store: Partial<ChatState> = {},
+  ) {
+    const setModel = vi.fn().mockResolvedValue(undefined);
+    // The conversation entry outlives each test; binding re-mirrors its state onto
+    // the root projection, which a plain setState of the same values would not. The
+    // entry also keeps a previous test's blocks, so the pending-elicitation lock clears.
+    bindConversationForTest(modelConv, {
+      sessionHarness: "claude-native",
+      sessionModelOverride: null,
+      llmModel: "sonnet",
+      costControlModeOverride: null,
+      blocks: [],
+    });
+    setComposerState({ setModel, ...store });
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer
+            {...composerProps({
+              showModels: true,
+              showEffort: false,
+              modelPickerKind: "claude",
+              codexModelOptions: CLAUDE_MODEL_OPTIONS,
+              isNativeWrapper: true,
+              ...overrides,
+            })}
+          />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    const editor = await editorReady();
+    act(() => composerTargetOf(editor)?.focus());
+    return { editor, setModel };
+  }
+
+  const type = (editor: HTMLElement, text: string) => {
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => insertComposerText(target, text));
+  };
+
+  const activeModelRow = () =>
+    document.querySelector('[data-testid^="slash-model-option-"][aria-selected="true"]');
+
+  it("lists the session's models with the current one checked, input as a combobox", async () => {
+    const { editor } = await renderModelComposer();
+    type(editor, "/model ");
+    const menu = await screen.findByTestId("slash-model-menu");
+    expect(within(menu).getAllByRole("option")).toHaveLength(CLAUDE_MODEL_OPTIONS.length);
+    expect(within(menu).getByTestId("slash-model-option-sonnet").querySelector("svg")).toBeTruthy();
+    expect(within(menu).getByTestId("slash-model-option-opus").querySelector("svg")).toBeNull();
+    expect(editor).toHaveAttribute("role", "combobox");
+    expect(editor).toHaveAttribute("aria-expanded", "true");
+    expect(editor.getAttribute("aria-controls")).toBe(within(menu).getByRole("listbox").id);
+    // The desktop shell yields Ctrl-N to a marked pick list while the list is open.
+    expect(document.querySelector("[data-composer-card]")).toHaveAttribute("data-pick-list-input");
+  });
+
+  it("keeps the list closed and today's send while the draft carries an attachment", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    // Today's behaviour: the text sends with the attachment as a message.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("/model", [expect.any(File)]);
+    expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
+  });
+
+  it("Esc closes the list without declining a pending approval", async () => {
+    const submitApproval = vi.fn().mockResolvedValue(undefined);
+    renderHook(() => useApproveHotkey());
+    const elicitation: ElicitationBlock = {
+      type: "elicitation",
+      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
+      elicitationId: "elic_1",
+      targetSessionId: null,
+      message: "Allow shell command?",
+      phase: "tool_call",
+      policyName: "ask-before-shell",
+      contentPreview: "{}",
+      requestedSchema: {},
+      url: null,
+      status: "pending",
+      response: null,
+    };
+    const { editor } = await renderModelComposer({}, { blocks: [elicitation], submitApproval });
+    render(
+      <TooltipProvider>
+        <ApprovalCard
+          inChat
+          elicitationId="elic_1"
+          message="Allow shell command?"
+          phase="tool_call"
+          policyName="ask-before-shell"
+          contentPreview="{}"
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+        />
+      </TooltipProvider>,
+    );
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(submitApproval).not.toHaveBeenCalled();
+  });
+
+  it("a Default-only catalog keeps the list and the bare-command intercept off", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({
+      onSend,
+      inferenceConfigured: true,
+      codexModelOptions: [],
+    });
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    // The empty catalog falls through to the builtin usage hint, as on the textarea.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Usage: \/model/)).toBeTruthy();
+  });
+
+  it("auto-highlights an exact id and Enter submits /model <id> as typed", async () => {
+    const { editor, setModel } = await renderModelComposer();
+    type(editor, "/model sonnet");
+    await screen.findByTestId("slash-model-menu");
+    expect(activeModelRow()).toBe(screen.getByTestId("slash-model-option-sonnet"));
+    expect(editor.getAttribute("aria-activedescendant")).toBe(
+      screen.getByTestId("slash-model-option-sonnet").id,
+    );
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledExactlyOnceWith("sonnet", { expectConfirmation: true });
+  });
+
+  it("Enter with a prefix filter and no highlight submits the typed text", async () => {
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend });
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    expect(activeModelRow()).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledExactlyOnceWith("son", { expectConfirmation: true });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("ArrowDown then Enter picks the highlighted row", async () => {
+    const { editor, setModel } = await renderModelComposer();
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    expect(activeModelRow()).toBe(screen.getByTestId("slash-model-option-sonnet"));
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledExactlyOnceWith("sonnet", { expectConfirmation: true });
+  });
+
+  it("Tab fills the draft with the row's id without submitting", async () => {
+    const { editor, setModel } = await renderModelComposer();
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(target.value).toBe("/model sonnet");
+    expect(target.selectionStart).toBe("/model sonnet".length);
+    expect(setModel).not.toHaveBeenCalled();
+    expect(screen.getByTestId("slash-model-menu")).toBeTruthy();
+  });
+
+  it("Esc hides the list until the draft changes", async () => {
+    const { editor } = await renderModelComposer();
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    type(editor, "s");
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+  });
+
+  it("bare /model and Enter open the list instead of the settings dialog", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    type(editor, "/model");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+    expect(composerTargetOf(editor)?.value).toBe("/model ");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
+  });
+
+  it("a Send click on bare /model refocuses the editor and emits no send telemetry", async () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const { editor } = await renderModelComposer();
+    type(editor, "/model");
+    act(() => composerTargetOf(editor)?.blur());
+    const form = editor.closest("form");
+    if (form === null) throw new Error("composer form missing");
+    fireEvent.submit(form);
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+    expect(editor).toHaveFocus();
+    expect(
+      analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
+    ).toHaveLength(0);
+  });
+
+  it("Shift+arrows never browse history while the recalled draft holds the list open", async () => {
+    localStorage.setItem(
+      `omnigent:prompt-history:${modelConv}`,
+      JSON.stringify(["An older prompt", "/model sonnet"]),
+    );
+    onTestFinished(() => localStorage.removeItem(`omnigent:prompt-history:${modelConv}`));
+    const { editor } = await renderModelComposer();
+    // Recalling a prompt whose text is the command itself opens the list over the recall.
+    fireEvent.keyDown(editor, { key: "ArrowUp" });
+    await screen.findByTestId("slash-model-menu");
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    // With the list open, the Shift-chorded arrows browse nothing: the recall stays put.
+    fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    fireEvent.keyDown(editor, { key: "ArrowUp", shiftKey: true });
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+  });
+
+  it("a skill matching the draft keeps the list closed", async () => {
+    const { editor } = await renderModelComposer({ onSendSlashCommand: vi.fn() }, {
+      skills: [{ name: "model one", description: "Run one" }],
+    } as Partial<ChatState>);
+    type(editor, "/model one");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
   });
 });
 

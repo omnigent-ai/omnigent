@@ -27,6 +27,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useId,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -297,6 +298,15 @@ import {
   skillMenuDescription,
   SlashCommandMenu,
 } from "@/components/SlashCommandMenu";
+import { SlashModelMenu, slashModelOptionId } from "@/components/SlashModelMenu";
+import { useSlashModelArgument } from "@/hooks/useSlashModelArgument";
+import {
+  MODEL_RESET_KEYWORDS,
+  hasCatalogRow,
+  modelArgumentRows,
+  type ModelArgumentRow,
+} from "@/lib/modelArgument";
+import { pickListInputProps } from "@/lib/listNavigationKeys";
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
@@ -337,7 +347,11 @@ import {
   useSpaceComposerQuotes,
 } from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
+import {
+  modelPickerKindForConv,
+  selectedModelForPicker,
+  type NativeModelPickerKind,
+} from "@/lib/composerCapabilities";
 
 import { isClaudeNativeSession } from "@/lib/claudePermissionMode";
 import { isCodexNativeSession } from "@/lib/codexPlanMode";
@@ -2544,6 +2558,9 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
  * clip the last line. Only the pill itself takes pointer events so the
  * transcript underneath stays interactive.
  */
+/** The rows a session that doesn't offer /model lists: none. */
+const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
+
 /**
  * The message-input composer: textarea, attachments, slash-command
  * suggestions menu, and the send/stop controls. Exported for direct
@@ -3849,7 +3866,7 @@ function ComposerImpl(
           );
           return true;
         }
-        const reset = ["default", "off", "reset"].includes(target.toLowerCase());
+        const reset = MODEL_RESET_KEYWORDS.includes(target.toLowerCase());
         if (reset && !supportsModelReset) {
           setCommandError(
             "This session does not support resetting the model. Choose a model with /model <name>.",
@@ -4222,6 +4239,67 @@ function ComposerImpl(
   const composerFormRef = useRef<HTMLFormElement>(null);
   // Whether an input method is composing in the composer, for its popover's Escape.
   const formComposingRef = useRef(false);
+
+  // /model's inline argument list: the session's models as choices for "/model <id>".
+  const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
+  const sessionLlmModel = useChatStore((s) => s.llmModel);
+  const costControlModeOverride = useChatStore((s) => s.costControlModeOverride);
+  const modelRows = useMemo(
+    () =>
+      showModel
+        ? modelArgumentRows(codexModelOptions, {
+            current: selectedModelForPicker(
+              modelPickerKind,
+              codexModelOptions,
+              sessionModelOverride,
+              sessionLlmModel,
+            ),
+            offersDefault: supportsModelReset,
+            routingOn: costRoutingEligible && costControlModeOverride === "on",
+          })
+        : NO_MODEL_ROWS,
+    [
+      showModel,
+      codexModelOptions,
+      modelPickerKind,
+      sessionModelOverride,
+      sessionLlmModel,
+      supportsModelReset,
+      costRoutingEligible,
+      costControlModeOverride,
+    ],
+  );
+  // The one gate for both opening the list and intercepting a bare "/model". Like the
+  // submit path's slash branch, it stays off a draft carrying quotes, files or mentions.
+  const modelListAvailable =
+    replyDocument !== null &&
+    showModel &&
+    !isReadOnly &&
+    !inputDisabled &&
+    hasCatalogRow(modelRows) &&
+    !carriesMessageContext(draft, files, sendContext);
+  // A multi-word skill that matches the draft outranks the built-in, as in submit.
+  const modelSkill = onSendSlashCommand
+    ? matchSlashCommandInvocation(value, slashCommandNames)
+    : null;
+  const modelStage = useSlashModelArgument({
+    text: value,
+    draftKey: conversationId ?? null,
+    rows: modelRows,
+    allowOpen:
+      modelListAvailable &&
+      inputFocused &&
+      !mentionOpen &&
+      !mentionListingPending &&
+      (modelSkill === null || modelSkill.command.toLowerCase() === "/model"),
+    // Through submit, so the choice runs exactly as typing it and pressing Enter would.
+    onChoose: (choice) => submit({ text: `/model ${choice}` }),
+    setText: (completed) => {
+      dirtyRef.current = true;
+      setValue(completed);
+    },
+  });
+  const modelListId = useId();
   const measureComposerOverlayRef = useRef<(() => boolean) | null>(null);
   // Auto-grow the textarea from 1 row up to 10 rows, then let it scroll.
   // The onGrowth pin re-locks the transcript bottom in the same task as the
@@ -4419,10 +4497,15 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
-  }: { resetNativeInputSession?: boolean } & ComposerSendOptions = {}) => {
+    text,
+  }: {
+    resetNativeInputSession?: boolean;
+    /** Send this instead of the draft, such as a command chosen from a menu. */
+    text?: string;
+  } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
-    const trimmed = fullText.trim();
+    const trimmed = (text ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
@@ -4456,6 +4539,17 @@ function ComposerImpl(
       pendingSideChatSessionsRef.current.has(useChatStore.getState().conversationId ?? "")
     )
       return;
+
+    // On the CodeMirror input, a bare "/model" opens the inline model list instead of
+    // the settings dialog; choosing a row or typing an id then runs the command as typed.
+    if (cmd === "/model" && parts.length === 1 && modelListAvailable) {
+      dirtyRef.current = true;
+      setValue("/model ");
+      setCommandError(null);
+      // A Send click moved focus to the button; the list opens only in a focused input.
+      textareaRef.current?.focus({ preventScroll: true });
+      return;
+    }
 
     // A send is actually happening: report it for both pointer clicks (which
     // reach here via the form submit) and Enter-key sends. Placed after the
@@ -4756,6 +4850,8 @@ function ComposerImpl(
     if (!shouldPreferSendOverCompletion && handleMentionKeyDown(e)) return;
     if (handleTokenBackspace(e)) return;
 
+    // /model's argument list — takes priority over history recall and submission.
+    if (modelStage.handleKey(e, { shouldPreferSendOverCompletion })) return;
     // Slash-completion menu keys (shared useSlashCompletion) — dismiss,
     // navigate, or complete; takes priority over history recall and
     // submission.
@@ -4804,8 +4900,9 @@ function ComposerImpl(
       return;
     }
     // Recall starts from empty text; boundary checks preserve caret movement
-    // through wrapped recalled entries. Modified arrows belong to global hotkeys.
+    // through wrapped entries. Modified arrows are hotkeys; an open /model list owns arrows.
     if (
+      !modelStage.open &&
       (draft.quotes.length === 0 || recallingRef.current) &&
       (e.key === "ArrowUp" || e.key === "ArrowDown") &&
       !e.metaKey &&
@@ -4847,6 +4944,7 @@ function ComposerImpl(
     const input = e.currentTarget;
     noteMentionTextChange(e);
     slashCompletion.onSelectionChange(input);
+    modelStage.onSelectionChange(input);
     // Any edit but dictation's own keeps the take from being discarded, even one undone by hand.
     if (voiceTakeRef.current && !writingDictationRef.current) voiceTakeRef.current.clean = false;
     if (replyDocument !== null) setReplyDocument(input.value);
@@ -5126,7 +5224,10 @@ function ComposerImpl(
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
         )}
-        data-suggestions-open={slashCompletion.open || mentionOpen ? "true" : undefined}
+        data-suggestions-open={
+          slashCompletion.open || mentionOpen || modelStage.open ? "true" : undefined
+        }
+        {...pickListInputProps(modelStage.open)}
         engine={composerEngine}
         dictating={dictation.hasInterim}
         draftKey={conversationId ?? null}
@@ -5141,7 +5242,10 @@ function ComposerImpl(
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
-          onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
+          onSelect: (e) => {
+            slashCompletion.onSelectionChange(e.currentTarget);
+            modelStage.onSelectionChange(e.currentTarget);
+          },
           onFocus: (e) => {
             setInputFocused(true);
             handleTextFocus(null, e.currentTarget);
@@ -5157,6 +5261,19 @@ function ComposerImpl(
           "aria-label": "Message the agent",
           "aria-describedby": highlight.input["aria-describedby"],
           "aria-keyshortcuts": nextFromSelected === null ? undefined : "Shift+Tab",
+          // While /model's list shows, the input is a combobox driving it.
+          ...(modelStage.open
+            ? {
+                role: "combobox" as const,
+                "aria-autocomplete": "list" as const,
+                "aria-controls": modelListId,
+                "aria-expanded": true,
+                "aria-activedescendant":
+                  modelStage.index >= 0
+                    ? slashModelOptionId(modelListId, modelStage.index)
+                    : undefined,
+              }
+            : {}),
           placeholder: composerLockedByBtw
             ? "Side chat open — press Esc to close"
             : readOnlyReason !== null
@@ -5226,6 +5343,15 @@ function ComposerImpl(
                         setCommandError(err instanceof Error ? err.message : "Rewind failed");
                       });
                   }}
+                />
+              )}
+              {/* /model's argument list — the models "/model <id>" accepts */}
+              {modelStage.open && (
+                <SlashModelMenu
+                  listId={modelListId}
+                  rows={modelStage.rows}
+                  activeIndex={modelStage.index}
+                  onChoose={modelStage.choose}
                 />
               )}
               {/* Slash-command suggestions — floats above the composer box */}

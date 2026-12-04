@@ -164,6 +164,10 @@ export function rankedSlashCommandNames(
 /** Registry connection state for a `/mcp` row; host and custom rows have none. */
 export type McpServerConnection = "connected" | "sign-in-required" | "unavailable";
 
+/** The floating panel surface above the composer, shared with the composer's other menus. */
+export const COMPOSER_MENU_SURFACE_CLASS =
+  "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu";
+
 /** The connection a session's running harness holds for a `/mcp` row. */
 export interface McpLiveConnection {
   /**
@@ -820,7 +824,7 @@ export function SlashCommandMenu({
       <div
         data-testid="slash-command-menu"
         className={cn(
-          "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+          COMPOSER_MENU_SURFACE_CLASS,
           placement === "above"
             ? "bottom-full mb-2 overflow-hidden"
             : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden",

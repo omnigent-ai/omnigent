@@ -187,6 +187,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   harness as text. A claude-sdk `/clear` continues in a new, empty session on
   the same machine and the view follows it. States: loading, error/retry,
   unavailable while disconnected, and an incomplete catalog.
+- `model-argument-menu`: behind `chat_composer_codemirror`, once the CodeMirror
+  message draft reads `/model ` (the command menu completes it with its space),
+  an inline list of the session's models opens above the input. Rows are the
+  catalog ids the typed command would apply faithfully — ids with whitespace,
+  the reset keywords and Fusion pairings are left out — plus a **Default** row
+  where the session can go back to the agent's model. The current model is
+  checked (not while Smart Routing is on). Typing filters, with an exact id or
+  name first, then prefixes, then substrings. Nothing is highlighted until an
+  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  row runs `/model <id>` exactly as typing it would; with nothing highlighted it
+  submits the typed text. Tab fills the draft without submitting, and Esc hides
+  the list until the draft changes. Bare `/model` with Enter opens the list
+  instead of the settings dialog. The standard textarea keeps today's behaviour.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -459,8 +472,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
-  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
-  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  session menu (in the sheet itself on a phone); `/permissions` and
+  Ctrl+Shift+M open that menu with the picker, and so does `/model` on the
+  textarea — behind `chat_composer_codemirror`, the CodeMirror input lists the
+  models inline instead (see `model-argument-menu`). A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
   N quotes` badge on the Open session button (in the space's header on a
