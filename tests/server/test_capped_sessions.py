@@ -479,6 +479,85 @@ async def test_a_capped_sessions_runner_starts_and_messages_no_other_session(
     assert _runner_hosts_capped_session(store, shared_runner)
 
 
+@pytest.mark.parametrize(
+    ("event_type", "data"),
+    [
+        ("external_acp_subagent_start", {"subagent_id": "child-acp", "title": "Inspect"}),
+        (
+            "external_antigravity_subagent_start",
+            {
+                "cascade_id": "1eca7625-be65-4092-8718-273c1bc3436b",
+                "role": "Inspect",
+                "agent_type": "research",
+            },
+        ),
+        (
+            "external_devin_subagent_start",
+            {"agent_id": "child-devin", "title": "Inspect", "tool_use_id": "subagent-1"},
+        ),
+    ],
+)
+async def test_a_capped_parent_refuses_each_child_registration(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    event_type: str,
+    data: dict[str, str],
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    uncapped = await _created_session(client, db_uri, project_id, None)
+    # The same payload must register a real child for an uncapped parent.
+    allowed = await client.post(
+        f"/v1/sessions/{_session_of(uncapped)[0]}/events",
+        json={"type": event_type, "data": data},
+        headers=_runner_of(uncapped),
+    )
+    assert allowed.status_code in (200, 202) and allowed.json()["child_session_id"], allowed.text
+    before = _all_session_ids(db_uri)
+    refused = await client.post(
+        f"/v1/sessions/{_session_of(capped)[0]}/events",
+        json={"type": event_type, "data": data},
+        headers=_runner_of(capped),
+    )
+    assert refused.status_code == 403 and REFUSED in refused.text, refused.text
+    assert _all_session_ids(db_uri) == before
+
+
+async def test_a_capped_runner_cannot_start_an_independent_session_it_hosts(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    other = await _created_session(client, db_uri, project_id, None)
+    store = SqlAlchemyConversationStore(db_uri)
+    other_id, _token = _session_of(other)
+    store.replace_runner_id(other_id, store.get_conversation(_session_of(capped)[0]).runner_id)
+    app, forwarded, runner = _deliveries(client, capped, monkeypatch)
+    try:
+        reported = await client.post(
+            f"/v1/sessions/{other_id}/events",
+            json={"type": "external_background_work", "data": {"running": False}},
+            headers=_runner_of(capped),
+        )
+        assert reported.status_code in (200, 202), reported.text
+        before = store.list_items(other_id).data
+        refused = await client.post(
+            f"/v1/sessions/{other_id}/events",
+            json=_message("Use the owner's authority"),
+            headers=_runner_of(capped),
+        )
+        assert refused.status_code == 403 and REFUSED in refused.text, refused.text
+        assert store.list_items(other_id).data == before
+        assert "Use the owner's authority" not in json.dumps(forwarded)
+    finally:
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
+
+
 async def test_a_capped_sessions_ticket_activity_keeps_its_cap_and_wakes_no_uncapped_session(
     client_for: Any,  # noqa: F811
     db_uri: str,

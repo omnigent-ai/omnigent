@@ -431,6 +431,17 @@ _STOPPING_EVENT_TYPES = frozenset(
 )
 
 
+_CHILD_REGISTRATION_EVENT_TYPES = frozenset(
+    {
+        _EXTERNAL_SUBAGENT_START_TYPE,
+        _EXTERNAL_CODEX_SUBAGENT_START_TYPE,
+        _EXTERNAL_ACP_SUBAGENT_START_TYPE,
+        _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
+        _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
+    }
+)
+
+
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
     """Seconds a relaunch waits for its runner to connect.
 
@@ -1620,15 +1631,12 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if body.type in ("external_subagent_start", "external_codex_subagent_start"):
+        if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             refuse_capped_source(conv, "start other sessions")
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES
         )
-        if starts_turn or body.type in (
-            "external_subagent_start",
-            "external_codex_subagent_start",
-        ):
+        if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             if (
                 isinstance(request, Request)
                 and ORCHESTRATION_SOURCE_HEADER in request.headers
@@ -1733,9 +1741,13 @@ def register_events_routes(
                 "A session with a level cap can't send messages to other sessions",
                 code=ErrorCode.FORBIDDEN,
             )
-        elif isinstance(request, Request) and not hosted_by_requesting_runner(request, conv):
-            # A runner's own request counts as its capped session's, if it hosts one, so
-            # it sends nothing to a session it doesn't host.
+        elif isinstance(request, Request) and (
+            starts_turn
+            or body.type in _CHILD_REGISTRATION_EVENT_TYPES
+            or not hosted_by_requesting_runner(request, conv)
+        ):
+            # Hosting a destination permits reports, not input that would start
+            # an independent session with more authority.
             await refuse_capped_runner(
                 request, conversation_store, "send messages to other sessions", owner_id=user_id
             )
