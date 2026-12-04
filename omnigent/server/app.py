@@ -2086,7 +2086,8 @@ def create_app(
         Either is capped by the sharing mode (``factory_sharing_mode`` on
         ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
-        ``app.state`` to ``False``, read on each call.
+        ``app.state`` to ``False``, read on each call. Project deletion also uses
+        the provider's grant cleanup, even while Factory access is off.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2959,6 +2960,8 @@ def create_app(
         # A deployment setting, read on each call so it can be set after create_app.
         cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
+    if project_store is not None:
+        project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -3042,6 +3045,8 @@ def create_app(
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
             ),
+            factory_tables_ready=project_store.factory_tables_ready,
+            sql_grants_ready=project_store.sql_grants_ready,
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
