@@ -15,7 +15,7 @@ import { isMessageItem, type ConversationItem } from "./conversationItems";
 import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
-import { authenticatedFetch } from "./identity";
+import { authenticatedFetch, authorLabelId } from "./identity";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
@@ -347,14 +347,23 @@ interface PendingInputWire {
   pending_id: string;
   content: MessageContentBlock[];
   created_by?: string;
+  /** When the message was queued, in unix seconds; absent on older servers. */
+  created_at?: number;
+  /** A person's saved message still waiting for the agent to take it in. */
+  queued?: boolean;
 }
 
 function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInput[] {
-  return (wire ?? []).map((p) => ({
-    pendingId: p.pending_id,
-    content: p.content,
-    ...(p.created_by !== undefined ? { createdBy: p.created_by } : {}),
-  }));
+  return (wire ?? []).map((p) => {
+    const createdBy = authorLabelId(p.created_by);
+    return {
+      pendingId: p.pending_id,
+      content: p.content,
+      ...(createdBy !== undefined ? { createdBy } : {}),
+      ...(typeof p.created_at === "number" ? { createdAtS: p.created_at } : {}),
+      ...(p.queued === true ? { queued: true } : {}),
+    };
+  });
 }
 
 /**

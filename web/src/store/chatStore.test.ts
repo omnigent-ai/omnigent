@@ -654,7 +654,13 @@ function seedPendingElicitations(id: string, events: Record<string, unknown>[]):
 
 function seedPendingInputs(
   id: string,
-  inputs: { pending_id: string; content: unknown[]; created_by?: string }[],
+  inputs: {
+    pending_id: string;
+    content: unknown[];
+    created_by?: string;
+    created_at?: number;
+    queued?: boolean;
+  }[],
 ): void {
   sessionPendingInputs.set(id, inputs);
 }
@@ -1657,8 +1663,72 @@ describe("chatStore — switchTo", () => {
     // Keyed by the server pending id so a later consumed event drops it
     // by id, and content is replayed verbatim so the bubble renders.
     expect(state.pendingUserMessages).toEqual([
-      { tempId: "pending_srv1", content: [{ type: "input_text", text: "queued msg" }] },
+      {
+        tempId: "pending_srv1",
+        pendingId: "pending_srv1",
+        content: [{ type: "input_text", text: "queued msg" }],
+      },
     ]);
+  });
+
+  it("keeps a reloaded queued message's Queued line and send time", async () => {
+    seedSession("conv_native", []);
+    seedPendingInputs("conv_native", [
+      {
+        pending_id: "pending_queued",
+        content: [{ type: "input_text", text: "while you work" }],
+        created_by: "local",
+        created_at: 1_762_000_000,
+        queued: true,
+      },
+      // Older servers send neither key: the bubble stays as before.
+      { pending_id: "pending_plain", content: [{ type: "input_text", text: "plain" }] },
+    ]);
+
+    await useChatStore.getState().switchTo("conv_native");
+
+    expect(useChatStore.getState().pendingUserMessages).toEqual([
+      {
+        tempId: "pending_queued",
+        pendingId: "pending_queued",
+        content: [{ type: "input_text", text: "while you work" }],
+        createdAtS: 1_762_000_000,
+        sentMidTurn: true,
+      },
+      {
+        tempId: "pending_plain",
+        pendingId: "pending_plain",
+        content: [{ type: "input_text", text: "plain" }],
+      },
+    ]);
+
+    // An automatic update queued ahead, which the snapshot leaves out, is read first:
+    // its receipt must not take the reloaded bubble.
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_update",
+      itemType: "message",
+      clearedPendingId: "pending_update",
+      data: { role: "user", content: [{ type: "input_text", text: "Automatic ticket update." }] },
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pending_queued",
+      "pending_plain",
+    ]);
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "item_queued",
+      itemType: "message",
+      clearedPendingId: "pending_queued",
+      data: { role: "user", content: [{ type: "input_text", text: "while you work" }] },
+    });
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pending_plain",
+    ]);
+    expect(useChatStore.getState().blocks.at(-1)).toMatchObject({
+      ctx: { itemId: "item_queued" },
+      stableKey: "pending_queued",
+    });
   });
 
   it.each([
@@ -1709,7 +1779,11 @@ describe("chatStore — switchTo", () => {
     // Only the not-yet-committed entry survives; the one already in
     // history is dropped so the message renders exactly once.
     expect(useChatStore.getState().pendingUserMessages).toEqual([
-      { tempId: "pending_live", content: [{ type: "input_text", text: "a genuinely queued msg" }] },
+      {
+        tempId: "pending_live",
+        pendingId: "pending_live",
+        content: [{ type: "input_text", text: "a genuinely queued msg" }],
+      },
     ]);
   });
 
@@ -1748,6 +1822,7 @@ describe("chatStore — switchTo", () => {
     expect(useChatStore.getState().pendingUserMessages).toEqual([
       {
         tempId: "pending_img",
+        pendingId: "pending_img",
         content: [{ type: "input_image", file_id: "file_xyz", filename: "a.png" }],
       },
     ]);

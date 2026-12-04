@@ -622,7 +622,7 @@ export interface PendingUserMessage {
   /** Client epoch seconds stamped ONCE at send time — the optimistic
    *  bubble's display timestamp. Stamping here (not at render or
    *  promotion) keeps the shown time pinned to when the user hit send.
-   *  Absent on snapshot-replayed entries (server carries no stamp). */
+   *  Snapshot-replayed entries take the server's queue time when it sends one. */
   createdAtS?: number;
   /** Author email for this pending message. Set at send time for fresh sends; set from the snapshot's created_by for replayed entries (which may differ from the current viewer). Used as fallback when session.input.consumed arrives without created_by (native-terminal path). */
   author?: string;
@@ -643,14 +643,14 @@ export interface PendingUserMessage {
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
-   * receipt names. Snapshot-replayed entries carry that id as `tempId`.
+   * receipt names. Snapshot-replayed entries carry it as `tempId` too.
    */
   pendingId?: string;
   /**
    * Sent to a native-terminal session while its turn was running. The vendor
    * agent reads such a message only after its current step (e.g. a running
    * tool call), so the bubble says so until `session.input.consumed` promotes
-   * it. Unset on snapshot-replayed entries.
+   * it. Snapshot-replayed entries set it when the server marks them queued.
    */
   sentMidTurn?: boolean;
 }
@@ -5516,8 +5516,13 @@ async function bindStream(
       // keeping both would double-render and strand one of them.
       const toPending = (p: PendingInput): PendingUserMessage => ({
         tempId: p.pendingId,
+        // Its own id, so another input's receipt can't take this bubble.
+        pendingId: p.pendingId,
         content: p.content,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        // A reload keeps the send time and the "Queued" line the live bubble had.
+        ...(p.createdAtS !== undefined ? { createdAtS: p.createdAtS } : {}),
+        ...(p.queued ? { sentMidTurn: true } : {}),
       });
       let candidatePending: PendingUserMessage[];
       if (!hydratePending) {

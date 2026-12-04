@@ -538,6 +538,48 @@ describe("createSession", () => {
     ]);
   });
 
+  it("maps a queued entry's time and state, and names no author for the single-user id", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: "conv_abc",
+        agent_id: "agent_xyz",
+        status: "running",
+        created_at: 1704067200,
+        items: [],
+        pending_inputs: [
+          {
+            pending_id: "pending_1",
+            content: [{ type: "input_text", text: "mine" }],
+            created_by: "local",
+            created_at: 1704067260,
+            queued: true,
+          },
+          {
+            pending_id: "pending_2",
+            content: [{ type: "input_text", text: "a teammate's" }],
+            created_by: "alice@example.com",
+            queued: false,
+          },
+        ],
+      }),
+    );
+
+    const session = await createSession("agent_xyz");
+    expect(session.pendingInputs).toEqual([
+      {
+        pendingId: "pending_1",
+        content: [{ type: "input_text", text: "mine" }],
+        createdAtS: 1704067260,
+        queued: true,
+      },
+      {
+        pendingId: "pending_2",
+        content: [{ type: "input_text", text: "a teammate's" }],
+        createdBy: "alice@example.com",
+      },
+    ]);
+  });
+
   it("maps active_response_id (snake) to activeResponseId (camel)", async () => {
     // The in-flight turn id lets a mid-turn reconnect reopen a streaming
     // activeResponse so native Claude's tool cards keep rendering live.

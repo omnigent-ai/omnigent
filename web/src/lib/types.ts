@@ -72,6 +72,10 @@ export interface PendingInput {
   content: MessageContentBlock[];
   /** Authenticated identity of the posting actor, e.g. ``"alice@example.com"``. Absent when unknown. */
   createdBy?: string;
+  /** When the message was queued, in unix seconds. Absent on older servers. */
+  createdAtS?: number;
+  /** Still waiting for the agent's current step to end before it's read. */
+  queued?: boolean;
 }
 
 /** Token usage statistics for a completed response. */

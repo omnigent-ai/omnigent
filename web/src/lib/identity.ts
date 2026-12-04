@@ -38,6 +38,11 @@ import {
 // not a real actor, so never used as an author label.
 const RESERVED_USER_LOCAL = "local";
 
+/** An author id as the chat labels it: the single-user sentinel names nobody. */
+export function authorLabelId(id: string | null | undefined): string | undefined {
+  return id && id !== RESERVED_USER_LOCAL ? id : undefined;
+}
+
 let currentUserId: string | null = null;
 
 // The request is valid but reached a replica without its host tunnel.
