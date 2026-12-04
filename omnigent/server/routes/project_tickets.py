@@ -109,6 +109,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import responder_write_guard
+from omnigent.server.ticket_responder import assignee_name
 from omnigent.server.ticket_review import (
     APPROVED_LABEL,
     RouteLimiter,
@@ -463,6 +464,24 @@ def _stable_id(*parts: object) -> str:
     return hashlib.sha256(":".join(str(part) for part in parts).encode()).hexdigest()[:32]
 
 
+async def _assignee_session(
+    request: Request, targets: PersonaMentionTargets, project: Any, ticket: dict[str, Any]
+) -> str | None:
+    """The session of the role named by the ticket's ``assignee`` label, restored if lost."""
+    wanted = assignee_name(ticket.get("labels"))
+    if wanted is None:
+        return None
+    role = next(
+        (
+            persona
+            for persona in await targets.personas(project)
+            if persona.name.casefold() == wanted.casefold()
+        ),
+        None,
+    )
+    return None if role is None else await targets.open(request, project, role)
+
+
 def _spawn_review_routing(
     request: Request,
     targets: PersonaMentionTargets,
@@ -507,13 +526,16 @@ def _spawn_review_routing(
             linked = await asyncio.to_thread(
                 notifications.tickets.ticket_session_ids, project.id, ticket["id"]
             )
-            from omnigent.server.project_router import router_session_ids
-
             skipped = {who.session_id, *await router_session_ids(request.app, project)}
-            for session_id in linked:
-                if session_id in skipped:
-                    continue
-                message = to_worker_message(ticket, text)
+            workers = [session_id for session_id in linked if session_id not in skipped]
+            if not workers:
+                # A role that filed its own ticket isn't linked to it, so the verdict goes to
+                # the role the ticket is assigned to, as a person's comment does.
+                assignee = await _assignee_session(request, targets, project, ticket)
+                if assignee is not None and assignee not in skipped:
+                    workers = [assignee]
+            message = to_worker_message(ticket, text)
+            for session_id in workers:
                 await deliver(
                     session_id, _stable_id("review-to-worker", event, session_id), message
                 )

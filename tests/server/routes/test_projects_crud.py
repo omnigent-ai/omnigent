@@ -1185,6 +1185,59 @@ async def test_review_routing_follows_the_projects_own_review_stage(
     assert session == reviewer and "Fixed" in to_reviewer
 
 
+async def test_the_reviewers_comment_reaches_the_assignee_when_no_worker_is_linked(
+    project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role that filed its own ticket gets the verdict; a linked worker still comes first."""
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    sessions = {}
+    for name in ("Reviewer", "Builder", "Helper"):
+        role = await project_client.post(identities, json={"name": name, "instructions": "x"})
+        sessions[name] = role.json()["active_session_id"]
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    stages = (await project_client.get(f"{tickets}/stages")).json()["stages"]
+    review_stage = {"id": "code_review", "name": "Code review"}
+    staged = await project_client.put(
+        f"{tickets}/stages", json={"stages": [*stages[:2], review_stage, *stages[2:]]}
+    )
+    assert staged.status_code == 200, staged.text
+    as_builder = {ORCHESTRATION_SOURCE_HEADER: sessions["Builder"]}
+    as_reviewer = {ORCHESTRATION_SOURCE_HEADER: sessions["Reviewer"]}
+    filed = await project_client.post(
+        tickets,
+        json={"title": "Fix it", "labels": [{"key": "assignee", "value": "builder"}]},
+        headers=as_builder,
+    )
+    assert filed.status_code == 201, filed.text
+    path = f"{tickets}/{filed.json()['id']}"
+    assert (await project_client.get(f"{path}/sessions")).json()["data"] == []
+    moved = await project_client.patch(
+        path, json={"stage_id": "code_review", "comment": f"At {'a' * 40}"}, headers=as_builder
+    )
+    assert moved.status_code == 200, moved.text
+    [(session, _)] = await settle()
+    assert session == sessions["Reviewer"]
+
+    await project_client.post(
+        f"{path}/comments", json={"text": "blocking: off-by-one"}, headers=as_reviewer
+    )
+    [(session, to_worker)] = await settle()
+    assert session == sessions["Builder"] and "off-by-one" in to_worker
+
+    # Once a worker is linked, it gets the Reviewer's comments and the assignee doesn't.
+    linked = await project_client.post(
+        f"{path}/sessions",
+        json={"session_id": sessions["Helper"]},
+        headers={ORCHESTRATION_SOURCE_HEADER: sessions["Helper"]},
+    )
+    assert linked.status_code in (200, 201), linked.text
+    await project_client.post(f"{path}/comments", json={"text": "Approved"}, headers=as_reviewer)
+    [(session, to_worker)] = await settle()
+    assert session == sessions["Helper"] and "Approved" in to_worker
+
+
 async def _deliver_person_comments(
     project_app: FastAPI, project_id: str, settle: Any
 ) -> list[tuple[str, str]]:
