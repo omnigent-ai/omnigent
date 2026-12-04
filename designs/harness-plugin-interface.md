@@ -168,9 +168,10 @@ For a non-native harness:
 
 Community native terminal harnesses can register `native_harnesses`,
 `native_agents`, and `native_providers` through the same entry point. Every
-native-agent key must have exactly one matching provider key; provider hooks use
-community-namespace import paths; and `run_native`, `auto_create_terminal`, and
-`input_ready_probe` must be non-empty.
+native-agent key must have exactly one matching provider key; each agent's
+`harness` must appear in both `valid_harnesses` and `native_harnesses`; provider
+hooks use community-namespace import paths; and `run_native`,
+`auto_create_terminal`, and `input_ready_probe` must be non-empty.
 
 End-to-end community native support is still incomplete: `/v1/harnesses` does
 not yet emit native-agent rows for the web, there is no generated CLI
