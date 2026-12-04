@@ -99,6 +99,7 @@ from omnigent.server.project_status_cache import (
     StatusInput,
     invalidate_after_commit,
 )
+from omnigent.server.single_flight import SharedBuilds
 from omnigent.server.ticket_review import is_approval_label
 from omnigent.stores.project_store.access import (
     accessible_project_ids,
@@ -628,6 +629,10 @@ def _bump_on_commit(session: Session, workspace_id: int, project_id: str) -> Non
         orm_event.listen(session, "after_rollback", _drop_bumps)
     session.info.setdefault(_VERSION_BUMPS, set()).add((workspace_id, project_id))
     _bump_ticket_version(workspace_id, project_id)
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- keys start with the workspace id
+_lane_flights: SharedBuilds[dict[str, Any]] = SharedBuilds()
 
 
 def _copy_page(page: dict[str, Any]) -> dict[str, Any]:
@@ -2248,67 +2253,72 @@ class ProjectTicketStore:
         # shows in the rows read below or changes the version, and the page isn't kept.
         shareable = ticket_ids is None and updated_since is None
         version = _ticket_version(workspace_id, _identifier(project_id)) if shareable else 0
-        key: tuple[Any, ...] | None = None
         with self._session("list_tickets") as session:
             # The caller's own access is checked on every read, kept page or not.
             project = self._project(session, project_id, user_id)
             configuration = _stages(project)
             if stage_id is not None:
                 _stage(configuration, stage_id)
-            if shareable:
-                board = hashlib.blake2b((project.config or "").encode(), digest_size=16).digest()
-                key = (workspace_id, project.id, project.user_id, board)
-                key += (stage_id, after, limit, owned_by)
-                kept = _kept_lane(key, version)
-                if kept is not None:
-                    return kept
-            rows = self._stage_rows(
-                session,
-                project,
-                stage_id,
-                after=self._row(session, project_id, after) if after is not None else None,
-                limit=limit + 1,
-                owned_by=owned_by,
-                ticket_ids=ticket_ids,
-                updated_since=updated_since,
-            )
-            latest_comments = self._latest_comments(session, project, rows[:limit])
-            with _ask_reads_once(session):
-                asked = [row for row in rows[:limit] if _has_needs_human(row.labels)]
-                self._human_asks_by_ticket(session, project, [row.id for row in asked])
-                self._open_ask_reads_by_ticket(session, project, asked)
-                data = [
-                    {
-                        **_ticket(row),
-                        "waiting_on": self._waiting_on(session, project, row),
-                        "latest_comment": latest_comments.get(row.id),
-                    }
-                    for row in rows[:limit]
-                ]
-            page: dict[str, Any] = {
-                **configuration.model_dump(),
-                "data": data,
-                "has_more": len(rows) > limit,
-                "last_id": rows[min(limit, len(rows)) - 1].id if rows else None,
-            }
-            if after is None:
-                # The first page carries the full match count, so a board lane can show
-                # its real size without paging through every ticket.
-                page["total"] = (
-                    self._stage_count(
-                        session,
-                        project,
-                        stage_id,
-                        owned_by=owned_by,
-                        ticket_ids=ticket_ids,
-                        updated_since=updated_since,
-                    )
-                    if page["has_more"]
-                    else len(page["data"])
+
+            def build() -> dict[str, Any]:
+                rows = self._stage_rows(
+                    session,
+                    project,
+                    stage_id,
+                    after=self._row(session, project_id, after) if after is not None else None,
+                    limit=limit + 1,
+                    owned_by=owned_by,
+                    ticket_ids=ticket_ids,
+                    updated_since=updated_since,
                 )
-        if key is not None:
-            _keep_lane(key, version, page)
-        return page
+                latest_comments = self._latest_comments(session, project, rows[:limit])
+                with _ask_reads_once(session):
+                    asked = [row for row in rows[:limit] if _has_needs_human(row.labels)]
+                    self._human_asks_by_ticket(session, project, [row.id for row in asked])
+                    self._open_ask_reads_by_ticket(session, project, asked)
+                    data = [
+                        {
+                            **_ticket(row),
+                            "waiting_on": self._waiting_on(session, project, row),
+                            "latest_comment": latest_comments.get(row.id),
+                        }
+                        for row in rows[:limit]
+                    ]
+                page: dict[str, Any] = {
+                    **configuration.model_dump(),
+                    "data": data,
+                    "has_more": len(rows) > limit,
+                    "last_id": rows[min(limit, len(rows)) - 1].id if rows else None,
+                }
+                if after is None:
+                    # The first page carries the full match count, so a board lane can show
+                    # its real size without paging through every ticket.
+                    page["total"] = (
+                        self._stage_count(
+                            session,
+                            project,
+                            stage_id,
+                            owned_by=owned_by,
+                            ticket_ids=ticket_ids,
+                            updated_since=updated_since,
+                        )
+                        if page["has_more"]
+                        else len(page["data"])
+                    )
+                return page
+
+            if not shareable:
+                return build()
+            board = hashlib.blake2b((project.config or "").encode(), digest_size=16).digest()
+            key = (workspace_id, project.id, project.user_id, board)
+            key += (stage_id, after, limit, owned_by)
+            kept = _kept_lane(key, version)
+            if kept is not None:
+                return kept
+            # Members whose lanes a write made stale together wait for one build.
+            page = _lane_flights.run((key, version), build)
+        _keep_lane(key, version, page)
+        return _copy_page(page)
 
     def search(
         self,

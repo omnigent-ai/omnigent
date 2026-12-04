@@ -29,11 +29,12 @@ import hashlib
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable, Hashable, Iterable
+from dataclasses import dataclass, field
+from typing import Any, Generic, TypeVar
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -269,6 +270,56 @@ def _with_fresh_request_id(message: Message) -> Message:
         for name, value in message.get("headers", [])
     ]
     return {**message, "headers": headers}
+
+
+_Built = TypeVar("_Built")
+
+
+@dataclass
+class _SharedBuild(Generic[_Built]):
+    done: threading.Event = field(default_factory=threading.Event)
+    value: _Built | None = None
+    succeeded: bool = False
+    waiters: int = 0
+
+
+class SharedBuilds(Generic[_Built]):
+    """
+    One build per key at a time, for synchronous code on worker threads.
+
+    A caller asking for a key another thread is building waits for that build and gets
+    its result, so readers that went stale together pay for one build. If that build
+    raised, or takes longer than *wait_s*, the caller builds its own. The result is
+    shared as is: callers that change it must copy it first.
+    """
+
+    def __init__(self, *, wait_s: float = 10.0) -> None:
+        self._wait_s = wait_s
+        self._lock = threading.Lock()
+        self._running: dict[Hashable, _SharedBuild[_Built]] = {}
+
+    def run(self, key: Hashable, build: Callable[[], _Built]) -> _Built:
+        """*build*'s result for *key*, from the build already running if there is one."""
+        with self._lock:
+            running = self._running.get(key)
+            leading = running is None
+            if running is None:
+                running = self._running[key] = _SharedBuild()
+            else:
+                running.waiters += 1
+        if not leading:
+            if running.done.wait(self._wait_s) and running.succeeded:
+                return running.value  # type: ignore[return-value]
+            return build()
+        try:
+            running.value = build()
+            running.succeeded = True
+            return running.value
+        finally:
+            with self._lock:
+                if self._running.get(key) is running:
+                    del self._running[key]
+            running.done.set()
 
 
 class PollSingleFlightMiddleware:

@@ -1959,6 +1959,47 @@ def test_members_share_one_lane_build_until_a_ticket_write(board, monkeypatch):
     assert tickets.list(project.id, user_id="alice") == rebuilt and len(builds) == 2
 
 
+def test_members_whose_lanes_went_stale_together_share_one_build(board, monkeypatch):
+    """Reads that miss together, as every member's does after a write, run one build."""
+    import threading
+    import time
+
+    tickets, projects, project = board
+    projects.add_share(project.id, "carol", user_id="alice")
+    tickets.create(project.id, CreateTicket(title="One"), TicketActor("alice"))
+    builds: list[int] = []
+    real = ProjectTicketStore._stage_rows
+
+    def held(self, *args, **kwargs):
+        builds.append(1)
+        # The first build stays open until the other member's read waits on it.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(
+            flight.waiters for flight in project_ticket_store._lane_flights._running.values()
+        ):
+            threading.Event().wait(0.01)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectTicketStore, "_stage_rows", held)
+    pages: dict[str, dict] = {}
+    readers = [
+        threading.Thread(
+            target=lambda who=who: pages.__setitem__(who, tickets.list(project.id, user_id=who))
+        )
+        for who in ("alice", "carol")
+    ]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    assert len(builds) == 1
+    assert pages["alice"] == pages["carol"]
+    # Each member gets a copy to annotate.
+    pages["carol"]["data"][0]["agents"] = ["mine"]
+    assert "agents" not in pages["alice"]["data"][0]
+    assert "agents" not in tickets.list(project.id, user_id="alice")["data"][0]
+
+
 def test_a_lane_built_across_a_write_or_past_its_time_limit_is_read_again(board, monkeypatch):
     tickets, _, project = board
     owner = TicketActor("alice")

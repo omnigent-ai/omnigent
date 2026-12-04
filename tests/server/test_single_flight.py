@@ -554,3 +554,69 @@ def test_a_sharing_change_makes_every_kept_read_stale(access_write: str) -> None
             return [first.json()["n"], kept.json()["n"], after.json()["n"]]
 
     assert asyncio.run(run()) == [1, 1, 2]
+
+
+def test_shared_builds_share_one_run_and_fall_back_when_it_fails_or_stalls():
+    import threading
+
+    from omnigent.server.single_flight import SharedBuilds
+
+    builds: SharedBuilds[str] = SharedBuilds(wait_s=5.0)
+    release = threading.Event()
+    calls: list[str] = []
+    results: dict[str, object] = {}
+
+    def leading(outcome: str):
+        def build() -> str:
+            calls.append("leader")
+            release.wait(5.0)
+            if outcome == "raise":
+                raise RuntimeError("leader failed")
+            return "shared"
+
+        return build
+
+    def follower() -> str:
+        calls.append("follower")
+        return "own"
+
+    def run(name: str, build) -> None:
+        try:
+            results[name] = builds.run("key", build)
+        except RuntimeError as exc:
+            results[name] = exc
+
+    for outcome, expected in (("ok", "shared"), ("raise", "own")):
+        calls.clear()
+        release.clear()
+        leader = threading.Thread(target=run, args=("leader", leading(outcome)))
+        leader.start()
+        while "key" not in builds._running:
+            release.wait(0.01)
+        waiter = threading.Thread(target=run, args=("waiter", follower))
+        waiter.start()
+        while builds._running["key"].waiters < 1:
+            release.wait(0.01)
+        release.set()
+        leader.join()
+        waiter.join()
+        assert results["waiter"] == expected
+        # A waiter builds only when the build it waited for failed.
+        assert calls.count("follower") == (outcome == "raise")
+    assert builds._running == {}
+
+    stalled: SharedBuilds[str] = SharedBuilds(wait_s=0.05)
+    hold = threading.Event()
+    started = threading.Event()
+
+    def slow() -> str:
+        started.set()
+        hold.wait(5.0)
+        return "slow"
+
+    leader = threading.Thread(target=lambda: stalled.run("key", slow))
+    leader.start()
+    started.wait(5.0)
+    assert stalled.run("key", lambda: "own") == "own"
+    hold.set()
+    leader.join()
