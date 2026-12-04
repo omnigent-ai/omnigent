@@ -65,9 +65,11 @@ describe("modelArgumentRows", () => {
     expect(rows[0]?.detail).toBeUndefined();
   });
 
-  it("excludes ids the handler would misapply: empty, whitespace, reset keywords, Fusion", () => {
+  it("excludes ids the handler would misapply: null, empty, whitespace, reset keywords, Fusion", () => {
     const rows = modelArgumentRows(
       [
+        // A vendor catalog can send a null id on the wire.
+        { ...option("broken", { displayName: "Broken row" }), id: null as unknown as string },
         option(""),
         option("two words"),
         option("default"),

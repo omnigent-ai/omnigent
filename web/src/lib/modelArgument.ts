@@ -45,7 +45,8 @@ export function modelArgumentRows(
   const seenIds = new Set<string>();
   for (const option of options) {
     if (option.fusion !== undefined) continue;
-    if (!/^\S+$/.test(option.id)) continue;
+    // Rows come off the wire, where a vendor catalog can send a null id.
+    if (typeof option.id !== "string" || !/^\S+$/.test(option.id)) continue;
     if (MODEL_RESET_KEYWORDS.includes(option.id.toLowerCase())) continue;
     // One row per id: the first wins, so keys never collide and no id is doubly checked.
     if (seenIds.has(option.id)) continue;
