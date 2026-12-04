@@ -154,6 +154,10 @@ def main() -> None:
 
     def create_observed_app(*args: Any, **kwargs: Any) -> FastAPI:
         app = real_create_app(*args, **kwargs)
+        # Keep background task-summary inference from consuming scripted mock responses.
+        coordinator = getattr(app.state, "background_title_coordinator", None)
+        if coordinator is not None:
+            coordinator.schedule_task_summary = lambda **_kw: None  # type: ignore[method-assign]
         app.add_middleware(
             PiStartupObservationMiddleware,
             evidence_dir=evidence_dir,
