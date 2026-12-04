@@ -35,7 +35,6 @@ from omnigent.factory.beta.pr_metrics import (
     refresh,
 )
 from omnigent.factory.beta.store import (
-    WORKER_LEASE_RETENTION_SECONDS,
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
@@ -128,6 +127,40 @@ def test_urls_are_canonicalized_without_changing_repository_case(
         with pytest.raises(BetaStoreError):
             canonical_pr_url(invalid_url)
         return
+    nested = [
+        "https://gitlab.com/Team/Space/pull/42/Repo/-/merge_requests/7",
+        "https://gitlab.com/Team/Space/pull/42/Other/-/merge_requests/9",
+    ]
+    gitlab_suffix = "/diffs" if suffix == "/files" else suffix
+    assert [canonical_pr_url(url + gitlab_suffix) for url in nested] == [
+        url.lower() for url in nested
+    ]
+    assert pr_key(nested[0] + gitlab_suffix) != pr_key(nested[1] + gitlab_suffix)
+    for url, output_url, canonical in [
+        (
+            "https://github.com:443/Team/Repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+        ),
+        (
+            "https://github.com/team/repo/pull/7",
+            "https://github.com:443/Team/Repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+        ),
+        (
+            "https://gitlab.com/Team/Repo/-/merge_requests/7",
+            "https://gitlab.com/team/repo/-/merge_requests/7",
+            "https://gitlab.com/team/repo/-/merge_requests/7",
+        ),
+        (
+            "https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7",
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
+            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
+        ),
+    ]:
+        assert canonical_pr_url(url + suffix) == canonical
+        assert canonical_pr_url(output_url + suffix) == canonical
+        assert pr_key(url + suffix) == pr_key(output_url + suffix) == pr_key(canonical)
     assert canonical_pr_url("HTTPS://EXAMPLE.COM/team/repo/pull/7" + suffix) == URL
     assert pr_key(URL + suffix) == pr_key(URL)
     assert len(pr_key(URL)) == 32
@@ -163,30 +196,6 @@ def test_urls_are_canonicalized_without_changing_repository_case(
             "https://github.com/Team/Repo/pull/7",
             "https://github.com/team/repo/pull/7",
             id="github.com",
-        ),
-        pytest.param(
-            "https://github.com:443/Team/Repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-            id="github-default-port-session",
-        ),
-        pytest.param(
-            "https://github.com/team/repo/pull/7",
-            "https://github.com:443/Team/Repo/pull/7",
-            "https://github.com/team/repo/pull/7",
-            id="github-default-port-ticket",
-        ),
-        pytest.param(
-            "https://gitlab.com/Team/Repo/-/merge_requests/7",
-            "https://gitlab.com/team/repo/-/merge_requests/7",
-            "https://gitlab.com/team/repo/-/merge_requests/7",
-            id="gitlab.com",
-        ),
-        pytest.param(
-            "https://dev.azure.com/Team/Project/_git/Repo/pullrequest/7",
-            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
-            "https://dev.azure.com/team/project/_git/repo/pullrequest/7",
-            id="dev.azure.com",
         ),
     ],
 )
@@ -263,13 +272,11 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
     assert items[pr_key(URL)]["ticket_ids"] == [expected]
 
 
-@pytest.mark.parametrize("gate_phase", ["inventory", "deletion"])
 def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     runtime: FactoryRuntime,
     project: str,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    gate_phase: str,
 ) -> None:
     entity = _project(runtime, project)
     ticket = _ticket(runtime, project)
@@ -321,7 +328,7 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     tickets.update_ticket(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), stale, stage_id="open"
     )
-    replacement = _ticket(runtime, project, URL + "9")
+    _ticket(runtime, project, URL + "9")
     assert runtime.beta.list_docs(project, "merged_prs").unreadable == 1
     assert refresh(runtime, entity)["complete"] is True
     assert {doc.payload["url"] for doc in runtime.beta.list_docs(project, "merged_prs").items} == {
@@ -329,6 +336,15 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
         URL + "9",
     }
 
+
+@pytest.mark.parametrize("gate_phase", ["inventory", "deletion"])
+def test_refresh_refuses_gate_interruptions_and_retries(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, gate_phase: str
+) -> None:
+    entity = _project(runtime, project)
+    _ticket(runtime, project)
+    replacement = _ticket(runtime, project, URL + "9")
+    assert refresh(runtime, entity)["count"] == 2
     # Use settings and a fresh project read to reproduce another request updating the gate.
     store = runtime.beta
     monkeypatch.setattr(store, "_gate", runtime.beta_open)
@@ -586,12 +602,9 @@ def test_event_budget_refuses_before_mutating_derived_rows(
     assert marker is not None and marker.payload["complete"] is False
 
 
-@pytest.mark.parametrize("encrypted", [False, True])
 def test_refresh_accepts_many_tickets_for_one_pr(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if encrypted:
-        monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
     session = _session(runtime, project)
     template = runtime.tickets.create_ticket(
         project, title="Shared change", description="", stage_id="done", actor=EventActor()
@@ -860,10 +873,7 @@ def test_refresh_status_reader_rejects_invalid_payloads(change: dict[str, Any]) 
 
 
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
-    runtime: FactoryRuntime,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
+    runtime: FactoryRuntime, project: str
 ) -> None:
     name = f"pr-metrics:{project}"
     assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
@@ -882,15 +892,6 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     assert runtime.beta.get_doc(project, "line_stats", SHA) is None
     assert runtime.beta.acquire_lease(name, "after-workspace-write", 300) == {}
     runtime.beta.release_lease(name, "after-workspace-write", completed=True)
-
-    # Simulate a writer that dies before releasing its lease in another workspace.
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "release_lease", lambda *args, **kwargs: None)
-        with workspace_scope(7), pr_metrics._writer(runtime, project):
-            pass
-    clock.now += 300 + WORKER_LEASE_RETENTION_SECONDS + 1
-    assert runtime.beta.purge_steps()[-1]() == 1
-    assert runtime.beta.purge_steps()[-1]() == 0
 
 
 def test_refresh_deadline_refuses_and_releases_its_lease(

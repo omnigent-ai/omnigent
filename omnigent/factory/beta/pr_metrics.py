@@ -151,17 +151,21 @@ def canonical_pr_url(url: str) -> str:
     except ValueError as exc:
         raise BetaStoreError("A PR URL must have a valid hostname and port") from exc
     path = match[3]
-    pr = _PR_PATH.match(path)
-    if pr is not None and re.fullmatch(r"[0-9]+", pr[1]) is None:
-        raise BetaStoreError("A PR number must occupy a whole path segment")
-    canonical = f"{authority.scheme}://{normalized_authority}{(pr[0] if pr else path).rstrip('/')}"
     instances = EnvInstances()
-    parsed = resolve_pr_url(canonical, instances)
-    # The resolver also accepts GitHub-style paths on unrecognized hosts.
-    if parsed is not None:
-        descriptor = provider(parsed.provider)
-        if descriptor is not None and descriptor.matches_host(normalized_authority, instances):
-            return parsed.url
+    # Give providers the complete namespace before trying generic subpath removal.
+    for trim_subpath in (False, True):
+        if trim_subpath:
+            pr = _PR_PATH.match(path)
+            if pr is not None and re.fullmatch(r"[0-9]+", pr[1]) is None:
+                raise BetaStoreError("A PR number must occupy a whole path segment")
+            path = pr[0] if pr else path
+        canonical = f"{authority.scheme}://{normalized_authority}{path.rstrip('/')}"
+        parsed = resolve_pr_url(canonical, instances)
+        # The resolver also accepts GitHub-style paths on unrecognized hosts.
+        if parsed is not None:
+            descriptor = provider(parsed.provider)
+            if descriptor is not None and descriptor.matches_host(normalized_authority, instances):
+                return parsed.url
     return canonical
 
 
