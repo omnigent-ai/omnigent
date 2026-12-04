@@ -1217,3 +1217,34 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
         app.state.factory = factory
         await app.state.session_inputs.shutdown()
         await runner.aclose()
+
+
+@pytest.mark.parametrize(
+    ("cap", "damaged", "status"),
+    [(None, False, 200), (LEVEL_EDIT, False, 200), (LEVEL_READ, True, 403)],
+    ids=["uncapped", "capped", "unreadable"],
+)
+async def test_factory_cap_checks_reuse_the_verified_origin_labels(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int | None,
+    damaged: bool,
+    status: int,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, cap)
+    if damaged:
+        _damage_cap(db_uri, agent, "3")
+    get_labels = SqlAlchemyConversationStore.get_labels
+
+    def labels(store: Any, session_id: str, keys: tuple[str, ...] | None = None) -> dict[str, str]:
+        assert keys != (_TURN_LEVEL_CAP_LABEL,), "The verified origin already contains the cap"
+        return get_labels(store, session_id, keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_labels", labels)
+    response = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert response.status_code == status, response.text
+    if damaged:
+        assert "can't be read" in response.text
