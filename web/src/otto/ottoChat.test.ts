@@ -182,6 +182,21 @@ describe("Otto's chat", () => {
     expect(entries[0]).toMatchObject({ text: "Kept", receipts: [] });
   });
 
+  it("shows a told message by its origin, even when the call isn't in the items", () => {
+    const entries = toOttoChatEntries([
+      doorbell(),
+      message("assistant", "Working note."),
+      message("assistant", "The Lead replied: the build is queued.", { origin: "tell_person" }),
+    ]);
+    expect(entries).toEqual([
+      expect.objectContaining({
+        kind: "otto",
+        text: "The Lead replied: the build is queued.",
+        background: true,
+      }),
+    ]);
+  });
+
   it("shows nothing for a tell the server refused, since nothing was written", () => {
     const entries = toOttoChatEntries([
       doorbell(),

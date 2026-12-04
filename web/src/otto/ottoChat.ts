@@ -8,7 +8,8 @@
 // calls and replies to agents belong in Activity, never in the chat.
 //
 // The server writes each `tell_person` as its own assistant message, its text followed by a
-// receipt block per reference, and only when the call is valid. That message is what shows.
+// receipt block per reference, and only when the call is valid. That message is what shows:
+// it carries `origin: "tell_person"`, or, from a server without the marker, the call's text.
 import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
 import { automaticContentKind } from "@/lib/backgroundTurns";
 import { isErrorItem, isFunctionCallItem, isMessageItem } from "@/lib/conversationItems";
@@ -17,6 +18,8 @@ import { isInAppPath } from "./ottoApi";
 export const TELL_PERSON_TOOL = "tell_person";
 export const PROPOSE_TOOL = "assistant_propose";
 export const SEND_TOOL = "assistant_send";
+/** The origin of the message the server writes for each `tell_person`. */
+export const TELL_ORIGIN = "tell_person";
 
 /** One quiet line under an Otto message: who it messaged or heard from. */
 export interface OttoReceipt {
@@ -266,7 +269,8 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
 
     if (isMessageItem(item) && item.role === "assistant") {
       const text = messageText(item);
-      if (text && (!background || told.has(text))) {
+      const isTold = item.origin === TELL_ORIGIN || told.has(text);
+      if (text && (!background || isTold)) {
         turn.entries.push({
           kind: "otto",
           id: item.id,
