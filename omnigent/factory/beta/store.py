@@ -160,6 +160,9 @@ WORKER_LEASE_RETENTION_SECONDS = 7 * 86_400
 #: Most projects one deleted-project page checks.
 SWEEP_PAGE_MAX = 100
 
+# Each sweep seek reads one primary-key range entry.
+SWEEP_SEEK_MAX_EXECUTION_MS = 1000
+
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
@@ -1918,12 +1921,22 @@ class SqlAlchemyBetaFactoryStore:
                 columns = (model.workspace_id, model.project_id)
                 stmt = (
                     select(*columns)
-                    .prefix_with(_HINT, dialect="mysql")
+                    .prefix_with(
+                        f"/*+ MAX_EXECUTION_TIME({SWEEP_SEEK_MAX_EXECUTION_MS}) */",
+                        dialect="mysql",
+                    )
+                    .prefix_with(
+                        "/* queryName=omnigent.factory.beta.store."
+                        f"next_{model.__tablename__}_project */",
+                        dialect="mysql",
+                    )
                     .with_hint(model, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                 )
                 if cursor is not None:
                     stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
-                row = session.execute(stmt.order_by(*columns).limit(1)).first()
+                row = session.execute(
+                    stmt.order_by(*cast(Table, model.__table__).primary_key.columns).limit(1)
+                ).first()
                 if row is None:
                     table_index, cursor = table_index + 1, None
                     continue

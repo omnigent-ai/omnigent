@@ -108,6 +108,13 @@ NOTIFICATION_STATES = frozenset(
     }
 )
 
+# The activity watermark reads at most EVENT_PAGE_MAX primary keys.
+ACTIVITY_COUNTER_MAX_EXECUTION_MS = 1000
+# Each notification payload page contains at most OUTBOX_PAGE_MAX rows.
+NOTIFICATION_PAGE_MAX_EXECUTION_MS = 1000
+# Session membership checks use at most SESSION_PAGE_MAX primary keys.
+SESSION_LOOKUP_MAX_EXECUTION_MS = 1000
+
 #: Largest page each listing returns.
 TICKET_PAGE_MAX = 100
 EVENT_PAGE_MAX = 100
@@ -608,6 +615,14 @@ class SqlAlchemyProjectTicketStore:
         with self._session("watch_ticket_activity") as session:
             rows = session.execute(
                 select(SqlProjectTicket.id, SqlProjectTicket.next_event_position)
+                .prefix_with(
+                    f"/*+ MAX_EXECUTION_TIME({ACTIVITY_COUNTER_MAX_EXECUTION_MS}) */",
+                    dialect="mysql",
+                )
+                .prefix_with(
+                    "/* queryName=omnigent.factory.ticket_store.watch_ticket_activity */",
+                    dialect="mysql",
+                )
                 .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                 .where(
                     SqlProjectTicket.workspace_id == current_workspace_id(),
@@ -1422,6 +1437,14 @@ class SqlAlchemyProjectTicketStore:
         table = SqlProjectTicketEvent
         query = (
             select(table)
+            .prefix_with(
+                f"/*+ MAX_EXECUTION_TIME({NOTIFICATION_PAGE_MAX_EXECUTION_MS}) */",
+                dialect="mysql",
+            )
+            .prefix_with(
+                "/* queryName=omnigent.factory.ticket_store.select_ticket_notification_page */",
+                dialect="mysql",
+            )
             .with_hint(table, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 table.workspace_id == workspace,
@@ -1483,11 +1506,19 @@ class SqlAlchemyProjectTicketStore:
             )
 
         def write(session: Session) -> bool:
-            statement = update(SqlProjectTicketEvent).where(
-                SqlProjectTicketEvent.workspace_id == event.workspace_id,
-                SqlProjectTicketEvent.project_id == event.project_id,
-                SqlProjectTicketEvent.ticket_id == event.ticket_id,
-                SqlProjectTicketEvent.id == event.id,
+            statement = (
+                update(SqlProjectTicketEvent)
+                .prefix_with(
+                    "/* queryName=omnigent.factory.ticket_store."
+                    "update_ticket_notification_state */",
+                    dialect="mysql",
+                )
+                .where(
+                    SqlProjectTicketEvent.workspace_id == event.workspace_id,
+                    SqlProjectTicketEvent.project_id == event.project_id,
+                    SqlProjectTicketEvent.ticket_id == event.ticket_id,
+                    SqlProjectTicketEvent.id == event.id,
+                )
             )
             if expected_states is not None:
                 statement = statement.where(
@@ -1687,6 +1718,15 @@ class SqlAlchemyProjectTicketStore:
                     self._session_ids.to_public,
                     session.scalars(
                         select(SqlProjectTicketSession.session_id)
+                        .prefix_with(
+                            f"/*+ MAX_EXECUTION_TIME({SESSION_LOOKUP_MAX_EXECUTION_MS}) */",
+                            dialect="mysql",
+                        )
+                        .prefix_with(
+                            "/* queryName=omnigent.factory.ticket_store."
+                            "select_linked_ticket_sessions */",
+                            dialect="mysql",
+                        )
                         .with_hint(
                             SqlProjectTicketSession, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
                         )
@@ -1876,7 +1916,16 @@ def _delete_child_batch(
     )
     ids = list(session.execute(batch).scalars())
     if ids:
-        session.execute(delete(model).where(*_child_filter(model, key), order.in_(ids)))
+        query_name = (
+            "delete_ticket_events" if model is SqlProjectTicketEvent else "delete_ticket_sessions"
+        )
+        session.execute(
+            delete(model)
+            .prefix_with(
+                f"/* queryName=omnigent.factory.ticket_store.{query_name} */", dialect="mysql"
+            )
+            .where(*_child_filter(model, key), order.in_(ids))
+        )
     return len(ids)
 
 
