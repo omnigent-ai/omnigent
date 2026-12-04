@@ -35,7 +35,6 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.ticket_store import (
@@ -806,24 +805,6 @@ async def test_factory_routes_act_at_a_capped_sessions_level(
     assert started.status_code == 200, started.text
 
 
-def _record_owner_checks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[tuple[str | None, str | None, int | None, bool]]:
-    """Record each Factory caller whose ``is_owner`` is read: its source session, user,
-    cap and the answer."""
-    checks: list[tuple[str | None, str | None, int | None, bool]] = []
-    is_owner = FactoryCaller.is_owner.fget
-    assert is_owner is not None
-
-    def spy(caller: FactoryCaller) -> bool:
-        owner = is_owner(caller)
-        checks.append((caller.source_session_id, caller.user_id, caller.level_cap, owner))
-        return owner
-
-    monkeypatch.setattr(FactoryCaller, "is_owner", property(spy))
-    return checks
-
-
 async def _identities(
     client: httpx.AsyncClient,
     project_id: str,
@@ -847,32 +828,10 @@ async def _identities(
 
 
 @pytest.mark.parametrize("cap", [LEVEL_EDIT, LEVEL_READ], ids=["editor", "viewer"])
-async def test_a_capped_session_running_as_the_owner_is_never_the_owner(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    cap: int,
-) -> None:
-    """A turn someone outside the project starts runs as the owner's user, at its
-    session's cap. That caller is never the owner, over HTTP or through the tools, so
-    owner-only rules and views treat it like anyone else at its level."""
-    client = client_for("factory")
-    _with_tools(client, db_uri)
-    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    capped = await _created_session(client, db_uri, project_id, cap)
-    uncapped = await _created_session(client, db_uri, project_id, None)
-    checks = _record_owner_checks(monkeypatch)
-    for agent, level_cap, owner in ((capped, cap, False), (uncapped, None, True)):
-        session_id, _token = _session_of(agent)
-        for how in ("http", "tool"):
-            checks.clear()
-            await _identities(client, project_id, agent, how)
-            assert checks and set(checks) == {(session_id, ALICE, level_cap, owner)}, (how, checks)
-
-
 async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    cap: int,
 ) -> None:
     """A capped session running as the owner sees no owner-only role settings or
     agent reference over HTTP and through tools. The owner's uncapped session
@@ -880,13 +839,21 @@ async def test_a_capped_session_running_as_the_owner_sees_no_owner_only_settings
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    capped = await _created_session(client, db_uri, project_id, cap)
     uncapped = await _created_session(client, db_uri, project_id, None)
     for how in ("http", "tool"):
         shown = await _identities(client, project_id, capped, how)
         assert {role["name"] for role in shown} == {"Lead", "Reviewer"}, (how, shown)
         for role in shown:
             assert "agent_id" not in role and role["session_overrides"] == {}, (how, role)
+        if how == "http":
+            denied = await client.post(
+                f"/v1/projects/{project_id}/identities", json={"name": "Worker"}, headers=capped
+            )
+            assert denied.status_code == 403, denied.text
+        else:
+            failed, output = await _call(client, capped, "identity_create", name="Worker")
+            assert failed and ("owner" in str(output) or "Manager" in str(output)), output
         written = json.dumps(shown)
         assert IDENTITY_AGENT_ID not in written and "/work/reviewer" not in written, (how, shown)
         owned = await _identities(client, project_id, uncapped, how)
@@ -1033,42 +1000,6 @@ async def test_a_capped_session_doesnt_run_while_factory_is_off(
     assert before is not None
     try:
         _turn_factory(client, factory, off)
-
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-
-        from omnigent.server.scheduled import fire
-        from tests.server.scheduled.test_fire import FakeScheduledTaskStore, _deps, _task
-
-        for kind in ("automation", "timer"):
-            task = _task(
-                kind=kind,
-                agent_id=before.agent_id,
-                session_id=capped_id,
-                session_mode="continue",
-                host_id=host_id,
-                user_id=ALICE,
-                workspace=before.workspace,
-                prompt="Scheduled input",
-            )
-            deps = _deps(
-                FakeScheduledTaskStore(),
-                conversation_store=store,
-                app_state=app.state,
-                runner_router=app.state.runner_router,
-            )
-            dispatch = fire._make_reuse_dispatch(deps)
-            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
-                await dispatch(before, task)
-            with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
-                await fire._send_prompt(deps, before, runner, task)
-            if kind == "automation":
-                with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
-                    await fire._continue_session(
-                        deps, task, dispatch, SimpleNamespace(check=AsyncMock())
-                    )
-        assert "Scheduled input" not in json.dumps(forwarded)
-        assert store.get_conversation(capped_id).labels == before.labels
 
         # A person's message and the agent's own start no turn.
         for headers in (HEADERS, capped):
@@ -1763,6 +1694,190 @@ async def test_a_token_only_child_message_checks_its_parent_only_while_factory_m
             await poll_until_async(
                 lambda: "The control child's work" in json.dumps(forwarded), timeout_s=5
             )
+    finally:
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
+
+
+async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner import turn_routing
+    from tests.server.routes.test_factory_identity_sessions import NATIVE_AGENT_ID
+
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    capped = await _created_session(
+        client, db_uri, project_id, LEVEL_EDIT, agent_id=NATIVE_AGENT_ID
+    )
+    source_id, _token = _session_of(capped)
+    peer = await _created_session(client, db_uri, project_id, None)
+    independent = await _created_session(client, db_uri, project_id, None)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.replace_runner_id(_session_of(peer)[0], store.get_conversation(source_id).runner_id)
+    app, forwarded, runner = _deliveries(client, capped, monkeypatch)
+    monkeypatch.setattr(
+        turn_routing,
+        "resolve_turn_route",
+        AsyncMock(
+            return_value=turn_routing.TurnRouteDecision(
+                action="route", rationale="Use the selected model", model="routed-model"
+            )
+        ),
+    )
+    monkeypatch.setattr(turn_routing, "schedule_replay", lambda *args, **kwargs: None)
+    monkeypatch.setattr(turn_routing, "_apply_routed_model", AsyncMock())
+    responses: list[httpx.Response] = []
+
+    async def recorded(response: httpx.Response) -> None:
+        responses.append(response)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=client._transport,
+            base_url="http://test",
+            headers=_runner_of(capped),
+            event_hooks={"response": [recorded]},
+        ) as agent_client:
+            resolve = turn_routing.make_server_relay_resolver(agent_client, bridge_dir=tmp_path)
+            verdict = await resolve(
+                source_id,
+                turn_routing.TurnRouteRequest(
+                    harness="claude-native",
+                    prompt="Replay this first prompt",
+                    turn_id="first",
+                    model="launch-model",
+                ),
+            )
+            assert verdict.action == "route"
+            pending = turn_routing.read_pending_replay(tmp_path)
+            assert pending is not None
+            turn_routing.write_turn_routing_marker(
+                tmp_path, session_id=source_id, decision_id=verdict.decision_id
+            )
+            if getattr(verdict, "replay_id", None) is not None:
+                assert verdict.replay_id is not None
+                replay_headers = {"X-Omnigent-Routing-Replay": verdict.replay_id}
+                for destination, text in (
+                    (source_id, "An altered first prompt"),
+                    (_session_of(peer)[0], "Replay this first prompt"),
+                    (_session_of(independent)[0], "Replay this first prompt"),
+                ):
+                    denied = await agent_client.post(
+                        f"/v1/sessions/{destination}/events",
+                        headers=replay_headers,
+                        json={
+                            "type": "message",
+                            "model_override": "routed-model",
+                            "data": {
+                                "role": "user",
+                                "stable_id": verdict.replay_id,
+                                "content": [{"type": "input_text", "text": text}],
+                            },
+                        },
+                    )
+                    assert denied.status_code == 403, denied.text
+                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
+
+                forged = await client.patch(
+                    f"/v1/sessions/{source_id}",
+                    json={"labels": {TURN_ROUTING_REPLAY_LABEL: "forged"}},
+                    headers=HEADERS,
+                )
+                assert forged.status_code == 400, forged.text
+            # Recovery calls the real _deliver_prompt with the saved replay record.
+            await turn_routing._recover_pending_replay(
+                source_id,
+                pending=pending,
+                bridge_dir=tmp_path,
+                server_client=agent_client,
+                ready=lambda: True,
+            )
+            event_responses = [r for r in responses if r.request.url.path.endswith("/events")]
+            assert event_responses and event_responses[-1].status_code == 202, [
+                (r.status_code, r.text) for r in event_responses
+            ]
+            await poll_until_async(lambda: "Replay this first prompt" in json.dumps(forwarded))
+            assert turn_routing.read_pending_replay(tmp_path) is None
+            assert _cap_label(db_uri, source_id) == str(LEVEL_EDIT)
+            for destination in (source_id, _session_of(peer)[0], _session_of(independent)[0]):
+                assert not await turn_routing._deliver_prompt(
+                    destination, prompt="An independent turn", server_client=agent_client
+                )
+    finally:
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("bindings", [50, 51])
+@pytest.mark.parametrize("operation", ["create-child", "child-message", "wake"])
+async def test_uncapped_runner_history_also_limits_child_work(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    bindings: int,
+    operation: str,
+) -> None:
+    from omnigent.runner.subagent_work import _deliver_subagent_wake_post
+
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = await _created_session(client, db_uri, project_id, None)
+    parent_id, _token = _session_of(parent)
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_id = store.get_conversation(parent_id).runner_id
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent_id,
+        agent_id=IDENTITY_AGENT_ID,
+        runner_id=runner_id,
+        project_id=project_id,
+    )
+    for _index in range(bindings - 2):
+        history = store.create_conversation(runner_id=runner_id)
+        store.update_conversation(history.id, archived=True)
+    app, forwarded, runner = _deliveries(client, parent, monkeypatch)
+    responses: list[int] = []
+
+    async def recorded(response: httpx.Response) -> None:
+        responses.append(response.status_code)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=client._transport,
+            base_url="http://test",
+            headers=_runner_of(parent),
+            event_hooks={"response": [recorded]},
+        ) as agent:
+            before = _all_session_ids(db_uri)
+            if operation == "create-child":
+                response = await agent.post(
+                    "/v1/sessions",
+                    json={
+                        "agent_id": IDENTITY_AGENT_ID,
+                        "parent_session_id": parent_id,
+                    },
+                )
+                accepted = response.status_code == 201
+            elif operation == "child-message":
+                response = await agent.post(
+                    f"/v1/sessions/{child.id}/events", json=_message("Start child")
+                )
+                accepted = response.status_code == 202
+            else:
+                accepted = await _deliver_subagent_wake_post(
+                    agent, parent_id, "[System: child finished]"
+                )
+            assert accepted is (bindings == 50), responses
+            if bindings == 51:
+                assert responses == [403]
+                assert _all_session_ids(db_uri) == before
+                assert not forwarded
     finally:
         await app.state.session_inputs.shutdown()
         await runner.aclose()

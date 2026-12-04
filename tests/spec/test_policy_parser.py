@@ -736,8 +736,11 @@ policies:
 
 
 @pytest.mark.parametrize("definition", ["1", {"initial": "1"}, {"values": ["1", "2"]}])
-def test_declarative_labels_cannot_declare_the_session_cap(definition: Any) -> None:
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+@pytest.mark.parametrize("replay", [False, True], ids=["cap", "routing-replay"])
+def test_declarative_labels_cannot_declare_the_session_cap(definition: Any, replay: bool) -> None:
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL, TURN_ROUTING_REPLAY_LABEL
+
+    key = TURN_ROUTING_REPLAY_LABEL if replay else TURN_LEVEL_CAP_LABEL
 
     with pytest.raises(OmnigentError, match="server-internal"):
-        _parse_guardrails({"labels": {TURN_LEVEL_CAP_LABEL: definition}})
+        _parse_guardrails({"labels": {key: definition}})

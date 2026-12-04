@@ -319,6 +319,7 @@ class TurnRouteDecision:
     model: str | None = None
     terminal: bool = False
     decision_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    replay_id: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize to the response shape the hook reads.
@@ -331,6 +332,7 @@ class TurnRouteDecision:
             "rationale": self.rationale,
             "terminal": self.terminal,
             "decision_id": self.decision_id,
+            **({"replay_id": self.replay_id} if self.replay_id else {}),
         }
 
     @classmethod
@@ -354,6 +356,7 @@ class TurnRouteDecision:
             model=model,
             terminal=bool(payload.get("terminal")),
             decision_id=decision_id if isinstance(decision_id, str) else str(uuid.uuid4()),
+            replay_id=_opt_str(payload.get("replay_id")),
         )
 
 
@@ -939,6 +942,7 @@ def make_server_relay_resolver(
                 prompt=req.prompt,
                 blocked_turn_id=req.turn_id,
                 model=decision.model,
+                replay_id=decision.replay_id,
             )
             schedule_replay(
                 session_id,
@@ -948,6 +952,7 @@ def make_server_relay_resolver(
                 server_client=server_client,
                 harness=harness or req.harness,
                 model=decision.model,
+                replay_id=decision.replay_id,
             )
         return decision
 
@@ -971,6 +976,7 @@ class PendingReplay:
     prompt: str
     blocked_turn_id: str | None = None
     model: str | None = None
+    replay_id: str | None = None
 
 
 def write_pending_replay(
@@ -980,6 +986,7 @@ def write_pending_replay(
     prompt: str,
     blocked_turn_id: str | None,
     model: str | None = None,
+    replay_id: str | None = None,
 ) -> bool:
     """Record that *prompt* is owed a replay.
 
@@ -999,6 +1006,7 @@ def write_pending_replay(
         "blocked_turn_id": blocked_turn_id,
         "model": model,
         "written_at": time.time(),
+        **({"replay_id": replay_id} if replay_id else {}),
     }
     try:
         path.write_text(json.dumps(body), encoding="utf-8")
@@ -1034,6 +1042,7 @@ def read_pending_replay(bridge_dir: Path) -> PendingReplay | None:
         prompt=prompt,
         blocked_turn_id=_opt_str(raw.get("blocked_turn_id")),
         model=_opt_str(raw.get("model")),
+        replay_id=_opt_str(raw.get("replay_id")),
     )
 
 
@@ -1059,6 +1068,7 @@ def schedule_replay(
     server_client: Any,
     harness: str | None = None,
     model: str | None = None,
+    replay_id: str | None = None,
     idle: Callable[[str | None], bool] | None = None,
 ) -> asyncio.Task[None]:
     """Arm the replay of a prompt the hook is about to block.
@@ -1122,6 +1132,7 @@ def schedule_replay(
             server_client=server_client,
             harness=harness,
             model=model,
+            replay_id=replay_id,
             idle=idle,
         ),
         name=f"turn-routing-replay-{session_id}",
@@ -1137,6 +1148,7 @@ async def _replay(
     server_client: Any,
     harness: str | None,
     model: str | None,
+    replay_id: str | None,
     idle: Callable[[str | None], bool] | None,
 ) -> None:
     """Run the replay handshake and deliver the prompt. See
@@ -1167,7 +1179,7 @@ async def _replay(
         )
     await _apply_routed_model(session_id, bridge_dir=bridge_dir, harness=harness, model=model)
     if not await _deliver_prompt(
-        session_id, prompt=prompt, server_client=server_client, model=model
+        session_id, prompt=prompt, server_client=server_client, model=model, replay_id=replay_id
     ):
         _logger.warning(
             "route-turn: the routed model is applied for session=%s but the prompt "
@@ -1185,6 +1197,7 @@ async def _deliver_prompt(
     prompt: str,
     server_client: Any,
     model: str | None = None,
+    replay_id: str | None = None,
 ) -> bool:
     """POST *prompt* as a normal user turn on the events path.
 
@@ -1204,11 +1217,16 @@ async def _deliver_prompt(
     }
     if model:
         body["model_override"] = model
+    options: dict[str, Any] = {}
+    if replay_id:
+        body["data"]["stable_id"] = replay_id
+        options["headers"] = {"X-Omnigent-Routing-Replay": replay_id}
     try:
         resp = await server_client.post(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
             json=body,
             timeout=60.0,
+            **options,
         )
         resp.raise_for_status()
     except Exception:
@@ -1313,6 +1331,7 @@ async def _recover_pending_replay(
         prompt=pending.prompt,
         server_client=server_client,
         model=pending.model,
+        replay_id=pending.replay_id,
     ):
         return
     clear_pending_replay(bridge_dir)

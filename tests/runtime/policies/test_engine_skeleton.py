@@ -305,18 +305,22 @@ def test_stores_label_defs_and_timeout(
 
 
 @pytest.mark.parametrize("existing", [None, "2"])
+@pytest.mark.parametrize("replay", [False, True], ids=["cap", "routing-replay"])
 def test_policy_writes_cannot_set_or_change_the_session_cap(
     engine: PolicyEngine,
     conversation_store: SqlAlchemyConversationStore,
     existing: str | None,
+    replay: bool,
 ) -> None:
     from omnigent.errors import OmnigentError
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL, TURN_ROUTING_REPLAY_LABEL
+
+    key = TURN_ROUTING_REPLAY_LABEL if replay else TURN_LEVEL_CAP_LABEL
 
     if existing is not None:
-        conversation_store.set_labels(engine._conversation_id, {TURN_LEVEL_CAP_LABEL: existing})
+        conversation_store.set_labels(engine._conversation_id, {key: existing})
     before = dict(conversation_store.get_conversation(engine._conversation_id).labels)
     with pytest.raises(OmnigentError, match="server-internal"):
-        engine.apply_label_writes({"ordinary": "new", TURN_LEVEL_CAP_LABEL: "1"})
+        engine.apply_label_writes({"ordinary": "new", key: "1"})
     assert conversation_store.get_conversation(engine._conversation_id).labels == before
     assert "ordinary" not in engine.labels

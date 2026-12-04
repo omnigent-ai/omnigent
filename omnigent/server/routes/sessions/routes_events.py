@@ -1322,6 +1322,12 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        from omnigent.server.routing_replay import REPLAY_HEADER
+
+        if isinstance(body, list) and REPLAY_HEADER in request.headers:
+            raise OmnigentError(
+                "A routed replay must be a single message", code=ErrorCode.INVALID_INPUT
+            )
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(
@@ -1371,13 +1377,25 @@ def register_events_routes(
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            return await _post_event_impl(
+            result = await _post_event_impl(
                 request,
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
             )
+            replay = getattr(request.state, "routing_replay", None)
+            if replay is not None:
+                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
+
+                await asyncio.to_thread(
+                    conversation_store.replace_label_if,
+                    replay[0],
+                    TURN_ROUTING_REPLAY_LABEL,
+                    expected=replay[1],
+                    value=None,
+                )
+            return result
 
     router.include_router(event_router)
 
@@ -1671,6 +1689,15 @@ def register_events_routes(
             await _refuse_unrunnable_capped_session(request, conv, checked_caps)
         if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             refuse_capped_source(conv, "start other sessions")
+        routing_replay = None
+        if isinstance(request, Request):
+            from omnigent.server.routing_replay import REPLAY_HEADER, verified_replay
+
+            if REPLAY_HEADER in request.headers:
+                routing_replay = verified_replay(request, conv, body)
+                if routing_replay is None:
+                    raise OmnigentError("Invalid routed prompt replay", code=ErrorCode.FORBIDDEN)
+                request.state.routing_replay = (conv.id, routing_replay)
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES
             and body.type not in _STOPPING_EVENT_TYPES
@@ -1789,17 +1816,21 @@ def register_events_routes(
                 "A session with a level cap can't send messages to other sessions",
                 code=ErrorCode.FORBIDDEN,
             )
-        elif isinstance(request, Request) and (
-            (
-                starts_turn
-                and not (
-                    body.type == _CLEAR_TYPE
-                    and has_level_cap(conv.labels)
-                    and hosted_by_requesting_runner(request, conv)
+        elif (
+            isinstance(request, Request)
+            and routing_replay is None
+            and (
+                (
+                    starts_turn
+                    and not (
+                        body.type == _CLEAR_TYPE
+                        and has_level_cap(conv.labels)
+                        and hosted_by_requesting_runner(request, conv)
+                    )
                 )
+                or body.type in _CHILD_REGISTRATION_EVENT_TYPES
+                or not hosted_by_requesting_runner(request, conv)
             )
-            or body.type in _CHILD_REGISTRATION_EVENT_TYPES
-            or not hosted_by_requesting_runner(request, conv)
         ):
             # Hosting a destination permits reports, not input that would start
             # an independent session with more authority.

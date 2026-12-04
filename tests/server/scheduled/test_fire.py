@@ -6020,3 +6020,35 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "is_meta": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["automation", "timer"])
+async def test_disabled_factory_refuses_capped_scheduled_input_before_dispatch(kind: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.errors import OmnigentError
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    conv = _continued_session(labels={TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    task = _continuing_task(kind=kind)
+    store = _ExistingConversationStore(conv)
+    deps = _deps(
+        FakeScheduledTaskStore(), conversation_store=store, app_state=SimpleNamespace(factory=None)
+    )
+    runner = SimpleNamespace(post=AsyncMock())
+    dispatch = fire_mod._make_reuse_dispatch(deps)
+    with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+        await dispatch(conv, task)
+    with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+        await fire_mod._send_prompt(deps, conv, runner, task)
+    if kind == "automation":
+        with pytest.raises(OmnigentError, match=FACTORY_OFF_REFUSAL):
+            await fire_mod._continue_session(
+                deps, task, dispatch, SimpleNamespace(check=AsyncMock())
+            )
+    runner.post.assert_not_called()
+    assert not store.created and not store.updated
+    assert conv.labels == {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)}
