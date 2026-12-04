@@ -25,6 +25,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from opentelemetry import context as otel_context
 from pydantic import BaseModel
 from sqlalchemy.exc import StatementError
 from starlette.datastructures import MutableHeaders
@@ -39,6 +40,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.utils import StatementTally, tally_statements
 from omnigent.debug_logging import (
+    ATTRIBUTION_CONTEXT_VARS,
     add_audit_attrs,
     audit_event_logger,
     current_request_audit_attrs,
@@ -86,6 +88,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.runtime.telemetry import SPAN_ATTRIBUTE_CONTEXT_VARS
 from omnigent.server import (
     managed_host_keepalive,
     session_journal,
@@ -958,6 +961,37 @@ def _final_body() -> Message:
     return {"type": "http.response.body", "body": b"", "more_body": False}
 
 
+_HELD_CONTEXT_VARS = (*SPAN_ATTRIBUTE_CONTEXT_VARS, *ATTRIBUTION_CONTEXT_VARS)
+
+
+class _HeldValues:
+    """The request's trace context and attribution, as they were before its handler ran."""
+
+    __slots__ = ("_trace_context", "_values")
+
+    def __init__(self) -> None:
+        self._trace_context = otel_context.get_current()
+        self._values = [var.get() for var in _HELD_CONTEXT_VARS]
+
+    def apply(self) -> list[tuple[Any, Any]]:
+        """Put them back in the current context; returns what :meth:`undo` needs."""
+        tokens: list[tuple[Any, Any]] = []
+        if otel_context.get_current() is not self._trace_context:
+            tokens.append((None, otel_context.attach(self._trace_context)))
+        for var, value in zip(_HELD_CONTEXT_VARS, self._values, strict=True):
+            if var.get() is not value:
+                tokens.append((var, var.set(value)))
+        return tokens
+
+    @staticmethod
+    def undo(tokens: list[tuple[Any, Any]]) -> None:
+        for var, token in reversed(tokens):
+            if var is None:
+                otel_context.detach(token)
+            else:
+                var.reset(token)
+
+
 class _RequestMetricsMiddleware:
     """
     Plain-ASGI host for the per-request bookkeeping: metrics, audit events, the access log.
@@ -967,9 +1001,11 @@ class _RequestMetricsMiddleware:
     ``X-Request-Id``; each non-empty body chunk goes on with ``more_body`` set and an empty
     chunk ends the body, even when the handler fails mid-stream; and nothing sent after
     that end reaches the server. *finish* runs when the response starts, before the
-    access-log line, in the context the handler started from, so attribution the handler
-    sets for its own logs never reaches the request's records. A handler that sends
-    nothing, or lets a bare ``CancelledError`` escape, gets the client-closed 499.
+    access-log line, in the context the handler started from, and each send and
+    everything after the handler see the request's own trace context and attribution,
+    so values the handler sets for its own spans and logs never reach the request's
+    records. A handler that sends nothing, or lets a bare ``CancelledError`` escape,
+    gets the client-closed 499.
 
     :param app: Downstream ASGI app.
     :param begin: Records the request's start and returns what *finish* needs.
@@ -994,6 +1030,7 @@ class _RequestMetricsMiddleware:
             return
         start = self._begin(Request(scope, receive))
         context = contextvars.copy_context()
+        held = _HeldValues()
         statement_tally: StatementTally | None = None
         started = False
         ended = False
@@ -1001,6 +1038,13 @@ class _RequestMetricsMiddleware:
         def finish(status_code: int | None, failed: bool) -> None:
             duration = context.run(self._finish, start, status_code, failed, statement_tally)
             set_request_duration_for_access_log(duration)
+
+        async def send_as_request(message: Message) -> None:
+            tokens = held.apply()
+            try:
+                await send(message)
+            finally:
+                held.undo(tokens)
 
         async def relayed_receive() -> Message:
             if ended:
@@ -1013,24 +1057,26 @@ class _RequestMetricsMiddleware:
                 return
             if not started:
                 if message["type"] != "http.response.start":
-                    await send(message)
+                    await send_as_request(message)
                     return
                 started = True
                 finish(message["status"], False)
                 headers = MutableHeaders(raw=list(message.get("headers", [])))
                 headers["X-Request-Id"] = start.request_id
                 status, raw = message["status"], headers.raw
-                await send({"type": "http.response.start", "status": status, "headers": raw})
+                start_message = {"type": "http.response.start", "status": status, "headers": raw}
+                await send_as_request(start_message)
                 return
             if message["type"] == "http.response.body":
                 if body := message.get("body", b""):
-                    await send({"type": "http.response.body", "body": body, "more_body": True})
+                    chunk = {"type": "http.response.body", "body": body, "more_body": True}
+                    await send_as_request(chunk)
                 if not message.get("more_body", False):
                     ended = True
-                    await send(_final_body())
+                    await send_as_request(_final_body())
                 return
             ended = message["type"] == "http.response.pathsend"
-            await send(message)
+            await send_as_request(message)
 
         async def end_body() -> None:
             nonlocal ended
@@ -1041,7 +1087,10 @@ class _RequestMetricsMiddleware:
         try:
             # The handler inherits the tally; the bookkeeping context above doesn't.
             with tally_statements() as statement_tally:
-                await self._app(scope, relayed_receive, relayed_send)
+                try:
+                    await self._app(scope, relayed_receive, relayed_send)
+                finally:
+                    held.apply()
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():

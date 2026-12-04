@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+from omnigent import debug_logging
+from omnigent.runtime import telemetry
 from omnigent.server.app import _RequestMetricsMiddleware, _RequestStart
 
 pytestmark = pytest.mark.asyncio
@@ -31,6 +33,8 @@ class _Server:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.receives = 0
+        self.observe: Callable[[], Any] | None = None
+        self.observed: list[Any] = []
         # (status, failed, the context value the bookkeeping saw, messages sent before it)
         self.finished: list[tuple[int | None, bool, str, int]] = []
 
@@ -55,6 +59,8 @@ class _Server:
 
         async def send(message: dict[str, Any]) -> None:
             self.sent.append(message)
+            if self.observe is not None:
+                self.observed.append(self.observe())
 
         scope = {
             "type": "http",
@@ -108,6 +114,35 @@ async def test_the_response_is_rechunked_and_recorded_before_its_start_is_sent()
     assert server.sent == [_STARTED, _body(b"a", True), _body(b"bc", True), _END]
     # Recorded once, before the access-log line, in the context the handler started from.
     assert server.finished == [(200, False, "middleware", 0)]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_sends_and_what_follows_keep_the_request_values(fails: bool) -> None:
+    def values() -> tuple[str | None, str | None]:
+        return telemetry.current_session_id(), debug_logging.current_user_id()
+
+    async def downstream(scope: Any, receive: Any, send: Any) -> None:
+        telemetry._session_id_var.set("handler-session")
+        debug_logging.set_current_user_id("handler-user")
+        if fails:
+            raise RuntimeError("before responding")
+        await send(_start())
+        await send(_body(b"a", False))
+
+    async def request() -> tuple[str | None, str | None]:
+        telemetry._session_id_var.set("request-session")
+        debug_logging.set_current_user_id("request-user")
+        server = _Server()
+        server.observe = values
+        try:
+            await server.drive(downstream)
+        except RuntimeError:
+            assert fails
+        assert server.observed == ([] if fails else [("request-session", "request-user")] * 3)
+        return values()
+
+    # What runs after the handler, such as the error response, sees the request's values.
+    assert await asyncio.create_task(request()) == ("request-session", "request-user")
 
 
 async def test_a_failure_mid_stream_still_ends_the_body() -> None:

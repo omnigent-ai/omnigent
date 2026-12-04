@@ -75,6 +75,12 @@ _active_skill_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "omnigent_active_skill", default=None
 )
 
+# What the span processors stamp on a span from the context it starts in.
+SPAN_ATTRIBUTE_CONTEXT_VARS: tuple[contextvars.ContextVar[Any], ...] = (
+    _session_id_var,
+    _active_skill_var,
+)
+
 
 def _env_bool(name: str) -> bool:
     """

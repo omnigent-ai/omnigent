@@ -88,6 +88,16 @@ _log_attributes_var: ContextVar[dict[str, object] | None] = ContextVar(
 # background task, not the scheduler. Unset outside a scoped region.
 _phase_var: ContextVar[ErrorPhase | None] = ContextVar("omnigent_error_phase", default=None)
 
+# What a log record takes from the context it is emitted in.
+ATTRIBUTION_CONTEXT_VARS: tuple[ContextVar[Any], ...] = (
+    _user_id_var,
+    _session_id_var,
+    _runner_id_var,
+    _request_id_var,
+    _log_attributes_var,
+    _phase_var,
+)
+
 # Request-scoped bag of extra audit attributes a handler can attach so they ride
 # the request's audit envelope end-event (e.g. POST /events' event type, a newly
 # created session id) rather than emitting a separate row. Reset per request by
