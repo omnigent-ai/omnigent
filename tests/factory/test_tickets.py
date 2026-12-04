@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -35,13 +35,15 @@ FINAL = (
 
 
 @pytest.fixture
-def factory(db_uri: str) -> FactoryRuntime:
-    return FactoryRuntime(
+def factory(db_uri: str) -> Iterator[FactoryRuntime]:
+    runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
         access_provider=DefaultProjectAccessProvider(),
         conversation_store=SqlAlchemyConversationStore(db_uri),
     )
+    yield runtime
+    runtime.close()
 
 
 def _project(db_uri: str, factory: FactoryRuntime, owner: str | None = OWNER) -> Project:
@@ -1331,6 +1333,7 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             {"key": "needs-human", "value": "Proceed?"},
         ],
     )
+    assert factory._stores["usage_delivery"].flush()
     for detail, read in enumerate(
         (
             lambda: tickets.get_ticket(factory, caller, filed["id"]),
@@ -1357,6 +1360,7 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             assert view["ask"]["responders"] == filed["ask"]["responders"]
 
     unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    assert factory._stores["usage_delivery"].flush()
     seen = []
     cursor = None
     for _ in range(2):

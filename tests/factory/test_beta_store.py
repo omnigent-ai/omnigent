@@ -604,6 +604,26 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.append_events(project, "usage", [{"v": 1}] * 51)
 
 
+@pytest.mark.parametrize("stream", ["usage", "slack_audit"])
+def test_event_ids_keep_milliseconds_within_the_same_second(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, stream: str
+) -> None:
+    clock.now += 0.125
+    first_milliseconds = int(clock.now * 1000)
+    assert store.append_events(project, stream, [{"v": 1, "sequence": 1}]) == 1
+    clock.now += 0.25
+    second_milliseconds = int(clock.now * 1000)
+    assert store.append_events(project, stream, [{"v": 1, "sequence": 2}]) == 1
+    day = day_of(clock.now)
+    events = store.read_events(project, stream, first_day=day, last_day=day).items
+    assert [event.payload["sequence"] for event in events] == [1, 2]
+    assert [int(event.id[:12], 16) for event in events] == [
+        first_milliseconds,
+        second_milliseconds,
+    ]
+    assert events[0].created_at == events[1].created_at == int(clock.now)
+
+
 def test_events_past_the_pod_rate_or_day_count_are_dropped(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:

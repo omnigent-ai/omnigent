@@ -11,6 +11,7 @@ import logging
 import math
 import random
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -882,6 +883,7 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         "kpis_get",
         "kpis_set",
         "mandate_propose",
+        "project_telemetry",
         "memory_read",
         "memory_write",
         "memory_delete",
@@ -1210,3 +1212,124 @@ async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_s
     conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     runtime.identities.set_active_session(project, LEAD_IDENTITY_UUID, None)
     assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": ALICE}))["isError"]
+
+
+@pytest.mark.asyncio
+async def test_telemetry_route_and_tool_require_project_read_access(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.factory.beta import usage
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    runtime.record_usage("ticket.filed", project_id=project, user_id=ALICE)
+    url = f"/v1/projects/{project}/telemetry"
+    response = await client.get(url)
+    assert response.status_code == 200, response.text
+    assert response.json()["counts"] == {"ticket.filed": 1}
+    assert response.json()["approximate"] is True
+    for days in [0, usage.USAGE_DAYS_MAX + 1]:
+        assert (await client.get(url, params={"days": days})).status_code == 422
+    entity = runtime.project(project)
+    assert entity is not None
+    bob = {"X-Forwarded-Email": BOB}
+    assert (await client.get(url, headers=bob)).status_code == 404
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    assert (await client.get(url, headers=bob)).json()["counts"] == {"ticket.filed": 1}
+    # The tool runs at Viewer level and returns only project aggregates.
+    from omnigent.entities import Conversation
+
+    conversation = Conversation(
+        id="reader-session",
+        root_conversation_id="reader-session",
+        project_id=project,
+        created_at=0,
+        updated_at=0,
+    )
+    provider = BetaToolProvider(runtime)
+    result = await provider.call(conversation, "project_telemetry", {}, {"run_as": BOB})
+    assert not result["isError"], result
+    assert json.loads(result["result"]["output"])["counts"] == {"ticket.filed": 1}
+    invalid = await provider.call(
+        conversation, "project_telemetry", {"days": True}, {"run_as": BOB}
+    )
+    assert invalid["isError"]
+    SqlProjectShareProvider(db_uri).revoke(entity, BOB, actor=ALICE)
+    assert (await provider.call(conversation, "project_telemetry", {}, {"run_as": BOB}))["isError"]
+
+
+@pytest.mark.asyncio
+async def test_ticket_filing_records_usage_and_recording_failure_does_not_fail_request(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True)
+    url = f"/v1/projects/{project}/tickets"
+    entered, release, recorded = threading.Event(), threading.Event(), threading.Event()
+    append = app.state.factory.beta.append_events
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=5)
+        result = append(*args, **kwargs)
+        recorded.set()
+        return result
+
+    monkeypatch.setattr(app.state.factory.beta, "append_events", blocked)
+    request = asyncio.create_task(client.post(url, json={"title": "A recorded ticket"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        response = await asyncio.wait_for(asyncio.shield(request), timeout=0.5)
+        assert response.status_code == 200, response.text
+        assert not recorded.is_set()
+    finally:
+        release.set()
+        await request
+    assert await asyncio.to_thread(recorded.wait, 5)
+    telemetry_url = f"/v1/projects/{project}/telemetry"
+    assert (await client.get(telemetry_url)).json()["counts"] == {"ticket.filed": 1}
+
+    failed = threading.Event()
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        failed.set()
+        raise RuntimeError("usage storage unavailable")
+
+    monkeypatch.setattr(app.state.factory.beta, "append_events", fail)
+    response = await client.post(url, json={"title": "A ticket despite the outage"})
+    assert response.status_code == 200, response.text
+    assert await asyncio.to_thread(failed.wait, 5)
+    assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
+
+
+@pytest.mark.asyncio
+async def test_real_turn_end_retries_record_one_usage_event(make: Any, db_uri: str) -> None:
+    app, _, project, session_id = await make("factory", opted_in=True)
+    async with app.router.lifespan_context(app):
+        await _turn_end(session_id, db_uri)
+        await _turn_end(session_id, db_uri)
+        from omnigent.factory.beta.usage import telemetry
+
+        assert telemetry(app.state.factory.beta, project)["counts"] == {"turn.ended": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_usage_callback_is_registered_only_where_factory_may_be_enabled(
+    make: Any, features: str
+) -> None:
+    app, _, _, _ = await make(features, opted_in=bool(features))
+    app.state.factory.start_beta_hooks()
+    assert bool(app.state.factory._turn_callbacks) is bool(features)
+
+
+def test_usage_callback_does_not_register_for_a_per_user_flag(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = beta_app(db_uri, tmp_path, "")
+    app.state.feature_flags = _PilotOnlyFlags()
+    app.state.factory.start_beta_hooks()
+    try:
+        assert app.state.factory.may_be_enabled()
+        assert app.state.factory._turn_callbacks == []
+    finally:
+        app.state.factory.close()

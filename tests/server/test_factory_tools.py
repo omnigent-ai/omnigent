@@ -156,6 +156,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "kpis_get",
         "kpis_set",
         "mandate_propose",
+        "project_telemetry",
         "memory_read",
         "memory_write",
         "memory_delete",

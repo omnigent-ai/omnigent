@@ -1077,8 +1077,16 @@ class SqlProjectTicket(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
+    # Owner ids compare exactly on MySQL too. Its default collation ignores case
+    # and accents, so one owner filter or lane could match several people.
     owner_id: Mapped[str | None] = mapped_column(
-        String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+        # with_variant drops the evaluates_none flag, so set the flag last.
+        String(256)
+        .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
+        .evaluates_none(),
+        nullable=True,
+        deferred=True,
+        deferred_raiseload=True,
     )
     assignee_id: Mapped[str | None] = mapped_column(
         Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
