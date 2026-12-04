@@ -507,7 +507,7 @@ def record_tool(call: "BetaToolCall") -> str:
 
 
 def _readable_sessions(request: Request, user_id: str | None, session_ids: set[str]) -> set[str]:
-    """Resolve a page's session read access with one batched grant lookup."""
+    """Resolve a page's session access from bounded caller and public grants."""
     permissions = request.app.state.permission_store
     if permissions is None or not session_ids:
         return session_ids
@@ -517,19 +517,25 @@ def _readable_sessions(request: Request, user_id: str | None, session_ids: set[s
     conversations = runtime.conversation_store
     if conversations is None:
         return set()
-    sessions = conversations.get_conversations(list(session_ids))
+    sessions = conversations.get_conversations(list(session_ids), label_keys=())
     # Sub-agents inherit their root session's access, as the session routes do.
     roots = {session.root_conversation_id for session in sessions.values()}
     missing = roots - sessions.keys()
     if missing:
-        sessions.update(conversations.get_conversations(list(missing)))
-    grants = permissions.list_for_sessions(list(roots))
+        sessions.update(conversations.get_conversations(list(missing), label_keys=()))
+    grants = (
+        permissions.list_for_sessions(list(roots), user_id=user_id) if user_id is not None else {}
+    )
+    public_grants = permissions.list_for_sessions(list(roots), user_id=RESERVED_USER_PUBLIC)
     readable: set[str] = set()
     remaining = []
     for root in roots:
         if root not in sessions:
             continue
-        levels = {grant.user_id: grant.level for grant in grants.get(root, [])}
+        levels = {
+            grant.user_id: grant.level
+            for grant in grants.get(root, []) + public_grants.get(root, [])
+        }
         access = ResolvedAccess(
             False,
             levels.get(user_id) if user_id is not None else None,

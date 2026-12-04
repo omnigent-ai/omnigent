@@ -273,7 +273,9 @@ def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: s
     assert _policy(db_uri, inner, MODES["off"]).session_levels(ALICE, sessions) == {}
 
 
-def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(db_uri: str) -> None:
+def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
     shares = SqlProjectShareProvider(db_uri)
@@ -281,7 +283,18 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(db_ur
     restricted = _policy(db_uri, shares, MODES["restricted_read_only"])
     read_only = _policy(db_uri, shares, MODES["read_only"])
 
+    conversations = restricted._conversations
+    assert conversations is not None
+    hydrate = conversations.get_conversations
+    label_keys_seen: list[tuple[str, ...] | None] = []
+
+    def load(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        label_keys_seen.append(label_keys)
+        return hydrate(ids, label_keys=label_keys)
+
+    monkeypatch.setattr(conversations, "get_conversations", load)
     assert restricted.session_levels(BOB, sessions) == {sessions[0]: LEVEL_READ}
+    assert label_keys_seen == [()]
     assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
     # Grants carry no directory, so the rule doesn't block sharing the project.
     assert _granted(restricted, project, LEVEL_READ)

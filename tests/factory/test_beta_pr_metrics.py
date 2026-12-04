@@ -9,6 +9,7 @@ import string
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -96,11 +97,14 @@ def _session(
     relationship: str = "created",
     state: str = "MERGED",
     workspace: str | None = None,
+    parent_conversation_id: str | None = None,
 ) -> str:
     conversations = runtime.conversation_store
     assert conversations is not None
     session = conversations.create_conversation(
-        conversation_id=uuid.uuid4().hex, workspace=workspace
+        conversation_id=uuid.uuid4().hex,
+        workspace=workspace,
+        parent_conversation_id=parent_conversation_id,
     )
     conversations.set_conversation_project(session.id, project)
     prs = SessionPullRequestStore(conversations.storage_location)
@@ -504,15 +508,22 @@ def test_merged_pr_output_cap_refuses_before_mutating_cached_rows(
 def test_event_budget_refuses_before_mutating_derived_rows(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _ticket(runtime, project)
+    first = _ticket(runtime, project)
     entity = _project(runtime, project)
     assert refresh(runtime, entity)["complete"] is True
     existing = runtime.beta.list_docs(project, "merged_prs").items
-    _ticket(runtime, project, URL + "8")
-    monkeypatch.setattr(pr_metrics, "EVENT_MAX", 1)
+    second = _ticket(runtime, project, URL + "8")
+    counts = [
+        len(runtime.tickets.list_events(project, ticket).items) for ticket in (first, second)
+    ]
+    budget = max(counts)
+    assert all(count <= budget for count in counts) and sum(counts) > budget
+    monkeypatch.setattr(pr_metrics, "EVENT_MAX", budget)
     with pytest.raises(BetaCapError, match="events"):
-        refresh(runtime, _project(runtime, project))
+        refresh(runtime, entity)
     assert runtime.beta.list_docs(project, "merged_prs").items == existing
+    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload["complete"] is False
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -782,6 +793,33 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     clock.now += 300 + WORKER_LEASE_RETENTION_SECONDS + 1
     assert runtime.beta.purge_steps()[-1]() == 1
     assert runtime.beta.purge_steps()[-1]() == 0
+
+
+def test_refresh_deadline_refuses_and_releases_its_lease(
+    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(runtime, project)
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["complete"] is True
+    cached = runtime.beta.list_docs(project, "merged_prs").items
+    _ticket(runtime, project, URL + "8")
+    derive_rows = pr_metrics.derive
+
+    def expire(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+        wanted = derive_rows(*args, **kwargs)
+        clock.now += 60
+        return wanted
+
+    monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(monotonic=clock, time=clock))
+    monkeypatch.setattr(pr_metrics, "derive", expire)
+    with pytest.raises(BetaRateLimitError, match="ran out of time"):
+        refresh(runtime, entity)
+    assert runtime.beta.list_docs(project, "merged_prs").items == cached
+    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload["complete"] is False
+    name = f"pr-metrics:{project}"
+    assert runtime.beta.acquire_lease(name, "after-deadline", 300) == {}
+    runtime.beta.release_lease(name, "after-deadline", completed=True)
 
 
 @pytest.mark.parametrize("takeover", ["record", "pending", "delete", "row", "complete"])

@@ -1162,12 +1162,13 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["restricted_read_only", "on"])
 async def test_merged_pr_reads_follow_session_access_in_one_batch(
-    make: Any, db_uri: str, mode: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from omnigent.factory import tickets
     from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.beta.pr_metrics import _readable_sessions
     from omnigent.factory.ticket_store import EventActor
-    from omnigent.server.auth import LEVEL_OWNER, SharingMode
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
     from tests.factory.test_beta_pr_metrics import URL, _session
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -1179,9 +1180,14 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     bob = {"X-Forwarded-Email": BOB}
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
     ticket_url = URL + "8"
-    session_only = _session(runtime, project, workspace="/home/alice")
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    root = conversations.create_conversation(workspace="/home/alice", project_id=project)
+    session_only = _session(
+        runtime, project, workspace="/home/alice", parent_conversation_id=root.id
+    )
     ticket_backed = _session(runtime, project, ticket_url, workspace="/home/alice")
-    for session_id in (session_only, ticket_backed):
+    for session_id in (root.id, ticket_backed):
         permissions.grant(ALICE, session_id, LEVEL_OWNER)
     caller = FactoryCaller(ALICE, entity, LEVEL_MANAGE)
     ticket = tickets.create_ticket(runtime, caller, title="Ship a change")["id"]
@@ -1200,6 +1206,21 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     assert {row["session_id"] for row in owner["items"]} == {session_only, ticket_backed}
     assert owner["unreadable"] == 0
 
+    grant_calls: list[tuple[set[str], str | None]] = []
+    hydrations: list[tuple[set[str], tuple[str, ...] | None]] = []
+    list_grants = permissions.list_for_sessions
+    load_sessions = conversations.get_conversations
+
+    def grants(ids: list[str], *, user_id: str | None = None) -> Any:
+        grant_calls.append((set(ids), user_id))
+        return list_grants(ids, user_id=user_id)
+
+    def hydrate(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        hydrations.append((set(ids), label_keys))
+        return load_sessions(ids, label_keys=label_keys)
+
+    monkeypatch.setattr(permissions, "list_for_sessions", grants)
+    monkeypatch.setattr(conversations, "get_conversations", hydrate)
     with recorded_statements(db_uri) as statements:
         response = await client.get(base, headers=bob)
     assert response.status_code == 200
@@ -1216,8 +1237,27 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         for statement in statements
         if "SELECT" in statement and "FROM session_permissions" in statement
     ]
-    assert len(grant_reads) == 1
-    assert " IN (" in grant_reads[0]
+    roots = {root.id, ticket_backed}
+    assert grant_calls == [(roots, BOB), (roots, RESERVED_USER_PUBLIC)]
+    assert len(grant_reads) == 2
+    for statement in grant_reads:
+        assert "session_permissions.workspace_id =" in statement
+        assert "session_permissions.conversation_id IN (" in statement
+        assert "session_permissions.user_id =" in statement
+    expected_hydrations = [({session_only, ticket_backed}, ()), ({root.id}, ())]
+    if mode == "restricted_read_only":
+        expected_hydrations.append((roots, ()))
+    assert hydrations == expected_hydrations
+    label_reads = [
+        statement
+        for statement in statements
+        if "SELECT" in statement and "FROM conversation_labels" in statement
+    ]
+    assert len(label_reads) == len(expected_hydrations)
+    for statement in label_reads:
+        assert "conversation_labels.workspace_id =" in statement
+        assert "conversation_labels.conversation_id IN (" in statement
+        assert "conversation_labels.key IN (" in statement.replace('"', "").replace("`", "")
     # A withheld row leaves a short page, with the physical document's cursor.
     pages = []
     cursor = None
@@ -1232,40 +1272,51 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         if cursor is None:
             break
     assert pages == expected
-    # A direct session grant still permits reading a home-directory session.
-    permissions.grant(BOB, session_only, LEVEL_READ)
+    # A direct grant on the root permits reading its home-directory child.
+    permissions.grant(BOB, root.id, LEVEL_READ)
     granted = (await client.get(base, headers=bob)).json()
     assert next(row for row in granted["items"] if row["url"] == URL)["session_id"] == session_only
+    # A missing caller may read public grants, but must never ask for every user's grants.
+    permissions.grant(RESERVED_USER_PUBLIC, root.id, LEVEL_READ)
+    grant_calls.clear()
+    with recorded_statements(db_uri) as anonymous_statements:
+        readable = _readable_sessions(
+            Request({"type": "http", "app": app}), None, {session_only, ticket_backed}
+        )
+    assert readable == {session_only}
+    assert grant_calls == [(roots, RESERVED_USER_PUBLIC)]
+    anonymous_grants = [
+        statement
+        for statement in anonymous_statements
+        if "SELECT" in statement and "FROM session_permissions" in statement
+    ]
+    assert len(anonymous_grants) == 1
+    assert "session_permissions.user_id =" in anonymous_grants[0]
     # Reading and redaction do not rewrite the shared cached documents.
     assert runtime.beta.list_docs(project, "merged_prs") == stored
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damaged_reader", ["merged", "marker"])
-async def test_pr_metrics_reads_filter_damaged_payloads(make: Any, damaged_reader: str) -> None:
+async def test_pr_metrics_reads_filter_damaged_payloads(make: Any) -> None:
     from omnigent.factory.beta.pr_metrics import pr_key
     from tests.factory.test_beta_pr_metrics import URL, _session
 
     app, client, project, _ = await make("factory", opted_in=True)
     base = f"/v1/projects/{project}/factory/beta"
-    if damaged_reader == "merged":
-        _session(app.state.factory, project)
-        assert (await client.post(base + "/merged-prs/refresh")).status_code == 200
-        good = app.state.factory.beta.get_doc(project, "merged_prs", pr_key(URL)).payload
-        for url in (URL + "8", URL + "9"):
-            app.state.factory.beta.put_doc(
-                project, "merged_prs", pr_key(url), {**good, "url": url, "v": 2}
-            )
-        result = (await client.get(base + "/merged-prs")).json()
-        assert result["items"] == [good] and result["unreadable"] == 2
-    else:
-        assert (await client.post(base + "/merged-prs/refresh")).status_code == 200
-        marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
+    _session(app.state.factory, project)
+    assert (await client.post(base + "/merged-prs/refresh")).status_code == 200
+    good = app.state.factory.beta.get_doc(project, "merged_prs", pr_key(URL)).payload
+    for url in (URL + "8", URL + "9"):
         app.state.factory.beta.put_doc(
-            project, "merged_prs_refresh", "refresh", {**marker, "v": 2}
+            project, "merged_prs", pr_key(url), {**good, "url": url, "v": 2}
         )
-        result = (await client.get(base + "/merged-prs")).json()
-        assert result["refresh"] is None
+    result = (await client.get(base + "/merged-prs")).json()
+    assert result["items"] == [good] and result["unreadable"] == 2
+    marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
+    app.state.factory.beta.put_doc(project, "merged_prs_refresh", "refresh", {**marker, "v": 2})
+    result = (await client.get(base + "/merged-prs")).json()
+    assert result["refresh"] is None
+    assert result["items"] == [good] and result["unreadable"] == 2
 
 
 @pytest.mark.asyncio
