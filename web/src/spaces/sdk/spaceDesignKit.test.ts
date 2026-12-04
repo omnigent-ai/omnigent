@@ -229,9 +229,30 @@ describe("design kit", () => {
         resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[pair.text]),
         background,
       );
-      if (contrastRatio(text, background) < pair.minimum)
-        below.push(`${pair.text} on ${pair.background}`);
+      const ratio = contrastRatio(text, background);
+      expect(Number.isFinite(ratio), `${pair.text} on ${pair.background}`).toBe(true);
+      if (ratio < pair.minimum) below.push(`${pair.text} on ${pair.background}`);
     }
     expect(below.sort()).toEqual((KNOWN_BELOW_MINIMUM[`${palette} ${mode}`] ?? []).slice().sort());
   });
+
+  // The hover fill mixes 12% of the text colour into the fill (see the kit's `:hover` rules).
+  it.each(["light", "dark"] as const)(
+    "keeps filled-control text readable on its hover fill in the default palette, %s",
+    (mode) => {
+      const variables = appVariables("omni", mode);
+      const text = resolveVariable(variables, "--foreground").rgb;
+      for (const [fillToken, onToken] of [
+        ["--omni-action", "--omni-on-action"],
+        ["--omni-danger", "--omni-on-danger"],
+      ] as const) {
+        const fill = resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[fillToken]).rgb;
+        const on = resolveVariable(variables, SPACE_THEME_TOKEN_SOURCES[onToken]).rgb;
+        const hover = fill.map((channel, index) => channel * 0.88 + text[index] * 0.12) as Rgb;
+        expect(contrastRatio(on, hover), `${fillToken} hover in ${mode}`).toBeGreaterThanOrEqual(
+          4.5,
+        );
+      }
+    },
+  );
 });

@@ -219,7 +219,7 @@ export const SPACE_DESIGN_KIT_CSS = `
 }
 
 .omni-button--primary:hover:enabled {
-  background: color-mix(in srgb, var(--omni-action) 88%, var(--omni-on-action));
+  background: color-mix(in srgb, var(--omni-action) 88%, var(--omni-text));
 }
 
 .omni-button--secondary {
@@ -239,7 +239,7 @@ export const SPACE_DESIGN_KIT_CSS = `
 }
 
 .omni-button--danger:hover:enabled {
-  background: color-mix(in srgb, var(--omni-danger) 88%, var(--omni-on-danger));
+  background: color-mix(in srgb, var(--omni-danger) 88%, var(--omni-text));
 }
 
 .omni-button:focus-visible,

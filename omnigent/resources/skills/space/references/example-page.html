@@ -48,7 +48,7 @@ Upload this page as a revision with these declarations (the page depends on them
     });
     for (const title of adding) {
       const li = document.createElement("li");
-      li.className = "omni-row";
+      li.className = "omni-row omni-working";
       li.setAttribute("aria-busy", "true");
       li.textContent = title + " (Adding…)";
       rows.push(li);

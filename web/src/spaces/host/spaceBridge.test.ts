@@ -1207,6 +1207,13 @@ describe("startSpaceBridge", () => {
     expect(
       port.posted.filter((message) => (message as { event?: string }).event === "ui.theme"),
     ).toHaveLength(1);
+    // A palette change with the scheme unchanged is a new look, and its duplicate is not sent again.
+    const palette = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#1e1a2b" } };
+    bridge.setTheme(palette);
+    bridge.setTheme(palette);
+    expect(
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.theme"),
+    ).toHaveLength(1);
   });
 
   describe("watch cache", () => {

@@ -14,7 +14,7 @@ A page can override any token in its own `:root` rule. Keep the contrast rules b
 
 | Token | Meaning | Text it may carry |
 | --- | --- | --- |
-| `--omni-bg` | Page background | any text token |
+| `--omni-bg` | Page background | `--omni-text`, `--omni-text-muted`, `--omni-link`, `--omni-danger` |
 | `--omni-surface` | Card and list background | `--omni-text`, `--omni-text-muted`, `--omni-link`, `--omni-danger` |
 | `--omni-surface-inset` | Chips and badges | `--omni-text` only |
 | `--omni-hover` | Hovered row or button | `--omni-text` only |
