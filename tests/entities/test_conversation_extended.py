@@ -384,6 +384,7 @@ def test_terminal_command_invalid_kind() -> None:
 def test_non_content_item_types_complete() -> None:
     """All expected non-content types are present."""
     expected = {
+        "a2ui_surface_mutation",
         "compaction",
         "error",
         "resource_event",
@@ -414,6 +415,7 @@ def test_item_type_map_covers_all_types() -> None:
         "routing_decision",
         "slash_command",
         "terminal_command",
+        "a2ui_surface_mutation",
     }
     assert set(ITEM_TYPE_TO_DATA_CLS.keys()) == expected_types
 

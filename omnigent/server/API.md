@@ -506,6 +506,15 @@ Fields:
     snapshot build time. Replayed by the client as ApprovalCard blocks
     on cold load, since the live SSE stream has no replay buffer.
 
+  open_surfaces (array or null, default `null`)
+    The session's live A2UI surface instances, each `{instance_id,
+    surface_id, anchor_item_id, revision, title, producer {kind, name},
+    interactive, waiter_open, action_cursor, consumed_component_ids}`.
+    An `a2ui_surface_mutation` instance missing here renders read-only.
+    Empty while the `a2ui` feature is off; `null` when the server didn't or
+    couldn't read them, in which case a client keeps the live surfaces it
+    has. Only the session snapshot reads them.
+
   pending_inputs (array, default `[]`)
     Un-consumed web-composer user messages on native-terminal
     (claude-native / codex-native) sessions at snapshot build time,
@@ -1280,6 +1289,63 @@ approval on a dedicated path rather than an in-band session event —
 which is what policy ASK gates rely on, so the verdict cannot be
 conflated with a generic session event. Any value other than
 `action: "accept"` denies.
+
+### A2UI Surfaces
+
+```
+POST /v1/sessions/{session_id}/a2ui/render
+Content-Type: application/json
+
+{"op_id": "call_abc", "messages": [...A2UI v1.0 messages...],
+ "owner_invocation_id": null, "wait": false,
+ "producer": {"kind": "tool", "name": "my-agent"}}
+
+200 OK
+{"surfaces": [{"surface_id": "booking", "instance_id": "9f1c…",
+               "revision": 1, "item_id": "…"}],
+ "waiter_id": null}
+
+422 Unprocessable Entity
+{"error": {"code": "VALIDATION_FAILED", "surface_id": "booking",
+           "path": "/0/updateComponents/components/3", "message": "…"}}
+```
+
+```
+POST /v1/sessions/{session_id}/a2ui/surfaces/close
+{"surface_id": "booking", "op_id": "call_def"}
+
+200 OK
+{"instance_id": "9f1c…", "revision": 2, "item_id": "…"}
+```
+
+```
+GET /v1/sessions/{session_id}/a2ui/surfaces/{instance_id}/mutations
+
+200 OK
+{"instance_id": "9f1c…", "items": [...a2ui_surface_mutation items...]}
+```
+
+Every A2UI route answers `404` while the `a2ui` feature is off. The runner
+calls `render` and `close` for the `sys_a2ui_render` and `sys_a2ui_delete`
+tools; both need LEVEL_EDIT. `render` validates the batch against catalog
+`urn:omnigent:a2ui:catalog:basic-subset:v1` and records one
+`a2ui_surface_mutation` item per affected instance. A retry with the same
+`op_id` and the same messages returns the original result without new
+items; reusing the `op_id` with other messages is a `VALIDATION_FAILED`. Only
+`tool`
+producers are accepted, `wait: true` answers `WAIT_UNSUPPORTED` for now, and
+error codes are `VALIDATION_FAILED`, `LIMIT_EXCEEDED`, `WAIT_UNREACHABLE`
+and `WAIT_UNSUPPORTED`. `close` appends a `closed: true`
+item with no messages; the surface stays in the transcript, read-only.
+Bodies are capped before parsing, at 80 KiB for `render` (the 64 KiB call
+limit plus 16 KiB) and 4 KiB for `close`; a larger one, with or without a
+`Content-Length`, gets `413` with code `PAYLOAD_TOO_LARGE`.
+
+`mutations` returns an instance's items in revision order, at most 201 (200
+changes and the closing item), for
+clients hydrating a surface whose creation is outside the loaded window. It
+needs LEVEL_READ and returns `404` for an instance the session's registry
+doesn't know (for example one copied into a fork).
 
 ### Fork Session
 
