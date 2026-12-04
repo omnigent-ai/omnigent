@@ -88,6 +88,45 @@ async def test_a_second_open_returns_the_same_session_without_creating_another(
     assert len(created) == 1
 
 
+async def test_a_status_read_that_does_not_provision_creates_nothing(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    created: list[dict[str, Any]] = []
+    fake_session_create(app, created=created)
+
+    async with person(app, _ALICE) as client:
+        response = await client.get("/v1/assistant", params={"provision": "false"})
+
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert (status["state"], status["session_id"]) == ("not_started", None)
+    assert (status["unread"], status["first_run"]) == (False, True)
+    assert created == []
+    assert AssistantProfileStore(db_uri).get(_ALICE) is None
+
+
+async def test_after_the_first_open_the_status_read_shows_ottos_session_and_unread(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = build_app(db_uri, tmp_path)
+    created: list[dict[str, Any]] = []
+    fake_session_create(app, created=created)
+    session_id = (await _open(app))["session_id"]
+    conversations = _conversations(app)
+    conversations.append(session_id, [_message("user", "What needs me?", "resp_1")])
+    (reply,) = conversations.append(session_id, [_message("assistant", "Two things.", "resp_1")])
+
+    async with person(app, _ALICE) as client:
+        status = (await client.get("/v1/assistant", params={"provision": "false"})).json()
+
+    assert status["session_id"] == session_id
+    assert status["state"] != "not_started"
+    assert (status["unread_item_id"], status["unread_preview"]) == (reply.id, "Two things.")
+    assert status["first_run"] is False
+    assert len(created) == 1
+
+
 async def test_the_label_names_the_canonical_owner_and_survives_a_reopen(
     db_uri: str, tmp_path: Path
 ) -> None:

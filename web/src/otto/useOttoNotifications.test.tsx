@@ -14,12 +14,14 @@ import {
   getOttoNotificationPrefs,
   getOttoStatus,
   listNeedsYou,
+  openOtto,
   saveOttoNotificationPrefs,
 } from "./ottoApi";
 import { playOttoChime } from "./ottoChime";
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
   EMPTY_SEEN_RECORD,
+  type OttoNotificationPrefs,
   applyNotificationPrefsPatch,
   deviceTimeZone,
 } from "./ottoNotifications";
@@ -37,6 +39,7 @@ vi.mock("./ottoChime", () => ({ playOttoChime: vi.fn() }));
 vi.mock("./ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
+  openOtto: vi.fn(),
   listNeedsYou: vi.fn(),
   getOttoNotificationPrefs: vi.fn(),
   saveOttoNotificationPrefs: vi.fn(),
@@ -81,6 +84,12 @@ function setup(path = "/") {
   return { queryClient, unmount };
 }
 
+/** Preferences with a zone already set, so no test but the zone's own sends one. */
+const PREFS: OttoNotificationPrefs = {
+  ...DEFAULT_OTTO_NOTIFICATION_PREFS,
+  quietHours: { ...DEFAULT_OTTO_NOTIFICATION_PREFS.quietHours, timezone: "UTC" },
+};
+
 /** The workday afternoon of Wednesday 2026-12-02, outside quiet hours. */
 const WORKDAY = new Date(Date.UTC(2026, 11, 2, 14, 0));
 
@@ -91,9 +100,9 @@ beforeEach(() => {
   vi.setSystemTime(WORKDAY);
   vi.mocked(getOttoStatus).mockResolvedValue(STATUS);
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
-  vi.mocked(getOttoNotificationPrefs).mockResolvedValue(DEFAULT_OTTO_NOTIFICATION_PREFS);
+  vi.mocked(getOttoNotificationPrefs).mockResolvedValue(PREFS);
   vi.mocked(saveOttoNotificationPrefs).mockImplementation(async (patch) =>
-    applyNotificationPrefsPatch(DEFAULT_OTTO_NOTIFICATION_PREFS, patch),
+    applyNotificationPrefsPatch(PREFS, patch),
   );
 });
 
@@ -168,10 +177,7 @@ describe("Otto's notifications in the app", () => {
   });
 
   it("keeps Otto's own messages off the desktop by default, and chimes when asked", async () => {
-    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({
-      ...DEFAULT_OTTO_NOTIFICATION_PREFS,
-      sound: true,
-    });
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue({ ...PREFS, sound: true });
     const { queryClient } = setup();
     await loaded(queryClient);
     await waitFor(() =>
@@ -206,8 +212,9 @@ describe("Otto's notifications in the app", () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith("Otto", expect.anything()));
   });
 
-  it("sends this device's time zone once while the server still reads the hours in UTC", async () => {
+  it("sends this device's time zone once while none is set", async () => {
     vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
+    vi.mocked(getOttoNotificationPrefs).mockResolvedValue(DEFAULT_OTTO_NOTIFICATION_PREFS);
     const { queryClient } = setup();
     await waitFor(() =>
       expect(saveOttoNotificationPrefs).toHaveBeenCalledWith(
@@ -220,19 +227,21 @@ describe("Otto's notifications in the app", () => {
     expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1);
   });
 
-  it("doesn't send the zone again from a browser that already sent it", async () => {
+  it("keeps a UTC the person chose, rather than reading it as unset", async () => {
     vi.mocked(deviceTimeZone).mockReturnValue("Europe/London");
-    const first = setup();
-    await waitFor(() => expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1));
-    first.unmount();
-
-    // The person then chose UTC on purpose; a reload must keep it.
-    const second = setup();
+    const { queryClient } = setup();
     await waitFor(() =>
-      expect(second.queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
+      expect(queryClient.getQueryData(OTTO_QUERY_KEYS.notificationPrefs)).toBeDefined(),
     );
     await Promise.resolve();
-    expect(saveOttoNotificationPrefs).toHaveBeenCalledTimes(1);
+    expect(saveOttoNotificationPrefs).not.toHaveBeenCalled();
+  });
+
+  it("never creates Otto: it only reads its status", async () => {
+    const { queryClient } = setup();
+    await loaded(queryClient);
+    expect(getOttoStatus).toHaveBeenCalled();
+    expect(openOtto).not.toHaveBeenCalled();
   });
 
   it("leaves a zone the server already has", async () => {

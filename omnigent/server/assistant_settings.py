@@ -38,11 +38,13 @@ TIMEZONE_MAX_CHARS = 64
 #: How far ahead a snooze may run: 90 days, the longest reminder Otto sets.
 SNOOZE_MAX_SECONDS = 90 * 24 * 60 * 60
 
+# ``timezone`` stays ``None`` until the person or their device sets one, so a client
+# fills in the device's zone only when none was chosen. Readers take ``None`` as UTC.
 DEFAULT_NOTIFICATIONS: dict[str, Any] = {
     "toasts": True,
     "sound": False,
     "desktop": "needs_you",
-    "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": "UTC"},
+    "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
 }
 
 _NOTIFICATION_FIELDS = frozenset(DEFAULT_NOTIFICATIONS)

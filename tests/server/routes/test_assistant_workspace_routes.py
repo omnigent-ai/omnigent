@@ -172,7 +172,7 @@ async def test_a_new_person_sees_the_documented_defaults(workspace: Workspace) -
         "toasts": True,
         "sound": False,
         "desktop": "needs_you",
-        "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": "UTC"},
+        "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
     }
 
 
@@ -200,6 +200,26 @@ async def test_a_partial_patch_changes_only_its_fields_and_is_kept(workspace: Wo
         ALICE,
         ["sound"],
     )
+
+
+async def test_an_unset_time_zone_stays_null_until_a_known_zone_is_set(
+    workspace: Workspace,
+) -> None:
+    other_change = await workspace.client.patch(
+        SETTINGS_PATH, json={"sound": True}, headers=_as(ALICE)
+    )
+    cleared = await workspace.client.patch(
+        SETTINGS_PATH, json={"quiet_hours": {"timezone": None}}, headers=_as(ALICE)
+    )
+    chosen = await workspace.client.patch(
+        SETTINGS_PATH, json={"quiet_hours": {"timezone": "UTC"}}, headers=_as(ALICE)
+    )
+
+    assert other_change.json()["quiet_hours"]["timezone"] is None
+    assert cleared.status_code == 400
+    assert chosen.json()["quiet_hours"]["timezone"] == "UTC"
+    again = await workspace.client.get(SETTINGS_PATH, headers=_as(ALICE))
+    assert again.json()["quiet_hours"]["timezone"] == "UTC"
 
 
 async def test_a_bad_value_is_a_400_and_changes_nothing(workspace: Workspace) -> None:
@@ -612,6 +632,11 @@ async def test_needs_you_lists_flags_with_the_mailboxs_reminders_and_unreachable
     assert all(item_id in agent_view.json()["content"] for item_id in expected)
     status = await client.get("/v1/assistant", headers=_as(ALICE))
     assert status.json()["needs_you_count"] == len(listed)
+    # The read that doesn't provision, which the sidebar polls, counts the mailbox's items too.
+    read_only = await client.get(
+        "/v1/assistant", params={"provision": "false"}, headers=_as(ALICE)
+    )
+    assert read_only.json()["needs_you_count"] == len(listed)
 
 
 async def test_an_unflag_outcome_is_resolved_or_dismissed_and_nothing_else(

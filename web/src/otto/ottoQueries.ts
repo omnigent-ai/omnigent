@@ -14,6 +14,7 @@ import {
   getOttoNotificationPrefs,
   listOttoItems,
   markOttoSeen,
+  openOtto,
   saveOttoNotificationPrefs,
   sendToOtto,
   snoozeNeedsYou,
@@ -24,6 +25,7 @@ import { recordSnooze } from "./ottoSeenStore";
 
 export const OTTO_QUERY_KEYS = {
   status: ["otto", "status"] as const,
+  open: ["otto", "open"] as const,
   needsYou: ["otto", "needs-you"] as const,
   items: (sessionId: string) => ["otto", "items", sessionId] as const,
   activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
@@ -50,6 +52,25 @@ export function useOttoStatus() {
     queryFn: getOttoStatus,
     enabled,
     refetchInterval: (query) => (isBusy(query.state.data) ? OTTO_BUSY_POLL_MS : OTTO_IDLE_POLL_MS),
+  });
+}
+
+/** Opening Otto's page creates the person's Otto on their first visit; nothing else does. */
+export function useOpenOtto() {
+  const enabled = useOttoEnabled();
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: OTTO_QUERY_KEYS.open,
+    queryFn: async () => {
+      const opened = await openOtto();
+      // A status read already in flight may still say `not_started`; this answer is newer.
+      await queryClient.cancelQueries({ queryKey: OTTO_QUERY_KEYS.status });
+      queryClient.setQueryData(OTTO_QUERY_KEYS.status, opened);
+      return opened;
+    },
+    enabled,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
   });
 }
 

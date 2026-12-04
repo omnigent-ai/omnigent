@@ -2,15 +2,17 @@
 
 Both are for the person, never an agent: an agent-origin call is refused. The first
 ``GET`` provisions the person's Otto session, so the page needs no separate setup.
+``GET ?provision=false`` only reads, for the parts of the app that poll Otto's status
+on every page: a person who has never opened Otto gets ``not_started`` and no session.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictStr
 
 from omnigent.db.utils import now_epoch
@@ -39,7 +41,7 @@ _WORKING_STATUSES = frozenset({"running", "waiting"})
 _HOST_OFFLINE_REASON = "Otto's host is offline. Connect it, or turn on managed sandboxes."
 _SESSION_MISSING_REASON = "Otto's session can't be found."
 
-OttoState = Literal["ready", "starting", "working", "offline"]
+OttoState = Literal["ready", "starting", "working", "offline", "not_started"]
 
 
 class AssistantStatus(BaseModel):
@@ -47,7 +49,8 @@ class AssistantStatus(BaseModel):
 
     :param session_id: Otto's session, or ``None`` until it can start.
     :param state: ``ready``, ``starting`` (provisioning or launching), ``working``
-        (a turn is running) or ``offline`` (the host isn't reachable).
+        (a turn is running), ``offline`` (the host isn't reachable) or ``not_started``
+        (a read that doesn't provision, for a person without an Otto session yet).
     :param offline_reason: A short reason when ``state`` is ``offline``.
     :param needs_you_count: Items that need the person. ``0`` until the needs-you read is served.
     :param unread: Whether Otto has posted output after the person's last-seen position.
@@ -262,20 +265,33 @@ def create_assistant_router(
         return conversations.transcript_boundary_after_item(profile.session_id, item_id)
 
     @router.get("/assistant", response_model=AssistantStatus)
-    async def read_assistant(request: Request) -> AssistantStatus:
+    async def read_assistant(
+        request: Request,
+        provision: Annotated[bool, Query()] = True,
+    ) -> AssistantStatus:
         user_id = _caller(request)
         owner = assistant_owner_id(auth_provider, user_id)
+        factory = getattr(request.app.state, "factory", None)
+        # The mailbox's items count too: due reminders and "Otto couldn't be reached".
+        mail_store = getattr(getattr(request.app.state, "assistant_mailbox", None), "store", None)
+        if not provision:
+            profile = await asyncio.to_thread(profiles.get, owner)
+            needs_you_count = await asyncio.to_thread(
+                _needs_you_count,
+                user_id,
+                owner,
+                factory,
+                mail_store,
+                assistant_metrics(request.app),
+            )
+            if profile is None or profile.session_id is None:
+                return _no_session("not_started", None, needs_you_count)
+            return await asyncio.to_thread(_status, profile.session_id, owner, needs_you_count)
         start: AssistantStart = await ensure_assistant_session(
             request, owner, user_id=user_id, profiles=profiles, conversations=conversations
         )
         needs_you_count = await asyncio.to_thread(
-            _needs_you_count,
-            user_id,
-            owner,
-            getattr(request.app.state, "factory", None),
-            # The mailbox's items count too: due reminders and "Otto couldn't be reached".
-            getattr(getattr(request.app.state, "assistant_mailbox", None), "store", None),
-            assistant_metrics(request.app),
+            _needs_you_count, user_id, owner, factory, mail_store, assistant_metrics(request.app)
         )
         if start.session_id is None:
             state: OttoState = "offline" if start.offline_reason is not None else "starting"

@@ -41,7 +41,7 @@ def test_defaults_are_the_documented_notification_settings() -> None:
         "toasts": True,
         "sound": False,
         "desktop": "needs_you",
-        "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": "UTC"},
+        "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
     }
 
 

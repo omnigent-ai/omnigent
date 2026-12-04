@@ -25,6 +25,7 @@ import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
+  DEFAULT_TIMEZONE,
   type DesktopAlerts,
   type OttoNotificationPrefsPatch,
   deviceTimeZone,
@@ -204,7 +205,7 @@ export function OttoNotificationsGroup() {
             </Select>
           </div>
           <p className="text-sm text-muted-foreground" data-testid="otto-quiet-hours-zone">
-            {`Times are in ${prefs.quietHours.timezone}.`}
+            {`Times are in ${prefs.quietHours.timezone ?? DEFAULT_TIMEZONE}.`}
           </p>
         </SettingsItem>
         {save.isError && (

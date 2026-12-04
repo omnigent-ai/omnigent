@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationItem } from "@/lib/conversationItems";
 import { OttoPage } from "@/pages/OttoPage";
 import { type ActivityPage, listOttoActivity } from "./activityApi";
-import { getOttoStatus, listNeedsYou, listOttoItems, markOttoSeen } from "./ottoApi";
+import { getOttoStatus, listNeedsYou, listOttoItems, markOttoSeen, openOtto } from "./ottoApi";
 import { renderWithOtto } from "./testUtils";
 import type * as ActivityApiModule from "./activityApi";
 import type * as OttoApiModule from "./ottoApi";
@@ -16,6 +16,7 @@ vi.mock("./activityApi", async (importOriginal) => ({
 vi.mock("./ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
+  openOtto: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
   markOttoSeen: vi.fn(),
@@ -67,6 +68,7 @@ const LEAD_THREAD: ActivityPage = {
 };
 
 beforeEach(() => {
+  vi.mocked(openOtto).mockImplementation(() => getOttoStatus());
   vi.mocked(getOttoStatus).mockResolvedValue({
     sessionId: "otto-1",
     state: "ready",

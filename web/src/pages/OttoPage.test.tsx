@@ -8,6 +8,7 @@ import {
   type NeedsYouItem,
   type OttoStatus,
   getOttoStatus,
+  openOtto,
   listNeedsYou,
   listOttoItems,
   markOttoOpened,
@@ -24,6 +25,7 @@ import type * as OttoApiModule from "@/otto/ottoApi";
 vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
+  openOtto: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
   markOttoOpened: vi.fn(),
@@ -85,6 +87,7 @@ const tool = (name: string, args: unknown) =>
   }) as ConversationItem;
 
 beforeEach(() => {
+  vi.mocked(openOtto).mockImplementation(() => getOttoStatus());
   vi.mocked(getOttoStatus).mockResolvedValue(status());
   vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(markOttoOpened).mockResolvedValue();
@@ -123,6 +126,28 @@ describe("Otto's first run", () => {
     renderWithOtto(<OttoPage />, { path: "/otto" });
     await screen.findByLabelText("Message Otto");
     expect(markOttoOpened).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates Otto on the first visit by opening it once, then greets the person", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(
+      status({ sessionId: null, state: "not_started", firstRun: true }),
+    );
+    vi.mocked(openOtto).mockResolvedValue(status({ firstRun: true }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    expect(await screen.findByTestId("otto-greeting")).toBeInTheDocument();
+    expect(openOtto).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers a retry when opening Otto fails", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(
+      status({ sessionId: null, state: "not_started", firstRun: true }),
+    );
+    vi.mocked(openOtto).mockRejectedValueOnce(new Error("500"));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Otto couldn't load.");
+    vi.mocked(openOtto).mockResolvedValue(status({ firstRun: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("otto-greeting")).toBeInTheDocument();
   });
 
   it("says it's getting ready while its session starts", async () => {

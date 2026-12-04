@@ -328,7 +328,7 @@ describe("preferences", () => {
       toasts: false,
       sound: false,
       desktop: "needs_you",
-      quietHours: { enabled: false, startHour: 9, endHour: 17, timezone: "UTC" },
+      quietHours: { enabled: false, startHour: 9, endHour: 17, timezone: null },
     });
     expect(
       notificationPrefsFromWire({

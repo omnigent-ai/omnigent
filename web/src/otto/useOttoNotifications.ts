@@ -14,7 +14,6 @@ import { useAppWindowFocused } from "@/lib/windowFocus";
 import { playOttoChime } from "./ottoChime";
 import {
   DEFAULT_OTTO_NOTIFICATION_PREFS,
-  DEFAULT_TIMEZONE,
   type OttoNotification,
   type OttoNotificationPrefs,
   OTTO_PAGE_PATH,
@@ -34,13 +33,11 @@ import {
 import {
   anotherWindowViewing,
   markThisWindowViewing,
-  markZoneSent,
   readSeenRecord,
   readSnoozes,
   withNotifyLock,
   writeSeenRecord,
   writeSnoozes,
-  zoneAlreadySent,
 } from "./ottoSeenStore";
 
 /** How often held notifications are rechecked, so they go out when quiet hours end. */
@@ -105,19 +102,13 @@ export function useOttoNotifications(): void {
     return () => window.clearInterval(timer);
   }, [enabled]);
 
-  // The server reads quiet hours in UTC until it knows the person's zone, so each browser sends
-  // its zone once. It can't tell that default from a chosen UTC, so it never sends it again.
+  // Until the person or a device sets a zone, quiet hours are read in UTC; send this device's.
   useEffect(() => {
     const stored = prefsQuery.data;
     if (!enabled || !stored || zoneSent.current) return;
     zoneSent.current = true;
-    const device = deviceTimeZone();
-    if (
-      stored.quietHours.timezone === DEFAULT_TIMEZONE &&
-      device !== DEFAULT_TIMEZONE &&
-      !zoneAlreadySent()
-    ) {
-      savePrefs({ quietHours: { timezone: device } }, { onSuccess: markZoneSent });
+    if (stored.quietHours.timezone === null) {
+      savePrefs({ quietHours: { timezone: deviceTimeZone() } });
     }
   }, [enabled, prefsQuery.data, savePrefs]);
 

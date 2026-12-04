@@ -14,8 +14,8 @@ import {
   notificationPrefsPatchToWire,
 } from "./ottoNotifications";
 
-/** Whether Otto's session can take a turn right now. */
-export type OttoState = "ready" | "starting" | "working" | "offline";
+/** Whether Otto's session can take a turn right now; `not_started` until Otto is first opened. */
+export type OttoState = "ready" | "starting" | "working" | "offline" | "not_started";
 
 export interface OttoStatus {
   sessionId: string | null;
@@ -91,7 +91,13 @@ export interface NeedsYouList {
   hasMore: boolean;
 }
 
-const OTTO_STATES: readonly OttoState[] = ["ready", "starting", "working", "offline"];
+const OTTO_STATES: readonly OttoState[] = [
+  "ready",
+  "starting",
+  "working",
+  "offline",
+  "not_started",
+];
 const NEEDS_YOU_KINDS: readonly NeedsYouKind[] = [
   "decision",
   "approval",
@@ -177,7 +183,14 @@ async function readJson<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** Otto's status without creating Otto: what the sidebar and notifications poll on every page. */
 export async function getOttoStatus(): Promise<OttoStatus> {
+  const res = await authenticatedFetch("/v1/assistant?provision=false");
+  return ottoStatusFromWire(await readJson<OttoStatusWire>(res));
+}
+
+/** Open Otto: the first open creates the person's Otto session, later ones return it. */
+export async function openOtto(): Promise<OttoStatus> {
   const res = await authenticatedFetch("/v1/assistant");
   return ottoStatusFromWire(await readJson<OttoStatusWire>(res));
 }

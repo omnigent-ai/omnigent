@@ -11,11 +11,11 @@ export interface QuietHours {
   /** Working hours on weekdays, as whole hours 0–23; outside them, and on weekends, is quiet. */
   startHour: number;
   endHour: number;
-  /** IANA zone the hours are read in, such as "Europe/London". */
-  timezone: string;
+  /** IANA zone the hours are read in, such as "Europe/London"; null until one is set. */
+  timezone: string | null;
 }
 
-/** The server reads the hours in UTC until the person's zone is sent. */
+/** The zone the hours are read in while none is set. */
 export const DEFAULT_TIMEZONE = "UTC";
 
 /** This device's zone, or UTC where the browser doesn't say. */
@@ -47,7 +47,7 @@ export const DEFAULT_OTTO_NOTIFICATION_PREFS: OttoNotificationPrefs = {
   toasts: true,
   sound: false,
   desktop: "needs_you",
-  quietHours: { enabled: true, startHour: 9, endHour: 18, timezone: DEFAULT_TIMEZONE },
+  quietHours: { enabled: true, startHour: 9, endHour: 18, timezone: null },
 };
 
 /** `GET /v1/assistant/notifications`; `PATCH` takes any subset (proposed). */
@@ -55,7 +55,12 @@ export interface OttoNotificationPrefsWire {
   toasts: boolean;
   sound: boolean;
   desktop: DesktopAlerts;
-  quiet_hours: { enabled: boolean; start_hour: number; end_hour: number; timezone: string };
+  quiet_hours: {
+    enabled: boolean;
+    start_hour: number;
+    end_hour: number;
+    timezone: string | null;
+  };
 }
 
 const DESKTOP_CHOICES: readonly DesktopAlerts[] = ["needs_you", "all", "off"];
@@ -161,7 +166,7 @@ function dayAndHourIn(timezone: string, now: Date): { day: number; hour: number 
 /** Quiet outside weekday working hours, and all weekend, in the person's zone. */
 export function isQuietTime(quietHours: QuietHours, now: Date): boolean {
   if (!quietHours.enabled) return false;
-  const { day, hour } = dayAndHourIn(quietHours.timezone, now);
+  const { day, hour } = dayAndHourIn(quietHours.timezone ?? DEFAULT_TIMEZONE, now);
   const { startHour, endHour } = quietHours;
   // An overnight window's early hours belong to the day it started, so Monday 03:00 in a
   // 22:00–06:00 window is still Sunday's, which is the weekend.

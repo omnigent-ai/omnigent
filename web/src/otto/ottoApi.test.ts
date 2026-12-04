@@ -13,6 +13,7 @@ import {
   needsYouListFromWire,
   markOttoOpened,
   markOttoSeen,
+  openOtto,
   ottoStatusFromWire,
   saveOttoNotificationPrefs,
   sendToOtto,
@@ -175,7 +176,25 @@ describe("the live client", () => {
       }),
     );
     expect(await getOttoStatus()).toMatchObject({ sessionId: "s1", state: "working" });
-    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant");
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/assistant?provision=false");
+  });
+
+  it("creates Otto only when its page opens it", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      json({
+        session_id: null,
+        state: "not_started",
+        needs_you_count: 1,
+        unread: false,
+        first_run: true,
+      }),
+    );
+    expect((await getOttoStatus()).state).toBe("not_started");
+    await openOtto();
+    expect(vi.mocked(authenticatedFetch).mock.calls.map(([url]) => url)).toEqual([
+      "/v1/assistant?provision=false",
+      "/v1/assistant",
+    ]);
   });
 
   it("reads Needs you", async () => {

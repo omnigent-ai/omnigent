@@ -15,7 +15,13 @@ import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
 import { markOttoOpened } from "@/otto/ottoApi";
-import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
+import {
+  useMarkOttoSeen,
+  useOpenOtto,
+  useOttoItems,
+  useOttoStatus,
+  useSendToOtto,
+} from "@/otto/ottoQueries";
 import { toOttoChatEntries } from "@/otto/ottoChat";
 
 export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
@@ -57,6 +63,7 @@ function useNewestOttoAnnouncement(
 }
 
 export function OttoPage() {
+  const opened = useOpenOtto();
   const status = useOttoStatus();
   const sessionId = status.data?.sessionId ?? null;
   const items = useOttoItems(status.data);
@@ -105,7 +112,7 @@ export function OttoPage() {
     inputRef.current?.focus();
   };
 
-  if (status.isPending) {
+  if (status.isPending || (opened.isPending && status.data?.state === "not_started")) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-ui text-muted-foreground">
         <OttoIcon className="otto-working size-6" aria-hidden />
@@ -113,12 +120,16 @@ export function OttoPage() {
       </div>
     );
   }
-  if (status.isError) {
+  if (status.isError || opened.isError) {
     return (
       <div role="alert" className="flex h-full flex-col items-center justify-center gap-2 text-ui">
         <OttoIcon className="size-8" aria-hidden />
         <span>Otto couldn't load.</span>
-        <Button size="sm" variant="outline" onClick={() => void status.refetch()}>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => void (opened.isError ? opened.refetch() : status.refetch())}
+        >
           Try again
         </Button>
       </div>
@@ -126,7 +137,8 @@ export function OttoPage() {
   }
 
   const { state, needsYouCount, firstRun, offlineReason } = status.data;
-  const working = state === "working" || state === "starting";
+  const starting = state === "starting" || state === "not_started";
+  const working = state === "working" || starting;
   const showGreeting = firstRun && entries.length === 0;
 
   return (
@@ -157,7 +169,7 @@ export function OttoPage() {
           {showGreeting && (
             <OttoGreeting
               needsYouCount={needsYouCount}
-              starting={state === "starting"}
+              starting={starting}
               onSend={sendText}
               onDraft={startDraft}
             />

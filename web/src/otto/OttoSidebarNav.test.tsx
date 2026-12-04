@@ -2,7 +2,7 @@ import { screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { type OttoStatus, getOttoStatus } from "./ottoApi";
+import { type OttoStatus, getOttoStatus, openOtto } from "./ottoApi";
 import { OttoSidebarNav } from "./OttoSidebarNav";
 import { renderWithOtto } from "./testUtils";
 import type * as OttoApiModule from "./ottoApi";
@@ -10,6 +10,7 @@ import type * as OttoApiModule from "./ottoApi";
 vi.mock("./ottoApi", async (importOriginal) => ({
   ...(await importOriginal<typeof OttoApiModule>()),
   getOttoStatus: vi.fn(),
+  openOtto: vi.fn(),
 }));
 
 afterEach(() => vi.clearAllMocks());
@@ -37,6 +38,15 @@ describe("Otto in the sidebar", () => {
     expect(link).toHaveAttribute("href", "/otto");
     expect(await screen.findByLabelText("3 items need you")).toHaveTextContent("3");
     expect(screen.getByRole("img", { name: "New message from Otto" })).toBeInTheDocument();
+  });
+
+  it("shows the count without creating Otto for someone who never opened it", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(
+      status({ sessionId: null, state: "not_started", needsYouCount: 2, firstRun: true }),
+    );
+    renderWithOtto(<OttoSidebarNav />);
+    expect(await screen.findByLabelText("2 items need you")).toHaveTextContent("2");
+    expect(openOtto).not.toHaveBeenCalled();
   });
 
   it("shows no count when nothing needs the person", async () => {
