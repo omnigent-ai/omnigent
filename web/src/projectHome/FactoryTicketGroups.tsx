@@ -460,7 +460,8 @@ function GroupCell({
     !empty && cell.hasNextPage ? "No tickets yet" : "No tickets",
     stage,
   );
-  if (!empty && (countsPending || cell.isPending)) {
+  // A cell that already shows tickets keeps them while its lane's counts request is pending.
+  if (!empty && cell.data === undefined && (countsPending || cell.isPending)) {
     content = (
       <Spinner className="m-2 size-4 text-muted-foreground" aria-label={`Loading ${stage.name}`} />
     );
