@@ -5,27 +5,25 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-_SRC = Path(__file__).resolve().parents[2] / "deploy" / "databricks" / "src"
-
-# Configure as app.py does, let uvicorn apply its own log config, then set the omnigent
-# loggers as the server's lifespan does for OMNIGENT_LOG_LEVEL=DEBUG.
-_SCRIPT = f"""
-import importlib.util, logging, sys
-spec = importlib.util.spec_from_file_location("app_logging", {str(_SRC / "app_logging.py")!r})
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-module.configure_stderr_logging()
+# The deployed app starts from the internal repo's app.py, which configures logging this
+# way; this branch's app.py uses configure_stderr_logging instead. Both then let uvicorn
+# apply its own log config, and the server's startup applies the levels.
+_INTERNAL_APP_START = "logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)"
+_BRANCH_APP_START = (
+    "from omnigent.server.app_logging import configure_stderr_logging\nconfigure_stderr_logging()"
+)
+_REST = """
 import uvicorn
 
 async def app(scope, receive, send):
     pass
 
 uvicorn.Config(app)
-logging.getLogger("omnigent").setLevel(logging.DEBUG)
+from omnigent.server.app_logging import apply_server_log_levels
+apply_server_log_levels()
 from omnigent.runner.transports.ws_tunnel.diagnostics import log_keepalive_rtt
 import time
 tunnel = logging.getLogger("omnigent.server.routes.runner_tunnel")
@@ -36,37 +34,54 @@ logging.getLogger("omnigent.server.routes.sessions").debug("debug-line policy de
 logging.getLogger("omnigent.server.app").info("info-line slow request")
 logging.getLogger("omnigent.server.app").warning("warning-line")
 """
+_OWN_ENV = ("DATABRICKS_APP_NAME", "OMNIGENT_APP_STDERR_LEVEL", "OMNIGENT_LOG_LEVEL")
 
 
-def _stderr(**env: str) -> str:
+def _stderr(start: str, **env: str) -> str:
+    base = {key: value for key, value in os.environ.items() if key not in _OWN_ENV}
     result = subprocess.run(
-        [sys.executable, "-c", _SCRIPT],
+        [sys.executable, "-c", f"import logging, sys\n{start}\n{_REST}"],
         capture_output=True,
         text=True,
         timeout=60,
-        env={**os.environ, **env},
+        env={**base, "OMNIGENT_LOG_LEVEL": "DEBUG", **env},
         check=True,
     )
     return result.stderr
 
 
-def test_debug_lines_stay_off_stderr_while_info_and_slow_keepalives_stay() -> None:
-    stderr = _stderr(OMNIGENT_LOG_LEVEL="DEBUG")
+@pytest.mark.parametrize(
+    "start", [_INTERNAL_APP_START, _BRANCH_APP_START], ids=["internal", "branch"]
+)
+def test_a_databricks_app_keeps_debug_off_stderr_and_info_on(start: str) -> None:
+    stderr = _stderr(start, DATABRICKS_APP_NAME="example-app")
     assert "info-line slow request" in stderr
     assert "warning-line" in stderr
     assert "runner slow tunnel keepalive: pong rtt=" in stderr
+    assert "Databricks app: stderr held at INFO" in stderr
     assert "runner fast tunnel keepalive" not in stderr
     assert "debug-line policy detail" not in stderr
 
 
-def test_debug_can_be_let_through_on_purpose() -> None:
-    stderr = _stderr(OMNIGENT_APP_STDERR_LEVEL="debug")
+def test_a_local_server_keeps_its_debug_lines() -> None:
+    stderr = _stderr(_INTERNAL_APP_START)
+    assert "runner fast tunnel keepalive: pong rtt=" in stderr
+    assert "debug-line policy detail" in stderr
+    assert "Databricks app" not in stderr
+
+
+def test_an_app_can_let_debug_through_on_purpose() -> None:
+    stderr = _stderr(
+        _INTERNAL_APP_START, DATABRICKS_APP_NAME="example-app", OMNIGENT_APP_STDERR_LEVEL="debug"
+    )
     assert "runner fast tunnel keepalive: pong rtt=" in stderr
     assert "debug-line policy detail" in stderr
 
 
 @pytest.mark.parametrize("value", ["verbose", ""])
 def test_an_unknown_stderr_level_keeps_info(value: str) -> None:
-    stderr = _stderr(OMNIGENT_APP_STDERR_LEVEL=value)
+    stderr = _stderr(
+        _INTERNAL_APP_START, DATABRICKS_APP_NAME="example-app", OMNIGENT_APP_STDERR_LEVEL=value
+    )
     assert "debug-line policy detail" not in stderr
     assert "info-line slow request" in stderr

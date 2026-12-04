@@ -14,8 +14,9 @@ import time
 import traceback
 from pathlib import Path as _Path
 
-from app_logging import configure_stderr_logging
 from web_ui_archive import extract_web_ui_archive as _extract_web_ui_archive
+
+from omnigent.server.app_logging import configure_stderr_logging
 
 configure_stderr_logging()
 logger = logging.getLogger("omnigent-app")

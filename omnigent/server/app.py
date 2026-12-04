@@ -2600,11 +2600,12 @@ def create_app(
 
         # Apply OMNIGENT_LOG_LEVEL to the omnigent namespace after
         # uvicorn's dictConfig runs (dictConfig resets existing handlers,
-        # making a pre-run basicConfig call ineffective).
-        import os as _os
+        # making a pre-run basicConfig call ineffective). The deployed Databricks
+        # app starts from its own copy of app.py, not this branch's, so its stderr
+        # is held at INFO here rather than there.
+        from omnigent.server.app_logging import apply_server_log_levels
 
-        _log_level_name = _os.environ.get("OMNIGENT_LOG_LEVEL", "INFO").upper()
-        logging.getLogger("omnigent").setLevel(getattr(logging, _log_level_name, logging.INFO))
+        apply_server_log_levels()
 
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
