@@ -395,19 +395,30 @@ async def test_route_classification(policy, path, method, body, expected, monkey
 
 
 @pytest.mark.parametrize(
-    "actor,target,status",
+    "actor,target,status,field",
     [
-        ("named", "source", 403),
-        ("mixed", "source", 403),
-        ("named_unfiled", "source", 403),
-        ("unfiled", "source", 403),
-        ("unknown", "source", 404),
-        ("named", "foreign", 404),
-        ("named", "unfiled", 403),
-        ("named", "missing", 404),
+        (actor, target, status, field)
+        for actor, target, status in (
+            ("named", "source", 403),
+            ("mixed", "source", 403),
+            ("named_unfiled", "source", 403),
+            ("unfiled", "source", 403),
+            ("unknown", "source", 404),
+            ("named", "foreign", 404),
+            ("named", "unfiled", 403),
+            ("named", "missing", 404),
+        )
+        for field in ("project_id", "nest_source_id", "runner_id")
+    ]
+    + [
+        ("named", "source", 200, "confirmation"),
+        ("mixed", "source", 200, "confirmation"),
+        ("named", "peer", 403, "confirmation"),
+        ("mixed", "source", 403, "different_runner"),
+        ("mixed", "source", 403, "mixed_fields"),
+        ("mixed", "source", 403, "uncapped_confirmation"),
     ],
 )
-@pytest.mark.parametrize("field", ["project_id", "nest_source_id", "runner_id"])
 async def test_filing_and_rebinding_are_refused_after_read_scope(
     policy, actor, target, status, field, monkeypatch
 ):
@@ -432,6 +443,17 @@ async def test_filing_and_rebinding_are_refused_after_read_scope(
     store.get_conversation.side_effect = get_off_loop
     monkeypatch.setattr(scope, "_own_target", own_target_off_loop)
     target_id = sessions[target].id if target != "missing" else "e" * 32
+    if field in {"confirmation", "different_runner", "mixed_fields", "uncapped_confirmation"}:
+        sessions[target].runner_id = sessions["source"].runner_id
+        if field != "uncapped_confirmation":
+            sessions[target].labels[_TURN_LEVEL_CAP_LABEL] = "2"
+        patch = {"runner_id": sessions[target].runner_id}
+        if field == "different_runner":
+            patch["runner_id"] = "runner_other"
+        if field == "mixed_fields":
+            patch["project_id"] = None
+    else:
+        patch = {field: None}
     state = dict(connection(actor).scope)
     state.update(
         method="PATCH",
@@ -441,11 +463,14 @@ async def test_filing_and_rebinding_are_refused_after_read_scope(
     )
 
     async def receive():
-        return {"type": "http.request", "body": json.dumps({field: None}).encode()}
+        return {"type": "http.request", "body": json.dumps(patch).encode()}
 
-    with pytest.raises(OmnigentError) as error:
+    if status == 200:
         await scope.dependency()(Request(state, receive))
-    assert error.value.http_status == status
+    else:
+        with pytest.raises(OmnigentError) as error:
+            await scope.dependency()(Request(state, receive))
+        assert error.value.http_status == status
 
 
 def test_event_classification_uses_explicit_contract_examples(policy, monkeypatch):

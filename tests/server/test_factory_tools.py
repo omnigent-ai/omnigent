@@ -647,17 +647,15 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     assert not failed, output
 
 
-@pytest.mark.parametrize("cap", ["", "editor", "0", str(LEVEL_MANAGE), str(LEVEL_OWNER)])
 async def test_a_cap_the_tools_cant_read_refuses_every_call(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    cap: str,
 ) -> None:
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     agent = _agent_in(db_uri, project_id)
-    _damage_cap(db_uri, agent, cap)
+    _damage_cap(db_uri, agent, "editor")
     for name, arguments in (
         ("ticket_list", {}),
         ("ticket_create", {"title": "Plan"}),

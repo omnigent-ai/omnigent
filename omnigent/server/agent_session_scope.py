@@ -369,6 +369,7 @@ class AgentSessionScope:
         )
         if not confirms_capped_runner:
             raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
+        connection.scope["agent_runner_confirmation"] = (session_id, target.runner_id)
 
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
