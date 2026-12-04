@@ -10,8 +10,9 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import file_comments, file_folders, files
+from omnigent.factory import file_comments, file_folders, files, redaction
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.ticket_store import TicketEventCapError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.comments import create_comments_router
@@ -37,6 +38,134 @@ from tests.server.routes.test_factory_routes import (
 from tests.server.test_project_access_provider import ALICE, BOB
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("by_agent", [False, True], ids=["human", "agent"])
+@pytest.mark.parametrize("scan_fails", [False, True], ids=["scan", "scanner_failure"])
+async def test_file_metadata_and_comments_scan_agent_text_before_storage(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    by_agent: bool,
+    scan_fails: bool,
+) -> None:
+    client, app, project_id = board
+    comments_store = _with_comments(app, db_uri)
+    factory = app.state.factory
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    caplog.set_level("INFO", logger=redaction.__name__)
+    if scan_fails:
+
+        def broken_scan(_text: str) -> Any:
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    headers = _from_agent(db_uri, ALICE) if by_agent else AS_ALICE
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    ticket = _ok(await client.post(tickets_url, json={"title": "Review"}, headers=AS_ALICE))
+    saved = _created(
+        await _upload(
+            client,
+            f"{tickets_url}/{ticket['id']}/attachments",
+            f"{secret}.md",
+            content=secret.encode(),
+            title=secret,
+            description=secret,
+            headers=headers,
+        )
+    )
+    expected = "[REDACTED]" if by_agent else secret
+    expected_name = "[REDACTED]" if by_agent and scan_fails else f"{expected}.md"
+    assert (saved["filename"], saved["title"], saved["description"]) == (
+        expected_name,
+        expected,
+        expected,
+    )
+    assert saved["content_type"] == "text/markdown"
+    assert factory.artifact_store.get(saved["id"]) == secret.encode()
+    stored = factory.file_store.get(saved["id"])
+    assert stored.filename == expected_name
+    assert stored.source_metadata["factory"]["title"] == expected
+    events = factory.tickets.list_events_of_kind(project_id, ticket["id"], "output")
+    output = events.items[0].payload
+    assert (output["filename"], output["title"], output["description"]) == (
+        expected_name,
+        expected,
+        expected,
+    )
+    comments_url = f"/v1/projects/{project_id}/files/{saved['id']}/comments"
+    comment = _created(
+        await client.post(
+            comments_url,
+            json={"body": secret, "anchor_content": secret, "start_index": 0, "end_index": 1},
+            headers=headers,
+        )
+    )
+    assert (comment["body"], comment["anchor_content"]) == (expected, expected)
+    assert comments_store.get(comment["id"], files.files_scope(project_id)).body == expected
+    # Replies retain the original human anchor; only the newly written body is scanned.
+    original = _created(
+        await client.post(
+            comments_url,
+            json={"body": secret, "anchor_content": secret, "start_index": 0, "end_index": 1},
+            headers=AS_ALICE,
+        )
+    )
+    caller = FactoryCaller(ALICE, factory.project(project_id), LEVEL_EDIT, saved["session_id"])
+    reply = file_comments.reply(factory, caller, saved["id"], original["id"], secret)
+    assert (reply["body"], reply["anchor_content"]) == (expected, secret)
+    rewritten = await client.patch(
+        f"{comments_url}/{original['id']}",
+        json={"body": secret},
+        headers=headers,
+    )
+    if by_agent:
+        assert rewritten.status_code == 403
+    else:
+        assert _ok(rewritten)["body"] == secret
+    audits = [
+        r.args[1]
+        for r in caplog.records
+        if r.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": f"file.{field}", "rules": [rule]}
+                for field in ("filename", "title", "description")
+            ],
+            [
+                {"field": f"file_comment.{field}", "rules": [rule]}
+                for field in ("body", "anchor_content")
+            ],
+            [{"field": "file_comment.body", "rules": [rule]}],
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in repr(audits)
+    assert secret not in "\n".join(
+        r.getMessage() for r in caplog.records if r.name == redaction.__name__
+    )
+    if by_agent and not scan_fails:
+        # Scan the complete normalized basename before truncating it to the column bound.
+        assert files._filename("a" * 249 + " " + secret + ".md", []) == "a" * 249 + " [REDA"
+    factory.file_lifecycle.mark_project_deleting(project_id)
+    caplog.clear()
+    before = comments_store.list_page(files.files_scope(project_id))[0]
+    refused = await _upload(
+        client, f"/v1/projects/{project_id}/files", f"{secret}.md", headers=headers, title=secret
+    )
+    assert refused.status_code == 409
+    with pytest.raises(OmnigentError) as refused_reply:
+        file_comments.reply(factory, caller, saved["id"], original["id"], secret)
+    assert refused_reply.value.code == ErrorCode.CONFLICT
+    assert comments_store.list_page(files.files_scope(project_id))[0] == before
+    assert not any(
+        r.getMessage().startswith("Stored redacted Factory text") for r in caplog.records
+    )
 
 
 def _with_comments(app: FastAPI, db_uri: str) -> SqlAlchemyCommentStore:

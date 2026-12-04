@@ -23,7 +23,7 @@ from omnigent.db.enum_codecs import COMMENT_STATUS
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.entities import Comment, StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import files
+from omnigent.factory import files, redaction
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.ticket_store import parse_id
 from omnigent.factory.tickets import COMMENT_MAX_CHARS, _text, require_level
@@ -156,9 +156,18 @@ def _add(
     start_index: int,
     end_index: int,
     anchor_content: str | None,
+    *,
+    scan_anchor: bool = True,
 ) -> dict[str, Any]:
     _require_transaction_store(factory)
     text = _text(body, "comment", COMMENT_MAX_CHARS)
+    found: list[dict[str, Any]] = []
+    if caller.source_session_id is not None:
+        text = redaction.scan_text(text, "file_comment.body", found)[:COMMENT_MAX_CHARS]
+        if scan_anchor and anchor_content is not None:
+            anchor_content = redaction.scan_text(
+                anchor_content, "file_comment.anchor_content", found
+            )[:ANCHOR_MAX_CHARS]
     author = _author(factory, caller)
     comment_id, created_us = uuid.uuid4().hex, now_epoch_us()
     comment = factory.file_lifecycle.run_locked(
@@ -178,6 +187,7 @@ def _add(
             serialized_anchor=None,
         ),
     )
+    redaction.log_stored_redactions(caller.project.id, found)
     return comment_view(comment)
 
 
@@ -196,6 +206,7 @@ def reply(
         replied.start_index,
         replied.end_index,
         replied.anchor_content,
+        scan_anchor=False,
     )
 
 

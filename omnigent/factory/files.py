@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
 from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import redaction
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.file_folders import FOLDER_KEY, folder_path, register_folder
 from omnigent.factory.file_lifecycle import FILES_NAMESPACE, scope, supported
@@ -151,10 +152,12 @@ def _stores(factory: FactoryRuntime) -> tuple[FileStore, ArtifactStore]:
     return factory.file_store, factory.artifact_store
 
 
-def _filename(raw: str) -> str:
+def _filename(raw: str, found: list[dict[str, Any]] | None = None) -> str:
     """The last part of an uploaded file's path, without control characters."""
     name = PurePosixPath(raw.replace("\\", "/")).name
     name = "".join(char for char in name if unicodedata.category(char)[0] != "C").strip()
+    if found is not None:
+        name = redaction.scan_text(name, "file.filename", found)
     return name[:FILENAME_MAX_CHARS] or "file"
 
 
@@ -244,9 +247,6 @@ def save_file(
     The caller checks the upload's size against :func:`upload_type`'s limit before
     reading it.
     """
-    # TODO: Pass the filename, title and description through the secret scan that
-    # comments get, redact_log_text_with_hits() in omnigent/process_logging.py, once
-    # Factory has it. Both the file and the ticket's output keep this text.
     require_level(caller, LEVEL_EDIT)
     _file_store, artifact_store = _stores(factory)
     content_type, limit = upload_type(upload.filename, upload.content_type)
@@ -267,6 +267,13 @@ def save_file(
         if ticket is None:
             raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
         fields["ticket_id"] = ticket.id
+    found: list[dict[str, Any]] = []
+    by_agent = caller.source_session_id is not None
+    filename = _filename(upload.filename, found if by_agent else None)
+    if by_agent:
+        for field, bound in (("title", TITLE_MAX_CHARS), ("description", DESCRIPTION_MAX_CHARS)):
+            if fields[field] is not None:
+                fields[field] = redaction.scan_text(fields[field], f"file.{field}", found)[:bound]
     fields = {key: value for key, value in fields.items() if value is not None}
     metadata = {_METADATA_KEY: fields}
     if len(json.dumps(metadata).encode("utf-8")) > MAX_STORED_VALUE_BYTES:
@@ -278,11 +285,12 @@ def save_file(
         _logger.warning("Project file recovery deferred: %s", type(exc).__name__)
     stored = lifecycle.register(
         caller.project.id,
-        filename=_filename(upload.filename),
+        filename=filename,
         size=len(upload.content),
         content_type=content_type,
         metadata=metadata,
     )
+    redaction.log_stored_redactions(caller.project.id, found)
     try:
         stored = lifecycle.publish(caller.project.id, stored.id, upload.content, artifact_store)
         view = file_view(caller.project.id, stored)
