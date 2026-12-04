@@ -25,6 +25,17 @@ flag change because server capabilities are cached at page boot.
 `omnigent/server/feature_flags.py` is the source of truth for known keys and
 lifecycle metadata.
 
+## Per-device UI overrides
+
+Web flags listed in `OVERRIDABLE_UI_FEATURES` (`web/src/lib/uiFeatureOverrides.ts`)
+can be set to On, Off or Automatic for one browser and server from ⌘K →
+**Override UI feature flag…**, without changing the server. The choice is saved
+in that browser for that server, and it applies only while the QuickPick palette
+is on; where `quick_pick_palette` is off, search ⌘K for **Enable feature
+preview: new QuickPick command palette** first. Add a new web flag to that list
+when people should be able to try it before it ramps;
+`tests/server/test_ui_feature_overrides.py` checks which flags qualify.
+
 ## Inventory
 
 | Key | Default | Owner | Review by | Purpose |
