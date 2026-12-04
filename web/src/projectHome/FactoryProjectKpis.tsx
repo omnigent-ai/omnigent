@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type Dispatch, type FormEvent, type SetStateAction } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -56,6 +56,7 @@ export function FactoryProjectKpis({
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<FactoryKpis | null>(null);
+  const [rows, setRows] = useState<Draft[]>([]);
   const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "edit"] }) > 0;
   const kpis = useQuery({
     queryKey: factoryKeys.kpis(projectId),
@@ -81,7 +82,6 @@ export function FactoryProjectKpis({
       onOpenChange={(next) => {
         if (busy) return;
         setOpen(next);
-        if (!next) setEditing(null);
       }}
     >
       <DialogTrigger asChild>
@@ -100,7 +100,13 @@ export function FactoryProjectKpis({
           </DialogDescription>
         </DialogHeader>
         {editing && access.owner ? (
-          <KpiEditor projectId={projectId} current={editing} onClose={() => setEditing(null)} />
+          <KpiEditor
+            projectId={projectId}
+            current={editing}
+            rows={rows}
+            setRows={setRows}
+            onClose={() => setEditing(null)}
+          />
         ) : kpis.isPending ? (
           <p role="status">Loading KPIs…</p>
         ) : kpis.isError ? (
@@ -142,7 +148,13 @@ export function FactoryProjectKpis({
               Definitions only. Measured values and trends are not shown here.
             </p>
             {access.owner && Number.isSafeInteger(current.revision) && (
-              <Button variant="outline" onClick={() => setEditing(current)}>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setRows(current.kpis.length ? current.kpis.map(draft) : [draft()]);
+                  setEditing(current);
+                }}
+              >
                 {current.kpis.length ? "Edit KPIs" : "Add KPIs"}
               </Button>
             )}
@@ -156,15 +168,16 @@ export function FactoryProjectKpis({
 function KpiEditor({
   projectId,
   current,
+  rows,
+  setRows,
   onClose,
 }: {
   projectId: string;
   current: FactoryKpis;
+  rows: Draft[];
+  setRows: Dispatch<SetStateAction<Draft[]>>;
   onClose: () => void;
 }) {
-  const [rows, setRows] = useState(() =>
-    current.kpis.length ? current.kpis.map(draft) : [draft()],
-  );
   const client = useQueryClient();
   async function acceptDefinitions(next: FactoryKpis) {
     await client.cancelQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
@@ -187,6 +200,7 @@ function KpiEditor({
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !event.currentTarget.reportValidity()) return;
+    reload.reset();
     save.mutate(
       rows.map(({ key: _key, target, ...row }) => ({
         ...row,
@@ -226,7 +240,8 @@ function KpiEditor({
         <p className="text-sm">Saving will clear the current KPI definitions.</p>
       )}
       <p className="text-xs text-muted-foreground">
-        Saving keeps earlier definitions in the revision history.
+        Saving keeps earlier definitions in the revision history. Closing this dialog keeps your
+        draft. Cancel discards it.
       </p>
       {save.error && (
         <p role="alert" className="text-sm text-destructive">
