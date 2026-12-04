@@ -1333,6 +1333,59 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
         store.list_tickets(project)
 
 
+def test_project_cleanup_sees_children_committed_before_the_ticket_lock(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    if store._engine.dialect.name == "sqlite":
+        pytest.skip("SQLite serializes writers before candidate selection.")
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    ticket = _create(store, project, "Concurrent children")
+    writer = SqlAlchemyProjectTicketStore(db_uri)
+    committed = False
+
+    def commit_children(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal committed
+        if (
+            not committed
+            and "FROM project_tickets" in statement
+            and "ORDER BY project_tickets.id" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            # This read has established the cleanup snapshot, but no ticket is locked yet.
+            assert conn.in_transaction()
+            committed = True
+            assert writer.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+            assert (
+                writer.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={"text": "Concurrent"},
+                    actor=PERSON,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "after_cursor_execute", commit_children)
+    try:
+        progress = store.delete_project_ticket_batch(project)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", commit_children)
+    assert committed and progress["deleted"] == 1
+    assert store.get_ticket(project, ticket.id) is None
+    with store._session("check_cleanup_children") as session:
+        for model, _ in ticket_store._CHILDREN:
+            assert (
+                session.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(model)
+                    .where(*ticket_store._child_filter(model, (0, project, ticket.id)))
+                )
+                == 0
+            )
+    assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}
+
+
 def test_project_cleanup_locks_only_the_ticket_it_works_on(
     store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
 ) -> None:

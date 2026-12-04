@@ -1584,6 +1584,8 @@ def _delete_child_batch(
         .where(*_child_filter(model, key))
         .order_by(order)
         .limit(limit)
+        # Use a current read so an earlier snapshot cannot hide committed children.
+        .with_for_update()
     )
     ids = list(session.execute(batch).scalars())
     if ids:
