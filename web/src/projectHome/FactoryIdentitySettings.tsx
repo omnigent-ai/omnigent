@@ -2,6 +2,8 @@
 // Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
+import type { ReactNode } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -254,7 +256,7 @@ function SettingSelect({
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; icon?: ReactNode }[];
 }) {
   return (
     <label className="flex flex-col gap-1">
@@ -270,7 +272,14 @@ function SettingSelect({
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
-              {option.label}
+              {option.icon ? (
+                <span className="flex min-w-0 items-center gap-2">
+                  {option.icon}
+                  <span className="truncate">{option.label}</span>
+                </span>
+              ) : (
+                option.label
+              )}
             </SelectItem>
           ))}
         </SelectContent>
@@ -354,6 +363,7 @@ function OwnerSettings({
     ...selectableSessionAgents(agents).map((agent) => ({
       value: agent.id,
       label: agent.display_name || agent.name,
+      icon: <ComposerAgentIcon agent={agent} />,
     })),
   ];
   if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {

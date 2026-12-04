@@ -563,6 +563,33 @@ describe("a role's session settings", () => {
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
   });
 
+  it("shows each agent's harness icon in the role's Agent picker", async () => {
+    serve({ owned: true, identities: [LEAD, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+
+    fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: "Agent" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    const iconOf = async (name: string) =>
+      (await screen.findByRole("option", { name })).querySelector("[data-harness-icon]");
+    expect(await iconOf("Claude Code")).toHaveAttribute("data-harness-icon", "claude");
+    expect(await iconOf("Codex")).toHaveAttribute("data-harness-icon", "codex");
+    expect((await iconOf("Cursor"))?.tagName).toBe("IMG");
+    // Devin has no brand glyph, so it falls back to the generic agent icon.
+    expect((await iconOf("Devin"))?.tagName).toBe("svg");
+    expect(await iconOf("Project default")).toBeNull();
+
+    fireEvent.click(await screen.findByRole("option", { name: "Codex" }));
+    expect(
+      within(dialog)
+        .getByRole("combobox", { name: "Agent" })
+        .querySelector('[data-harness-icon="codex"]'),
+    ).not.toBeNull();
+  });
+
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
     const stored = { permission_mode: "bypassPermissions" };
     const recorded = serve({
