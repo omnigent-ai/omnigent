@@ -85,6 +85,7 @@ afterEach(() => {
 
 describe("CommentsPanel close control", () => {
   it("closes through its header control when onClose is given", () => {
+    setDesktopViewport(false);
     const onClose = vi.fn();
     render(
       <CommentsPanel
@@ -116,6 +117,7 @@ describe("CommentsPanel close control", () => {
   ])("at %ipx wide shows the close control only below md: %s", (innerWidth, shown) => {
     const original = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+    stubMatchMedia({ width: innerWidth });
     try {
       render(
         <CommentsPanel
