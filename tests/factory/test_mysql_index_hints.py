@@ -308,7 +308,35 @@ def test_beta_queries_pin_indexes(
     assert query(partial(store.delete_project, project), events_index | docs) == 0
     clock.now += 100 * 86400
     steps = store.purge_steps()
-    query(steps[0], docs | {("beta_factory_docs", "ix_beta_factory_docs_expiry")})
+    expiry = {("beta_factory_docs", "ix_beta_factory_docs_expiry")}
+    purge_hints: list[set[tuple[str, str]]] = []
+
+    def record_purge_hints(
+        _conn: Any, _cursor: Any, _sql: str, _parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if context.compiled is not None and isinstance(context.compiled.statement, sa.sql.Select):
+            compiled = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            hints = {(table, index) for table, _alias, index in _HINT.findall(compiled)}
+            if hints:
+                purge_hints.append(hints)
+
+    sa.event.listen(store._engine, "before_cursor_execute", record_purge_hints)
+    try:
+        empty = query(steps[0], expiry)
+        assert empty.scanned == empty.deleted == 0
+        assert purge_hints == [expiry]
+
+        scope = store.ensure_user_scope(OWNER)
+        assert scope is not None
+        store.put_doc(scope, "user_note", "expired", {"v": 1})
+        clock.now += 31 * 86400
+        purge_hints.clear()
+        nonempty = query(store.purge_steps()[0], expiry | docs)
+        assert nonempty.scanned == nonempty.deleted == 3
+        # Read the page first, then lock both counters and check for remaining documents.
+        assert purge_hints == [expiry, docs, docs, docs]
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record_purge_hints)
     for step in steps[1:-2]:
         query(step, {("beta_factory_events", "ix_beta_factory_events_purge_by_stream")})
     query(steps[-2], {("beta_factory_events", "ix_beta_factory_events_purge")})
