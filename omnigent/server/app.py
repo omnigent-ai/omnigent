@@ -2363,11 +2363,18 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Bump AnyIO default thread limiter from 40 → 200; every
-        # ``asyncio.to_thread`` and FastAPI sync route grabs one.
+        # Bump AnyIO default thread limiter from 40 → 200; every FastAPI sync
+        # route grabs one.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        # ``asyncio.to_thread`` uses the loop's default executor instead, which
+        # Python caps at 32 or fewer threads; size it for the database pool.
+        from omnigent.server.thread_pool import install_default_executor
+
+        install_default_executor(
+            asyncio.get_running_loop(), getattr(conversation_store, "storage_location", None)
+        )
 
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
