@@ -512,6 +512,8 @@ const EnclosingProjectFolderContext = createContext<{ id: string | null; name: s
 // `useViewerId` (an identity-resolve effect) per instance.
 const IsMobileContext = createContext<boolean>(false);
 const ViewerIdContext = createContext<string | null>(null);
+// The viewer /v1/me resolved. Leave revokes this id, never one inferred from rows.
+const ResolvedViewerIdContext = createContext<string | null>(null);
 const ServerInfoContext = createContext<ReturnType<typeof useServerInfo>>("loading");
 const RowActivationContext = createContext<
   (id: string, event: MouseEvent<HTMLAnchorElement>, href: string) => void
@@ -571,6 +573,7 @@ function SidebarRowDataProvider({
   show,
   isMobile,
   viewerId,
+  resolvedViewerId,
   serverInfo,
   onActivate,
   onReorder,
@@ -583,6 +586,7 @@ function SidebarRowDataProvider({
   show: readonly SidebarShowField[];
   isMobile: boolean;
   viewerId: string | null;
+  resolvedViewerId: string | null;
   serverInfo: ReturnType<typeof useServerInfo>;
   onActivate: ContextType<typeof RowActivationContext>;
   onReorder: (fromId: string, toId: string) => void;
@@ -601,7 +605,11 @@ function SidebarRowDataProvider({
                     <SessionReorderContext.Provider value={onReorder}>
                       <NestMoveContext.Provider value={nestMoves}>
                         <ScopedStableNavigation>
-                          <SessionActionsProvider>{children}</SessionActionsProvider>
+                          <SessionActionsProvider>
+                            <ResolvedViewerIdContext.Provider value={resolvedViewerId}>
+                              {children}
+                            </ResolvedViewerIdContext.Provider>
+                          </SessionActionsProvider>
                         </ScopedStableNavigation>
                       </NestMoveContext.Provider>
                     </SessionReorderContext.Provider>
@@ -2607,6 +2615,7 @@ function ConversationList({
     sharedActive,
     splitShared,
     viewerId,
+    resolvedViewerId,
   } = useSidebarData();
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
@@ -4029,6 +4038,7 @@ function ConversationList({
       show={view.show}
       isMobile={isMobile}
       viewerId={viewerId}
+      resolvedViewerId={resolvedViewerId}
       serverInfo={serverInfo}
       onActivate={activateRow}
       onReorder={reorderSessions}
@@ -6613,10 +6623,8 @@ function ConversationRowImpl({
   // effective-permission level, so rename/share/move/drag are owner-only and
   // non-owners get a read-only row. (Finer-grained edit/manage affordances
   // live on the open-session view, which fetches the caller's real level.)
-  // Also the id Leave revokes: leaving is a self-revoke, so it needs the
-  // viewer's own id — resolved by the time a non-owned row renders, since
-  // `isOwner` below is derived from it. From context (ViewerIdContext).
   const viewerId = useContext(ViewerIdContext);
+  const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
@@ -6698,7 +6706,7 @@ function ConversationRowImpl({
   } = useSessionActions({
     conversation,
     label,
-    viewerId,
+    viewerId: resolvedViewerId,
     serverInfo,
     // Leaving the open session leaves its view, as ⌘K's actions do.
     onLeave: isActive

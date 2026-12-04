@@ -166,7 +166,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const pinnedRows = pinned.data?.conversations;
   const resolvedViewerId = useViewerId();
-  // While /v1/me is retried, the owner-scoped mine and folder rows name the viewer.
+  // While /v1/me is retried, owner-level mine and folder rows with one owner name the viewer.
   const viewerId = useMemo(
     () =>
       resolvedViewerId ?? viewerFromOwnedRows([...rawMineRows, ...[...folders.values()].flat()]),
@@ -346,6 +346,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     customOrder,
     identityReady,
     viewerId,
+    resolvedViewerId,
     sharedAvailable: config.sharedAvailable,
     sharedActive,
     selectedView,
@@ -487,6 +488,12 @@ export function useLoadedConversation(id: string | null | undefined): Conversati
 /** Loaded rows when a SidebarDataProvider is mounted, else ``undefined``. */
 export function useOptionalLoadedConversations() {
   return useContext(SidebarDataContext)?.loadedData;
+}
+
+/** The sidebar's viewer, inferred while `/v1/me` retries, else the resolved viewer. */
+export function useSidebarViewerId(): string | null {
+  const resolvedViewerId = useViewerId();
+  return useContext(SidebarDataContext)?.viewerId ?? resolvedViewerId;
 }
 
 /** The sidebar's "Show" row metadata when a SidebarDataProvider is mounted, else none. */
