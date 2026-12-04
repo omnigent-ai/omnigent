@@ -352,6 +352,24 @@ class AgentSessionScope:
                     self.require(connection, target, operation)
                     checked.add((target, operation))
 
+    def _require_patch_scope(
+        self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
+    ) -> None:
+        """Check a placement patch, including runner confirmation, off the event loop."""
+        self.require(connection, session_id, "read")
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        # Native clients confirm the replacement's already-inherited runner.
+        confirms_capped_runner = (
+            set(body) == {"runner_id"}
+            and target is not None
+            and _TURN_LEVEL_CAP_LABEL in target.labels
+            and body["runner_id"] == target.runner_id
+            and self._own_target(connection, target, cache)
+        )
+        if not confirms_capped_runner:
+            raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
+
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             if not agent_scope_enabled(connection):
@@ -379,21 +397,9 @@ class AgentSessionScope:
                     "nest_source_id",
                     "runner_id",
                 }.intersection(body):
-                    await asyncio.to_thread(self.require, connection, session_id, "read")
-                    cache: dict[str, Any] = {}
-                    target = self._get(session_id, cache)
-                    # Native clients confirm the replacement's already-inherited runner.
-                    confirms_capped_runner = (
-                        set(body) == {"runner_id"}
-                        and target is not None
-                        and _TURN_LEVEL_CAP_LABEL in target.labels
-                        and body["runner_id"] == target.runner_id
-                        and self._own_target(connection, target, cache)
+                    await asyncio.to_thread(
+                        self._require_patch_scope, connection, session_id, body
                     )
-                    if not confirms_capped_runner:
-                        raise OmnigentError(
-                            "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
-                        )
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"

@@ -16,6 +16,7 @@ from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlProjectTicketEvent, workspace_scope
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import (
+    ACTOR_LEVEL_CAP_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_HANDOFF_PENDING,
@@ -32,6 +33,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     TicketValueTooLargeError,
 )
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 
@@ -322,16 +324,29 @@ def test_events_take_consecutive_positions_and_count_comments(
     store: SqlAlchemyProjectTicketStore, project: str
 ) -> None:
     ticket = _create(store, project, "Chatty")
+    # A payload can't add a cap or drop the actor's cap.
+    actors = [
+        (PERSON, LEVEL_READ, None),
+        (
+            EventActor(user_id=PERSON.user_id, session_id=AGENT.session_id, level_cap=LEVEL_EDIT),
+            None,
+            LEVEL_EDIT,
+        ),
+    ]
     for index in range(5):
+        actor, written, kept = actors[index % 2]
         event = store.append_event(
             project,
             ticket.id,
             kind="comment" if index % 2 == 0 else "execution",
-            payload={"text": f"note {index}"},
-            actor=PERSON,
+            payload={"text": f"note {index}", ACTOR_LEVEL_CAP_PAYLOAD_KEY: written},
+            actor=actor,
             latest_update=f"note {index}",
         )
         assert event is not None and event.position == index + 1
+        stored = store.list_events(project, ticket.id, limit=1, newest_first=True).items[0]
+        assert stored.actor.level_cap == kept
+        assert stored.payload == {"text": f"note {index}"}
     current = store.get_ticket(project, ticket.id)
     assert current is not None and (current.comment_count, current.latest_update) == (3, "note 4")
     pages = _pages(lambda after: store.list_events(project, ticket.id, after=after, limit=2))

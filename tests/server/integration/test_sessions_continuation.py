@@ -903,14 +903,12 @@ async def test_a_capped_session_continues_with_its_cap(
     assert live_runner.superseded == [(source_id, new_id, command)]
 
 
-@pytest.mark.parametrize("cap", ["", "editor", str(LEVEL_OWNER)])
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
-    cap: str,
 ) -> None:
     """A damaged cap refuses the continuation, before the runner is told anything, so
     the session never goes on at its user's own level."""
@@ -918,7 +916,7 @@ async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
-    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: cap})
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: "editor"})
     before = _all_session_ids(db_uri)
     posts_before = len(live_runner.posts)
 

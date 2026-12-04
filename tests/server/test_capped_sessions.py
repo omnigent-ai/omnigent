@@ -16,11 +16,11 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
+from omnigent.factory import access
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -205,14 +205,20 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
     agent = await _created_session(client, db_uri, project_id, cap)
     if damaged:
         _damage_cap(db_uri, agent, "3")
-    get_labels = SqlAlchemyConversationStore.get_labels
+    source_level_cap = access._source_level_cap
+    observations: list[list[str]] = []
 
-    def labels(store: Any, session_id: str, keys: tuple[str, ...] | None = None) -> dict[str, str]:
-        assert keys != (_TURN_LEVEL_CAP_LABEL,), "The verified origin already contains the cap"
-        return get_labels(store, session_id, keys)
+    def cap_from_loaded_origin(request: Request, source_session_id: str) -> int | None:
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+            try:
+                return source_level_cap(request, source_session_id)
+            finally:
+                assert statements == [], "The verified origin already contains the cap"
+                observations.append(statements)
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_labels", labels)
+    monkeypatch.setattr(access, "_source_level_cap", cap_from_loaded_origin)
     response = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert observations == [[]]
     assert response.status_code == status, response.text
     if damaged:
         assert "can't be read" in response.text

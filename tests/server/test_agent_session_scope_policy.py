@@ -409,13 +409,28 @@ async def test_route_classification(policy, path, method, body, expected, monkey
 )
 @pytest.mark.parametrize("field", ["project_id", "nest_source_id", "runner_id"])
 async def test_filing_and_rebinding_are_refused_after_read_scope(
-    policy, actor, target, status, field
+    policy, actor, target, status, field, monkeypatch
 ):
     import json
+    import threading
 
     from starlette.requests import Request
 
-    scope, sessions, _, connection, _ = policy
+    scope, sessions, store, connection, _ = policy
+    loop_thread = threading.get_ident()
+    get = store.get_conversation.side_effect
+    own_target = scope._own_target
+
+    def get_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "Session storage ran on the event loop"
+        return get(*args, **kwargs)
+
+    def own_target_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "Ownership checks ran on the event loop"
+        return own_target(*args, **kwargs)
+
+    store.get_conversation.side_effect = get_off_loop
+    monkeypatch.setattr(scope, "_own_target", own_target_off_loop)
     target_id = sessions[target].id if target != "missing" else "e" * 32
     state = dict(connection(actor).scope)
     state.update(

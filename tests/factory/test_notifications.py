@@ -994,23 +994,6 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
     assert (turn.session_id, turn.level_cap) == (reviewer.active_session_id, None)
     assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
 
-    # Only the store writes the cap: a payload can't add one or drop the actor's.
-    for actor, written, kept in (
-        (EventActor(user_id=OWNER), LEVEL_READ, None),
-        (EventActor(user_id=OWNER, session_id=capped, level_cap=LEVEL_EDIT), None, LEVEL_EDIT),
-    ):
-        event = factory.tickets.append_event(
-            project.id,
-            ticket,
-            kind="comment",
-            payload={"text": "Forged.", ACTOR_LEVEL_CAP_PAYLOAD_KEY: written},
-            actor=actor,
-        )
-        assert event is not None
-        stored = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
-        assert stored.actor.level_cap == kept
-        assert stored.payload == {"text": "Forged."}
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovery", ["startup", "idle"])
