@@ -1984,6 +1984,11 @@ async def _mirror_subagent_cascade(
                 check_idle = ends_in_reply and child_state.turn_active and not pending_schedule
                 continue
             if idle and not pending_schedule:
+                _logger.info(
+                    "agy sub-agent finished: child=%s session=%s",
+                    child_cascade_id,
+                    child_session_id,
+                )
                 await _post_event(client, child_session_id, _status_event(_STATUS_IDLE))
                 return
             quiet_polls += 1
