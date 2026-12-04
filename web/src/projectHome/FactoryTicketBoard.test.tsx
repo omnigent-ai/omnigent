@@ -955,12 +955,15 @@ describe("Factory project KPI definitions", () => {
         kpis: [{ ...measured, name: "A newer definition" }],
       }),
     );
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPIs · Beta" }));
+    expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "My unsaved target",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
     expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
-    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2));
-    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
     refuseReload = true;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
     await screen.findByText("Reload temporarily unavailable");
@@ -971,6 +974,11 @@ describe("Factory project KPI definitions", () => {
         .getAllByRole("alert")
         .some((alert) => alert.textContent?.includes("KPI revision changed")),
     ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent("KPI revision changed");
+    expect(screen.queryByText("Reload temporarily unavailable")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
     refuseReload = false;
     deferReload = true;
     fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
@@ -1082,6 +1090,14 @@ describe("Factory project KPI definitions", () => {
     expect(screen.getByRole("button", { name: "Add a KPI" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Remove KPI 6" }));
     expect(screen.getByRole("button", { name: "Add a KPI" })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPIs · Beta" }));
+    expect(await screen.findAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(5);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPIs · Beta" }));
+    expect(await screen.findAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(5);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove KPI 1" }));
