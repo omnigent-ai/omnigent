@@ -65,7 +65,7 @@ export DAYTONA_API_KEY=dtn_…
 Provision a sandbox and ship your local checkout into it:
 
 ```bash
-omnigent sandbox create --provider daytona
+omnigent sandbox create --provider daytona --server https://omnigent.example.com
 ```
 
 This pulls the host image, builds wheels from your local checkout, and
@@ -75,7 +75,7 @@ the image was built from. Then register it as a host with your server:
 ```bash
 omnigent sandbox connect --provider daytona \
   --sandbox-id <id-printed-by-create> \
-  --server https://your-host
+  --server https://omnigent.example.com
 ```
 
 `connect` runs `omnigent host` inside the sandbox (over a PTY session)
