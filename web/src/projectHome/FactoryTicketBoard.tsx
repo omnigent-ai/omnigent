@@ -57,6 +57,7 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectInsights } from "./FactoryProjectInsights";
+import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
@@ -301,6 +302,11 @@ function FactoryProjectHome({
               <>
                 <FactoryProjectSpend projectId={projectId} />
                 <FactoryProjectInsights projectId={projectId} />
+                <FactoryProjectKpis
+                  key={projectId}
+                  projectId={projectId}
+                  access={teamAccess(owner, level)}
+                />
               </>
             ) : null
           }

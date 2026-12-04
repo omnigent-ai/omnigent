@@ -102,6 +102,35 @@ export interface FactoryTelemetry {
   reasons: string[];
 }
 
+export const FACTORY_KPI_METRICS = {
+  merged_prs: { label: "Merged PRs", unit: "count" },
+  spend_usd: { label: "Spend", unit: "USD" },
+  tickets_shipped: { label: "Tickets shipped", unit: "count" },
+  rework_tickets: { label: "Rework tickets", unit: "count" },
+  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
+  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
+  changes_landed: { label: "Changes landed", unit: "count" },
+  daily_active_humans: { label: "Daily active people", unit: "count" },
+  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
+  none: { label: "Not measured yet", unit: "" },
+} as const;
+
+export interface FactoryKpi {
+  name: string;
+  metric: keyof typeof FACTORY_KPI_METRICS;
+  why: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+}
+
+/** Definitions only; measured values are provided separately. */
+export interface FactoryKpis {
+  revision: number;
+  kpis: FactoryKpi[];
+  readable?: boolean;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -234,6 +263,7 @@ export const factoryKeys = {
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
+  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -302,6 +332,19 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
+export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
+  return request(projectPath(projectId, "/kpis"));
+}
+
+/** Append a revision only if nobody has changed the definitions since this edit began. */
+export function setFactoryKpis(
+  projectId: string,
+  kpis: FactoryKpi[],
+  baseRevision: number,
+): Promise<FactoryKpis> {
+  return send(projectPath(projectId, "/kpis"), "PUT", { kpis, base_revision: baseRevision });
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {

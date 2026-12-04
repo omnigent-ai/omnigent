@@ -57,7 +57,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/kpis\b/;
 
 interface Recorded {
   method: string;
@@ -620,6 +620,8 @@ describe("Factory project spend", () => {
       expect(screen.queryByText(/spend/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/kpis"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "KPIs · Beta" })).toBeNull();
     },
   );
 
@@ -779,6 +781,220 @@ describe("Factory project spend", () => {
     });
     expect(reads()).toBe(5);
   });
+});
+
+describe("Factory project KPI definitions", () => {
+  const kpisPath = `/v1/projects/${PROJECT_ID}/kpis`;
+  const measured = {
+    name: "Weekly deliveries",
+    metric: "merged_prs",
+    why: "Ship useful changes",
+    target: 5,
+    direction: "at_least",
+    not_measured_reason: null,
+  };
+  const unmeasured = {
+    name: "Customer impact",
+    metric: "none",
+    why: "Help customers",
+    target: null,
+    direction: null,
+    not_measured_reason: "Feedback is not collected yet",
+  };
+
+  it.each([LEVEL_READ, LEVEL_MANAGE])(
+    "lets shared users read targets but never edit at level %s",
+    async (level) => {
+      const recorded = serve({
+        owned: false,
+        level,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === kpisPath ? [200, { revision: 3, kpis: [measured, unmeasured] }] : undefined,
+      });
+      const client = renderHome(false, undefined, { factoryAvailable: true });
+      const button = await screen.findByRole("button", { name: "KPIs · Beta" });
+      expect(recorded.some(({ path }) => path === kpisPath)).toBe(false);
+      fireEvent.click(button);
+      await screen.findByRole("heading", { name: measured.name });
+      const dialog = screen.getByRole("dialog", { name: "Project KPI definitions · Beta" });
+      expect(dialog).toHaveTextContent("Target: At least 5 count");
+      expect(dialog).toHaveTextContent(unmeasured.not_measured_reason);
+      expect(within(dialog).queryByRole("button", { name: "Edit KPIs" })).toBeNull();
+      expect(recorded.filter(({ path }) => path === kpisPath).map(({ method }) => method)).toEqual([
+        "GET",
+      ]);
+      act(() =>
+        client.setQueryData<FactorySettings>(
+          factoryKeys.settings(PROJECT_ID),
+          (settings) => settings && { ...settings, beta_available: false },
+        ),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByRole("button", { name: "KPIs · Beta" })).toBeNull();
+    },
+  );
+
+  it("preserves a conflicting draft, requires explicit reload and saves against that new revision", async () => {
+    let revision = 1;
+    let kpis = [measured];
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path, body) => {
+        if (path !== kpisPath) return undefined;
+        if (method === "PUT") {
+          const edit = body as { base_revision: number; kpis: typeof kpis };
+          if (edit.base_revision === 1) {
+            revision = 2;
+            kpis = [{ ...measured, name: "A newer definition" }];
+            return [409, { error: { message: "KPI revision changed", code: "conflict" } }];
+          }
+          kpis = edit.kpis;
+          revision += 1;
+        }
+        return [200, { revision, kpis }];
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: "My unsaved target" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Definitions changed while you were editing",
+    );
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    expect(screen.getByRole("button", { name: "Save KPIs" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+    await screen.findByRole("heading", { name: "A newer definition" });
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "0" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByText("Target: At least 0 count");
+    expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { base_revision: 1, kpis: [{ ...measured, name: "My unsaved target" }] },
+      { base_revision: 2, kpis: [{ ...measured, name: "A newer definition", target: 0 }] },
+    ]);
+  });
+
+  it("creates an unmeasured definition and can explicitly clear the complete set", async () => {
+    let current = { revision: 0, kpis: [] as (typeof unmeasured)[] };
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path, body) => {
+        if (path !== kpisPath) return undefined;
+        if (method === "PUT")
+          current = { revision: current.revision + 1, kpis: (body as typeof current).kpis };
+        return [200, current];
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: unmeasured.name },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 why it matters" }), {
+      target: { value: unmeasured.why },
+    });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "KPI 1 metric" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Not measured yet" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 reason it is not measured" }), {
+      target: { value: unmeasured.not_measured_reason },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByRole("heading", { name: unmeasured.name });
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByText("Target: At least 2");
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(2);
+    fireEvent.click(screen.getByRole("button", { name: "Remove KPI 1" }));
+    expect(screen.getByText("Saving will clear the current KPI definitions.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByText("No KPI definitions yet.");
+    expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { base_revision: 0, kpis: [unmeasured] },
+      { base_revision: 1, kpis: [{ ...unmeasured, target: 2, direction: "at_least" }] },
+      { base_revision: 2, kpis: [] },
+    ]);
+  });
+
+  it.each([403, 503])("keeps the draft and shows a refused save (%s)", async (status) => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) =>
+        path !== kpisPath
+          ? undefined
+          : method === "PUT"
+            ? [status, { error: { code: "refused", message: "Cannot save these definitions" } }]
+            : [200, { revision: 1, kpis: [measured] }],
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: "Keep this draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot save these definitions");
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+  });
+
+  it("retries an unavailable read and preserves unreadable definitions without offering replacement", async () => {
+    let failed = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (_method, path) =>
+        path === kpisPath
+          ? failed
+            ? [503, {}]
+            : [200, { revision: 4, kpis: [], readable: false }]
+          : undefined,
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
+    await screen.findByText(
+      "These saved KPI definitions cannot be read. They have been preserved.",
+    );
+    expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+    expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
+  });
+
+  it.each([401, 403, 404])(
+    "hides the dialog and trigger when the server refuses the read (%s)",
+    async (status) => {
+      serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) => (path === kpisPath ? [status, {}] : undefined),
+      });
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "KPIs · Beta" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByRole("button", { name: "KPIs · Beta" })).toBeNull();
+    },
+  );
 });
 
 describe("Factory project insights", () => {
