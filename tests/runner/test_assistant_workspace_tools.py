@@ -26,6 +26,7 @@ from omnigent.server.assistant_messages import (
 )
 from omnigent.server.assistant_project_reads import PAGE_MAX
 from omnigent.server.assistant_settings import FLAG_REASON_MAX_CHARS
+from omnigent.server.assistant_write_limits import PROJECT_NAME_MAX_CHARS
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 from omnigent.tools.builtins.assistant_workspace import (
     ASSISTANT_WORKSPACE_TOOL_NAMES,
@@ -88,7 +89,7 @@ def test_the_workspace_tools_register_only_for_an_agent_that_opts_into_the_assis
     assert not ASSISTANT_WORKSPACE_TOOL_NAMES & _names(_OFF)
 
 
-def test_the_eight_tools_have_the_contract_names() -> None:
+def test_the_tools_have_the_contract_names() -> None:
     assert {
         "assistant_overview",
         "assistant_project_read",
@@ -98,6 +99,7 @@ def test_the_eight_tools_have_the_contract_names() -> None:
         "assistant_set_notifications",
         "tell_person",
         "assistant_propose",
+        "assistant_project_create",
     } == ASSISTANT_WORKSPACE_TOOL_NAMES
     assert ASSISTANT_WORKSPACE_ROUTE_NAMES == ASSISTANT_WORKSPACE_TOOL_NAMES
 
@@ -148,6 +150,8 @@ def test_the_schema_bounds_match_the_server_bounds() -> None:
     card = _parameters("assistant_propose")["properties"]
     assert card["fields"]["maxItems"] == CARD_FIELDS_MAX
     assert card["actions"]["maxItems"] == CARD_ACTIONS_MAX
+    project_name = _parameters("assistant_project_create")["properties"]["name"]
+    assert project_name["maxLength"] == PROJECT_NAME_MAX_CHARS
 
 
 def test_the_required_arguments_are_the_contract_arguments() -> None:

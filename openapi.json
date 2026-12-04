@@ -796,6 +796,35 @@
         "title": "AnsweringRoleBody",
         "type": "object"
       },
+      "AssistantProjectCreate": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_project_create`. `requested_by` is card text only.",
+        "properties": {
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "AssistantProjectCreate",
+        "type": "object"
+      },
       "AssistantSeen": {
         "additionalProperties": false,
         "description": "Body of `POST /v1/assistant/seen`.",
@@ -24710,6 +24739,49 @@
           }
         },
         "summary": "Agent Project",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/agent/projects": {
+      "post": {
+        "operationId": "agent_project_create_v1_assistant_agent_projects_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantProjectCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Project Create V1 Assistant Agent Projects Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Project Create",
         "tags": [
           "assistant"
         ]

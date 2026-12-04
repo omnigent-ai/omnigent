@@ -166,6 +166,7 @@ from omnigent.server.routes.assistant import create_assistant_router
 from omnigent.server.routes.assistant_messages import create_assistant_messages_router
 from omnigent.server.routes.assistant_metrics import create_assistant_metrics_router
 from omnigent.server.routes.assistant_workspace import create_assistant_workspace_router
+from omnigent.server.routes.assistant_writes import create_assistant_writes_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -5329,6 +5330,16 @@ def create_app(
                     project_store=project_store,
                     ticket_store=ticket_store,
                     file_store=file_store,
+                    auth_provider=auth_provider,
+                ),
+                prefix="/v1",
+                tags=["assistant"],
+            )
+            app.include_router(
+                create_assistant_writes_router(
+                    conversations=conversation_store,
+                    permissions=permission_store,
+                    project_store=project_store,
                     auth_provider=auth_provider,
                 ),
                 prefix="/v1",

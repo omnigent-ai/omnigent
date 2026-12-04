@@ -30,6 +30,7 @@ from omnigent.server.assistant_settings import (
     FLAG_OUTCOMES,
     FLAG_REASON_MAX_CHARS,
 )
+from omnigent.server.assistant_write_limits import PROJECT_NAME_MAX_CHARS
 from omnigent.tools.base import Tool
 
 # The largest page a project read returns. Kept equal to the server's cap by a test.
@@ -305,6 +306,29 @@ class AssistantProposeTool(_AssistantWorkspaceTool):
     )
 
 
+class AssistantProjectCreateTool(_AssistantWorkspaceTool):
+    """Create a project for the person, with its Lead. Asks first."""
+
+    tool_name = "assistant_project_create"
+    tool_description = (
+        "Create a project for the person, with its Lead session. The person sees the name on a "
+        "card and approves it before anything is created. Pass requested_by when someone asked "
+        "for the project; it is shown on the card and records nothing."
+    )
+    parameters = _object(
+        {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": PROJECT_NAME_MAX_CHARS,
+                "description": "The project's name, unique among the person's projects.",
+            },
+            "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
+        },
+        required=("name",),
+    )
+
+
 ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantOverviewTool,
     AssistantProjectReadTool,
@@ -314,6 +338,7 @@ ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantSetNotificationsTool,
     TellPersonTool,
     AssistantProposeTool,
+    AssistantProjectCreateTool,
 )
 ASSISTANT_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
     tool.name() for tool in ASSISTANT_WORKSPACE_TOOLS

@@ -137,7 +137,8 @@ def fake_session_create(
         if user_id is not None and permissions is not None:
             await asyncio.to_thread(permissions.ensure_user, user_id)
             await asyncio.to_thread(permissions.grant, user_id, conversation.id, LEVEL_OWNER)
-        await before_launch(conversation.id)
+        if before_launch is not None:
+            await before_launch(conversation.id)
         return SimpleNamespace(id=conversation.id)
 
     app.state.project_session_create = create
