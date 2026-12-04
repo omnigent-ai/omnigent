@@ -12,13 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import json
+import os
+import sys
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
 from omnigent_client._sessions import SessionsNamespace
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from tests._helpers.host import isolated_host
+from tests._helpers.live_server import isolated_local_server
 from tests.e2e.conftest import lookup_agent_id
 
 
@@ -139,6 +145,110 @@ def test_child_sessions_surfaces_truncation_and_reaches_page_two(
             assert seen == children, f"cursor walk did not reach both children: {seen}"
 
     asyncio.run(_drive())
+
+
+def test_session_list_reads_a_capped_range_once_and_reaches_page_two(tmp_path: Path) -> None:
+    """A real SQL page smaller than the HTTP limit keeps its cursor without repeated reads."""
+    control_path = tmp_path / "capped-agent.json"
+    reads_path = tmp_path / "list-reads.jsonl"
+    server_bootstrap = f"""
+import json
+from pathlib import Path
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+control_path = Path({str(control_path)!r})
+reads_path = Path({str(reads_path)!r})
+original_list = SqlAlchemyConversationStore.list_conversations
+
+def capped_list(self, *args, **kwargs):
+    if control_path.exists():
+        agent_id = json.loads(control_path.read_text())["agent_id"]
+        if kwargs.get("agent_id") == agent_id:
+            with reads_path.open("a") as recorded:
+                recorded.write(json.dumps({{
+                    "limit": kwargs["limit"], "after": kwargs.get("after")
+                }}) + "\\n")
+            # Cap only this test's armed agent query; SQL still owns rows, ACLs and cursors.
+            kwargs["limit"] = 1
+    return original_list(self, *args, **kwargs)
+
+SqlAlchemyConversationStore.list_conversations = capped_list
+from omnigent.cli import main
+main()
+"""
+    # Neither advisory discovery function accepts inputs to suppress native/provider probes.
+    # Keep the real Host registration and tunnel while omitting those unrelated inventories.
+    host_bootstrap = """
+from omnigent.host import connect
+connect.configured_harness_map = dict
+connect.gateway_inference_map = dict
+# Keep automatic native catalog subprocesses out of this pagination test.
+connect.HostProcess._ensure_model_options_prewarm = lambda self: None
+from omnigent.host._daemon_entry import main
+main()
+"""
+    base_env = {
+        name: os.environ[name]
+        for name in ("PATH", "LANG", "TMPDIR", "OMNIGENT_HARNESS_TMP_PARENT")
+        if name in os.environ
+    }
+    with (
+        isolated_local_server(
+            tmp_path / "server", bootstrap=server_bootstrap, base_env=base_env
+        ) as base_url,
+        httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client,
+        isolated_host(
+            tmp_path / "host",
+            base_url,
+            base_env=base_env,
+            command=[sys.executable, "-c", host_bootstrap, "--server", base_url],
+            ready=lambda started: started.wait_online(client),
+        ) as host,
+    ):
+        # Imports append items synchronously; no runner, native CLI or model turn is launched.
+        imported_ids = {_import_four_item_session(client) for _ in range(2)}
+        agent_ids = set()
+        for session_id in imported_ids:
+            snapshot = client.get(f"/v1/sessions/{session_id}")
+            snapshot.raise_for_status()
+            agent_ids.add(snapshot.json()["agent_id"])
+        (agent_id,) = agent_ids
+        control_path.write_text(json.dumps({"agent_id": agent_id}))
+        params = {
+            "visibility": "all",
+            "agent_id": agent_id,
+            "order": "desc",
+            "sort_by": "updated_at",
+            "limit": 30,
+            "expand_families": "true",
+        }
+
+        first = client.get("/v1/sessions", params=params)
+        first.raise_for_status()
+        first_page = first.json()
+        assert len(first_page["data"]) == 1
+        assert first_page["has_more"] is True
+        cursor = first_page["last_id"]
+        assert cursor
+        reads = [json.loads(line) for line in reads_path.read_text().splitlines()]
+        assert reads == [{"limit": 30, "after": None}]
+
+        second = client.get("/v1/sessions", params={**params, "after": cursor})
+        second.raise_for_status()
+        second_page = second.json()
+        assert len(second_page["data"]) == 1
+        assert second_page["has_more"] is False
+        first_ids = {row["id"] for row in first_page["data"]}
+        second_ids = {row["id"] for row in second_page["data"]}
+        assert not first_ids & second_ids
+        assert first_ids | second_ids == imported_ids
+        reads = [json.loads(line) for line in reads_path.read_text().splitlines()]
+        assert reads == [{"limit": 30, "after": None}, {"limit": 30, "after": cursor}]
+        cache_dir = host.home / ".omnigent" / "cache"
+        for directory in ("codex-model-probe", "model-catalogs"):
+            assert not (cache_dir / directory).exists(), (
+                f"Unexpected native probe cache: {directory}"
+            )
 
 
 def test_resolve_agent_raises_on_stalled_listing() -> None:
