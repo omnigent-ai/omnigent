@@ -1,15 +1,18 @@
 // What Otto's chat shows, derived from its session's items.
 //
 // A turn starts at each user-role message. The person's own messages start a visible
-// turn. A hidden message the server wrote (`is_meta`, not `user_authored`), such as the
-// doorbell, starts a background turn, and a background turn shows only what Otto chose
-// to tell the person: `tell_person` messages and `assistant_propose` cards. Its other
-// text, tool calls and replies to agents belong in Activity, never in the chat.
+// turn. Input no person wrote starts a background turn: a hidden message the server wrote
+// (`is_meta`, not `user_authored`) such as the doorbell, another session's message, a
+// ticket update or a system marker. A background turn shows only what Otto chose to tell
+// the person: `tell_person` messages and `assistant_propose` cards. Its other text, tool
+// calls and replies to agents belong in Activity, never in the chat.
 //
 // The server writes each `tell_person` as its own assistant message, its text followed by a
 // receipt block per reference, and only when the call is valid. That message is what shows.
 import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
+import { automaticContentKind } from "@/lib/backgroundTurns";
 import { isErrorItem, isFunctionCallItem, isMessageItem } from "@/lib/conversationItems";
+import { isInAppPath } from "./ottoApi";
 
 export const TELL_PERSON_TOOL = "tell_person";
 export const PROPOSE_TOOL = "assistant_propose";
@@ -138,7 +141,7 @@ function cardFromArguments(args: Record<string, unknown>): OttoCard | null {
         // Only in-app links: a card never sends the person off the server.
         return typeof record.label === "string" &&
           typeof record.href === "string" &&
-          record.href.startsWith("/")
+          isInAppPath(record.href)
           ? [{ label: record.label, href: record.href }]
           : [];
       })
@@ -223,6 +226,11 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
         continue;
       }
       closeTurn(turn, out);
+      // Another session's message, a ticket update or a system marker: no person wrote it.
+      if (automaticContentKind(item.content) !== null) {
+        turn = { kind: "background", entries: [], status: null, sends: [] };
+        continue;
+      }
       turn = { kind: "person", entries: [], status: null, sends: [] };
       const text = messageText(item);
       if (text) turn.entries.push({ kind: "person", id: item.id, text, atMs: itemTimeMs(item) });

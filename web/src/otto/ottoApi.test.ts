@@ -44,6 +44,8 @@ describe("Otto wire shapes", () => {
     const items = needsYouFromWire([
       { id: "a", kind: "decision", title: "Choose", waiting_since: 100, href: "/tickets/T-1" },
       { id: "b", kind: "approval", title: "Approve", waiting_since: 100, href: "https://x.test" },
+      { id: "d", kind: "blocked", title: "Unblock", waiting_since: 100, href: "//x.test/a" },
+      { id: "e", kind: "blocked", title: "Unblock", waiting_since: 100, href: "/\\x.test/a" },
       { id: "c", kind: "gossip" as never, title: "Nope", waiting_since: 100 },
     ]);
     expect(items).toEqual([
@@ -67,6 +69,8 @@ describe("Otto wire shapes", () => {
         href: null,
         refs: { ticketId: null, sessionId: null, elicitationId: null },
       },
+      expect.objectContaining({ id: "d", href: null }),
+      expect.objectContaining({ id: "e", href: null }),
     ]);
   });
 });

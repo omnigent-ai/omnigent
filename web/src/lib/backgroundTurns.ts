@@ -4,7 +4,7 @@
 // still sees every turn. A turn that asks the person something stays visible, and so
 // does everything the agent writes soon after the person's message.
 
-import { isTextBlock } from "./blocks";
+import { type MessageContentBlock, isTextBlock } from "./blocks";
 import type { Bubble, RenderItem } from "./renderItems";
 import { splitSessionMessageOrigin } from "./sessionMessageOrigin";
 import { isSystemUserContent, stripAutomationContext } from "./systemMessage";
@@ -31,25 +31,30 @@ export const ANSWER_WINDOW_S = 10 * 60;
 type UserBubble = Extract<Bubble, { kind: "user" }>;
 export type BackgroundUpdatesBubble = Extract<Bubble, { kind: "background_updates" }>;
 
-function userText(bubble: UserBubble): string {
+function userText(content: MessageContentBlock[]): string {
   return stripAutomationContext(
-    bubble.content
+    content
       .filter(isTextBlock)
       .map((block) => block.text)
       .join(""),
   );
 }
 
+/** What wrote a user message with *content*, when no person did; null for a person's. */
+export function automaticContentKind(content: MessageContentBlock[]): AutomaticInputKind | null {
+  const text = userText(content);
+  if (TICKET_UPDATE_PREFIXES.some((prefix) => text.startsWith(prefix))) return "ticket_update";
+  if (splitSessionMessageOrigin(text) !== null) return "session_message";
+  if (isSystemUserContent(content)) return "system";
+  return null;
+}
+
 /** What started *bubble*, when no person wrote it; null for a person's message. */
 export function automaticInputKind(bubble: Bubble): AutomaticInputKind | null {
   if (bubble.kind !== "user" || bubble.shellCommand !== undefined) return null;
-  const text = userText(bubble);
+  const kind = automaticContentKind(bubble.content);
   // A ticket update still queued for a busy agent folds like a delivered one.
-  if (TICKET_UPDATE_PREFIXES.some((prefix) => text.startsWith(prefix))) return "ticket_update";
-  if (bubble.pending) return null;
-  if (splitSessionMessageOrigin(text) !== null) return "session_message";
-  if (isSystemUserContent(bubble.content)) return "system";
-  return null;
+  return kind === "ticket_update" || !bubble.pending ? kind : null;
 }
 
 function addsNeedsHuman(args: Record<string, unknown>): boolean {
@@ -100,7 +105,7 @@ function payloadAddsNeedsHuman(payload: string): boolean {
 /** Whether a ticket-update input reports a ticket now marked ``needs-human``. */
 function reportsNeedsHuman(bubble: Bubble): boolean {
   if (bubble.kind !== "user") return false;
-  for (const match of userText(bubble).matchAll(TICKET_LABELS_RE)) {
+  for (const match of userText(bubble.content).matchAll(TICKET_LABELS_RE)) {
     if (payloadAddsNeedsHuman(match[1]!)) return true;
   }
   return false;
@@ -138,7 +143,9 @@ function turnAsksHuman(turn: Bubble[]): boolean {
 
 function ticketIdsOf(bubble: Bubble): string[] {
   if (bubble.kind !== "user") return [];
-  return [...userText(bubble).matchAll(TICKET_ID_RE)].map((match) => (match[1] ?? match[2])!);
+  return [...userText(bubble.content).matchAll(TICKET_ID_RE)].map(
+    (match) => (match[1] ?? match[2])!,
+  );
 }
 
 function backgroundRow(turns: Bubble[][]): BackgroundUpdatesBubble {

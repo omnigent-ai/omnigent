@@ -99,6 +99,27 @@ describe("Otto's chat", () => {
     expect(entries.map((entry) => entry.kind)).toEqual(["person", "otto"]);
   });
 
+  it("treats input no person wrote as a background turn, even without is_meta", () => {
+    const entries = toOttoChatEntries([
+      message("user", "[Message from session abc123]\nPlease confirm the build."),
+      call("assistant_send", { to: "web-app Lead", text: "Confirmed." }),
+      message("assistant", "Confirmed to the Lead."),
+      ...told("The Lead asked me to confirm the build; I did."),
+      message("user", "[System: timer reminder fired]"),
+      message("assistant", "Timer noted."),
+      message("user", "Automatic ticket update for project p1\nTicket abc · updated"),
+      message("assistant", "Ticket noted."),
+      message("user", "Thanks"),
+      message("assistant", "Any time."),
+    ]);
+    expect(entries.map((entry) => ("text" in entry ? entry.text : entry.kind))).toEqual([
+      "The Lead asked me to confirm the build; I did.",
+      "Thanks",
+      "Any time.",
+    ]);
+    expect(entries[0]).toMatchObject({ kind: "otto", background: true });
+  });
+
   it("keeps expanded skill text inside the person's turn", () => {
     const entries = toOttoChatEntries([
       message("user", "/brief"),
@@ -133,6 +154,8 @@ describe("Otto's chat", () => {
         actions: [
           { label: "Open project settings", href: "/projects/docs-refresh" },
           { label: "Elsewhere", href: "https://example.com/" },
+          { label: "Protocol-relative", href: "//example.com/" },
+          { label: "Backslash", href: "/\\example.com/" },
         ],
       }),
     ]);

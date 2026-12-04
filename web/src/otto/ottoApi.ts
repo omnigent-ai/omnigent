@@ -91,6 +91,11 @@ const NEEDS_YOU_KINDS: readonly NeedsYouKind[] = [
   "unreachable",
 ];
 
+/** A path inside this app. `//host` and `/\\host` are other sites to the router and browser. */
+export function isInAppPath(href: string): boolean {
+  return /^\/(?![/\\])/.test(href);
+}
+
 export function ottoStatusFromWire(wire: OttoStatusWire): OttoStatus {
   return {
     sessionId: wire.session_id,
@@ -116,7 +121,7 @@ export function needsYouFromWire(rows: NeedsYouItemWire[]): NeedsYouItem[] {
       waitingSinceMs: row.waiting_since * 1000,
       why: row.why ?? null,
       // Only in-app paths: an absolute URL from the server is not followed.
-      href: row.href && row.href.startsWith("/") ? row.href : null,
+      href: row.href && isInAppPath(row.href) ? row.href : null,
       refs: {
         ticketId: row.refs?.ticket_id ?? null,
         sessionId: row.refs?.session_id ?? null,
