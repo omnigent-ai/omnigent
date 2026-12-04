@@ -507,3 +507,63 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
     assert len(queries) == 2, queries
     record_property("event_continuation_plans", "\n\n".join(plans))
     record_property("event_continuation_sql", "\n\n".join(queries))
+    if dialect == "sqlite":
+        deep_project = uuid.uuid4().hex
+        vm_steps: dict[int, int] = {}
+        vm_plans: dict[int, list[str]] = {}
+        instructions: list[int] = []
+        connections: set[Any] = set()
+        reads: list[tuple[str, Any]] = []
+
+        def capture(connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+            if sql.startswith("SELECT") and "FROM beta_factory_events" in sql:
+                reads.append((sql, parameters))
+                raw = connection.connection.driver_connection
+                connections.add(raw)
+                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+
+        for earlier_rows in (1000, 10000):
+            start = 0 if earlier_rows == 1000 else 1000
+            rows = [
+                dict(template, project_id=deep_project, day=day, id=f"{index:032x}")
+                for index in range(start, earlier_rows)
+            ]
+            if start == 0:
+                rows.extend(
+                    dict(template, project_id=deep_project, day=day + 1, id=f"{index:032x}")
+                    for index in range(3)
+                )
+            with store._engine.begin() as connection:
+                connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
+                connection.exec_driver_sql("ANALYZE beta_factory_events")
+            instructions.clear()
+            connections.clear()
+            reads.clear()
+
+            sa.event.listen(store._engine, "before_cursor_execute", capture)
+            try:
+                page = store.read_events(
+                    deep_project,
+                    "usage",
+                    first_day=day,
+                    last_day=day + 1,
+                    after=f"{day + 1}:" + "0" * 32,
+                    limit=1,
+                )
+                assert [event.id for event in page.items] == [f"{1:032x}"]
+                assert page.next_cursor == f"{day + 1}:{1:032x}"
+                assert instructions, "Measure the connection the store actually uses"
+                vm_steps[earlier_rows] = len(instructions)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", capture)
+                for raw in connections:
+                    raw.set_progress_handler(None, 0)
+            with store._engine.connect() as connection:
+                vm_plans[earlier_rows] = [
+                    str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args).all())
+                    for sql, args in reads
+                ]
+        record_property("continuation_vm_steps", str(vm_steps))
+        record_property("continuation_plans", str(vm_plans))
+        assert max(vm_steps.values()) < 1000, (vm_steps, vm_plans)
+        assert vm_steps[10000] <= vm_steps[1000] * 2 + 100, (vm_steps, vm_plans)

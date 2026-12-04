@@ -58,10 +58,21 @@ class BoardRead(BaseModel):
         return self
 
 
-def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
-    """Check a core project row before opening any Factory or beta table."""
+def require_open(factory: FactoryRuntime) -> None:
+    """Refuse a closed Factory gate before looking up any project or session."""
     if not factory.may_be_enabled() or not factory.beta_ready():
         raise not_found()
+
+
+def require_reader(own: Project, target: Project) -> None:
+    """Require the target owner's explicit permission for this source project."""
+    if own.id not in (factory_settings(target.config).get("board_readers") or []):
+        raise not_found()
+
+
+def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
+    """Check a core project row before opening any Factory or beta table."""
+    require_open(factory)
     parsed = parse_id(project_id)
     project = factory.project(parsed, refresh_gate=False) if parsed else None
     if (
@@ -112,8 +123,7 @@ def _authorize(
             raise not_found()
         if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if own.id not in (factory_settings(target.config).get("board_readers") or []):
-        raise not_found()
+    require_reader(own, target)
     factory.require_coordination(source.id, "Reading another project's board")
     router = router_identity(factory, own)
     role = factory.identities.get_identity(own.id, router) if router else None

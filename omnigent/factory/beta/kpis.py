@@ -109,8 +109,8 @@ def revisions(
 ) -> dict[str, Any]:
     """Read a bounded page in numeric revision order, newest first.
 
-    Revision keys have variable width, so read each primary key rather than sort
-    lexicographically. Missing or unreadable revisions are skipped within the page.
+    Revision keys have variable width, so batch exact primary keys and restore their
+    numeric order. Missing or unreadable revisions are skipped within the page.
     """
     if not 1 <= limit <= PAGE_MAX or (before is not None and before < 1):
         raise BetaStoreError("Invalid revision page")
@@ -119,10 +119,14 @@ def revisions(
     start = min(latest, before - 1) if before is not None else latest
     end = max(0, start - limit)
     kind = "kpi_rev" if head == "project" else "role_kpi_rev"
+    keys = {
+        revision: str(revision) if head == "project" else f"{head}:{revision}"
+        for revision in range(start, end, -1)
+    }
+    docs = runtime.beta.get_docs(project, kind, list(keys.values()))
     items = []
-    for revision in range(start, end, -1):
-        key = str(revision) if head == "project" else f"{head}:{revision}"
-        doc = runtime.beta.get_doc(project, kind, key)
+    for revision, key in keys.items():
+        doc = docs.get(key)
         parsed = parse_revision(doc.payload if doc is not None else None, revision)
         if parsed is not None:
             items.append(parsed)
@@ -142,6 +146,8 @@ def rebuild_stage_moves(
     Pass back next_cursor for the next page, pacing calls to the store's write
     rate. Replaying a page leaves cached moves unchanged and consumes no writes.
     Snapshots retain the meaning of stages that were later edited or removed.
+    If the gate closes during a page, refused writes add nothing to written; replay
+    that page after reopening it. Updates preserve expiry: stage moves have no TTL.
     """
     if not 1 <= limit <= 20:
         raise BetaStoreError("Stage rebuild pages must contain between 1 and 20 events")

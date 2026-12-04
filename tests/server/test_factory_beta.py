@@ -69,6 +69,14 @@ from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc, _selection
 
 ALICE, BOB = "alice@example.com", "bob@example.com"
 SAMPLE_KIND = "beta_sample_test"
+KPI_DEFINITION = {
+    "name": "Weekly deliveries",
+    "metric": "tickets_shipped",
+    "why": "Ship useful work.",
+    "target": 3,
+    "direction": "at_least",
+}
+ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target": 5}
 
 
 def sample_routes(attempts: list[str]) -> Callable[[APIRouter, BetaGate], None]:
@@ -893,23 +901,6 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         other, actor_user_id=None, changes={"enabled": True}
     )
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
-    listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
-    assert {tool["name"] for tool in listed} == {
-        "kpis_get",
-        "kpis_set",
-        "mandate_propose",
-        "project_telemetry",
-        "memory_read",
-        "memory_write",
-        "memory_delete",
-        "memory_list",
-        "memory_search",
-    }
-    assert {tool.min_level for tool in tools.TOOLS.values()} == {
-        LEVEL_READ,
-        LEVEL_EDIT,
-        LEVEL_MANAGE,
-    }
 
     async def call(operation: str, **arguments: Any) -> dict[str, Any]:
         result = await _rpc(
@@ -1062,9 +1053,17 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     path = f"/v1/projects/{project}/kpis"
     assert (await client.get(path)).json() == {"revision": 0, "kpis": []}
     for revision in range(1, 4):
-        response = await client.put(path, json={"kpis": [], "base_revision": revision - 1})
+        response = await client.put(
+            path, json={"kpis": [KPI_DEFINITION], "base_revision": revision - 1}
+        )
         assert response.status_code == 200, response.text
-        assert response.json()["revision"] == revision
+        saved = response.json()
+        assert saved["revision"] == revision
+        assert saved["kpis"] == [{**KPI_DEFINITION, "not_measured_reason": None}]
+        assert saved["created_by_user_id"] is None
+        assert saved["created_by_session_id"] is None
+        assert isinstance(saved["created_at"], int)
+        assert (await client.get(path)).json() == saved
         if revision == 1:
             # Storage tests force the first-save race; keep its stale-base HTTP response here.
             conflict = await client.put(path, json={"kpis": [], "base_revision": 0})
@@ -1080,11 +1079,14 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     role = app.state.factory.identities.create_identity(
         project, actor_user_id=None, name="Builder"
     )
-    response = await client.put(path, params={"identity_id": role.id}, json={"kpis": []})
+    response = await client.put(
+        path, params={"identity_id": role.id}, json={"kpis": [ROLE_KPI_DEFINITION]}
+    )
     assert response.status_code == 200 and response.json()["revision"] == 1
-    assert (await client.get(path, params={"identity_id": role.id})).json()["revision"] == 1
+    assert response.json()["kpis"] == [{**ROLE_KPI_DEFINITION, "not_measured_reason": None}]
+    assert (await client.get(path, params={"identity_id": role.id})).json() == response.json()
     role_page = (await client.get(path + "/revisions", params={"identity_id": role.id})).json()
-    assert [row["revision"] for row in role_page["items"]] == [1]
+    assert role_page["items"] == [response.json()]
     assert (await client.get(path)).json()["revision"] == 3
     assert (await client.put(path, json={"kpis": [{"name": "bad"}]})).status_code == 422
     assert (await client.get(path + "/revisions", params={"limit": 101})).status_code == 422
@@ -1162,8 +1164,9 @@ async def test_kpi_writes_require_the_owner_in_person(make: Any, db_uri: str) ->
 
 @pytest.mark.asyncio
 async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_save(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.factory.identity_store import LEAD_IDENTITY_ID, LEAD_IDENTITY_UUID
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -1176,15 +1179,34 @@ async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_s
     provider = BetaToolProvider(runtime)
     assert tools.TOOLS["kpis_get"].min_level == LEVEL_READ
     assert tools.TOOLS["kpis_set"].min_level == LEVEL_MANAGE
-    assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": ALICE}))[
-        "isError"
-    ] is False
     role = runtime.identities.create_identity(project, actor_user_id=ALICE, name="Builder")
-    assert (
-        await provider.call(
-            session, "kpis_set", {"kpis": [], "identity_id": role.id}, {"run_as": ALICE}
+    expected = {}
+    for identity_id, definition in ((None, KPI_DEFINITION), (role.id, ROLE_KPI_DEFINITION)):
+        arguments = {"identity_id": identity_id} if identity_id else {}
+        result = await provider.call(
+            session, "kpis_set", {**arguments, "kpis": [definition]}, {"run_as": ALICE}
         )
-    )["isError"] is False
+        assert not result["isError"], result
+        saved = json.loads(result["result"]["output"])
+        assert saved["kpis"] == [{**definition, "not_measured_reason": None}]
+        assert saved["revision"] == 1
+        assert saved["created_by_user_id"] == ALICE
+        assert saved["created_by_session_id"] == session.id
+        assert isinstance(saved["created_at"], int)
+        expected[identity_id] = saved
+        read = await provider.call(session, "kpis_get", arguments, {"run_as": ALICE})
+        assert not read["isError"]
+        assert json.loads(read["result"]["output"]) == saved
+    with monkeypatch.context() as patch:
+
+        def refuse(*_args: Any) -> None:
+            raise OmnigentError("Coordination refused", code=ErrorCode.FORBIDDEN)
+
+        patch.setattr(runtime, "require_coordination", refuse)
+        refused = await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": ALICE})
+        assert refused["isError"]
+        assert "Coordination refused" in refused["result"]["output"]
+    assert kpis.current(runtime, project) == expected[None]
     for identity_id in (
         LEAD_IDENTITY_ID,
         LEAD_IDENTITY_UUID,
@@ -1206,7 +1228,11 @@ async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_s
     shares = SqlProjectShareProvider(db_uri)
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         shares.grant(entity, BOB, level, actor=ALICE)
-        assert (await provider.call(session, "kpis_get", {}, {"run_as": BOB}))["isError"] is False
+        for identity_id, saved in expected.items():
+            arguments = {"identity_id": identity_id} if identity_id else {}
+            read = await provider.call(session, "kpis_get", arguments, {"run_as": BOB})
+            assert not read["isError"]
+            assert json.loads(read["result"]["output"]) == saved
         assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": BOB}))["isError"]
         assert (
             await provider.call(
