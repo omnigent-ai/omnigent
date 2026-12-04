@@ -29,6 +29,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.runtime.pending_elicitations import outstanding_for, pending_session_ids
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores import ConversationStore, ProjectStore
+from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 DECISION = "decision"
@@ -132,6 +133,8 @@ class NeedsYouInputs:
     :param projects: The projects the caller owns or was shared, by id.
     :param factory_running_ids: The projects where Factory runs now, by the same
         predicate the server routes use. Every other project is on the feature board.
+    :param assistant_mail: The assistant mailboxes, for the items they hold; ``None`` on
+        a server without them.
     """
 
     user_id: str | None
@@ -140,6 +143,7 @@ class NeedsYouInputs:
     factory: FactoryRuntime | None
     ticket_store: ProjectTicketStore
     conversation_store: ConversationStore
+    assistant_mail: AssistantMailStore | None = None
 
     @property
     def session_viewer(self) -> str:
@@ -417,9 +421,32 @@ def read_flagged(inputs: NeedsYouInputs) -> SourceRead:
 
 
 def read_unreachable(inputs: NeedsYouInputs) -> SourceRead:
-    """The assistant couldn't be reached. Not built yet."""
-    del inputs
-    return SourceRead()
+    """The assistant couldn't be reached, while its doorbell has given up."""
+    return _mailbox_items(inputs, UNREACHABLE)
+
+
+def _mailbox_items(inputs: NeedsYouInputs, kind: str) -> SourceRead:
+    """The caller's assistant-mailbox items of *kind*, read from the database alone."""
+    if inputs.assistant_mail is None:
+        return SourceRead()
+    from omnigent.server.assistant_mailbox import needs_you_items
+
+    return SourceRead(
+        [
+            NeedsYouItem(
+                id=item["id"],
+                kind=item["kind"],
+                title=_clip(item["title"], TITLE_MAX_CHARS),
+                where=item["where"],
+                waiting_since=item["waiting_since"],
+                href=item["href"],
+                project=None,
+                refs=item["refs"],
+            )
+            for item in needs_you_items(inputs.assistant_mail, inputs.session_viewer)
+            if item["kind"] == kind
+        ]
+    )
 
 
 #: Every source, read on each call. A new source adds its reader here.
@@ -456,6 +483,7 @@ def read_needs_you(
     conversation_store: ConversationStore,
     factory: FactoryRuntime | None,
     limit: int = NEEDS_YOU_LIMIT_DEFAULT,
+    assistant_mail: AssistantMailStore | None = None,
 ) -> NeedsYouPage:
     """The caller's Needs you list. The one entry point; the route and any tool call it.
 
@@ -469,5 +497,6 @@ def read_needs_you(
         factory=factory,
         ticket_store=ticket_store,
         conversation_store=conversation_store,
+        assistant_mail=assistant_mail,
     )
     return collect_needs_you(inputs, limit=limit)

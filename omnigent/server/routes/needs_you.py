@@ -42,6 +42,9 @@ def create_needs_you_router(
             conversation_store=conversation_store,
             factory=getattr(request.app.state, "factory", None),
             limit=limit,
+            assistant_mail=getattr(
+                getattr(request.app.state, "assistant_mailbox", None), "store", None
+            ),
         )
         return page.view()
 

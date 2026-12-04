@@ -445,3 +445,35 @@ async def test_the_runner_ring_checks_busy_again_before_sending(
     with pytest.raises(mailbox_module.RingDeferred):
         await ring(_OTTO, _OWNER)
     assert sent == []
+
+
+async def test_the_needs_you_list_reads_unreachable_from_the_mailbox(
+    mailbox: AssistantMailbox, store: AssistantMailStore, bell: _Bell, clock: _Clock
+) -> None:
+    from omnigent.server.needs_you import NeedsYouInputs, read_unreachable
+
+    def inputs(mail: AssistantMailStore | None) -> NeedsYouInputs:
+        return NeedsYouInputs(
+            user_id=_OWNER,
+            projects={},
+            factory_running_ids=frozenset(),
+            factory=None,
+            ticket_store=SimpleNamespace(human_requests=lambda **_: {"data": []}),  # type: ignore[arg-type]
+            conversation_store=None,  # type: ignore[arg-type]
+            assistant_mail=mail,
+        )
+
+    bell.accept = False
+    await mailbox.notice_undelivered(_OWNER, target_session_id=_LEAD, pending_id="pending_1")
+    for wait in (0, *RE_RING_AFTER_SECONDS):
+        clock.now += wait
+        await mailbox.tick()
+
+    (item,) = read_unreachable(inputs(store)).items
+    assert (item.id, item.kind, item.title, item.href) == (
+        "assistant_unreachable",
+        "unreachable",
+        "Otto couldn't be reached",
+        "/otto",
+    )
+    assert read_unreachable(inputs(None)).items == []

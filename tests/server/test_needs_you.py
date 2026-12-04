@@ -140,10 +140,11 @@ def test_the_response_is_items_has_more_and_is_complete() -> None:
     }
 
 
-def test_reminder_flag_and_unreachable_sources_are_placeholders_that_return_nothing() -> None:
-    # Each stub is replaced when its source is built.
-    for reader in (needs_you.read_reminders, needs_you.read_flagged, needs_you.read_unreachable):
+def test_reminder_and_flag_sources_are_placeholders_that_return_nothing() -> None:
+    # Each stub is replaced when its source is built; unreachable reads the mailbox.
+    for reader in (needs_you.read_reminders, needs_you.read_flagged):
         assert reader in needs_you.SOURCE_READERS
         assert reader(_inputs()).items == []
+    assert needs_you.read_unreachable in needs_you.SOURCE_READERS
     assert needs_you.GROUP_OF_KIND[REMINDER] == needs_you.GROUP_OF_KIND[FLAGGED]
     assert needs_you.GROUP_OF_KIND[UNREACHABLE] == needs_you.GROUP_OF_KIND[FLAGGED]
