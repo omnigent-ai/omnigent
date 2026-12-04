@@ -9,10 +9,11 @@ import {
 import { randomUUID } from "@/lib/randomUUID";
 import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { sendVerdictFromServer } from "@/lib/userInputDelivery";
+import { conversationIdFromPath } from "@/lib/warmSessionSwitch";
 import type { FloatingLaunchRequest } from "@/shell/composerPresentation";
 import {
-  isListeningForInitialPrompt,
   setPendingInitialPrompt,
+  showHandedOffPrompt,
   type PendingInitialPrompt,
   uploadFileBlocks,
 } from "@/store/chatStore";
@@ -114,8 +115,8 @@ export async function acceptLaunchOffer({
   try {
     const message = await bridge.takeLaunchOffer(offerId);
     if (message === null) return;
-    // No page shows the session to send it, so the panel delivers instead.
-    if (!isListeningForInitialPrompt(sessionId)) {
+    // The page isn't on the session to send it, so the panel delivers instead.
+    if (!routedTo(sessionId)) {
       decline();
       return;
     }
@@ -125,11 +126,22 @@ export async function acceptLaunchOffer({
       files: message.files.map(({ name, type, bytes }) => new File([bytes], name, { type })),
     };
     if (!(await bridge.confirmLaunchOffer(offerId))) return;
-    setPendingInitialPrompt(sessionId, prompt);
+    // A page that moved on during the confirm sends it when the session next opens.
+    if (routedTo(sessionId)) showHandedOffPrompt(sessionId, prompt);
+    else setPendingInitialPrompt(sessionId, prompt);
   } catch (err) {
     console.warn("[floatingComposer] couldn't take a launch's message:", err);
     decline();
   }
+}
+
+/**
+ * Whether this page's URL names the session. The shell routes the page before it offers, and the
+ * URL moves at once while the router renders the route as a transition, before ChatPage mounts.
+ */
+function routedTo(sessionId: string): boolean {
+  // The desktop shell hosts the standalone app, whose routes aren't rebased.
+  return conversationIdFromPath(window.location.pathname, (path) => path) === sessionId;
 }
 
 async function deliverFirstMessage({

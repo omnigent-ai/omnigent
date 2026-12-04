@@ -1,0 +1,172 @@
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { HighlightedText } from "@/components/ui/quick-pick";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  factoryKeys,
+  searchTickets,
+  type FactoryStage,
+  type TicketSearchResult,
+} from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
+import { cn } from "@/lib/utils";
+import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { StageBadge } from "./FactoryStageAppearance";
+import { factorySearchRanges } from "./factorySearchMatch";
+import { projectTicketPanelSearch } from "./projectHomeNavigation";
+
+function searchStatus(pending: boolean, failed: boolean, count: number, more: boolean): string {
+  if (pending) return "Searching…";
+  if (failed) return "Search failed.";
+  const suffix = more ? "+" : "";
+  const noun = count === 1 && !more ? "ticket" : "tickets";
+  return `${count}${suffix} matching ${noun}`;
+}
+
+/** Plain text with every Factory search term highlighted. */
+function SearchMatch({ text, query }: { text: string; query: string }) {
+  return (
+    <HighlightedText text={text} ranges={factorySearchRanges(query, text)} highlight="strong" />
+  );
+}
+
+function SearchResult({
+  ticket,
+  query,
+  stage,
+  selected,
+}: {
+  ticket: TicketSearchResult;
+  query: string;
+  stage: FactoryStage | undefined;
+  selected: boolean;
+}) {
+  return (
+    <Link
+      to={projectTicketPanelSearch(ticket.id)}
+      aria-current={selected ? "true" : undefined}
+      data-testid="factory-ticket-search-result"
+      className={cn(
+        "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
+        selected && "ring-2 ring-primary",
+      )}
+    >
+      <span className="break-words font-medium">
+        <SearchMatch text={ticket.title} query={query} />
+      </span>
+      {ticket.match.field === "description" && ticket.match.snippet && (
+        <span className="line-clamp-2 text-sm break-words text-muted-foreground">
+          <span className="font-medium text-foreground/70">Description: </span>
+          <SearchMatch text={ticket.match.snippet} query={query} />
+        </span>
+      )}
+      <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {stage && <StageBadge stage={stage} />}
+        <SessionUpdatedLabel updatedAt={ticket.updated_at} />
+      </span>
+    </Link>
+  );
+}
+
+/** Search results replace the board lanes while a settled query is active. */
+export function FactoryTicketSearchResults({
+  projectId,
+  query,
+  stages,
+  selectedTicketId,
+  overlayClearance,
+}: {
+  projectId: string;
+  query: string;
+  stages: FactoryStage[];
+  selectedTicketId: string | null;
+  overlayClearance?: string;
+}) {
+  const search = useInfiniteQuery({
+    queryKey: [...factoryKeys.board(projectId), "search", query],
+    queryFn: ({ pageParam, signal }) => searchTickets(projectId, query, pageParam, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+  });
+  const stageById = new Map(stages.map((stage) => [stage.id, stage]));
+  const seen = new Set<string>();
+  const results = (search.data?.pages.flatMap((page) => page.data) ?? []).filter(
+    (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
+  );
+  const initialFailure = search.isError && search.data === undefined;
+  const status = searchStatus(search.isPending, initialFailure, results.length, search.hasNextPage);
+  let content = (
+    <>
+      {results.length === 0 && (
+        <p className="text-sm text-muted-foreground">
+          {search.hasNextPage ? "No matching tickets yet" : `No tickets match “${query}”`}
+        </p>
+      )}
+      <ul className="flex max-w-3xl flex-col gap-3">
+        {results.map((ticket) => (
+          <li key={ticket.id}>
+            <SearchResult
+              ticket={ticket}
+              query={query}
+              stage={stageById.get(ticket.stage_id)}
+              selected={ticket.id === selectedTicketId}
+            />
+          </li>
+        ))}
+      </ul>
+      {search.isError && (
+        <div role="alert" className="pt-3 text-sm text-muted-foreground">
+          {search.isFetchNextPageError
+            ? "Couldn’t search more tickets."
+            : "Couldn’t refresh search results."}
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() =>
+              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+            }
+          >
+            Try again
+          </Button>
+        </div>
+      )}
+      {search.hasNextPage && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3 self-start"
+          disabled={search.isFetchingNextPage}
+          onClick={() => void search.fetchNextPage()}
+        >
+          {search.isFetchingNextPage ? "Searching…" : "Search more tickets"}
+        </Button>
+      )}
+    </>
+  );
+  if (initialFailure) {
+    content = (
+      <div role="alert" className="flex flex-col items-start gap-2 text-sm">
+        <span className="text-muted-foreground">Couldn’t search tickets.</span>
+        <Button variant="outline" size="xs" onClick={() => void search.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (search.isPending) {
+    content = <Spinner className="size-4 text-muted-foreground" aria-label="Searching tickets" />;
+  }
+  return (
+    <section
+      aria-label="Ticket search results"
+      data-testid="factory-ticket-search-results"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 pb-4"
+      style={{ paddingBottom: overlayClearance }}
+    >
+      <p className="pb-3 text-sm text-muted-foreground" aria-live="polite">
+        {status}
+      </p>
+      {content}
+    </section>
+  );
+}

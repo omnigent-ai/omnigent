@@ -428,6 +428,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
                 "cpu": 4,
                 "memory": 8,
                 "disk": 20,
+                "auto_stop_minutes": 60,
                 "auto_delete_interval": 60,
             },
         }
@@ -444,6 +445,7 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
     assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
     assert fake.auto_delete_interval == 60
+    assert fake.auto_stop_minutes == 60
 
 
 def test_parse_daytona_without_section_defaults(
@@ -463,6 +465,28 @@ def test_parse_daytona_without_section_defaults(
     assert fake.image is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.auto_stop_minutes is None
+
+
+@pytest.mark.parametrize(("minutes", "ok"), [(19, False), (20, True), (0, True)])
+def test_daytona_auto_stop_must_outlast_the_keepalive(
+    monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
+) -> None:
+    """
+    A positive idle auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    """
+    monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
+    raw = {
+        "provider": "daytona",
+        "server_url": "https://s.example.com",
+        "daytona": {"auto_stop_minutes": minutes},
+    }
+    if ok:
+        assert parse_sandbox_config(raw) is not None
+    else:
+        with pytest.raises(ValueError, match="twice the keepalive interval"):
+            parse_sandbox_config(raw)
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(

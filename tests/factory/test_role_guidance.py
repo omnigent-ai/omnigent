@@ -110,7 +110,7 @@ def test_the_lead_rebuilds_its_state_from_open_tickets() -> None:
     assert "A new or replacement Lead session" in section
     assert "rebuild your state from the open tickets" in section
     assert "Its comments hold the findings and decisions so far" in section
-    assert "the links to its pull requests" in section
+    assert "`output` events in `omnigent_factory__ticket_events` link its pull requests" in section
     assert "keeps a thread from getting the same reply twice" in section
 
 

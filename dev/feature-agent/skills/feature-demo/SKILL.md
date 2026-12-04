@@ -41,7 +41,11 @@ drive it as usual. For that CUJ:
 
 - set `recording_blocker` to the specific blocker, with the command and error;
 - write `manual_test`: step-by-step instructions a human can follow to test the
-  journey, including setup, the inputs to give, and what they should see;
+  journey, including setup, the inputs to give, and what they should see. For a
+  web-only CUJ, setup can be `just dev ui` from the PR checkout; for a flag in
+  `OVERRIDABLE_UI_FEATURES`, add turning it on with ⌘K → **Override UI feature
+  flag…**, after **Enable feature preview: new QuickPick command palette** where
+  QuickPick is off;
 - put both in the PR's Demo section in place of the clip.
 
 The outcome is then `partially_implemented`, with that CUJ's recording in

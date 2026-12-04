@@ -5,8 +5,8 @@ A sign-off is a label that lets a ticket go ahead:
 - ``product-ok``, ``risk-ok`` and ``push-ok``: a person, never an agent, with
   Manager access or more;
 - ``owner-ok``: the project's owner in person, naming the commit it accepts;
-- ``approved``: the owner in person, or the session of the identity the owner chose
-  as the project's reviewer, naming the commit reviewed.
+- ``approved``: the owner in person, or the session of an identity the owner chose
+  as one of the project's reviewers, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
 access to edit labels, since it can only hold a ticket back. The labels that decide
@@ -91,8 +91,8 @@ def given_sign_offs(
 ) -> list[str]:
     """The sign-offs *caller* gives by changing a ticket's labels from *before* to *after*.
 
-    :param from_reviewer: The caller's verified session works as the identity the
-        owner chose as the project's reviewer.
+    :param from_reviewer: The caller's verified session works as an identity the
+        owner chose as one of the project's reviewers.
     :param from_router: The caller's verified session works as the identity that
         receives the project's routed events, by default its Lead.
     :raises OmnigentError: ``FORBIDDEN`` for a sign-off, or a change to ``risk`` or

@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { appendScopePage, refreshScopeWindow, type ScopeCacheData } from "@/lib/sidebarData";
+import {
+  appendScopePage,
+  compareSessionRows,
+  refreshScopeWindow,
+  sessionRowsPage,
+  type ScopeCacheData,
+} from "@/lib/sidebarData";
+import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { useViewerId } from "./useViewerId";
@@ -10,8 +17,15 @@ import {
   retryListFetch,
   timeInitialConversationLoad,
   useConversations,
+  type Conversation,
   type SessionSortBy,
 } from "./useConversations";
+
+/** Saved rows in the list's order, as one page with nothing more to load. */
+function savedScopeData(rows: Conversation[], sortBy: SessionSortBy): ScopeCacheData {
+  const sorted = [...rows].sort((a, b) => compareSessionRows(a, b, sortBy));
+  return { pages: [sessionRowsPage(sorted)], pageParams: [undefined], windowSize: sorted.length };
+}
 
 export function useScopeCache(
   visibility: "mine" | "shared",
@@ -76,6 +90,22 @@ export function useScopeCache(
     refetchInterval: enabled ? refreshIntervalMs : false,
     enabled,
   });
+  // Only the viewer's own list is saved, and its copy is offered only once the
+  // first load has failed. It stays out of the query and of `data`, so status,
+  // first-success effects and every reader of `data` wait for a real fetch.
+  const savesList = visibility === "mine";
+  useEffect(
+    () => (savesList ? saveSessionList(client, queryKey, viewerId, sortBy) : undefined),
+    [savesList, client, queryKey, viewerId, sortBy],
+  );
+  // The failure count resets when a retry starts; the error count does not.
+  const firstLoadFailed =
+    query.data === undefined && (query.failureCount > 0 || query.errorUpdateCount > 0);
+  const savedData = useMemo(() => {
+    if (!savesList || !firstLoadFailed) return undefined;
+    const rows = readSavedSessionList(viewerId);
+    return rows === null ? undefined : filterData(savedScopeData(rows, sortBy));
+  }, [savesList, firstLoadFailed, viewerId, sortBy, filterData]);
   const previousEntry = useRef({ enabled: false, entryKey });
   const { data, refetch: refreshHead } = query;
   useEffect(() => {
@@ -168,6 +198,8 @@ export function useScopeCache(
   }, [enabled, pageFailed, resetPage, refreshHead]);
   return {
     ...query,
+    /** The saved list, for the session list to show while the first load has failed. */
+    savedData,
     refetch,
     fetchNextPage,
     hasNextPage: Boolean(query.data?.pages.at(-1)?.has_more),

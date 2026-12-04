@@ -82,6 +82,29 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
       });
     }
   }, [latest, client, projectId, ticketId, push.removed]);
+  // An output newer than any event seen before linked a pull request, so the ticket's
+  // listing reads again; an older page's outputs are already listed.
+  const latestOutput =
+    cached?.pages.reduce(
+      (position, page) =>
+        page.data.reduce(
+          (last, event) => (event.kind === "output" ? Math.max(last, event.position) : last),
+          position,
+        ),
+      -1,
+    ) ?? -1;
+  const seenNewest = useRef<{ ticketId: string; position: number } | null>(null);
+  useEffect(() => {
+    if (latest < 0 || push.removed) return;
+    const previous = seenNewest.current?.ticketId === ticketId ? seenNewest.current : null;
+    seenNewest.current = { ticketId, position: Math.max(latest, previous?.position ?? -1) };
+    if (previous !== null && latestOutput > previous.position) {
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
+        exact: true,
+      });
+    }
+  }, [latest, latestOutput, client, projectId, ticketId, push.removed]);
   const pages = query.data?.pages;
   const events = useMemo(() => {
     if (push.removed) return [];

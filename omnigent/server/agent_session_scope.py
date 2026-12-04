@@ -20,7 +20,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, AuthProvider
-from omnigent.server.feature_flags import factory_enabled
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
     is_agent_connection,
@@ -50,7 +50,9 @@ class AgentSource:
 
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
-    return is_agent_connection(connection) and factory_enabled(connection.app.state.feature_flags)
+    return is_agent_connection(connection) and factory_may_be_enabled(
+        connection.app.state.feature_flags
+    )
 
 
 class AgentSessionScope:

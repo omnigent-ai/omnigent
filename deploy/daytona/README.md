@@ -15,13 +15,6 @@ seconds once Daytona has cached the image as an internal snapshot —
 the very first launch from a given image takes a few minutes while
 Daytona pulls and snapshots it.
 
-> This directory also contains the source of the **free-tier egress
-> relay** (`wrangler.toml`, `src/index.js`) — a Cloudflare Worker that
-> lets Daytona Tier 1/2 sandboxes reach your server through Daytona's
-> egress firewall. See
-> [Free-tier relay setup](#free-tier-relay-setup-tier-12). It is NOT
-> a server deploy target.
-
 ## Prerequisites
 
 ```bash
@@ -48,21 +41,11 @@ pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 >
 > - **Tier 3+** (a $500 *usage top-up* — prepaid sandbox credit, not a
 >   fee) lifts the egress restriction entirely: point `server_url` at
->   your real server and use any model endpoint, no relay. Best for
->   teams already on Daytona; cleanest security posture (end-to-end
->   TLS, no middlebox).
-> - **Free tier (Tier 1/2) via an allowlisted relay** — `*.workers.dev`
->   passes the firewall, so a tiny Cloudflare Worker that reverse-
->   proxies to your server lets the dial-back through; route any
->   non-allowlisted model endpoint through a second Worker the same
->   way. **Verified working end-to-end on Tier 1.** This inserts a
->   TLS-terminating middlebox, so read
->   [Security considerations](#security-considerations) first. See
->   [Free-tier relay setup](#free-tier-relay-setup-tier-12) below.
->
-> If you're evaluating cloud sandboxes from scratch and don't want to
-> run a relay, [Modal](../modal/README.md#sandboxes-for-runner-hosts)
-> has full egress on its entry tier.
+>   your real server and use any model endpoint.
+> - **On Tier 1/2, contact [Daytona support](mailto:support@daytona.io)**
+>   with the hosts your sandboxes must reach (your `server_url`, plus
+>   any model endpoint that is not on the allowlist). Daytona can lift
+>   the restriction for legitimate use.
 
 Create an API key in the [Daytona dashboard](https://app.daytona.io)
 (Dashboard → Keys) and make it available where the launcher runs —
@@ -82,7 +65,7 @@ export DAYTONA_API_KEY=dtn_…
 Provision a sandbox and ship your local checkout into it:
 
 ```bash
-omnigent sandbox create --provider daytona
+omnigent sandbox create --provider daytona --server https://omnigent.example.com
 ```
 
 This pulls the host image, builds wheels from your local checkout, and
@@ -92,7 +75,7 @@ the image was built from. Then register it as a host with your server:
 ```bash
 omnigent sandbox connect --provider daytona \
   --sandbox-id <id-printed-by-create> \
-  --server https://your-host
+  --server https://omnigent.example.com
 ```
 
 `connect` runs `omnigent host` inside the sandbox (over a PTY session)
@@ -107,13 +90,12 @@ Sandboxes are disposable. When your code changes, create a new one —
 and delete the old one (Daytona sandboxes have no lifetime cap, and
 the CLI flow disables idle auto-stop, so abandoned sandboxes keep
 billing until removed via the
-[dashboard](https://app.daytona.io) or `daytona sandbox delete`).
+[dashboard](https://app.daytona.io) or `daytona-v0 delete <id>`).
 
 > [!NOTE]
-> On free-tier (Tier 1/2) organizations the `--server` URL must pass
-> the egress allowlist or the in-sandbox `omnigent host` can't dial
-> back — see the tier note above and the
-> [relay setup](#free-tier-relay-setup-tier-12).
+> On Tier 1/2 organizations the `--server` URL must pass the egress
+> allowlist or the in-sandbox `omnigent host` can't dial back — see
+> the [tier note](#prerequisites) above.
 
 To inject LLM/git credentials into a CLI-launched sandbox, set
 `OMNIGENT_DAYTONA_SANDBOX_ENV` in your shell to a comma-separated list
@@ -154,6 +136,7 @@ sandbox:
     cpu: 4                   # vCPUs; default: 2
     memory: 8                # GiB; default: 4
     disk: 20                 # GiB; default: Daytona's own
+    auto_stop_minutes: 60    # idle minutes; default: never auto-stop
     auto_delete_interval: 60 # minutes; default: never auto-delete
 ```
 
@@ -164,14 +147,27 @@ starves — the cgroup hits its memory ceiling continuously, containers
 the tests start cannot get memory, and specs fail with no `oom_kill`
 to point at.
 
+`auto_stop_minutes` lets Daytona stop a sandbox that has been idle for
+that many minutes; the next message resumes it in place with its
+workspace. The server pushes the idle timer back every 10 minutes
+(`OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S`) while the agent works and until
+the runner's idle timeout runs out (`runner.idle_timeout_s` in
+`sandbox.host_config`, one hour by default), so the value must be at
+least twice that interval: 20 minutes by default. New sandboxes use the
+configured value. Existing sandboxes keep their timer unless a slower
+keepalive cadence raises that minimum above an existing positive timer.
+The next keepalive then extends it to the new minimum. Setting
+`auto_stop_minutes` to `0` or leaving it unset disables idle auto-stop
+on running sandboxes at their next keepalive.
+
 `auto_delete_interval` makes Daytona delete a sandbox that has stayed
 stopped for that many minutes (`0` deletes on stop). It does not stop a
 running sandbox or clean it up after a failed delete request.
 
-With `sandbox.stop_on_archive: true`, archived sandboxes can expire too.
-Resuming after expiry creates a fresh workspace, losing uncommitted changes.
-Sizing and auto-delete settings apply only to new sandboxes; resumed sandboxes
-keep the settings they were created with.
+With `sandbox.stop_on_archive: true` or `auto_stop_minutes`, stopped
+sandboxes can expire too. Resuming after expiry creates a fresh workspace,
+losing uncommitted changes. Sizing and auto-delete settings apply only to new
+sandboxes; resumed sandboxes keep the settings they were created with.
 
 A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
 in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`
@@ -234,39 +230,10 @@ server](../modal/README.md#connecting-to-an-authenticated-server) in
 the Modal guide.
 
 > [!NOTE]
-> On the **free tier**, the agent's model endpoint must also be
-> allowlisted (`api.openai.com`, `api.anthropic.com`, …). A private or
-> gateway endpoint is firewalled — route it through a second relay (see
-> below) and inject the relay's `*.workers.dev` URL as `OPENAI_BASE_URL`
-> / `ANTHROPIC_BASE_URL`.
-
-## Free-tier relay setup (Tier 1/2)
-
-Daytona free-tier (Tier 1/2) sandboxes can only reach an
-[allowlisted set of domains](https://www.daytona.io/docs/en/network-limits);
-`*.workers.dev` is on it. The ready-to-deploy Cloudflare Worker in this
-directory lives there and transparently reverse-proxies every request —
-plain HTTP and WebSocket upgrades — to your real Omnigent server, so a
-managed host's dial-back (the host tunnel WS, the runner tunnel WS, and
-plain HTTP) reaches the server through the firewall.
-
-```bash
-npm i -g wrangler          # or use npx
-wrangler login             # one-time, free, no credit card
-cd deploy/daytona
-wrangler deploy --var UPSTREAM_URL:https://your-omnigent-server
-# → https://omnigent-daytona-relay.<your-subdomain>.workers.dev
-```
-
-Point `sandbox.daytona.server_url` at the printed `*.workers.dev` URL.
-For a non-allowlisted model endpoint, deploy a second copy
-(`name = "omnigent-llm-relay"`, `UPSTREAM_URL` = your gateway) and
-inject its URL as `OPENAI_BASE_URL` via `sandbox.daytona.env`.
-
-**This path is verified end-to-end on a real Daytona Tier 1 org**
-(managed create → host dial-back through the relay → runner → real LLM
-turn → teardown). Read the security trade-off below before relying on
-it.
+> On **Tier 1/2**, the agent's model endpoint must also be on the
+> allowlist (`api.openai.com`, `api.anthropic.com`, …). A private or
+> gateway endpoint set as `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` is
+> blocked; see the [tier note](#prerequisites) for the options.
 
 ## Security considerations
 
@@ -290,15 +257,6 @@ it.
   of any leaked copy too. Disconnected tokens expire after the last renewal
   plus that window; a relaunch mints a fresh token. Admins can override the
   window with [`sandbox.token_ttl_s`](../README.md#run-hosts-in-cloud-sandboxes).
-- **The Tier 1/2 relay workaround is a TLS-terminating MITM.** A relay
-  on an allowlisted wildcard domain (`*.vercel.app` / `*.workers.dev`)
-  must be an L7 service — it terminates TLS and re-originates, so it
-  sees the host launch token and all tunnel payload (runner frames,
-  tool output, file contents) in plaintext at its edge. Only use a
-  relay you fully control, with logging off; never a shared/public
-  one. The direct-egress (Tier 3) path keeps the tunnel end-to-end TLS
-  with no middlebox and is the right choice for any
-  security-sensitive deployment.
 
 ## Troubleshooting
 
@@ -319,7 +277,8 @@ it.
 - **No platform lifetime cap.** Unlike Modal's 24-hour limit, Daytona
   sandboxes run until deleted. Omnigent disables Daytona's 15-minute
   idle auto-stop at provision time (a session host must survive gaps
-  between turns), and deletes the sandbox when its session is deleted.
+  between turns) unless [`auto_stop_minutes`](#server-managed-sandboxes)
+  sets a longer one, and deletes the sandbox when its session is deleted.
 - **First launch per image is slow.** Daytona builds an internal
   snapshot from the image on first use (minutes for the ~1.4 GiB host
   image); subsequent launches reuse it (seconds).

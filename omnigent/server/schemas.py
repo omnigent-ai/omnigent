@@ -3874,6 +3874,10 @@ class SessionListItem(BaseModel):
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
         outstanding elicitations.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -3956,6 +3960,10 @@ class SessionListItem(BaseModel):
     external_session_id: str | None = None
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None

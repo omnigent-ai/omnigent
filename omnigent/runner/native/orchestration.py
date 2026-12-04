@@ -5213,10 +5213,8 @@ class _CodexTerminalCli:
 
     :param command: Configured ``harness.codex-native.command`` wrapper, e.g.
         ``"user-codex-wrapper"``, or ``None`` to run the app-server's Codex binary.
-    :param wrapper_args: Configured args that prefix *command* verbatim, e.g.
-        ``("codex", "--")``. Empty without a configured command.
-    :param codex_args: Configured args passed to Codex itself when there is
-        no wrapper, e.g. ``("--sandbox", "danger-full-access")``.
+    :param wrapper_args: Arguments passed verbatim to the wrapper, e.g. ``("codex", "--")``.
+    :param codex_args: Configured Codex arguments whose permissions can be applied at preload.
     :param codex_cli_version: Probed wrapper Codex version on a wrapped resume,
         otherwise the app-server's, e.g. ``(0, 154, 0)``; ``None`` when unknown.
     """
@@ -5250,6 +5248,9 @@ async def _resolve_codex_terminal_cli(
         resolve_harness_args,
         resolve_harness_config,
     )
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_remote_resume_omits_permission_args,
+    )
     from omnigent.inner.codex_executor import _codex_cli_version
 
     # Read project config from the session workspace; the runner's cwd may be gone.
@@ -5267,6 +5268,7 @@ async def _resolve_codex_terminal_cli(
             codex_args=configured_args,
             codex_cli_version=app_server.codex_cli_version,
         )
+    wrapper_end = len(configured_args)
     if not resume:
         codex_cli_version = app_server.codex_cli_version
     else:
@@ -5278,10 +5280,16 @@ async def _resolve_codex_terminal_cli(
                 "retaining the app-server-based compatibility fallback",
                 command,
             )
+        if codex_remote_resume_omits_permission_args(codex_cli_version):
+            # An outer launcher can have its own "--" and permission-like flags.
+            for index in range(1, len(configured_args)):
+                if configured_args[index - 1 : index + 1] == ("codex", "--"):
+                    wrapper_end = index + 1
+                    break
     return _CodexTerminalCli(
         command=command,
-        wrapper_args=configured_args,
-        codex_args=(),
+        wrapper_args=configured_args[:wrapper_end],
+        codex_args=configured_args[wrapper_end:],
         codex_cli_version=codex_cli_version,
     )
 

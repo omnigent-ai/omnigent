@@ -1,7 +1,7 @@
 # Session journal
 
-Workflows and journals are off by default. Add `workflows` to the server's
-`OMNIGENT_FEATURES` and restart the server to enable their APIs, UI and agent
+Workflows and journals are on by default in 0.25. Add `-workflows` to the server's
+`OMNIGENT_FEATURES` and restart the server to disable their APIs, UI and agent
 tools. The server's flag also controls tool discovery on separate hosts.
 Disabling it leaves saved workflows and journal entries intact.
 

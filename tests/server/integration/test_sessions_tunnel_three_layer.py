@@ -1926,17 +1926,39 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
     sessions_module._session_active_response_cache[session_id] = "response-live-elsewhere"
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+    real_lookup = store.list_conversations_by_runner_id
+
+    def lookup_after_liveness_write(lookup_runner_id: str):  # type: ignore[no-untyped-def]
+        if lookup_runner_id == runner_id:
+            lookup_started.set()
+            if not release_lookup.wait(timeout=budget(10.0)):
+                raise TimeoutError("disconnect lookup was never released")
+        return real_lookup(lookup_runner_id)
+
+    monkeypatch.setattr(store, "list_conversations_by_runner_id", lookup_after_liveness_write)
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         await communicator.wait(timeout=budget(2.0))
+        assert await asyncio.to_thread(lookup_started.wait, budget(5.0))
+        grace_task = next(
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+        )
         # Let this replica's own disconnect-time liveness write land first,
         # then stamp the row the way the replica now holding the tunnel does.
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(
+            asyncio.wrap_future(session_live_state.submit("drain_runner_liveness", lambda: None)),
+            timeout=budget(5.0),
+        )
         if foreign_write:
             own = session_live_state.last_liveness_stamp(runner_id)
             assert own is not None, "the hello did not record this replica's own stamp"
             store.touch_runner_liveness([runner_id], own + 1)
-        await asyncio.sleep(grace * 3)
+        release_lookup.set()
+        await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         cached = sessions_module._session_status_cache.get(session_id)
         if foreign_write:
             assert cached is None, (
@@ -1948,6 +1970,7 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
             # proving the foreign write, not the setup, spares the session.
             assert cached == "failed", f"expected the grace timer to fail the turn, got {cached!r}"
     finally:
+        release_lookup.set()
         sessions_module._session_status_cache.pop(session_id, None)
         sessions_module._session_active_response_cache.pop(session_id, None)
 

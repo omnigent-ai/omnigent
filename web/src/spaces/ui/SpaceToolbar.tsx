@@ -1,7 +1,7 @@
 // A space's controls in its side panel tab: its inline-editable name, Pin, Comments, Share and a
 // ⋯ menu with Space details, Make a copy and Delete. In full screen they move into the panel's
 // top bar.
-import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type Ref, type RefObject, useEffect, useRef, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
@@ -177,12 +177,20 @@ export function SpacePinButton({ space }: { space: Pick<Space, "id"> }) {
 }
 
 /** Shows or hides the comments beside the space, with the number of open ones. */
-export function SpaceCommentsButton({ comments }: { comments: SpaceComments }) {
+export function SpaceCommentsButton({
+  comments,
+  buttonRef,
+}: {
+  comments: SpaceComments;
+  /** Lets the comments panel's close control hand focus back to this button. */
+  buttonRef?: Ref<HTMLButtonElement>;
+}) {
   const count = comments.draftCount;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
+          ref={buttonRef}
           type="button"
           variant="ghost"
           size="xs"

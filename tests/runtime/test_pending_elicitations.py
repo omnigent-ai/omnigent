@@ -754,3 +754,59 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
         )
     assert pending_elicitations.native_resolution_for("session", "old") is None
     assert pending_elicitations.native_resolution_for("session", "new") == "confirmed"
+
+
+def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:
+    """
+    A prompt answered and re-asked with no read in between keeps the count at 1,
+    but the revision moves on each park and each resolve, so a client keyed on it
+    refetches the re-asked prompt instead of keeping the answered one.
+    """
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q1"))
+    first = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish(
+        "conv_r", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_q1"}
+    )
+    drained = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q2"))
+    reasked = pending_elicitations.revision_for("conv_r")
+
+    assert pending_elicitations.count_for("conv_r") == 1
+    assert 0 < first < drained < reasked
+
+
+def test_revision_is_kept_after_the_last_prompt_resolves() -> None:
+    """
+    A drop to zero is itself a change, so the revision survives the count reaching zero.
+    """
+    pending_elicitations.record_publish("conv_k", _elicit_event("elicit_k"))
+    parked = pending_elicitations.revision_for("conv_k")
+    pending_elicitations.resolve("conv_k", "elicit_k")
+
+    assert pending_elicitations.count_for("conv_k") == 0
+    assert pending_elicitations.revision_for("conv_k") > parked
+    assert pending_elicitations.revisions_for(["conv_k", "conv_untracked"]) == {
+        "conv_k": pending_elicitations.revision_for("conv_k"),
+        "conv_untracked": 0,
+    }
+
+
+def test_revision_does_not_move_for_an_unknown_resolve() -> None:
+    """
+    Resolving an id the index never tracked changes nothing a client could see.
+    """
+    pending_elicitations.record_publish("conv_u", _elicit_event("elicit_u"))
+    before = pending_elicitations.revision_for("conv_u")
+    pending_elicitations.resolve("conv_u", "elicit_other")
+    assert pending_elicitations.revision_for("conv_u") == before
+
+
+def test_counts_and_revisions_come_from_one_read() -> None:
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x1"))
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x2"))
+    counts, revisions = pending_elicitations.counts_and_revisions_for(["conv_x", "conv_none"])
+    assert counts == {"conv_x": 2, "conv_none": 0}
+    assert revisions == {
+        "conv_x": pending_elicitations.revision_for("conv_x"),
+        "conv_none": 0,
+    }

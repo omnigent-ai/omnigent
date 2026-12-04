@@ -1,6 +1,5 @@
 """Real local host/server/SDK and Codex processes; scripted model, no cloud sandbox."""
 
-import ast
 import json
 import os
 import shutil
@@ -41,6 +40,7 @@ def test_private_manager_launch_send_read_and_sharing(
             "OMNIGENT_CODEX_NATIVE_STATE_DIR": native_state,
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "OMNIGENT_NO_UPDATE_CHECK": "1",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
             "OMNIGENT_AUTH_PROVIDER": "header",
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
         }
@@ -381,7 +381,7 @@ def test_private_manager_launch_send_read_and_sharing(
                     assert results
                     output = results[-1].get("output", results[-1].get("content"))
                     if harness == "codex-native":
-                        # Codex wraps MCP content in timing text; the SDK renders a Python dict.
+                        # Codex wraps MCP content in timing text.
                         if isinstance(output, list):
                             output = "\n".join(part.get("text", "") for part in output)
                         content = json.loads(output.split("\nOutput:\n", 1)[-1])
@@ -391,7 +391,8 @@ def test_private_manager_launch_send_read_and_sharing(
                             else content
                         )
                     else:
-                        payload = ast.literal_eval(output)
+                        # The openai-agents harness sends each tool result as JSON text.
+                        payload = json.loads(output)
                     discovered_worker = (
                         next(
                             row

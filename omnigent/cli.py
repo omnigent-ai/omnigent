@@ -7304,12 +7304,19 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     is_flag=True,
     help="Replace a previously imported chat from the same harness session.",
 )
+@click.option(
+    "--no-host",
+    is_flag=True,
+    help="Don't bind the imported chat to this machine; use for transcripts copied "
+    "from another machine.",
+)
 def import_session_command(
     harness: str,
     source_session_id: str | None,
     recent_session_count: int | None,
     server: str | None,
     force: bool,
+    no_host: bool,
 ) -> None:
     """Import chats from supported local coding harnesses.
 
@@ -7391,10 +7398,13 @@ def import_session_command(
     # If this machine is itself a host, bind the imported session to it so it
     # resumes where the transcript came from. Read-only: never mints an identity
     # on a machine that isn't already a host. Read from the effective config
-    # path so an OMNIGENT_CONFIG_HOME override is honored.
+    # path so an OMNIGENT_CONFIG_HOME override is honored. --no-host skips the
+    # read so a transcript copied from another machine stays unbound.
     from omnigent.host.identity import load_host_identity_if_present
 
-    host_identity = load_host_identity_if_present(_effective_global_config_path())
+    host_identity = (
+        None if no_host else load_host_identity_if_present(_effective_global_config_path())
+    )
 
     def _import_one(target: tuple[ImportSource, str]) -> _SessionImportResult:
         # Each target carries its own harness so an "all" batch can span them.

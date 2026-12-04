@@ -37,6 +37,76 @@ def test_hosts_advertise_long_session_messages():
     assert CAP_LONG_SESSION_MESSAGES in HOST_CAPABILITIES
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lead", "orchestrator"])
+@pytest.mark.parametrize("registered", [False, True])
+async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_result(
+    alias, registered
+):
+    requests = []
+    invalid = "Provide a valid session_id (UUID or numeric managed ID)"
+
+    def respond(request):
+        requests.append(request)
+        if registered:
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(400, json={"error": {"code": "invalid_input", "message": invalid}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_message",
+                arguments=json.dumps({"session_id": alias, "message": "Slack request"}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert [str(request.url) for request in requests] == [
+        f"http://server/v1/sessions/{alias}/events"
+    ]
+    assert requests[0].headers[ORCHESTRATION_SOURCE_HEADER] == "manager"
+    assert result == (
+        {"queued": True} if registered else {"error": invalid, "delivery": "refused"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["lead", "orchestrator"])
+async def test_alias_routing_refusal_retries_without_caching_a_destination(alias):
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+
+    requests = []
+
+    def respond(request):
+        requests.append((str(request.url), request.headers.get(OMNIGENT_SLICE_KEY_HEADER)))
+        if len(requests) % 2:
+            return httpx.Response(
+                400, json={"error": {"code": "wrong_replica", "slice_key": "router-host"}}
+            )
+        return httpx.Response(202, json={"queued": True})
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://server",
+    ) as client:
+        for _ in range(2):
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_message",
+                    arguments=json.dumps({"session_id": alias, "message": "Slack request"}),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+            assert result == {"queued": True}
+    assert requests == [
+        (f"http://server/v1/sessions/{alias}/events", key)
+        for key in (None, "router-host", None, "router-host")
+    ]
+
+
 def test_create_schema_exposes_project_name_and_permission_mode():
     schemas = build_native_relay_tool_schemas(AgentSpec(spec_version=1, spawn=True))
     schema = next(s for s in schemas if s["name"] == "sys_session_create")

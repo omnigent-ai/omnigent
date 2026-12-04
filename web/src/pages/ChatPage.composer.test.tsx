@@ -8526,10 +8526,17 @@ describe("Composer side-chat entry points", () => {
     }
   });
 
-  it.each(["idle", "streaming"] as const)(
-    "opens a pending native side chat for a bare command while %s",
-    (status) => {
-      useChatStore.setState({ sessionHarness: "codex-native" });
+  it.each([
+    { harness: "codex-native", isNativeWrapper: true, status: "idle" },
+    { harness: "codex-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "claude-native", isNativeWrapper: true, status: "idle" },
+    { harness: "claude-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "idle" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "streaming" },
+  ] as const)(
+    "opens a pending side chat for a bare command on $harness while $status",
+    ({ harness, isNativeWrapper, status }) => {
+      useChatStore.setState({ sessionHarness: harness });
       composerSessionSnapshot.sideChatAllowed = true;
       const onSend = vi.fn();
       const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
@@ -8539,7 +8546,7 @@ describe("Composer side-chat entry points", () => {
             onSend,
             status,
             isWorking: status === "streaming",
-            isNativeWrapper: true,
+            isNativeWrapper,
             permissionLevel: 4,
           })}
         />,
@@ -8564,6 +8571,27 @@ describe("Composer side-chat entry points", () => {
       expect(createSideChat).not.toHaveBeenCalled();
     },
   );
+
+  // Generic harnesses read the command case-insensitively; Codex's native fork stays exact.
+  it("opens a pending side chat for a bare uppercase command on a generic harness", () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    const onSend = vi.fn();
+    const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+    renderWithTooltips(<Composer {...composerProps({ onSend, permissionLevel: 4 })} />);
+
+    fireEvent.change(textarea(), { target: { value: "/SIDE " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+    expect(sideChatToOpen).toEqual({
+      childId: expect.stringMatching(/^pending:/),
+      parentId: "conv_test",
+    });
+    expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+    expect(textarea()).toHaveValue("");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(createSideChat).not.toHaveBeenCalled();
+  });
 
   it.each(["slash menu", "add menu"])(
     "opens a native side chat when the %s fills a bare command",

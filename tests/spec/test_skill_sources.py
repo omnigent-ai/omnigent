@@ -1337,20 +1337,15 @@ def test_antigravity_provider_tolerates_missing_and_unreadable_dirs(
     assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "antigravity-native") == []
 
 
-def test_antigravity_provider_surfaces_all_five_agy_sources(
+def test_antigravity_provider_surfaces_agy_skill_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every source agy's own /skills panel lists is surfaced.
-
-    Live-verified against agy 1.1.9, whose panel names them: Workspace
-    (``<ws>/.agents/skills``), Global (``antigravity-cli/skills``), Shared
-    (``.gemini/skills``), plus imported plugins and shipped builtins.
-    """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
     _write_skill(ws / ".agents" / "skills", "ws-skill")
     _write_skill(home / ".gemini" / "antigravity-cli" / "skills", "global-skill")
     _write_skill(home / ".gemini" / "skills", "shared-skill")
+    _write_skill(home / ".gemini" / "config" / "skills", "config-skill")
     _write_agy_plugin(home, "superpowers", "brainstorming")
     _write_skill(home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "antigravity-guide")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -1358,10 +1353,34 @@ def test_antigravity_provider_surfaces_all_five_agy_sources(
     names = sorted(s.name for s in resolve_harness_skills(_ctx(ws, home), "antigravity-native"))
     assert names == [
         "antigravity-guide",
+        "config-skill",
         "global-skill",
         "shared-skill",
         "superpowers:brainstorming",
         "ws-skill",
+    ]
+
+
+def test_antigravity_config_skills_keep_existing_precedence(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    workspace = ws / ".agents" / "skills"
+    cli = home / ".gemini" / "antigravity-cli" / "skills"
+    shared = home / ".gemini" / "skills"
+    config = home / ".gemini" / "config" / "skills"
+    for name, preferred in (("workspace", workspace), ("cli", cli), ("shared", shared)):
+        _write_skill(preferred, name)
+        _write_skill(config, name)
+    _write_skill(cli, "workspace")
+    _write_skill(shared, "workspace")
+    _write_skill(shared, "cli")
+
+    skills = resolve_harness_skills(_ctx(ws, home), "antigravity-native")
+
+    assert [(skill.name, skill.skill_dir) for skill in skills] == [
+        ("workspace", workspace / "workspace"),
+        ("cli", cli / "cli"),
+        ("shared", shared / "shared"),
     ]
 
 
@@ -1375,6 +1394,7 @@ def test_antigravity_provider_reads_agents_skills_not_claude_skills(
     """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
+    _write_skill(home / ".agents" / "skills", "user-global-skill")
     _write_skill(ws / ".agents" / "skills", "neutral-skill")
     _write_skill(ws / ".claude" / "skills", "claude-ws-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
