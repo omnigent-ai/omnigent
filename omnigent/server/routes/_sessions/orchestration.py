@@ -156,6 +156,7 @@ from omnigent.server._elicitation_registry import (
     _PreResolvedHarnessElicitation,
 )
 from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.assistant_cards import assistant_card_extras
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -3384,6 +3385,7 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
+    card_extras = await asyncio.to_thread(assistant_card_extras, request, tool_name, tool_input)
     params = ElicitationRequestParams(
         mode="form",
         message=result.reason or "Approval required",
@@ -3391,6 +3393,7 @@ async def _hold_native_ask_gate_impl(
         phase=phase.value,
         policy_name=result.deciding_policy or "unknown",
         content_preview=json.dumps(data)[:1024],
+        **(card_extras or {}),
     )
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
@@ -12130,6 +12133,8 @@ async def _register_policy_elicitation(
     result: PolicyResult,
     arguments_preview: str,
     conversation_store: ConversationStore,
+    *,
+    extras: dict[str, Any] | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -12148,6 +12153,8 @@ async def _register_policy_elicitation(
         the elicitation UI preview (max ~1024 chars).
     :param conversation_store: Store used to mirror child-session
         prompts into ancestor streams.
+    :param extras: Uncapped structured params for the approval card,
+        e.g. ``{"assistant_card": {...}}``; ``None`` adds none.
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
@@ -12166,7 +12173,7 @@ async def _register_policy_elicitation(
     # Future; the client's approval event is forwarded to the
     # runner which resolves it. No server-side state needed.
     _elicit_event = build_elicitation_request_event(
-        elicitation_id, elicitation, session_id=session_id
+        elicitation_id, elicitation, session_id=session_id, extras=extras
     )
     session_stream.publish(session_id, _elicit_event)
     await asyncio.to_thread(
@@ -12211,6 +12218,7 @@ async def _evaluate_tool_call_policy(
     _runner_router: RunnerRouter | None,
     *,
     actor: dict[str, str] | None = None,
+    request: object | None = None,
 ) -> dict[str, Any] | None:
     """
     Evaluate a tool call against TOOL_CALL phase policy rules.
@@ -12282,6 +12290,7 @@ async def _evaluate_tool_call_policy(
         result=result,
         arguments_preview=arguments_str,
         conversation_store=conversation_store,
+        extras=await asyncio.to_thread(assistant_card_extras, request, tool_name, args_payload),
     )
     # The deciding policy's writes (e.g. a cost-budget checkpoint via
     # ``state_updates``) must land ONLY on approve. This relay path returns
@@ -15450,11 +15459,15 @@ async def _handle_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
+            card_extras = await asyncio.to_thread(
+                assistant_card_extras, request, namespaced_name, arguments
+            )
             elicitation_id = await _register_policy_elicitation(
                 session_id,
                 call_result,
                 json.dumps(arguments)[:1024],
                 conversation_store,
+                extras=card_extras,
             )
             # Keep the reviewed call and deferred writes together until approval.
             _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(

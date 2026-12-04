@@ -88,6 +88,35 @@ async def test_bundle_denies_the_file_and_space_tools(tool: str) -> None:
     assert verdict.action == "deny", verdict
 
 
+_ASK_FIRST_WRITE_TOOLS = [
+    "assistant_project_create",
+    "assistant_ticket_create",
+    "assistant_ticket_update",
+    "assistant_role_session_open",
+    "assistant_sessions_archive",
+]
+
+
+@pytest.mark.parametrize("tool", _ASK_FIRST_WRITE_TOOLS)
+@pytest.mark.asyncio
+async def test_bundle_asks_before_each_write_tool(tool: str) -> None:
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == "ask", verdict
+
+
+@pytest.mark.parametrize("tool", ["assistant_flag", "assistant_overview", "sys_session_list"])
+@pytest.mark.asyncio
+async def test_bundle_asks_about_no_other_tool(tool: str) -> None:
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == "allow", verdict
+
+
 def test_every_guardrail_policy_fires_only_on_the_tool_phase() -> None:
     # A request-phase ASK would refuse every hidden wake, since no one is there to answer it.
     spec = load(_BUNDLE)

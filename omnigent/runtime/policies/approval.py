@@ -187,6 +187,7 @@ def build_elicitation_request_event(
     elicitation: ElicitationRequest,
     *,
     session_id: str | None = None,
+    extras: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the ``response.elicitation_request`` SSE payload.
@@ -213,6 +214,10 @@ def build_elicitation_request_event(
         the approval-page URL. ``None`` on the runner side (workflow
         emit callback) where URL mode is not applicable — falls back
         to ``"form"`` mode.
+    :param extras: Structured params added next to the standard ones,
+        e.g. ``{"assistant_card": {...}}``. Uncapped, unlike
+        ``content_preview``. A key that clashes with a standard param
+        raises ``ValueError``.
     :returns: Dict the workflow emits onto the root task's SSE
         stream verbatim.
     """
@@ -236,6 +241,11 @@ def build_elicitation_request_event(
         params["policy_names"] = elicitation.policy_names
     if url is not None:
         params["url"] = url
+    if extras:
+        clashes = sorted(set(extras) & set(params))
+        if clashes:
+            raise ValueError(f"elicitation extras clash with standard params: {clashes}")
+        params.update(extras)
 
     return {
         "type": "response.elicitation_request",

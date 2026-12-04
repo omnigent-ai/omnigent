@@ -2325,6 +2325,7 @@ def register_events_routes(
                 agent_store,
                 runner_router,
                 actor=_actor,
+                request=request,
             )
             if _tool_verdict is not None:
                 return _tool_verdict

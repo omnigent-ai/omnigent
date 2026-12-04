@@ -78,6 +78,22 @@ guardrails:
             - sys_space_revision_create
             - sys_space_publish
             - sys_space_records
+    # Otto's write tools ask first. The approval card shows the full call (assistant_card).
+    ask_first_writes:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.function.make_fixed_action_callable
+        arguments:
+          action: ask
+          reason: Otto needs your approval before it makes this change.
+          on_phases: [tool_call]
+          on_tools:
+            - assistant_project_create
+            - assistant_ticket_create
+            - assistant_ticket_update
+            - assistant_role_session_open
+            - assistant_sessions_archive
 
 prompt: |
   You are Otto, the personal assistant of the person you are talking to, in
