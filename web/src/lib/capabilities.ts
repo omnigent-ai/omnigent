@@ -17,7 +17,11 @@
 
 import { parseBrandTheme, type BrandTheme } from "./brandTheme";
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -88,7 +92,8 @@ export type FeatureKey =
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
-  | "shared_session_updates_socket";
+  | "shared_session_updates_socket"
+  | "factory";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -103,6 +108,9 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
+  factory_available?: boolean;
+  ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -143,6 +151,8 @@ export interface ServerInfo {
   managed_sandboxes_enabled: boolean;
   /** The create request durably accepts managed sessions' first input. */
   durable_initial_input?: boolean;
+  /** The events API can page backwards with newest_first, including shared projects. */
+  factory_ticket_events_newest_first?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -423,6 +433,11 @@ export interface ServerInfo {
    * ones they opened. Absent on older servers, which list them.
    */
   space_shared_listing?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
   /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
   space_shared_list?: boolean;
   /**
@@ -683,7 +698,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }
@@ -782,6 +797,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
         const smartRoutingEnabled = data.smart_routing_enabled === true;
         const harnessInstallEnabled = data.harness_install_enabled === true;
         cachedServerInfo = {
+          factory_available: data.factory_available === true,
           sibling_sessions: data.sibling_sessions === true,
           session_nest_moves: data.session_nest_moves === true,
           sibling_session_destinations: parseSiblingSessionDestinations(
@@ -795,6 +811,8 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           databricks_features: data.databricks_features === true,
           managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
           durable_initial_input: data.durable_initial_input === true,
+          factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+          ticket_activity_push: data.ticket_activity_push === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)
@@ -880,6 +898,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_templates: data.space_templates === true,
           space_template_links: data.space_template_links === true,
           space_shared_listing: data.space_shared_listing !== false,
+          space_drafts: data.space_drafts === true,
           space_shared_list: data.space_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,

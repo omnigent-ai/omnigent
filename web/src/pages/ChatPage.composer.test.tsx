@@ -8526,6 +8526,104 @@ describe("Composer side-chat entry points", () => {
     }
   });
 
+  it.each(["idle", "streaming"] as const)(
+    "opens a pending native side chat for a bare command while %s",
+    (status) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper: true,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.focus(textarea());
+      fireEvent.change(textarea(), { target: { value: "/side" } });
+      expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(textarea()).toHaveValue("/side ");
+      expect(screen.queryByTestId("slash-menu-item-side")).toBeNull();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+      expect(createSideChat).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["slash menu", "add menu"])(
+    "opens a native side chat when the %s fills a bare command",
+    async (entryPoint) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ onSend, isNativeWrapper: true, permissionLevel: 4 })} />,
+      );
+
+      if (entryPoint === "slash menu") {
+        fireEvent.change(textarea(), { target: { value: "/side" } });
+        fireEvent.click(screen.getByTestId("slash-menu-item-side"));
+      } else {
+        fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
+        fireEvent.click(screen.getByTestId("composer-side-chat-action"));
+        await waitFor(() => expect(textarea()).toHaveFocus());
+      }
+      expect(textarea()).toHaveValue("/side ");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["idle", "streaming"] as const)(
+    "keeps native /side questions on the fork path while %s",
+    (status) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper: true,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.change(textarea(), { target: { value: "/side What changed?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith("/side What changed?", undefined);
+      expect(useChatStore.getState().sideChatToOpen).toBeNull();
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
   it("focuses the native side-chat question after the add menu closes", async () => {
     const user = userEvent.setup();
     useChatStore.setState({ sessionHarness: "codex-native" });

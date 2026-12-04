@@ -78,6 +78,11 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
+  **Workspace sidebar v2** also turns floating panes on or off where the server
+  reports both flags with equal values; unequal server values stand (**Pane
+  corners** still turns the floating off on a device). On touch devices, and for
+  **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
+  workspace API off, the picker says why the page won't show.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -154,10 +159,26 @@ the header menu), and each place is a separate entry point.
   folder expanded, and the new-session view follows a rename or leaves once the
   project is deleted. A session filed in a project the viewer doesn't have,
   such as a shared one, offers none, and a session's project label counts only
-  on the viewer's own session. The project home lists its own. **New project…**
+  on the viewer's own session. Owned project homes offer these actions; shared
+  Factory homes and homes with unresolved access offer no project commands.
+  A confirmed new personal project name can offer New session. Cached ownership
+  keeps owner commands available during a refresh.
+  **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
   `web/src/shell/NewProjectButton.test.tsx`).
+- `factory-project-home`: when the server advertises `factory_available` and
+  the project has opted in, project home shows stage lanes and ticket search in
+  place of session Kanban. Selecting a card opens ticket details, comments and
+  linked sessions. Viewers can read; Editors and Managers can create, edit and
+  move tickets. Older servers without ticket-service availability retain the
+  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  The board’s **Team** button opens the mandate, roles and role-session controls.
+  The owner’s **Factory** switch in Project settings enables or disables the board
+  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  Managers, the owner included, also get **Share** to list, grant and revoke
+  Viewer, Editor and Manager access; the server refuses levels its sharing mode
+  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -432,8 +453,13 @@ the header menu), and each place is a separate entry point.
   changes, traffic) can be read, and proposes a watch plan. The person can revise
   the plan or approve it with **Go**, then follow the readings, the detected
   changes and their candidate causes, and answer triage, approval or blocked tasks
-  in **Waiting on you**; **Measure now** runs one pass early. Task-list badges and **Review and approve**, **Answer**,
-  and **Unblock** take the person to the matching controls. A separate
+  in **Waiting on you**; **Measure now** runs one pass early. In these templates and
+  Bug burndown, the session doing the work asks its own question or permission
+  prompt: **Show what to answer** lets the space see which sessions wait (Omnigent
+  asks first), a waiting task then shows **Awaiting response** and **Answer**, which
+  opens that session's own question or approval next to it, and a task whose session
+  isn't waiting points to **Open session**. Task-list badges and **Review and
+  approve**, **Answer**, and **Unblock** take the person to that task. A separate
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
@@ -442,7 +468,7 @@ the header menu), and each place is a separate entry point.
   tests and fix PRs through review. **Find queues** suggests queries from recent
   sessions; suggestion **Dismiss** removes one from the open suggestions, while
   **Use this queue** selects one and **Evaluate** checks feasibility and proposes
-  a plan. **Revise plan** sends feedback before starting; **Go: start the
+  a plan. When an evaluation stops before a verdict, its failure stays on the page after a reload, with **Evaluate again** (**Check again** in KPI keeper and Bug burndown) once it has finished and the target still shows it evaluating. While it runs, or its status has not loaded, these wait. **Pick a different target** (KPI, or queue) is not offered while a target is evaluating. Another editor's evaluation of the same target is not visible to this page, so **Evaluate again** or **Check again** can start a second evaluation while the first runs; Discard stays off while the target is evaluating. **Revise plan** sends feedback before starting; **Go: start the
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
@@ -457,7 +483,9 @@ the header menu), and each place is a separate entry point.
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
-  (where **Address all** sends the open comments to its session), **Share** (only where
+  (where **Address all** sends the open comments to its session; below the `md`
+  breakpoint the comments stack under the space, with a **Close comments** control
+  that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
   **Space details**, **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
@@ -479,15 +507,60 @@ the header menu), and each place is a separate entry point.
   defaults, never the original's data. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
+  With that allowed, a space can show which of the viewer's sessions wait for an answer
+  (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
+  session's own question or approval card in a popover beside it (a sheet along the bottom
+  on a phone); answering there updates the session, the Inbox and the space at once, and an
+  answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
+  **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
-  **Delete space**, as the viewer's access allows. Closing a space's tab takes it out
+  **Delete space**, as the viewer's access allows; the confirmation says it can't be
+  undone. A space nothing has built yet is a **Draft** row (**Resume build** reopens its
+  build, **Discard draft** asks first and is also final). Closing a space's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
   others who show it there.
 
 ## How to get to it (user POV)
 
+- For an opted-in Factory project on a ticket-capable server, open
+  `/projects/<project-name>`. An owned project takes precedence; otherwise the
+  name must identify exactly one shared project. Select a ticket card to open
+  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  On an owned project, its chevron menu offers **New session**. Shared projects
+  allow ticket creation for Editors but do not offer personal session creation.
+  Edit the title in place, change the stage from its picker, and follow linked
+  sessions from ticket detail. Choose **Expand** for more room, then **Restore**
+  to return to the side panel; unsaved title, description and comment drafts
+  survive both actions. Expanded panels at least 900 px wide show properties in
+  a separately scrolling column; narrower panels and phones use one column.
+  The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
+  in any end stage to move it to the first active stage; the stage picker lists
+  end stages under **Finish as**. A finished ticket's properties show when it
+  entered its end stages, and reopening clears that. Several end stages fold
+  into one **Finished** strip that opens them together, cards in a cancelled
+  stage are muted, and Editors change stages, end stages and their Done or
+  Cancelled outcomes from the project menu's **Edit stages**.
+  Managers, the owner included, choose **Share** beside **Team** in the board
+  header to see who has access and grant, change or remove it.
+  On desktop personal project boards, dismiss the
+  floating new-session composer with its toolbar **Close** control or Escape;
+  dismissal returns to the board without starting a session. Phones use the
+  existing full-screen composer.
+
+- For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
+  space from the **Where was I** template, run a scan, and press **Show live status**; choose
+  **Allow** when it asks to see your sessions. A session card whose session waits for you
+  shows **Awaiting response** (from the space's own poll) and, when Omnigent has the session
+  loaded, **Answer**. **Answer** opens the session's own question or approval card beside the
+  button (a sheet on a phone). Its buttons take a mouse press only once the popover has been
+  still for a moment; answering there updates the session and the Inbox at once, and the
+  popover closes once the server records it, or when it's answered in the session or Inbox.
+  Its **Close** button, Escape, a click outside it, or going back into the space also close it,
+  leaving the prompt waiting. Browser coverage:
+  `tests/e2e_ui/spaces/test_space_pending_input.py` answers a question and an approval from
+  the space and checks the Inbox and the waiting hook, then the reverse from the Inbox.
 - For ⌘K session actions, open a session you own and press Cmd/Ctrl+K, then
   type an action such as "rename session" and press Enter. With
   `quick_pick_palette` on, type "go to session" and press Enter to switch
@@ -655,6 +728,11 @@ Escape cancels, and the dialog remains the place to change its emoji. Delete pro
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
+For a Factory project with tickets, it also asks before permanently removing tickets
+and their activity. Both confirmations precede any session changes. After sessions
+are archived, ticket cleanup reports progress in bounded batches; an error keeps
+the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
+closing after a partial failure keeps the changes already completed.
 With `quick_pick_palette` on, open a session filed in a project, press
 Cmd/Ctrl+K and type "rename project" to open the same dialog for its project.
 Type "move project" there for the folder menu's Move choices (greyed at the
@@ -1064,6 +1142,13 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
 Tests that stop a runner, restart the server, or read the database cannot run
 through `verify-env run`. They are marked "own environment" below; run them with
 plain `uv run pytest`, which starts a private server for the test.
+
+For the Factory board's gates, draft retention, ticket creation/search/detail and
+linked-session navigation, the focused non-browser contract is
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+This command needs no running server. The board requires runtime
+`factory_available` and an opted-in project. UI-only
+feature overrides cannot enable unavailable ticket routes.
 
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
@@ -1738,7 +1823,16 @@ The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
 
-- **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
+- **Pending input from a space:** `web/src/spaces/host/SpacePendingInputPopover.test.tsx`
+  (the arming rule and answering), `SpaceFrame.test.tsx` ("the viewer's sessions waiting for
+  input": consent, show after a click, confirmed close, mirrored prompts, cancelled calls) and
+  `whereWasITemplate.test.ts` (status from the poll, Answer from the report). By hand: with
+  `OMNIGENT_FEATURES=spaces`, follow the Where was I path above with a session waiting on a
+  question or an approval, answer it from **Answer**, and check the session and the Inbox;
+  then answer another from the session and check **Answer** goes from the space.
+- **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
+- **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
+  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
@@ -1751,8 +1845,8 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a space where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals, questions or blocked
-  tasks with a suggested option or free text. Before starting, **Pick a different
+  starts the climb with **Go**, and answers approvals, questions or blocked tasks
+  through **Answer**, which shows the asking session's own prompt. Before starting, **Pick a different
   target** → **Discard** removes the target and its plan; a not-climbable target
   can take more context via **Re-evaluate**. When a previously picked suggestion
   is left without a target, **Offer again** makes it available. **See an example climb** opens sample
@@ -1766,7 +1860,7 @@ its discoverability.
   (its **Open investigation** link returns to the worker session) while
   **Ignore** and **Dismiss** triage it; **Dismiss** confirms that it withdraws
   the change's open questions, and a triaged change's tasks leave **Waiting on
-  you** and cannot be answered. The chart's **Table**/**Chart** switch flips
+  you** and offer no **Answer**. The chart's **Table**/**Chart** switch flips
   between the plot and the pass list. **See an example watch** opens made-up
   data in the picker, and **Back to picking a KPI** returns from it. Before
   starting, **Pick a different KPI** → **Discard** removes the KPI and its plan

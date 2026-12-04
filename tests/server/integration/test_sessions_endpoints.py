@@ -6913,6 +6913,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
             {},
         ),
         (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            {},
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
             _OLD_CLI_DETAIL,
             "client_update_required",
             _OLD_CLI_CARD,
@@ -7061,19 +7069,31 @@ async def test_native_failures_are_coded_live_and_after_reload(
     error = failed_events[0]["error"]
     assert error is not None
     assert error["code"] == expected_code
-    assert error["message"] == detail
+    if expected_code == "model_endpoint_disabled":
+        assert error["message"] == (
+            "The selected model endpoint is disabled because its configured rate limit is 0."
+        )
+    else:
+        assert error["message"] == detail
     for field in ("title", "cause", "remediation"):
         assert error[field] == card.get(field)
 
     snapshot_resp = await client.get(f"/v1/sessions/{session_id}")
     assert snapshot_resp.status_code == 200, snapshot_resp.text
     assert snapshot_resp.json()["status"] == "failed"
+    display_message = error["message"]
     assert snapshot_resp.json()["last_task_error"] == {
         "code": expected_code,
-        "message": detail,
+        "message": display_message,
         "agent_name": wrapper,
         **card,
     }
+    assert detail in [
+        block.get("text")
+        for item in snapshot_resp.json()["items"]
+        if item.get("type") == "message"
+        for block in item.get("data", {}).get("content", [])
+    ]
     assert partial_text in [
         block.get("text")
         for item in snapshot_resp.json()["items"]
