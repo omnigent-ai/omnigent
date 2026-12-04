@@ -3138,6 +3138,7 @@ def test_turn_close_true_for_error_planner() -> None:
     }
     assert reader._is_assistant_text_close_step(error_planner) is False
     assert reader._is_turn_close_step(error_planner) is True
+    assert reader._is_turn_close_step(error_planner, close_on_reply=False) is True
 
 
 @pytest.mark.asyncio
@@ -5182,11 +5183,8 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     """
     A sub-agent's own steps reach its child session, and the mirror then stops.
 
-    A sub-agent cascade is an ordinary cascade on the same agy port, so mirroring
-    is the committed-only poll path pointed at the child. A child that finished
-    between two polls delivers its whole transcript in ONE pass — opening and
-    closing its turn before the poll returns — so the turn-open check has to run
-    per step, not per poll, or the mirror never notices it ended.
+    A child that finished between polls delivers its prompt, tool and reply in
+    one snapshot. Its own idle status closes the turn after the final message.
     """
     transcript = _child_transcript()
     if parent_message:
@@ -5212,6 +5210,13 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
             },
         )
     monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: transcript)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}
+        },
+    )
     sink = _PostSink()
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
@@ -5242,7 +5247,7 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
             "role": "user",
             "content": [{"type": "input_text", "text": "Read the file."}],
         }
-    # The closing step fires the child's own IDLE edge, clearing the rail badge.
+    # The child's own IDLE edge follows the closing message.
     assert sink.statuses() == ["running", "idle"], (
         f"Expected the child's turn to open then close; got {sink.statuses()}"
     )
@@ -5251,27 +5256,49 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    REGRESSION: the mirror must outlive the child's opening prompt.
+    """A child can reply, yield with an active timer, and do more work on waking."""
+    sink = _PostSink()
+    prompt, tool, _ = _child_transcript()
+    timer = {
+        "type": "CORTEX_STEP_TYPE_GENERIC",
+        "status": "CORTEX_STEP_STATUS_RUNNING",
+        "metadata": {
+            "toolCall": {"name": "schedule"},
+            "sourceTrajectoryStepInfo": {"stepIndex": 2},
+        },
+    }
+    waiting = _done_planner("Waiting for the timer.", step_index=3)
+    waking = [
+        prompt,
+        {**timer, "status": "CORTEX_STEP_STATUS_DONE"},
+        waiting,
+        {
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "systemMessage": {"eventType": "task_notification"},
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
+        },
+        tool,
+    ]
+    final = _done_planner("Task complete.", step_index=9)
+    sleeping = [prompt, timer, waiting]
+    script = _StepScript([sleeping] * 4 + [waking, [*waking, final]])
 
-    The bug that shipped stopped every mirror as soon as the spawning step went
-    DONE, so each child recorded exactly its ``USER_INPUT`` prompt — one item
-    against the 16-101 steps the sub-agents actually ran. Here the child's later
-    steps only appear on the third poll; a mirror that gives up early misses
-    them.
-    """
-    working = [_load("user_input")]  # turn open, still working
-    finished = _child_transcript()
-    polls = 0
+    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+        if script.calls == 3:
+            assert sink.statuses() == ["running"]
+            assert sink.message_roles() == ["user", "assistant"]
+        return script(port, cascade_id)
 
-    def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
-        nonlocal polls
-        polls += 1
-        return working if polls < 3 else finished
+    def _status(_port: int) -> dict[str, Any]:
+        # Native IDLE while sleeping, then RUNNING until one poll after the final text.
+        status = "RUNNING" if 4 < script.calls <= 6 else "IDLE"
+        return {"trajectorySummaries": {"child-aaa": {"status": f"CASCADE_RUN_STATUS_{status}"}}}
 
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _status)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
-    sink = _PostSink()
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 1)
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
     client, _captured = _subagent_client()
@@ -5287,10 +5314,11 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
             timeout=_MIRROR_HANG_GUARD_S,
         )
 
-    assert polls >= 3, f"the mirror stopped after {polls} polls, before the child finished"
-    assert "function_call" in sink.item_types(), (
-        f"the child's later work must be mirrored; got {sink.item_types()}"
-    )
+    assert script.calls > 6
+    assert "function_call" in sink.item_types()
+    assert sink.statuses() == ["running", "idle"]
+    assert sink.message_roles() == ["user", "assistant", "assistant"]
+    assert sink.posts[-1] == ("external_session_status", {"status": "idle"})
 
 
 async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status(
@@ -5355,15 +5383,16 @@ async def test_a_quiet_child_agy_still_reports_running_is_not_closed(
         polls += 1
         return working if polls <= _QUIET_POLLS_BEFORE_FINISHING else finished
 
-    def _still_running(_port: int) -> dict[str, Any]:
+    def _status(_port: int) -> dict[str, Any]:
         nonlocal idle_checks
         idle_checks += 1
-        return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
+        status = "RUNNING" if polls <= _QUIET_POLLS_BEFORE_FINISHING else "IDLE"
+        return {"trajectorySummaries": {"child-aaa": {"status": f"CASCADE_RUN_STATUS_{status}"}}}
 
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
     monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
-    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _still_running)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _status)
     sink = _PostSink()
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
 
@@ -5487,7 +5516,10 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
         reader,
         "get_all_cascade_trajectories",
         lambda _port: {
-            "trajectorySummaries": {"grand-ccc": {"status": "CASCADE_RUN_STATUS_RUNNING"}}
+            "trajectorySummaries": {
+                "grand-ccc": {"status": "CASCADE_RUN_STATUS_RUNNING"},
+                "child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"},
+            }
         },
     )
     sink = _PostSink()
