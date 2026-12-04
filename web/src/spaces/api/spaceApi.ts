@@ -880,6 +880,29 @@ export async function getSessionSpaces(sessionId: string, signal?: AbortSignal):
   return items.map(parseSpace);
 }
 
+/** A space the viewer can show beside a session, and whether it is shown there now. */
+export interface SessionSpaceChoice extends Space {
+  shown: boolean;
+}
+
+/**
+ * Every space the viewer can show beside a session: the shown ones, then the ones hidden from it.
+ * Hidden ones are kept so the viewer can bring them back.
+ */
+export async function getSessionSpaceChoices(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionSpaceChoice[]> {
+  const answer = await spaceRequest(
+    `${SPACES_PATH}/sessions/${encodeURIComponent(sessionId)}/choices`,
+    { signal },
+  );
+  if (!isRecord(answer) || !Array.isArray(answer.items)) {
+    throw malformed("session space choices");
+  }
+  return answer.items.map((item) => ({ ...parseSpace(item), shown: item?.shown === true }));
+}
+
 /**
  * Shows a space beside a session or stops showing it there. Showing it also sends the space's
  * actions from its own page to that session when the viewer can edit the space.

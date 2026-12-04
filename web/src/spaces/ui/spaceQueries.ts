@@ -1,7 +1,7 @@
 // Query hooks for spaces: the viewer's list, those shared with them, one space, the viewer's
 // shelf (pinned spaces) and the spaces each session shows in its side panel. The sidebar,
 // every session's side panel and the space pages share these caches.
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -13,6 +13,7 @@ import {
   copySpace,
   deleteSpace,
   discardUnbuiltSpace,
+  getSessionSpaceChoices,
   getSessionSpaces,
   getSpace,
   getSpaceShelf,
@@ -22,7 +23,8 @@ import {
   pinSpace,
   renameSpace,
 } from "@/spaces/api/spaceApi";
-import { onSessionSpacesChanged } from "@/spaces/host/spaceSession";
+import { requestSpaceRailTab } from "@/lib/spaceRailTabs";
+import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
 
 export const SPACES_KEY = ["spaces"] as const;
 export const SPACE_LIST_KEY = [...SPACES_KEY, "list"] as const;
@@ -35,6 +37,11 @@ export function spaceKey(spaceId: string) {
 
 export function sessionSpacesKey(sessionId: string) {
   return [...SPACES_KEY, "session", sessionId] as const;
+}
+
+// Its own prefix: the session's shown list is updated in place by prefix, which this list isn't.
+export function sessionSpaceChoicesKey(sessionId: string) {
+  return [...SPACES_KEY, "choices", sessionId] as const;
 }
 
 // An agent can add a space to its session while the side panel is open.
@@ -132,16 +139,31 @@ export function useSessionSpaces(sessionId: string, enabled = true): Space[] | u
 }
 
 /**
+ * The spaces the viewer can show beside a session, shown or hidden, for the "Show space" menus.
+ * Only fetched while spaces are on and the session is a real one.
+ */
+export function useSessionSpaceChoices(sessionId: string, enabled = true) {
+  const spacesEnabled = useSpacesEnabled();
+  return useQuery({
+    queryKey: sessionSpaceChoicesKey(sessionId),
+    queryFn: ({ signal }) => getSessionSpaceChoices(sessionId, signal),
+    enabled: spacesEnabled && enabled,
+    staleTime: 10_000,
+  });
+}
+
+/**
  * Keeps the side panels' caches current when space code links a space to a session, so its
- * tab shows without waiting for the next poll.
+ * tab shows without waiting for the next poll. Mounted wherever such a link can be made.
  */
 export function useLinkedSpacesSync(): void {
   const queryClient = useQueryClient();
   useEffect(
     () =>
-      onSessionSpacesChanged((sessionId, spaces) =>
-        queryClient.setQueryData(sessionSpacesKey(sessionId), spaces),
-      ),
+      onSessionSpacesChanged((sessionId, spaces) => {
+        queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
+        void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
+      }),
     [queryClient],
   );
 }
@@ -179,7 +201,11 @@ export function usePinSpace() {
   });
 }
 
-/** Shows a space beside a session, or stops showing it there. */
+/**
+ * Shows a space beside a session, or hides it there (`shown: false`). Hiding only takes it off
+ * this session's shelf: the space and its session are unchanged, and it stays one the viewer can
+ * show again. `handlesActions: false` shows it without sending the space's actions to the session.
+ */
 export function useShowSpaceInSession() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -187,14 +213,41 @@ export function useShowSpaceInSession() {
       spaceId,
       sessionId,
       shown,
+      handlesActions = true,
     }: {
       spaceId: string;
       sessionId: string;
       shown: boolean;
-    }) => linkSpaceToSession(spaceId, sessionId, shown),
-    onSuccess: (spaces, { sessionId }) =>
-      queryClient.setQueryData(sessionSpacesKey(sessionId), spaces),
+      handlesActions?: boolean;
+    }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
+    onSuccess: (spaces, { sessionId }) => {
+      queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
+      void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
+    },
   });
+}
+
+/**
+ * Brings a space into view in a session's side panel: shows it there first when it is hidden,
+ * then asks the panel for its tab. A failed show leaves the lists as the server has them.
+ */
+export function useRevealSpaceInSession(sessionId: string) {
+  const queryClient = useQueryClient();
+  const { mutateAsync } = useShowSpaceInSession();
+  return useCallback(
+    async (space: { id: string; shown: boolean }) => {
+      if (!space.shown) {
+        try {
+          await mutateAsync({ spaceId: space.id, sessionId, shown: true });
+        } catch {
+          invalidateSpaces(queryClient);
+          return;
+        }
+      }
+      requestSpaceRailTab(sessionId, spaceRailKey(space.id));
+    },
+    [mutateAsync, queryClient, sessionId],
+  );
 }
 
 export function useRenameSpace() {

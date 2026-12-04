@@ -473,6 +473,12 @@ def create_spaces_router(
             await run(request, lambda service: service.session_spaces(session_id, limit, cursor))
         )
 
+    @router.get("/spaces/sessions/{session_id}/choices")
+    async def session_space_choices(session_id: str, request: Request) -> Response:
+        """Every space the caller can show beside one of their sessions, ``{"session_id",
+        "items"}``: the shown ones, then those hidden from it, each with ``shown``."""
+        return _json(await run(request, lambda service: service.session_space_choices(session_id)))
+
     @router.put("/spaces/{app_id}/pin")
     async def pin(app_id: str, request: Request) -> Response:
         """Pin or unpin a readable space with ``{"pinned": bool}``; answers the shelf."""

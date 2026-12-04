@@ -20,6 +20,7 @@ import {
   createSpace,
   createSpaceFromTemplate,
   deleteSpace,
+  getSessionSpaceChoices,
   getSessionSpaces,
   getSpace,
   getSpaceShelf,
@@ -51,6 +52,7 @@ import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSessionSpaces: vi.fn(),
+  getSessionSpaceChoices: vi.fn(),
   linkSpaceToSession: vi.fn(),
   getSpace: vi.fn(),
   getSpaceShelf: vi.fn(),
@@ -90,6 +92,15 @@ const BOARD = spaceFixture({ id: "1", name: "Board" });
 const REPORT = spaceFixture({ id: "2", name: "Report" });
 
 const showTab = () => undefined;
+
+/** The × on the named space's tab in the strip. */
+function hideTab(label: string): HTMLElement {
+  const row = screen
+    .getAllByTestId("space-rail-tab")
+    .find((element) => element.textContent?.includes(label));
+  if (!row) throw new Error(`no tab named ${label}`);
+  return within(row).getByRole("button", { name: "Hide from this session" });
+}
 
 function Rail({
   conversationId,
@@ -157,6 +168,10 @@ function Rail({
 
 beforeEach(() => {
   vi.mocked(getSessionSpaces).mockResolvedValue([BOARD, REPORT]);
+  vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+    { ...BOARD, shown: true },
+    { ...REPORT, shown: true },
+  ]);
   vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD]);
   vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
 });
@@ -180,12 +195,73 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByRole("tab", { name: "Report" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report");
 
-    fireEvent.click(screen.getByRole("button", { name: "Close Report" }));
-    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", false));
+    fireEvent.click(hideTab("Report"));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", false, {
+        handlesActions: true,
+      }),
+    );
     // The tab before it takes its place, not another kind of tab.
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
     // The server's answer replaces the session's list.
     await waitFor(() => expect(screen.queryByRole("tab", { name: "Report" })).toBeNull());
+  });
+
+  it("names its × as hiding the space from this session", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    await screen.findByRole("tab", { name: "Report" });
+    expect(hideTab("Report")).toHaveAccessibleName("Hide from this session");
+    expect(hideTab("Board")).toHaveAccessibleName("Hide from this session");
+  });
+
+  it("brings a hidden space back from the Open new menu and shows its tab", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+      { ...BOARD, shown: true },
+      { ...REPORT, shown: false },
+    ]);
+    vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT]);
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    await screen.findByRole("tab", { name: "Board" });
+
+    const menu = screen.getByRole("list", { name: "new items" });
+    fireEvent.click(within(menu).getByRole("button", { name: "Report" }));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
+        handlesActions: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report"),
+    );
+  });
+
+  it("shows a space the URL names again when it is hidden here, without taking its actions", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD, REPORT]);
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=2" });
+
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
+        handlesActions: false,
+      }),
+    );
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report");
+  });
+
+  it("leaves the session showing when the URL names a space the viewer can't read", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Space not found", 404));
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=9" });
+
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("9", "conv_1", true, {
+        handlesActions: false,
+      }),
+    );
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("none");
   });
 
   it("takes a request for its session once the tab exists, and opens the panel", async () => {
@@ -349,10 +425,19 @@ describe("space tabs in a session's side panel", () => {
     vi.mocked(linkSpaceToSession).mockResolvedValue([REPORT]);
     renderWithSpaces(<Rail conversationId="conv_1" readOnly />);
     await screen.findByRole("tab", { name: "Board" });
-    expect(screen.getByRole("list", { name: "new items" })).toBeEmptyDOMElement();
+    // No New space for a viewer who can't edit; the spaces beside it can still be brought back.
+    expect(
+      within(screen.getByRole("list", { name: "new items" })).queryByRole("button", {
+        name: "Space",
+      }),
+    ).toBeNull();
     // The tab is on the viewer's own shelf, so closing it only hides it for them.
-    fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
-    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledWith(BOARD.id, "conv_1", false));
+    fireEvent.click(hideTab("Board"));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith(BOARD.id, "conv_1", false, {
+        handlesActions: true,
+      }),
+    );
     await waitFor(() => expect(screen.queryByRole("tab", { name: "Board" })).toBeNull());
   });
 
@@ -384,7 +469,7 @@ describe("New space tab", () => {
 
     await waitFor(() => expect(openSpaceSession).toHaveBeenCalled());
     expect(createSpace).toHaveBeenCalledWith("An incident tracker for my team");
-    expect(linkSpaceToSession).toHaveBeenCalledWith("3", "conv_1", true);
+    expect(linkSpaceToSession).toHaveBeenCalledWith("3", "conv_1", true, { handlesActions: true });
     const [space, message, , options] = vi.mocked(openSpaceSession).mock.calls[0];
     expect(space).toBe(created);
     expect(message).toMatch(/An incident tracker for my team$/);
@@ -411,7 +496,11 @@ describe("New space tab", () => {
     const content = await screen.findByRole("region", { name: "content" });
     fireEvent.click(await within(content).findByRole("button", { name: "Onboarding course" }));
 
-    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledWith("9", "conv_1", true));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("9", "conv_1", true, {
+        handlesActions: true,
+      }),
+    );
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Onboarding course" })).toHaveAttribute(
         "aria-selected",

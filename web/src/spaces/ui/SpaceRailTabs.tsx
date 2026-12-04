@@ -56,6 +56,8 @@ import {
   invalidateSpaces,
   isSpaceUnavailable,
   useLinkedSpacesSync,
+  useRevealSpaceInSession,
+  useSessionSpaceChoices,
   useSessionSpacesQuery,
   useShowSpaceInSession,
   useSpacesEnabled,
@@ -67,6 +69,8 @@ import { SpaceOpenSessionButton } from "./SpaceOpenSessionButton";
 
 export const SPACE_DRAFT_KEY = "space-draft";
 const DRAFT_LABEL = "New space";
+/** The × on a session's space tab: it hides the space from this session only. */
+export const HIDE_SPACE_LABEL = "Hide from this session";
 
 export interface SpaceRailTab {
   /** Unique within the panel, for example `space:<id>`. */
@@ -78,6 +82,8 @@ export interface SpaceRailTab {
 export interface SpaceRailNewItem {
   key: string;
   label: string;
+  /** Muted text after the label, such as "Hidden". */
+  detail?: string;
   icon: typeof PanelsTopLeftIcon;
   onSelect: () => void;
 }
@@ -114,7 +120,6 @@ export interface SpaceRailTabState {
 }
 
 const NO_TABS: SpaceRailTab[] = [];
-const NO_ITEMS: SpaceRailNewItem[] = [];
 // How often a request switches the panel to its tab before giving up.
 const MAX_SHOW_ATTEMPTS = 5;
 // A shown request is kept this long, in case the session's saved tab restores after it.
@@ -395,6 +400,9 @@ export function useSpaceRailTabState(
     !isTempConvId(conversationId),
   );
   const spaces = useMemo(() => inShownOrder(conversationId, listed), [conversationId, listed]);
+  // Every space the session can show, hidden ones included, for the "Open new" menu.
+  const { data: choices } = useSessionSpaceChoices(conversationId, !isTempConvId(conversationId));
+  const reveal = useRevealSpaceInSession(conversationId);
   const draft = useHasSpaceDraft(conversationId) && enabled;
   const tabs = useMemo<SpaceRailTab[]>(() => {
     if (spaces === undefined && !draft) return NO_TABS;
@@ -550,6 +558,9 @@ export function useSpaceRailTabState(
       urlSpaceUnavailable && urlSpace !== null ? { conversationId, spaceId: urlSpace } : null,
     );
   }, [routed, urlSpaceUnavailable, urlSpace, conversationId]);
+  // The session this panel is for, read when a link's show request comes back.
+  const conversationRef = useRef(conversationId);
+  conversationRef.current = conversationId;
   useEffect(() => {
     if (urlSpace === null) {
       handledUrlRef.current = null;
@@ -557,23 +568,43 @@ export function useSpaceRailTabState(
     }
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
-    // Asked for only once the session's spaces are known, and only for one among them: a
-    // stale link, or one on a server without spaces, never opens the workspace for nothing.
-    if (loading) return;
+    // Asked for only once the session's spaces are known, and only with spaces on: a stale
+    // link, or one on a server without spaces, never opens the workspace for nothing.
+    if (loading || !enabled) return;
+    handledUrlRef.current = marker;
     const key = spaceRailKey(urlSpace);
     if (!tabKeys.includes(key)) {
-      // Not linked here (yet): nothing to show, and no request left to show it later. Not
-      // marked handled, so a link that lands afterwards still shows it.
-      const pending = useSpaceRailRequest.getState().requested;
-      if (pending?.conversationId === conversationId && pending.key === key) {
-        clearSpaceRailRequest();
-      }
+      // A space this session doesn't show (hidden from it, or not listed yet): the link shows
+      // it again, as a link to a hidden space should, without taking its actions from the
+      // session they belong to. A space the viewer can't read is refused, and the session shows.
+      const shownAt = conversationId;
+      showInSession
+        .mutateAsync({
+          spaceId: urlSpace,
+          sessionId: conversationId,
+          shown: true,
+          handlesActions: false,
+        })
+        .then(() => {
+          if (conversationRef.current === shownAt)
+            requestSpaceRailTab(shownAt, key, { maximize: true, keepSidebar });
+        })
+        .catch(() => undefined);
       return;
     }
-    handledUrlRef.current = marker;
     if (fullScreenSpaceId === urlSpace) return;
     requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
-  }, [urlSpace, location.key, conversationId, fullScreenSpaceId, keepSidebar, loading, tabKeys]);
+  }, [
+    urlSpace,
+    location.key,
+    conversationId,
+    fullScreenSpaceId,
+    keepSidebar,
+    loading,
+    enabled,
+    tabKeys,
+    showInSession,
+  ]);
   // Entering or leaving full screen updates the URL in place; the history entry stays the same.
   const shownFullScreenRef = useRef<string | null>(null);
   useEffect(() => {
@@ -606,10 +637,10 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
-  const newItems = useMemo<SpaceRailNewItem[]>(
-    () =>
+  const newItems = useMemo<SpaceRailNewItem[]>(() => {
+    const create: SpaceRailNewItem[] =
       readOnly || spaces === undefined
-        ? NO_ITEMS
+        ? []
         : [
             {
               key: "new-space",
@@ -620,9 +651,17 @@ export function useSpaceRailTabState(
                 requestSpaceRailTab(conversationId, SPACE_DRAFT_KEY);
               },
             },
-          ],
-    [conversationId, readOnly, spaces],
-  );
+          ];
+    // The spaces this session can show, hidden ones included: choosing one brings its tab back.
+    const shows: SpaceRailNewItem[] = (choices ?? []).map((choice) => ({
+      key: `show-space:${choice.id}`,
+      label: choice.name,
+      detail: choice.shown ? undefined : "Hidden",
+      icon: PanelsTopLeftIcon,
+      onSelect: () => void reveal(choice),
+    }));
+    return [...create, ...shows];
+  }, [choices, conversationId, readOnly, reveal, spaces]);
 
   return {
     tabs,
@@ -713,6 +752,8 @@ export function SpaceRailTabStrip({
     <div role="tablist" aria-label="Spaces" className="flex items-center gap-0.5">
       {state.tabs.map(({ key, label }) => {
         const isActive = active && state.selected === key;
+        // A draft's × cancels its build rather than hiding anything.
+        const hideLabel = key === SPACE_DRAFT_KEY ? `Close ${label}` : HIDE_SPACE_LABEL;
         return (
           <div
             key={key}
@@ -738,14 +779,19 @@ export function SpaceRailTabStrip({
               <span className="max-w-[16ch] truncate">{label}</span>
             </button>
             {state.canClose && (
-              <button
-                type="button"
-                aria-label={`Close ${label}`}
-                className="flex size-4 items-center justify-center rounded hover:bg-muted"
-                onClick={() => state.close(key)}
-              >
-                <XIcon className="size-3" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={hideLabel}
+                    className="flex size-4 items-center justify-center rounded hover:bg-muted"
+                    onClick={() => state.close(key)}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{hideLabel}</TooltipContent>
+              </Tooltip>
             )}
           </div>
         );

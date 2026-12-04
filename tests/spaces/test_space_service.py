@@ -4067,6 +4067,28 @@ def test_shelf_pins_own_and_shared_spaces_per_viewer(spaces: Fixture) -> None:
         owner.pin(mine["id"], {"pinned": "yes"})
 
 
+def test_a_session_shows_a_space_again_after_hiding_its_last_one(spaces: Fixture) -> None:
+    owner = spaces.service()
+    space = owner.create("Only")
+    session = "Session_R1"
+
+    owner.link_session(space["id"], session, {"linked": True})
+    assert owner.link_session(space["id"], session, {"linked": False})["items"] == []
+    # The hidden space is still one the session can show, marked as hidden.
+    hidden = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in hidden["items"]] == [(space["id"], False)]
+    # Shown again with the same change as the first time: the session lists it again.
+    relinked = owner.link_session(space["id"], session, {"linked": True})
+    assert [item["id"] for item in relinked["items"]] == [space["id"]]
+    assert [item["id"] for item in owner.session_spaces(session)["items"]] == [space["id"]]
+    shown = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in shown["items"]] == [(space["id"], True)]
+    # A session that never showed a space keeps nothing, and lists nothing.
+    assert owner.session_space_choices("Session_R2")["items"] == []
+    owner.delete(space["id"])
+    assert owner.session_space_choices(session)["items"] == []
+
+
 def test_session_links_show_readable_spaces_and_route_actions(spaces: Fixture) -> None:
     owner = spaces.service()
     first, second = owner.create("First"), owner.create("Second")
