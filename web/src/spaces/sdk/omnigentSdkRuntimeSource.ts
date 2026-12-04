@@ -207,12 +207,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var reportedThisGesture = false;
   // A selection that is still changing (a drag, a handle, Shift+arrows) is reported once it pauses.
   var SELECTION_PAUSE_MS = 250;
-  // Wheel, touch and scroll keys scroll the page for the viewer; a scroll they did not cause moves
-  // the selection instead of dismissing it.
-  var VIEWER_SCROLL_WINDOW_MS = 500;
-  var VIEWER_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
-  var viewerScrolledAt = -Infinity;
-  // Boundary points of the range a scroll dismissed. The page reapplying that same range is not a change.
+  // Boundary points of the range Escape dismissed. The page reapplying that same range is not a change.
   var dismissedRange = null;
   function boundsOf(range) {
     return { startContainer: range.startContainer, startOffset: range.startOffset, endContainer: range.endContainer, endOffset: range.endOffset };
@@ -220,7 +215,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   function sameBounds(first, second) {
     return first !== null && second !== null && first.startContainer === second.startContainer && first.startOffset === second.startOffset && first.endContainer === second.endContainer && first.endOffset === second.endOffset;
   }
-  // Remembers the selection a scroll dismissed, so the actions stay dismissed until it really changes.
+  // Dismisses the actions for the selection in view, which stays dismissed until it really changes.
   function dismissSelection() {
     var selected = window.getSelection ? window.getSelection() : null;
     dismissedRange = selected && !selected.isCollapsed && selected.rangeCount > 0 ? boundsOf(selected.getRangeAt(0)) : null;
@@ -311,24 +306,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (!reportedThisGesture && lastSelection !== 'null') lastSelection = null;
     }
     document.addEventListener('pointerdown', beginPointerGesture, true);
-    function noteViewerScroll() {
-      viewerScrolledAt = Date.now();
-    }
-    document.addEventListener('wheel', noteViewerScroll, { capture: true, passive: true });
-    document.addEventListener('touchmove', noteViewerScroll, { capture: true, passive: true });
-    document.addEventListener(
-      'keydown',
-      function (event) {
-        // Shift with a navigation key extends a selection, so earlier scroll input no longer applies.
-        var extendsSelection = event.shiftKey && event.key !== ' ';
-        if (extendsSelection) {
-          viewerScrolledAt = -Infinity;
-        } else if (VIEWER_SCROLL_KEYS.indexOf(event.key) !== -1) {
-          noteViewerScroll();
-        }
-      },
-      true
-    );
+    // Escape dismisses the actions for the current selection; scrolling does not.
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') {
+        clearTimeout(selectionTimer);
+        selectionTimer = null;
+        dismissSelection();
+      }
+    });
     document.addEventListener('mouseup', function () {
       forgetSelection();
       scheduleSelectionReport(0);
@@ -354,22 +339,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       dismissedRange = null;
       scheduleSelectionReport(SELECTION_PAUSE_MS);
     });
-    document.addEventListener(
-      'scroll',
-      function () {
-        if (Date.now() - viewerScrolledAt <= VIEWER_SCROLL_WINDOW_MS) {
-          // The viewer scrolled: dismiss the actions, and drop a report still waiting for its pause.
-          clearTimeout(selectionTimer);
-          selectionTimer = null;
-          dismissSelection();
-        } else if (selectionTimer === null) {
-          // Nothing is waiting: a scroll dismisses, and later scrolls never bring a dismissed selection back.
-          dismissSelection();
-        }
-        // Otherwise a selection change is waiting for its pause and reports at its new position.
-      },
-      true
-    );
     document.addEventListener(
       'click',
       function (event) {

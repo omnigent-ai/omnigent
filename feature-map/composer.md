@@ -447,7 +447,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   touch, offers **Reply**, **Ask in side chat** and **Add comment**; the first two
   quote the selection, with where it
   is in the space, in the session's composer or a side chat, and the third saves a
-  comment on it in the space's Comments. New session opened from a full screen
+  comment on it in the space's Comments. Scrolling the space does not dismiss them;
+  Escape and a collapsing selection do. New session opened from a full screen
   space keeps the space full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
   While a space fills the screen beside a session, **Reply** keeps it there:

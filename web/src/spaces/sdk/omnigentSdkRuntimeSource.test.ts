@@ -1879,43 +1879,54 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
   });
 
-  it("dismisses the actions when the viewer scrolls before the pending report, and does not reopen them", async () => {
+  it("does not cancel a pending report when the page scrolls", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(100);
-    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
     doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
 
-    expect(selectionReports(hostPort)).toEqual([""]);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 
-  it("does not reopen dismissed actions when the page reapplies the same range, but reports a different one", async () => {
+  it("does not dismiss shown actions when the page scrolls, however often", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(400);
-    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
     doc.dispatchEvent(new Event("scroll"));
-    await vi.advanceTimersByTimeAsync(400);
-    // A new Range object over the same boundary points, as a re-rendering page creates.
-    selectText(doc, selection, "signups climbed");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await vi.advanceTimersByTimeAsync(400);
-    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
 
-    selectText(doc, selection, "Quarterly");
-    doc.dispatchEvent(new Event("selectionchange"));
-    await vi.advanceTimersByTimeAsync(400);
-    expect(selectionReports(hostPort)).toEqual(["signups climbed", "", "Quarterly"]);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 
-  it("keeps a pending selection through a scroll the viewer did not cause, and reports it where it moved", async () => {
+  it.each(["ArrowLeft", "ArrowDown", " "])(
+    "does not dismiss the actions when a %s key scrolls the page",
+    async (key) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      await vi.advanceTimersByTimeAsync(400);
+      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      doc.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports the rectangle a scroll moved the selection to, once the pause ends", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
@@ -1932,13 +1943,10 @@ describe("omnigent SDK selection reports", () => {
     expect(lastSelectionRect(hostPort)).toEqual({ x: 10, y: 140, width: 80, height: 16 });
   });
 
-  it("keeps a pending selection when a Shift+arrow key scrolls, as selection-extending keys do", async () => {
+  it("keeps a pending selection when a Shift+arrow key extends it and the page scrolls to reveal it", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
-    // Recent scroll input, then a selection extended with Shift+ArrowDown that reveals by scrolling.
-    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    await vi.advanceTimersByTimeAsync(100);
     doc.dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }),
     );
@@ -1967,83 +1975,38 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
 
-  it("does not bring back a dismissed selection when scrolling continues after the viewer's input window", async () => {
+  it("dismisses the actions on Escape, and cancels a report still waiting for its pause", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(100);
-    doc.dispatchEvent(new Event("touchmove", { bubbles: true }));
-    doc.dispatchEvent(new Event("scroll"));
-    // Momentum scrolling goes on after the last touch move, past the input window.
-    await vi.advanceTimersByTimeAsync(600);
-    doc.dispatchEvent(new Event("scroll"));
-    await vi.advanceTimersByTimeAsync(400);
-    doc.dispatchEvent(new Event("scroll"));
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual([""]);
   });
 
-  it.each(["ArrowLeft", "ArrowRight"])(
-    "dismisses the actions when the viewer scrolls with %s",
-    async (key) => {
-      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
-      const { hostPort } = await connected(runtime);
-
-      selectText(doc, selection, "signups climbed");
-      doc.dispatchEvent(new Event("selectionchange"));
-      await vi.advanceTimersByTimeAsync(100);
-      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
-      doc.dispatchEvent(new Event("scroll"));
-      await vi.advanceTimersByTimeAsync(400);
-
-      expect(selectionReports(hostPort)).toEqual([""]);
-    },
-  );
-
-  it("dismisses the actions when the viewer presses Shift+Space to scroll", async () => {
+  it("does not reopen actions Escape dismissed when the page reapplies the same range, but reports a different one", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
 
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await vi.advanceTimersByTimeAsync(100);
-    doc.dispatchEvent(new KeyboardEvent("keydown", { key: " ", shiftKey: true, bubbles: true }));
-    doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
-
-    expect(selectionReports(hostPort)).toEqual([""]);
-  });
-
-  it("dismisses again when the viewer scrolls after an automatic scroll has reported", async () => {
-    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
-    const { hostPort } = await connected(runtime);
-
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    // A new Range object over the same boundary points, as a re-rendering page creates.
     selectText(doc, selection, "signups climbed");
     doc.dispatchEvent(new Event("selectionchange"));
-    await vi.advanceTimersByTimeAsync(100);
-    doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
-    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
-    doc.dispatchEvent(new Event("scroll"));
-    await vi.advanceTimersByTimeAsync(400);
-
     expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
-  });
 
-  it("reports a selection the viewer makes after scrolling", async () => {
-    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
-    const { hostPort } = await connected(runtime);
-
-    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
-    doc.dispatchEvent(new Event("scroll"));
-    selectText(doc, selection, "signups climbed");
+    selectText(doc, selection, "Quarterly");
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(400);
-
-    expect(selectionReports(hostPort)).toEqual(["", "signups climbed"]);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "", "Quarterly"]);
   });
 });
 
