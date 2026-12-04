@@ -137,6 +137,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("artifact_list", {}),
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),
+            ("file_comments", {"action": "list", "file_id": "0" * 32}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -146,7 +147,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
     assert listed.status_code == 403
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
-    assert not any(re.search(r"\bfiles\b", statement) for statement in statements)
+    assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
 
 
 async def test_tools_call_the_board_in_process_as_the_session(
