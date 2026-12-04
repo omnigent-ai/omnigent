@@ -1245,7 +1245,6 @@ describe("index.css body text tokens", () => {
 
     it("routes inherited body text through the same effective token", () => {
       expect(cssSource).toContain("font-size: var(--mobile-ui-font-size)");
-      expect(cssSource).not.toContain("font-size: max(16px, var(--text-ui))");
     });
 
     it("scales mobile headings from the effective body step", () => {
@@ -1954,5 +1953,28 @@ describe("space Create session dimming", () => {
       },
     );
     sidebar.remove();
+  });
+});
+
+describe("index.css touch input font size and double-tap zoom guard", () => {
+  it("floors editable text at 16px without capping larger preferences and sets touch-action: manipulation on touch devices", () => {
+    // Mobile --text-ui defaults to 15px; iOS Safari auto-zooms any focused field below 16px.
+    const mediaBlock = cssSource.match(/@media \(pointer: coarse\) \{[\s\S]*?\n\}/)?.[0];
+    expect(mediaBlock).toBeDefined();
+    expect(mediaBlock).toMatch(/html\s*\{\s*touch-action:\s*manipulation;/);
+    const inputRule = mediaBlock?.match(
+      /:is\(([^)]*)\)\s*\{\s*font-size:\s*max\(16px,\s*var\(--text-ui\)\);/,
+    );
+    expect(inputRule).not.toBeNull();
+    for (const sel of [
+      "input",
+      "textarea",
+      "select",
+      '[contenteditable="true"]',
+      ".composer-input-text",
+      '[data-testid="composer-highlight-overlay"]',
+    ]) {
+      expect(inputRule?.[1]).toContain(sel);
+    }
   });
 });
