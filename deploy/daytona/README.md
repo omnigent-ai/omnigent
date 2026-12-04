@@ -149,9 +149,10 @@ request headers (such as `Authorization` or `X-Api-Key`) sent to hosts on
 the secret's allowlist, or to any host if the secret has no allowlist. It
 does not substitute in request bodies, query strings, or plain HTTP.
 Only requests sent through that proxy are substituted, so Omnigent adds the
-`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` variables Daytona sets to
-`OMNIGENT_RUNNER_ENV_PASSTHROUGH` in sandboxes that mount secrets, and the
-in-sandbox host forwards them to its runners. Use
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` variables and Daytona's CA bundle
+variables to `OMNIGENT_RUNNER_ENV_PASSTHROUGH` in sandboxes that mount
+secrets. This lets harnesses such as OpenCode verify the proxy's TLS
+certificate when calling an allowed host. Use
 `env` for values the sandbox must read directly and `secrets` for
 credentials that must never be readable as plaintext there. As with
 `env`, the in-sandbox host forwards the standard credential variables

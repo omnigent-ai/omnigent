@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 import pytest
 
+from omnigent.harnesses.opencode_native.app_server import filtered_server_env
 from omnigent.onboarding.sandboxes.base import (
     DEFAULT_HOST_IMAGE,
     SandboxCapabilityError,
@@ -586,20 +587,24 @@ def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
     assert create.params.outbound_proxy_url is None
 
 
-def test_provision_secrets_forwarded_to_create(fake_daytona: _FakeDaytonaState) -> None:
-    """
-    Named Daytona secrets reach the SDK's sandbox creation params, and the
-    host is told to forward the proxy variables that substitution needs.
-    """
-    DaytonaSandboxLauncher(secrets={"MY_API_KEY": "my-secret-name"}).provision("a")
+def test_provision_secrets_forwarded_to_create(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mount a named secret and preserve the proxy's CA through the OpenCode env filter."""
+    DaytonaSandboxLauncher(secrets={"OPENAI_API_KEY": "my-secret-name"}).provision("a")
 
     [create] = fake_daytona.create_calls
-    assert create.params.secrets == {"MY_API_KEY": "my-secret-name"}
-    assert create.params.env_vars == {
-        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
-            "HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy"
-        )
+    assert create.params.secrets == {"OPENAI_API_KEY": "my-secret-name"}
+    assert create.params.env_vars is not None
+    proxy_env = {
+        "HTTPS_PROXY": "http://proxy.example:8080",
+        "NODE_EXTRA_CA_CERTS": "/etc/example/ca.pem",
+        "SSL_CERT_FILE": "/etc/example/ca-bundle.pem",
     }
+    for name, value in (create.params.env_vars | proxy_env).items():
+        monkeypatch.setenv(name, value)
+    opencode_env = filtered_server_env(bridge_dir=tmp_path, auth_secret="test")
+    assert {name: opencode_env.get(name) for name in proxy_env} == proxy_env
 
 
 def test_provision_secrets_keep_configured_runner_passthrough(
@@ -615,7 +620,8 @@ def test_provision_secrets_keep_configured_runner_passthrough(
     [create] = fake_daytona.create_calls
     assert create.params.env_vars == {
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
-            "MY_API_KEY,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy"
+            "MY_API_KEY,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy,"
+            "SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,REQUESTS_CA_BUNDLE,CURL_CA_BUNDLE,GIT_SSL_CAINFO"
         )
     }
 

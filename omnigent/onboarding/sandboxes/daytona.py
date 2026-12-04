@@ -40,7 +40,7 @@ Platform notes that shape this launcher:
   credentials that must not be readable as plaintext in the sandbox:
   Daytona injects placeholders, and its egress proxy substitutes the values
   in HTTPS request headers to allowed hosts. Only requests sent through
-  that proxy are substituted, so runners also receive its proxy variables.
+  that proxy are substituted, so runners also receive its proxy and CA settings.
 - **No inbound port forwarding.** Daytona preview links expose sandbox
   ports publicly but provide no local→sandbox path, so
   ``supports_local_port_forward`` stays ``False``.
@@ -105,8 +105,7 @@ honor those variables are routed through it. The proxy can only be set at
 sandbox creation; a resumed sandbox keeps the proxy it was created with, so
 changing it requires a replacement sandbox."""
 
-# Proxy variables Daytona sets in a sandbox that mounts secrets. Its egress proxy
-# substitutes secret values only in requests sent through it.
+# Clients need both the proxy address and its CA to use mounted secrets over HTTPS.
 _SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -114,6 +113,11 @@ _SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
 )
 
 # Default sandbox size when `sandbox.daytona.cpu` / `.memory` are unset.
@@ -175,12 +179,13 @@ def _ensure_sdk() -> None:
 
 def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
     """
-    Return *env_vars* with the sandbox proxy variables added to the runner
+    Return *env_vars* with the sandbox proxy and CA variables added to the runner
     env passthrough.
 
     The in-sandbox host drops ``HTTP(S)_PROXY`` from runner environments
     unless ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names them, and without them
     a runner's requests bypass the proxy that substitutes secret values.
+    Harnesses that filter their own environment also need the Daytona proxy's CA.
     Names already configured there keep their order.
 
     :param env_vars: Resolved sandbox env, e.g.
