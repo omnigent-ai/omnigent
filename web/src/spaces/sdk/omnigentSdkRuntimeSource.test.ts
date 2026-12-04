@@ -1672,6 +1672,364 @@ describe("omnigent SDK while the space session starts", () => {
   });
 });
 
+// Selections reach the host on every route a viewer makes one: a mouse release, a touch lift, a
+// keyboard change that never releases a key, or a selection handle dragged after a long press.
+describe("omnigent SDK selection reports", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // A detached document's Selection stand-in: it keeps one selected range, as a browser does.
+  function selectionOf() {
+    let range: Range | null = null;
+    return {
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+      get rangeCount() {
+        return range ? 1 : 0;
+      },
+      get isCollapsed() {
+        return range === null || range.collapsed;
+      },
+      toString: () => (range ? range.toString() : ""),
+      getRangeAt: () => {
+        if (range === null) throw new Error("The selection has no range");
+        return range;
+      },
+      removeAllRanges: () => {
+        range = null;
+      },
+      addRange: (next: Range) => {
+        range = next;
+      },
+    };
+  }
+
+  // The frame's window has getSelection, which the runtime reads through window.
+  function page(html: string) {
+    const doc = document.implementation.createHTMLDocument("space");
+    doc.body.innerHTML = html;
+    const selection = selectionOf();
+    const runtime = loadRuntime({
+      document: doc,
+      MutationObserver,
+      globals: { getSelection: () => selection },
+    });
+    return { doc, runtime, selection };
+  }
+
+  // Selects `text` as the page's own code would, without any pointer or key event.
+  function selectText(doc: Document, selection: ReturnType<typeof selectionOf>, text: string) {
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node && !(node.textContent ?? "").includes(text)) {
+      node = walker.nextNode();
+    }
+    if (!node) throw new Error(`No text node holds ${text}`);
+    const range = doc.createRange();
+    const start = (node.textContent ?? "").indexOf(text);
+    range.setStart(node, start);
+    range.setEnd(node, start + text.length);
+    Object.assign(range, { getBoundingClientRect: () => ({ ...selection.rect }) });
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function lastSelectionRect(hostPort: FakePort): unknown {
+    const reports = (hostPort.peer?.posted ?? []).filter(
+      (message) => (message as { method?: string }).method === "ui.v1.selection",
+    );
+    const last = reports.at(-1) as { params: { selection: { rect: unknown } | null } } | undefined;
+    return last?.params.selection?.rect;
+  }
+
+  function selectionReports(hostPort: FakePort): string[] {
+    return (hostPort.peer?.posted ?? [])
+      .filter((message) => (message as { method?: string }).method === "ui.v1.selection")
+      .map((message) => {
+        const selection = (message as { params: { selection: { text: string } | null } }).params
+          .selection;
+        return selection === null ? "" : selection.text;
+      });
+  }
+
+  it("reports a changing selection once, 250 ms after its last change", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    const change = (text: string) => {
+      selectText(doc, selection, text);
+      doc.dispatchEvent(new Event("selectionchange"));
+    };
+    change("Quarterly");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups climbed");
+    // Only 200 ms have passed since the last change, so nothing is reported yet.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(selectionReports(hostPort)).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(49);
+    expect(selectionReports(hostPort)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed"]);
+  });
+
+  it.each(["pointerup", "touchend"])(
+    "reports a pending selection on %s without waiting for the pause",
+    async (release) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      doc.dispatchEvent(new Event(release, { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports a selection once for a mouse gesture, however many of its events see it", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports the final selection of a mouse gesture once, when the release comes after a changing selection", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly"]);
+
+    selectText(doc, selection, "Quarterly signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["Quarterly", "Quarterly signups climbed"]);
+  });
+
+  it("does not repeat a selection while the page keeps reporting the same one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    // The page re-applies the same range three times, as a re-rendered selection would.
+    const reapply = () => {
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+    };
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    // The same range at new coordinates, as after a scroll, is still the same selection.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
+    reapply();
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports the same selection again after a new mouse gesture, so the host can show its actions again", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "signups climbed"]);
+  });
+
+  it("reports an empty selection once when the selection changes to nothing", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    selection.removeAllRanges();
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+  });
+
+  it("does not cancel a pending report when the page scrolls", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("does not dismiss shown actions when the page scrolls, however often", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it.each(["ArrowLeft", "ArrowDown", " "])(
+    "does not dismiss the actions when a %s key scrolls the page",
+    async (key) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      await vi.advanceTimersByTimeAsync(400);
+      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      doc.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports the rectangle a scroll moved the selection to, once the pause ends", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selection.rect = { left: 10, top: 20, width: 80, height: 16 };
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    // The scroll moves the selection's rectangle before its pause ends.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    expect(lastSelectionRect(hostPort)).toEqual({ x: 10, y: 140, width: 80, height: 16 });
+  });
+
+  it("keeps a pending selection when a Shift+arrow key extends it and the page scrolls to reveal it", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }),
+    );
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports a pending selection on a Shift release, and not again when nothing is pending", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("dismisses the actions on Escape, and cancels a report still waiting for its pause", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("keeps Escape's dismissal through a pointer or mouse release that ends the gesture", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("does not reopen actions Escape dismissed when the page reapplies the same range, but reports a different one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    // A new Range object over the same boundary points, as a re-rendering page creates.
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "", "Quarterly"]);
+  });
+});
+
 describe("buildOmnigentSdkBootstrapScript", () => {
   it("escapes markup in its configuration so it cannot close the script element", () => {
     const script = buildOmnigentSdkBootstrapScript({ frameId: "</script><img>", nonce: NONCE });
