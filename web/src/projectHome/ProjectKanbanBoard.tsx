@@ -634,8 +634,11 @@ function useLastResponsePreview(conversation: Conversation): string | undefined 
   // A mid-turn fetch can come back without a newer reply once tool activity
   // outpaces the scan; the card keeps showing the reply it already had.
   const lastResponseRef = useRef(new Map<string, string>());
+  // Completion can leave updated_at untouched (whole-second timestamps), so
+  // the running flag keys the refetch that picks up the turn's final reply.
+  const running = conversation.status === "running";
   const { data } = useQuery({
-    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at],
+    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at, running],
     queryFn: async () => {
       const text = await fetchPreviousAssistantMessage(conversation.id);
       if (text !== undefined) {

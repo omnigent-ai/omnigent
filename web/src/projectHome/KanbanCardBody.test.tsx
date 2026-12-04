@@ -215,4 +215,37 @@ describe("KanbanCardBody", () => {
     );
     expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("First reply.");
   });
+
+  it("fetches the finished turn's reply when a running session completes in the same second", async () => {
+    vi.mocked(fetchPreviousAssistantMessage)
+      .mockResolvedValueOnce("Turn still going. Answer A.")
+      .mockResolvedValueOnce("Turn finished with answer B.");
+    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
+    const queryClient = new QueryClient();
+    const view = renderCardBody(
+      cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
+      false,
+      queryClient,
+    );
+    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
+      "Turn still going. Answer A.",
+    );
+    // Completion can leave updated_at on the same whole second, so the
+    // running→idle transition alone must refresh the preview.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <KanbanCardBody
+            card={cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 100 }))}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 2),
+    );
+    expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
+      "Turn finished with answer B.",
+    );
+  });
 });

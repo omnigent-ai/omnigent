@@ -241,20 +241,19 @@ describe("fetchPreviousAssistantMessage", () => {
     content: [{ type: "output_text", text }],
   });
 
-  it("finds the reply behind more tool activity than the trailing window scans", async () => {
-    // A tool-heavy turn pushes the last reply past the notification path's
-    // 12-item trailing window; the board's scan must still reach it.
-    const toolRun = Array.from({ length: 60 }, (_, index) => ({
-      type: "function_call",
-      name: "Bash",
-      call_id: `call_${index}`,
-    }));
-    fetchMock.mockResolvedValue(okResponse([...toolRun, reply("Started the nested reviews.")]));
+  it("asks the server for message items only, within a bounded window", async () => {
+    // The server's `type=message` filter already left the tool activity out,
+    // so a reply behind a tool-heavy turn arrives inside the bounded window.
+    fetchMock.mockResolvedValue(
+      okResponse([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "keep going" }] },
+        reply("Started the nested reviews."),
+      ]),
+    );
     expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Started the nested reviews.");
     const url = fetchMock.mock.calls[0][0] as string;
     expect(url).toContain("/v1/sessions/conv_a/items");
-    // The server filters to message items, so tool activity never consumes
-    // the scan window.
+    // Tool calls and outputs never consume the scan window.
     expect(url).toContain("type=message");
     expect(url).toContain("order=desc");
     expect(url).toContain("limit=50");
