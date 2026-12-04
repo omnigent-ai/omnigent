@@ -82,6 +82,7 @@ import type {
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
+  SpaceTheme,
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -90,6 +91,7 @@ import {
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
+import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
@@ -120,15 +122,25 @@ export const SPACE_FRAME_SANDBOX = "allow-scripts";
 const LEADING_DOCTYPE = /^\s*<!doctype[^>]*>/i;
 
 /**
- * The frame's document: the CSP and SDK bootstrap precede the space's content (after its
- * doctype, for standards mode), and DNS prefetching is off. A later frame navigation closes the
- * bridge (`handleFrameLoad`).
+ * The frame's document: the CSP, the design kit and the SDK bootstrap precede the space's content
+ * (after its doctype, for standards mode), and DNS prefetching is off. The kit's token values
+ * arrive from the host after connecting. A later frame navigation closes the bridge
+ * (`handleFrameLoad`).
  */
 export function buildSpaceFrameDocument(html: string, bootstrapScript: string): string {
   const doctype = LEADING_DOCTYPE.exec(html)?.[0].trim() ?? "<!DOCTYPE html>";
   const body = html.replace(LEADING_DOCTYPE, "");
   const policy = SPACE_CONTENT_SECURITY_POLICY.replace(/"/g, "&quot;");
-  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
+  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><style id="omni-kit">${SPACE_DESIGN_KIT_CSS}</style><style id="omni-theme"></style><script>${bootstrapScript}</script>\n${body}`;
+}
+
+/** The app's current look, read from its document. */
+function currentSpaceTheme(): SpaceTheme {
+  return readSpaceTheme({
+    root: document.documentElement,
+    body: document.body,
+    computed: (element) => getComputedStyle(element as Element),
+  });
 }
 
 /**
@@ -404,6 +416,19 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+
+  // A change of the app's scheme or palette reaches the frame live, without reloading it.
+  useEffect(() => {
+    const observer = new MutationObserver(() => bridgeRef.current?.setTheme(currentSpaceTheme()));
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    bridgeRef.current?.setTheme(currentSpaceTheme());
+  }, [colorScheme]);
 
   const htmlContent = useMemo(
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
@@ -782,6 +807,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
         // Space code never learns who the viewer is: the server's space-scoped ID and a real

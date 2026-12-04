@@ -218,6 +218,16 @@ describe("buildSpaceHostDocument", () => {
 });
 
 describe("buildSpaceFrameDocument", () => {
+  it("puts the design kit and an empty theme style before the bootstrap and the page", () => {
+    const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
+    const kit = document.indexOf('<style id="omni-kit">');
+    const theme = document.indexOf('<style id="omni-theme"></style>');
+    const bootstrap = document.indexOf("<script>window.boot = 1;</script>");
+    expect(kit).toBeGreaterThan(0);
+    expect(theme).toBeGreaterThan(kit);
+    expect(bootstrap).toBeGreaterThan(theme);
+    expect(document).toContain(".omni-page {");
+  });
   it("puts the CSP and the bootstrap first, after the doctype", () => {
     const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
 

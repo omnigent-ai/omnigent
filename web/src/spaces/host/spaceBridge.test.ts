@@ -1182,6 +1182,30 @@ describe("startSpaceBridge", () => {
     ).toHaveLength(2);
   });
 
+  it("sends the app's look once with the context, then only when it changes", () => {
+    const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
+    const { port, bridge } = start({ context: { ...CONTEXT, theme } });
+    bridge.setTheme(theme);
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    const themeEvents = port.posted.filter(
+      (message) => (message as { event?: string }).event === "ui.theme",
+    );
+    expect(themeEvents).toEqual([
+      {
+        v: 1,
+        kind: "event",
+        event: "ui.theme",
+        theme: { colorScheme: "light", tokens: { "--omni-bg": "#0e0b19" } },
+      },
+    ]);
+    bridge.dispose();
+    bridge.setTheme(theme);
+    expect(
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.theme"),
+    ).toHaveLength(1);
+  });
+
   describe("watch cache", () => {
     const listPage = { items: [serverDocument], next_cursor: null };
     const watchList = (id: string, extra: Record<string, unknown> = {}) => ({

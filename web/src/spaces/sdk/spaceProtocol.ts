@@ -221,6 +221,14 @@ export interface SpaceInitContext {
   preview?: boolean;
   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
   cachedReads?: SpaceCachedRead[];
+  /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
+  theme?: SpaceTheme;
+}
+
+/** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
+export interface SpaceTheme {
+  colorScheme: "light" | "dark";
+  tokens: Record<string, string>;
 }
 
 /** A `data.v1.list` first page, in the SDK's shape, that a watch read before. */
@@ -313,12 +321,20 @@ export interface SpacePendingInputClosedMessage {
 }
 
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
+export interface SpaceThemeMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.theme";
+  theme: SpaceTheme;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
-  | SpacePendingInputClosedMessage;
+  | SpacePendingInputClosedMessage
+  | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 

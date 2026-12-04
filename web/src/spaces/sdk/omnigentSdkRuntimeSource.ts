@@ -7,6 +7,7 @@
 // Keep this source free of backticks, `${`, backslashes, and the sequence `</script`:
 // it is embedded in a template literal and then in an HTML script element.
 
+import { SPACE_THEME_TOKEN_NAMES } from "./spaceDesignKit";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
@@ -129,6 +130,32 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Promise.reject(new OmnigentError(code, message, false, operationId));
   }
 
+  // Only these values reach the page's stylesheet: printable ASCII with no braces, semicolons or
+  // angle brackets, and no url(), so a value cannot end its declaration or load anything.
+  function themeValueAllowed(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 300 &&
+      /^[ -~]+$/.test(value) && !/[;{}<>]/.test(value) && value.toLowerCase().indexOf('url(') === -1;
+  }
+
+  // The token values sit in a stylesheet before the page's own styles, so a page's :root rule wins.
+  function applyTheme(theme) {
+    var scheme = theme.colorScheme === 'dark' ? 'dark' : 'light';
+    var tokens = theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    var declarations = '';
+    config.themeTokens.forEach(function (name) {
+      if (themeValueAllowed(tokens[name])) {
+        declarations += name + ':' + tokens[name] + ';';
+      }
+    });
+    if (initContext !== null) {
+      initContext.colorScheme = scheme;
+    }
+    var style = typeof document !== 'undefined' && document.getElementById ? document.getElementById('omni-theme') : null;
+    if (style) {
+      style.textContent = ':root{' + declarations + '--omni-scheme:' + scheme + ';}';
+    }
+  }
+
   function onPortMessage(event) {
     var data = event.data;
     if (!data || typeof data !== 'object' || data.v !== PROTOCOL) {
@@ -137,6 +164,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
+      if (data.context.theme) {
+        applyTheme(data.context.theme);
+      }
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
       connectWaiters = [];
@@ -147,6 +177,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'event' && data.event === 'agent.starting' && typeof data.starting === 'boolean') {
       setAgentStarting(data.starting);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
+      applyTheme(data.theme);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
@@ -1483,7 +1517,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
       }),
       ui: Object.freeze({
-        colorScheme: context.colorScheme === 'dark' ? 'dark' : 'light',
+        // Live: a theme change the host sends updates it.
+        get colorScheme() {
+          return context.colorScheme === 'dark' ? 'dark' : 'light';
+        },
         blockedReason: function (requirement) {
           return blockedReason(context, requirement);
         },
@@ -1578,6 +1615,7 @@ export function buildOmnigentSdkBootstrapScript({
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
     mutatingMethods: Array.from(SPACE_MUTATING_METHODS),
+    themeTokens: SPACE_THEME_TOKEN_NAMES,
   };
   return `${OMNIGENT_SDK_RUNTIME_SOURCE}(${toInlineScriptJson(config)});`;
 }
