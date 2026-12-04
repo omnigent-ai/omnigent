@@ -69,26 +69,21 @@ class SessionCompactionQueue:
         }
 
     async def _run(self, session_id: str) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._turn_wait_timeout_s
         try:
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise TimeoutError("The session did not settle before compaction expired.")
-                if self._busy(session_id):
-                    await asyncio.sleep(min(self._poll_interval_s, remaining))
-                    continue
-                if self._harness(session_id) not in self._supported_harnesses:
-                    raise RuntimeError("Compaction is unavailable for this harness.")
-                try:
-                    response = await self._compact(session_id)
-                except SessionCompactionBusy:
-                    await asyncio.sleep(min(self._poll_interval_s, remaining))
-                    continue
-                if response.status_code != 200:
-                    self._report_error(session_id, response)
-                return
+            async with asyncio.timeout(self._turn_wait_timeout_s):
+                while True:
+                    while self._busy(session_id):
+                        await asyncio.sleep(self._poll_interval_s)
+                    if self._harness(session_id) not in self._supported_harnesses:
+                        raise RuntimeError("Compaction is unavailable for this harness.")
+                    try:
+                        response = await self._compact(session_id)
+                    except SessionCompactionBusy:
+                        await asyncio.sleep(self._poll_interval_s)
+                        continue
+                    if response.status_code != 200:
+                        self._report_error(session_id, response)
+                    return
         except Exception as error:  # noqa: BLE001 - report background control failures.
             self._report_error(session_id, error)
         finally:

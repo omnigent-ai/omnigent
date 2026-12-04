@@ -96,13 +96,19 @@ async def test_rechecks_harness_when_the_turn_ends() -> None:
         await queue.cancel_all()
 
 
-@pytest.mark.parametrize("busy", [True, False], ids=["missing-idle", "ingest-contention"])
-async def test_expired_request_releases_its_active_work_hold(busy: bool) -> None:
-    compact = AsyncMock(side_effect=SessionCompactionBusy)
+@pytest.mark.parametrize("blocked_on", ["missing-idle", "ingest-contention", "ingest-wait"])
+async def test_expired_request_releases_its_active_work_hold(blocked_on: str) -> None:
+    async def wait_for_ingest(_session_id: str) -> Response:
+        await asyncio.Event().wait()
+        return Response(status_code=200)
+
+    compact = AsyncMock(
+        side_effect=wait_for_ingest if blocked_on == "ingest-wait" else SessionCompactionBusy
+    )
     on_error = Mock()
     queue = SessionCompactionQueue(
         compact=compact,
-        busy=lambda _session_id: busy,
+        busy=lambda _session_id: blocked_on == "missing-idle",
         harness=lambda _session_id: "codex-native",
         supported_harnesses=_SUPPORTED_HARNESSES,
         on_error=on_error,
@@ -116,7 +122,7 @@ async def test_expired_request_releases_its_active_work_hold(busy: bool) -> None
         session_id, error = on_error.call_args.args
         assert session_id == "session-one"
         assert isinstance(error, TimeoutError)
-        if busy:
+        if blocked_on == "missing-idle":
             compact.assert_not_awaited()
         else:
             compact.assert_awaited()
