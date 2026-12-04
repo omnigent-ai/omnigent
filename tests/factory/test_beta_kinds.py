@@ -39,6 +39,7 @@ DOC_KINDS = {
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
     "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}
@@ -49,11 +50,10 @@ RESERVED_DOC_CODES = {109: "attention"}
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
+    "board_reads": (103, 30, 50000, 5.0, 50),
 }
 # Stream codes of removed streams, so no other stream may take them.
 RESERVED_STREAM_CODES = {101: "cost"}
-# Fields: code, max_attempts, lease_seconds, backoff_seconds, writes_per_second, burst.
-QUEUES = {"slack_out": (100, 5, 60, 30, 2.0, 20)}
 
 FREE_TEXT_KEYS = ("Q4 revenue goal", "https://example.com/pr/1", "docs/plan.md", "")
 
@@ -86,11 +86,10 @@ def test_every_stored_code_and_limit_is_frozen() -> None:
     held = {name: str(kind.held_by) for name, kind in kinds.DOC_KINDS.items() if kind.held_by}
     assert held == HELD_BY
     assert _snapshot(kinds.EVENT_STREAMS) == EVENT_STREAMS
-    assert _snapshot(kinds.QUEUES) == QUEUES
 
 
 def test_codes_are_unique_per_table_and_clear_of_the_store_s_own() -> None:
-    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS, kinds.QUEUES):
+    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS):
         codes = [entry.code for entry in registry.values()]
         assert len(set(codes)) == len(codes)
         assert min(codes) >= kinds.FEATURE_CODE_MIN
@@ -160,6 +159,16 @@ def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
         ).ttl_days
         == ttl
     )
+
+
+def test_work_queues_are_removed_and_their_codes_stay_reserved() -> None:
+    assert not hasattr(kinds, "QUEUES")
+    assert not hasattr(kinds, "WorkQueue")
+    assert frozenset({100}) == kinds.RESERVED_QUEUE_CODES
+    assert kinds.LEASE_QUEUE_CODE == 0
+    assert kinds.LEASE_QUEUE_CODE not in kinds.RESERVED_QUEUE_CODES
+    assert kinds.DEAD_LETTER_KIND_CODE == 1
+    assert all(kind.code != 1 for kind in kinds.DOC_KINDS.values())
 
 
 def test_reply_keys_hold_only_an_hour_a_channel_a_thread_timestamp_and_a_reply_id() -> None:

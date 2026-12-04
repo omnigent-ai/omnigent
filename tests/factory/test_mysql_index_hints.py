@@ -234,10 +234,7 @@ def test_beta_queries_pin_indexes(
         store.read_events(
             project, "usage", first_day=day, last_day=day, after=events.next_cursor, limit=1
         )
-        store.enqueue("jobs", project, {"v": 1})
-        assert store.claim("jobs")
         store.deleted_projects()
-        store.sweep_queue({})
         while store.delete_project(project):
             pass
         clock.now += 100 * 86400
@@ -249,7 +246,6 @@ def test_beta_queries_pin_indexes(
         ("beta_factory_events", "PRIMARY"),
         ("beta_factory_events", "ix_beta_factory_events_purge"),
         ("beta_factory_events", "ix_beta_factory_events_purge_by_stream"),
-        ("beta_factory_queue", "PRIMARY"),
         ("beta_factory_queue", "ix_beta_factory_queue_due"),
     }
 
@@ -320,3 +316,98 @@ def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
         sa.event.remove(store._engine, "before_cursor_execute", explain)
     assert statements
     assert all(len(found) == 2 for found in plans.values())
+
+
+def test_event_continuations_seek_both_ranges_with_the_primary_key(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
+) -> None:
+    dialect = store._engine.dialect.name
+    if dialect not in {"sqlite", "postgresql", "mysql"}:
+        pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
+    day = day_of(clock.now)
+    store.append_events(project, "usage", [{"v": 1}])
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(sa.select(SqlBetaFactoryEvent.__table__).limit(1)).mappings().one()
+        )
+        connection.execute(
+            sa.insert(SqlBetaFactoryEvent.__table__),
+            [
+                dict(template, day=day + offset, id=f"{index:032x}")
+                for offset in range(3)
+                for index in range(1000)
+            ],
+        )
+        connection.exec_driver_sql(
+            "ANALYZE TABLE beta_factory_events"
+            if dialect == "mysql"
+            else "ANALYZE beta_factory_events"
+        )
+    plans: list[str] = []
+    queries: list[str] = []
+
+    def explain(conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+        if not sql.startswith("SELECT") or "FROM beta_factory_events" not in sql:
+            return
+        queries.append(sql)
+        cursor = conn.connection.cursor()
+        try:
+            cursor.execute(
+                ("EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN ") + sql, parameters
+            )
+            plan = "\n".join(str(tuple(row)) for row in cursor.fetchall())
+        finally:
+            cursor.close()
+        plans.append(plan)
+        assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
+        if dialect == "sqlite":
+            assert "SEARCH beta_factory_events USING INDEX" in plan, plan
+            assert "workspace_id=?" in plan and "project_id=?" in plan and "stream=?" in plan, plan
+            if len(plans) == 1:
+                assert "day=?" in plan and "id>?" in plan, plan
+            else:
+                assert "sqlite_autoindex_beta_factory_events_1" in plan, plan
+                assert "day>?" in plan and "day<?" in plan, plan
+        elif dialect == "postgresql":
+            assert "Index" in plan and "Seq Scan" not in plan and "Filter:" not in plan, plan
+            assert "Index Cond:" in plan and "workspace_id =" in plan and "project_id =" in plan, (
+                plan
+            )
+            assert "stream =" in plan, plan
+            if len(plans) == 1:
+                assert "id >" in plan and "day =" in plan, plan
+            else:
+                assert "day >=" in plan and "day <=" in plan, plan
+        else:
+            assert "PRIMARY" in plan, plan
+            if len(plans) == 1:
+                assert "'range'" in plan, plan
+            else:
+                # A one-day range can become an equality lookup on all four prefix keys.
+                assert "'range'" in plan or (
+                    "'ref'" in plan and "const,const,const,const" in plan
+                ), plan
+            assert "MAX_EXECUTION_TIME(1000)" in sql, sql
+
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        with _query_hints(store._engine) as hints:
+            page = store.read_events(
+                project,
+                "usage",
+                first_day=day,
+                last_day=day + 2,
+                after=f"{day + 1}:{998:032x}",
+                limit=2,
+            )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert [(event.day, event.id) for event in page.items] == [
+        (day + 1, f"{999:032x}"),
+        (day + 2, f"{0:032x}"),
+    ]
+    assert page.next_cursor == f"{day + 2}:{0:032x}"
+    assert hints == {("beta_factory_events", "PRIMARY")}
+    assert len(queries) == 2, queries
+    record_property("event_continuation_plans", "\n\n".join(plans))
+    record_property("event_continuation_sql", "\n\n".join(queries))
