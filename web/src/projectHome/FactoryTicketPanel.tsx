@@ -12,6 +12,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   useIsMutating,
   useMutation,
@@ -34,7 +35,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useViewerId } from "@/hooks/useViewerId";
-import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
   commentOnTicket,
@@ -154,7 +155,8 @@ export function FactoryTicketPanel({
         frame.ticket_id === ticketId
       ) {
         removalRevision.current += 1;
-        setRemovedKey(`${projectId}:${ticketId}`);
+        // Disable the query before shared draft notifications can render it again.
+        flushSync(() => setRemovedKey(`${projectId}:${ticketId}`));
         dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
         setTitle("");

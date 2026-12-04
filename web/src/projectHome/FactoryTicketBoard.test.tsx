@@ -1241,11 +1241,22 @@ describe("Factory ticket board levels", () => {
     await waitFor(() => expect(reads).toBe(1));
     expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
     act(() => {
-      emitFrame({
-        type: "ticket_removed",
-        project_id: PROJECT_ID,
-        ticket_id: TICKET_ID,
+      const previousEvent = Object.getOwnPropertyDescriptor(window, "event");
+      Object.defineProperty(window, "event", {
+        configurable: true,
+        writable: true,
+        value: new MessageEvent("message"),
       });
+      try {
+        emitFrame({
+          type: "ticket_removed",
+          project_id: PROJECT_ID,
+          ticket_id: TICKET_ID,
+        });
+      } finally {
+        if (previousEvent) Object.defineProperty(window, "event", previousEvent);
+        else Reflect.deleteProperty(window, "event");
+      }
     });
     await within(panel).findByRole("alert");
     await act(async () => {
