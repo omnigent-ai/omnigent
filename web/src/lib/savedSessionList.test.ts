@@ -12,6 +12,13 @@ import {
   savedSessionListKey,
 } from "./savedSessionList";
 import { sessionRowsPage, type ScopeCacheData } from "./sidebarData";
+import {
+  WIRE_FULL_ROW,
+  WIRE_MINIMAL_ROW,
+  WIRE_SESSION_PAGE,
+  WIRE_STREAMED_ROW,
+  wireListRow,
+} from "@/test/sessionListWire";
 
 const server = vi.hoisted(() => ({ identity: "server-a" as string | null, apiBase: "" }));
 vi.mock("./host", async (importOriginal) => ({
@@ -26,16 +33,12 @@ vi.mock("./basePath", async (importOriginal) => ({
 const LIST_KEY = ["conversations", "", false, null, "mine"];
 
 function row(id: string, extra: Partial<Conversation> = {}): Conversation {
-  return {
-    id,
-    object: "conversation",
-    title: `Session ${id}`,
-    created_at: 1,
-    updated_at: 2,
-    labels: {},
-    permission_level: 4,
-    ...extra,
-  };
+  return wireListRow(id, { title: `Session ${id}`, created_at: 1, updated_at: 2, ...extra });
+}
+
+/** `value` without `field`, to test a row missing only that field. */
+function without(value: object, field: string): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== field));
 }
 
 function listData(rows: Conversation[]): ScopeCacheData {
@@ -252,31 +255,27 @@ describe("reading a saved list", () => {
     ["unparseable JSON", "{not json"],
     ["another version", JSON.stringify({ version: 2, savedAt: Date.now(), rows: [] })],
     ["no rows", JSON.stringify({ version: 1, savedAt: Date.now() })],
-    ["a row without an id", JSON.stringify({ version: 1, savedAt: Date.now(), rows: [{}] })],
-    [
-      "a row with a non-text label",
-      JSON.stringify({
-        version: 1,
-        savedAt: Date.now(),
-        rows: [row("a", { labels: { k: 1 } as never })],
-      }),
-    ],
     ...(
       [
-        ["an object harness", { harness: {} }],
-        ["a numeric status", { status: 3 }],
-        ["a text archived flag", { archived: "yes" }],
-        ["a numeric parent", { parent_session_id: 7 }],
-        ["a family without an id", { family: { pinned: false } }],
-        ["a pull request without a number", { pull_request: { url: "u", provider: "p" } }],
+        ["a row without an id", without(row("b"), "id")],
+        ["a row with a non-text label", { ...row("b"), labels: { k: 1 } }],
+        ["an object harness", { ...row("b"), harness: {} }],
+        ["a numeric status", { ...row("b"), status: 3 }],
+        ["a text archived flag", { ...row("b"), archived: "yes" }],
+        ["a numeric parent", { ...row("b"), parent_session_id: 7 }],
+        ["a family without an id", { ...row("b"), family: without(WIRE_FULL_ROW.family, "id") }],
+        [
+          "a pull request without a number",
+          { ...row("b"), pull_request: without(WIRE_FULL_ROW.pull_request, "number") },
+        ],
       ] as const
-    ).map(([shape, fields]): [string, string] => [
+    ).map(([shape, malformed]): [string, string] => [
       shape,
       JSON.stringify({
         version: 1,
         savedAt: Date.now(),
         // The bad field sits on one row of several; the whole copy goes.
-        rows: [row("a"), { ...row("b"), ...fields }],
+        rows: [row("a"), malformed],
       }),
     ]),
   ])("ignores and removes %s", (_shape, raw) => {
@@ -285,55 +284,14 @@ describe("reading a saved list", () => {
     expect(localStorage.length).toBe(0);
   });
 
-  it("accepts a row with every field a server sends", () => {
-    store({
-      version: 1,
-      savedAt: Date.now(),
-      rows: [
-        {
-          ...row("a", {
-            family: { id: "fam", representative_id: null, pinned: true, pinned_at: "1" },
-            owner: "alice",
-            runner_id: null,
-            host_id: "host_a",
-            workspace: "/work/example",
-            agent_id: "ag_1",
-            agent_name: null,
-            harness: "claude-native",
-            pending_elicitations_count: 1,
-            pending_elicitations_revision: 2,
-            background_work_running: false,
-            blocked_on: null,
-            runner_online: true,
-            host_online: null,
-            git_branch: "feature/example",
-            archived: false,
-            comments_count: 0,
-            comments_updated_at: null,
-            pull_request: {
-              url: "https://example.com/pull/1",
-              provider: "github",
-              provider_display: null,
-              repository: "example/repo",
-              number: 1,
-              state: "OPEN",
-              is_draft: false,
-              state_checked_at: 1,
-            },
-            pull_requests_synced: true,
-            shared_with_others: false,
-            viewer_last_seen: null,
-            viewer_unread: false,
-            search_snippet: null,
-            parent_session_id: null,
-            project_id: "proj_1",
-          }),
-          // A status this client doesn't name.
-          status: "waiting",
-        },
-      ],
-    });
-    expect(savedIds()).toEqual(["a"]);
+  it.each<[string, readonly { id: string }[]]>([
+    ["every field a server sends", [WIRE_FULL_ROW]],
+    ["only the fields a server always sends", [WIRE_MINIMAL_ROW]],
+    ["each row of a list page", WIRE_SESSION_PAGE.data],
+    ["a streamed row with its nulls", [WIRE_STREAMED_ROW]],
+  ])("accepts %s", (_shape, rows) => {
+    store({ version: 1, savedAt: Date.now(), rows });
+    expect(savedIds()).toEqual(rows.map((saved) => saved.id));
   });
 
   it("accepts rows whose nullable fields a streamed update left unset", () => {

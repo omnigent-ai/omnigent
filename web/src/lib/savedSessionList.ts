@@ -61,6 +61,9 @@ const hasFields =
   (value) =>
     isRecord(value) && Object.entries(fields).every(([field, check]) => check(value[field]));
 
+const isStringRecord: FieldCheck = (value) =>
+  isRecord(value) && Object.values(value).every(isString);
+
 const isFamily = hasFields({
   id: isString,
   representative_id: nullable(isString),
@@ -71,14 +74,7 @@ const isFamily = hasFields({
 const isPullRequest = hasFields({
   url: isString,
   provider: isString,
-  provider_display: nullable(
-    hasFields({
-      id: isString,
-      display_name: isString,
-      request_name: isString,
-      number_prefix: isString,
-    }),
-  ),
+  provider_display: nullable(isStringRecord),
   repository: isString,
   number: isNumber,
   title: nullable(isString),
@@ -88,14 +84,17 @@ const isPullRequest = hasFields({
 });
 
 // Every field the sidebar may read, so a malformed copy can't break its render.
+// Only fields every source of rows carries are required: `GET /v1/sessions`
+// omits null fields and `object`, streamed rows arrive with nulls turned to
+// undefined, and rows the client builds carry fewer fields.
 const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   family: nullable(isFamily),
   id: isString,
-  object: (value) => value === "conversation",
+  object: optional((value) => value === "conversation"),
   title: nullable(isString),
   created_at: isNumber,
   updated_at: isNumber,
-  labels: (value) => isRecord(value) && Object.values(value).every(isString),
+  labels: isStringRecord,
   permission_level: nullable(isNumber),
   owner: nullable(isString),
   runner_id: nullable(isString),

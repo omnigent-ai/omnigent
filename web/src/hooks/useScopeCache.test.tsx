@@ -25,6 +25,7 @@ import { useScopeCache } from "./useScopeCache";
 import type * as ConversationsModule from "./useConversations";
 import type * as IdentityModule from "@/lib/identity";
 import { seedSavedSessionList } from "@/test/savedSessionListSeed";
+import { wireListRow } from "@/test/sessionListWire";
 
 vi.mock("./useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),
@@ -42,16 +43,15 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
 const fetchPage = vi.mocked(fetchConversationsPage);
 const key = ["conversations", "", false, null, "mine"];
 const rows = (start: number, count: number, shared = false): Conversation[] =>
-  Array.from({ length: count }, (_, i) => ({
-    id: `s${start + i}`,
-    updated_at: 10000 - start - i,
-    created_at: 1,
-    object: "conversation",
-    title: `Session ${start + i}`,
-    labels: {},
-    owner: shared ? "bob" : "alice",
-    permission_level: shared ? 1 : 4,
-  }));
+  Array.from({ length: count }, (_, i) =>
+    wireListRow(`s${start + i}`, {
+      updated_at: 10000 - start - i,
+      created_at: 1,
+      title: `Session ${start + i}`,
+      owner: shared ? "bob" : "alice",
+      permission_level: shared ? 1 : 4,
+    }),
+  );
 let client: QueryClient;
 beforeEach(() => {
   localStorage.clear();

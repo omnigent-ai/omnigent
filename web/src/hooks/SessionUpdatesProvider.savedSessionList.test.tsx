@@ -16,6 +16,7 @@ import { SessionUpdatesProvider } from "./SessionUpdatesProvider";
 import { clearSessionTombstones, type Conversation } from "./useConversations";
 import { SidebarDataProvider, useSidebarData } from "./useSidebarData";
 import { seedSavedSessionList } from "@/test/savedSessionListSeed";
+import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
 
 const socket = vi.hoisted(() => ({
   start: vi.fn(),
@@ -37,16 +38,7 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
 vi.mock("./useViewerId", () => ({ useViewerId: () => "alice" }));
 
 function row(id: string, hostId: string): Conversation {
-  return {
-    id,
-    object: "conversation",
-    title: id,
-    created_at: 1,
-    updated_at: 1,
-    labels: {},
-    permission_level: 4,
-    host_id: hostId,
-  };
+  return wireListRow(id, { created_at: 1, updated_at: 1, host_id: hostId });
 }
 
 let ownListUp = false;
@@ -123,6 +115,9 @@ it("saves streamed changes and removals", async () => {
   expect(savedTitles()).toEqual(["live"]);
   pushFrame({ type: "changed", items: [{ id: "live", title: "Streamed" }] });
   expect(savedTitles()).toEqual(["Streamed"]);
-  pushFrame({ type: "removed", ids: ["live"] });
+  // A new session arrives as the stream sends rows: every field, nulls included.
+  pushFrame({ type: "changed", items: [{ ...WIRE_STREAMED_ROW, title: "New" }] });
+  expect(savedTitles()).toEqual(["New", "Streamed"]);
+  pushFrame({ type: "removed", ids: ["live", WIRE_STREAMED_ROW.id] });
   expect(savedTitles()).toEqual([]);
 });

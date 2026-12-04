@@ -6,7 +6,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sessionRowsPage } from "@/lib/sidebarData";
-import { conversation } from "@/test/sidebarMockHelpers";
+import { wireListRow } from "@/test/sessionListWire";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { seedSavedSessionList } from "@/test/savedSessionListSeed";
 
@@ -24,7 +24,7 @@ function renderWithoutRetryDelay() {
 beforeEach(() => {
   localStorage.clear();
   ownListUp = false;
-  seedSavedSessionList("alice", [conversation("conv_saved", { title: "Saved session" })]);
+  seedSavedSessionList("alice", [wireListRow("conv_saved", { title: "Saved session" })]);
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -36,7 +36,7 @@ beforeEach(() => {
         searchParams.get("visibility") === "mine" &&
         searchParams.get("pinned") !== "true";
       if (ownList && !ownListUp) return new Response("{}", { status: 503 });
-      const live = ownList ? [conversation("conv_live", { title: "Live session" })] : [];
+      const live = ownList ? [wireListRow("conv_live", { title: "Live session" })] : [];
       return Response.json(sessionRowsPage(live));
     }),
   );
