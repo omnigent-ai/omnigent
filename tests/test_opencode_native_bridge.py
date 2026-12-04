@@ -35,6 +35,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     write_relay_bridge_config,
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
+    xdg_state_home_for_bridge_dir,
 )
 
 
@@ -62,6 +63,7 @@ def test_prepare_bridge_dir_creates_xdg_roots(bridge_dir: Path) -> None:
     assert bridge_dir.is_dir()
     assert xdg_data_home_for_bridge_dir(bridge_dir).is_dir()
     assert xdg_config_home_for_bridge_dir(bridge_dir).is_dir()
+    assert xdg_state_home_for_bridge_dir(bridge_dir).is_dir()
     # 0700 perms on the bridge dir.
     assert (os.stat(bridge_dir).st_mode & 0o777) == 0o700
 
