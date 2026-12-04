@@ -30,7 +30,7 @@ export function BoardGroupMenu({
       >
         <Rows3Icon className="size-3.5" aria-hidden />
         {/* A narrow toolbar keeps the icon and chevron, so it fits one row. */}
-        <span className="text-optical @max-[72rem]/topbar:hidden">
+        <span className="text-optical sm:@max-[72rem]/topbar:hidden">
           {grouped ? `Group: ${GROUPING_LABELS[grouping]}` : "Group"}
         </span>
         <ChevronDownIcon className="size-3.5 opacity-60" aria-hidden />

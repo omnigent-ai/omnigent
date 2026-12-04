@@ -360,7 +360,7 @@ export function ProjectEditStagesButton({ projectName }: { projectName: string }
           >
             <PencilIcon className="size-3.5" aria-hidden />
             {/* A narrow toolbar keeps the icon, named by its label and tooltip, so it fits one row. */}
-            <span className="text-optical @max-[72rem]/topbar:hidden">Edit stages</span>
+            <span className="text-optical sm:@max-[72rem]/topbar:hidden">Edit stages</span>
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">Edit stages</TooltipContent>

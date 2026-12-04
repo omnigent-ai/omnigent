@@ -7,6 +7,6 @@ describe("BoardGroupMenu", () => {
     render(<BoardGroupMenu grouping="kind" onChange={vi.fn()} />);
     const trigger = screen.getByRole("button", { name: "Group: Kind" });
     expect(trigger).toHaveAttribute("title", "Group: Kind");
-    expect(screen.getByText("Group: Kind")).toHaveClass("@max-[72rem]/topbar:hidden");
+    expect(screen.getByText("Group: Kind")).toHaveClass("sm:@max-[72rem]/topbar:hidden");
   });
 });

@@ -112,7 +112,7 @@ describe("ticket search", () => {
     render(<TicketSearchBox value="" onChange={vi.fn()} />);
     expect(screen.getByRole("searchbox", { name: "Search tickets" }).parentElement).toHaveClass(
       "w-52",
-      "@max-[60rem]/topbar:w-36",
+      "sm:@max-[60rem]/topbar:w-36",
     );
   });
 

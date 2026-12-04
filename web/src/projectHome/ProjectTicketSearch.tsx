@@ -60,8 +60,11 @@ export function TicketSearchBox({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   return (
-    // In a narrow board toolbar the box gives up some width so the row stays one line.
-    <div className={cn("relative w-52 shrink-0 @max-[60rem]/topbar:w-36 max-sm:w-full", className)}>
+    // In a narrow board toolbar the box gives up some width so the row stays one line;
+    // phones keep it full width, since their toolbar stacks.
+    <div
+      className={cn("relative w-52 shrink-0 sm:@max-[60rem]/topbar:w-36 max-sm:w-full", className)}
+    >
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"

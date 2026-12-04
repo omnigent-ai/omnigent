@@ -390,7 +390,7 @@ describe("ProjectHomeTitle", () => {
     await user.keyboard("{Escape}");
     const trigger = screen.getByRole("button", { name: "Edit stages" });
     // A narrow toolbar hides the word; the accessible name and tooltip keep it named.
-    expect(within(trigger).getByText("Edit stages")).toHaveClass("@max-[72rem]/topbar:hidden");
+    expect(within(trigger).getByText("Edit stages")).toHaveClass("sm:@max-[72rem]/topbar:hidden");
     await user.click(trigger);
     expect(
       screen.getByRole("dialog", { name: "Edit Billing & Payments stages" }),
