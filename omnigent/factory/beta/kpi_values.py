@@ -23,6 +23,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.factory.assignees import assigned_identity
@@ -30,7 +31,7 @@ from omnigent.factory.beta import kpis, pr_metrics
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, day_of
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
@@ -57,6 +58,16 @@ TICKET_METRICS = {
     "time_to_merged_p90_hours",
     "spend_per_finished_ticket_usd",
 }
+
+
+class KpiHistoryLimitError(BetaCapError):
+    """The project's lifetime ticket-event history exceeds the KPI read budget."""
+
+    def __init__(self) -> None:
+        super().__init__("KPI ticket history", EVENT_MAX)
+
+    def __str__(self) -> str:
+        return "This project's full history is too large for KPI values yet."
 
 
 class AttributionOptions(BaseModel):
@@ -147,14 +158,17 @@ def _tickets(
     remaining, remaining_links = EVENT_MAX, SOURCE_MAX
     for ticket in tickets:
         before = skipped["ticket_events"]
-        events = _pages(
-            runtime.tickets.list_events,
-            remaining,
-            skipped=skipped,
-            source="ticket_events",
-            project_id=project,
-            ticket_id=ticket.id,
-        )
+        try:
+            events = _pages(
+                runtime.tickets.list_events,
+                remaining,
+                skipped=skipped,
+                source="ticket_events",
+                project_id=project,
+                ticket_id=ticket.id,
+            )
+        except BetaCapError as exc:
+            raise KpiHistoryLimitError() from exc
         remaining -= len(events) + skipped["ticket_events"] - before
         histories[ticket.id] = events
         before = skipped["ticket_links"]
@@ -662,27 +676,33 @@ def attribution_tool(call: "BetaToolCall") -> str:
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Mount JSON reads for project viewers."""
 
-    @router.get("/v1/projects/{project_id}/kpis/values")
+    @router.get("/v1/projects/{project_id}/kpis/values", response_model=None)
     async def read_values(
         request: Request,
         caller: Annotated[BetaCaller, Depends(gate.project())],
         days: int = Query(7, ge=1, le=SPEND_DAYS_MAX),
         identity_id: str | None = None,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            values,
-            request.app.state.factory,
-            caller.project.id,
-            days=days,
-            identity_id=identity_id,
-        )
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            return await asyncio.to_thread(
+                values,
+                request.app.state.factory,
+                caller.project.id,
+                days=days,
+                identity_id=identity_id,
+            )
+        except KpiHistoryLimitError as exc:
+            return _refusal(409, "kpi_history_limit", str(exc))
 
-    @router.get("/v1/projects/{project_id}/factory/beta/spend/attribution")
+    @router.get("/v1/projects/{project_id}/factory/beta/spend/attribution", response_model=None)
     async def read_attribution(
         request: Request,
         caller: Annotated[BetaCaller, Depends(gate.project())],
         days: int = Query(30, ge=1, le=SPEND_DAYS_MAX),
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            attribution, request.app.state.factory, caller.project.id, days=days
-        )
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            return await asyncio.to_thread(
+                attribution, request.app.state.factory, caller.project.id, days=days
+            )
+        except KpiHistoryLimitError as exc:
+            return _refusal(409, "kpi_history_limit", str(exc))

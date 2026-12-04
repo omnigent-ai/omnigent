@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
 
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
@@ -20,6 +22,7 @@ from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis, pr_metrics
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import DAY, attribution, values
+from omnigent.factory.beta.routes import BetaGate, BetaRoute
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaStoreError,
@@ -524,13 +527,46 @@ def test_source_paging_caps_and_corrupt_rows(
     monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
     monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
     define(runtime, project, "tickets_shipped")
-    with pytest.raises(BetaCapError, match="KPI source records"):
+    with pytest.raises(kpi_values.KpiHistoryLimitError, match="full history is too large"):
         values(runtime, project, days=1, now=NOW)
     runtime.beta.add_to_totals(
         project, "cost_day", {total_key(TODAY, "a" * 32): 1}, field="micros"
     )
-    with pytest.raises(BetaCapError, match="KPI source records"):
+    with pytest.raises(kpi_values.KpiHistoryLimitError, match="full history is too large"):
         attribution(runtime, project, days=1, now=NOW)
+
+    # Exercise both actual route boundaries and their normal cap mapping.
+    app = FastAPI()
+    app.state.factory = runtime
+    router = APIRouter(route_class=BetaRoute)
+    kpi_values.add_routes(router, BetaGate(None))
+    app.include_router(router)
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(day_of(kpi_values.time.time()), "a" * 32): 1},
+        field="micros",
+    )
+    paths = [
+        f"/v1/projects/{project}/kpis/values",
+        f"/v1/projects/{project}/factory/beta/spend/attribution",
+    ]
+    with TestClient(app) as client:
+        for path in paths:
+            response = client.get(path, params={"days": 1})
+            assert response.status_code == 409
+            assert response.json() == {
+                "error": {
+                    "code": "kpi_history_limit",
+                    "message": "This project's full history is too large for KPI values yet.",
+                }
+            }
+        # A different cap retains its existing public error code.
+        monkeypatch.setattr(kpi_values, "EVENT_MAX", 10_000)
+        monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
+        response = client.get(paths[0])
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "conflict"
 
 
 def test_cache_fallback_and_project_cleanup(
