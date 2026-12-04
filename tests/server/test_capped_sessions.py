@@ -1781,6 +1781,26 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
             def delivered_prompts() -> int:
                 return sum("Replay this first prompt" in json.dumps(event) for event in forwarded)
 
+            if hasattr(turn_routing.TurnRouteDecision, "replay_id"):
+                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
+
+                saved = store.get_conversation(source_id).labels[TURN_ROUTING_REPLAY_LABEL]
+                factory = app.state.factory
+                for off in ("server", "owner"):
+                    _turn_factory(client, factory, off)
+                    with recorded_statements(db_uri) as statements:
+                        await route_without_a_grant(source_id, "Replay this first prompt")
+                    assert not [
+                        statement
+                        for statement in statements
+                        if "conversation_labels" in statement
+                        and statement.lstrip().split(" ", 1)[0] in {"INSERT", "UPDATE", "DELETE"}
+                    ], statements
+                    assert (
+                        store.get_conversation(source_id).labels[TURN_ROUTING_REPLAY_LABEL]
+                        == saved
+                    )
+                _turn_factory(client, factory, "on")
             delivered_before_replay = delivered_prompts()
             resolve = turn_routing.make_server_relay_resolver(agent_client, bridge_dir=tmp_path)
             verdict = await resolve(

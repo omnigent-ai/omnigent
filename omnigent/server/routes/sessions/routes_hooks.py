@@ -2144,12 +2144,17 @@ def register_hooks_routes(
         from dataclasses import replace
 
         from omnigent.server.routing_replay import bind_replay
-        from omnigent.server.session_level_cap import has_level_cap, hosted_by_requesting_runner
+        from omnigent.server.session_level_cap import (
+            has_level_cap,
+            hosted_by_requesting_runner,
+            level_caps_enabled_for,
+        )
 
         if (
             decision.action == "route"
             and conv is not None
             and has_level_cap(conv.labels)
+            and level_caps_enabled_for(request, user_id)
             and hosted_by_requesting_runner(request, conv)
         ):
             replay_id = await asyncio.to_thread(
