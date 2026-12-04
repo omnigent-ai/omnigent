@@ -1513,6 +1513,9 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
     ("--dangerously-bypass-approvals-and-sandbox",),
     ("--ask-for-approval", "never"),
 )
+_APPROVAL_SKIPPING_VALUE_OPTIONS = frozenset(
+    arg for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS for arg in needle[:-1] if arg.startswith("--")
+)
 
 
 def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
@@ -1526,14 +1529,29 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
     The Claude label tracks the live mode, including switches made inside the
-    CLI, so it wins over the launch flags it may have replaced.
+    CLI, so it wins over the launch flags it may have replaced. Without a live
+    label, check every original argument first, then permission options using
+    the equals spelling, without inferring CLI-specific parsing rules.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    launch_args = list(getattr(conv, "terminal_launch_args", None) or [])
+    options = list(getattr(conv, "terminal_launch_args", None) or ())
+    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
+        if launch_args_contain(options, needle):
+            return " ".join(needle)
+    # Add equals spellings without removing any match from the original arguments.
+    launch_args = [
+        part
+        for arg in options
+        for part in (
+            arg.split("=", 1)
+            if arg.partition("=")[0] in _APPROVAL_SKIPPING_VALUE_OPTIONS
+            else [arg]
+        )
+    ]
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
