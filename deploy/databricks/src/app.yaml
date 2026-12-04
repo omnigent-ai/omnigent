@@ -4,5 +4,10 @@ env:
     valueFrom: postgres
   - name: AP_ARTIFACT_VOLUME_PATH
     valueFrom: artifact_volume
+  # Trace 1 in 10 requests, at most 5 traces a second.
   - name: OTEL_TRACES_SAMPLER
-    value: 'always_on'
+    value: 'parentbased_traceidratio_capped'
+  - name: OTEL_TRACES_SAMPLER_ARG
+    value: '0.1'
+  - name: OMNIGENT_TRACES_PER_SECOND
+    value: '5'

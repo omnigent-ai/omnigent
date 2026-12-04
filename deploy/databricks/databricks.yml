@@ -43,8 +43,9 @@ variables:
   app_env:
     type: complex
     description: >
-      The app's full env list. Default forces the OTel tracer on
-      (OTEL_TRACES_SAMPLER=always_on); --no-otel overrides with the same list
+      The app's full env list. Default turns the OTel tracer on for 1 in 10
+      requests, capped at 5 traces a second (OTEL_TRACES_SAMPLER=
+      parentbased_traceidratio_capped); --no-otel overrides with the same list
       minus the sampler, so no exporter is configured (otherwise spans export
       to localhost:4317 and fail DEADLINE_EXCEEDED when no collector present).
     default:
@@ -52,8 +53,13 @@ variables:
         value_from: postgres
       - name: AP_ARTIFACT_VOLUME_PATH
         value_from: artifact_volume
+      # Trace 1 in 10 requests, at most 5 traces a second.
       - name: OTEL_TRACES_SAMPLER
-        value: 'always_on'
+        value: 'parentbased_traceidratio_capped'
+      - name: OTEL_TRACES_SAMPLER_ARG
+        value: '0.1'
+      - name: OMNIGENT_TRACES_PER_SECOND
+        value: '5'
       - name: OMNIGENT_FEATURES
         value: "${var.features}"
       - name: OMNIGENT_SLACK_AUTOMATION_API_URL

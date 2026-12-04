@@ -1068,8 +1068,14 @@ def _init_otel_traces(endpoint: str) -> None:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+            from omnigent.runtime.trace_sampling import sampler_from_env
+
             service_name = os.environ.get("OTEL_SERVICE_NAME", "omnigent")
-            provider = TracerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
+            provider = TracerProvider(
+                resource=Resource.create({SERVICE_NAME: service_name}),
+                # None keeps the SDK's own reading of OTEL_TRACES_SAMPLER.
+                sampler=sampler_from_env(),
+            )
             # Enrich every span with session.id from the active context (set via
             # session_scope at the request hook / executor turn / forwarder).
             provider.add_span_processor(_make_session_id_processor())

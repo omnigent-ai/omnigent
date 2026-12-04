@@ -428,6 +428,10 @@ dev = [
 omnigent = "omnigent.cli:main"
 omni = "omnigent.cli:main"
 
+# Lets OpenTelemetry's own configurators resolve OTEL_TRACES_SAMPLER to this name.
+[project.entry-points.opentelemetry_traces_sampler]
+parentbased_traceidratio_capped = "omnigent.runtime.trace_sampling:capped_ratio_sampler"
+
 [tool.uv]
 # Keep plain `uv sync` aligned with the published base package. Repository
 # workflows opt into the smallest dependency group they need.
