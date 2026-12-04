@@ -97,7 +97,9 @@ export function FactoryProjectPrMetrics({
   const consistent = !cursorRefused && sameSnapshot(pages);
   // Never expose a mixed snapshot's rows or its continuation cursor.
   const prs = consistent
-    ? [...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values()]
+    ? [...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values()].filter(
+        (pr) => parseHttpUrl(pr.url) !== null,
+      )
     : [];
   const commits = [
     ...new Map(
