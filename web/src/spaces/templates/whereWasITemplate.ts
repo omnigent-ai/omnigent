@@ -361,6 +361,7 @@ button.chip:hover { background: var(--line); }
 @keyframes now { 50% { box-shadow: 0 0 0 4px var(--state-soft, var(--active-soft)); } }
 .task-sessions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
 .task-sessions .session-link { font-weight: 500; font-size: 13px; }
+.task-session { display: inline-flex; align-items: center; gap: 8px; }
 .others { margin-top: 16px; }
 .others summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .others-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -1369,7 +1370,10 @@ ${SPACE_KIT_HELPERS}
     var watched = sessions.filter(function (session) { return session.why; });
     var quiet = sessions.filter(function (session) { return !session.why; });
     var box = document.createDocumentFragment();
-    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(sessionLink)));
+    // Every session that is not watched still gets Answer when Omnigent reports it waiting.
+    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(function (session) {
+      return el('span', { class: 'task-session' }, [sessionLink(session), answerButton(session.id)]);
+    })));
     if (watched.length) {
       box.appendChild(el('div', { class: 'block-label', text: 'Keep an eye on' }));
       box.appendChild(el('div', { class: 'watch' }, watched.map(sessionCard)));
@@ -1503,7 +1507,7 @@ ${SPACE_KIT_HELPERS}
     $('others').hidden = list.length === 0;
     $('others-count').textContent = list.length === 1 ? '1 other session' : list.length + ' other sessions';
     $('others-list').replaceChildren.apply($('others-list'), list.map(function (session) {
-      return el('li', {}, [sessionLink(session), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
+      return el('li', {}, [sessionLink(session), answerButton(session.id), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
     }));
   }
 

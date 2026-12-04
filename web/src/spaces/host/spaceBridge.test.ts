@@ -122,6 +122,66 @@ describe("startSpaceBridge", () => {
     );
   });
 
+  it("sends a change check with its cursor and answers with the moved collections", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.3.0",
+      changed: ["cards"],
+      resync: false,
+      more: true,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", { since: "c1.app-1.2.0" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toEqual({
+        v: 1,
+        kind: "response",
+        id: "r1",
+        ok: true,
+        result: { cursor: "c1.app-1.3.0", changed: ["cards"], resync: false, more: true },
+      }),
+    );
+    expect(callRpc).toHaveBeenCalledWith(
+      "data.v1.changes",
+      { since: "c1.app-1.2.0" },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("sends a first change check with no cursor, and refuses unknown parameters", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.0.0",
+      changed: [],
+      resync: true,
+      more: false,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+    port.fromFrame(request("r2", "data.v1.changes", { collection: "cards" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledWith("data.v1.changes", {}, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+  });
+
+  it("answers a malformed change check as an internal error rather than passing it on", async () => {
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockResolvedValue({ cursor: "c1.app-1.0.0", changed: "cards" });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "INTERNAL" } }),
+    );
+  });
+
   it("sends a replace with its expected version and operation ID in the route shape", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue(serverDocument);
     const { port } = start({ callRpc });
@@ -342,6 +402,131 @@ describe("startSpaceBridge", () => {
         },
       }),
     );
+  });
+
+  it.each([
+    ["a lost response", new TypeError("Failed to fetch")],
+    [
+      "a gateway timeout",
+      new SpaceApiError({ status: 504, code: "UNAVAILABLE", message: "timed out" }),
+    ],
+    [
+      "a server failure",
+      new SpaceApiError({ status: 500, code: "INTERNAL", message: "storage hiccup" }),
+    ],
+  ])(
+    "says a change whose outcome is unknown may have been applied after %s",
+    async (_, failure) => {
+      const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { mayHaveApplied: true },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [
+      "a refused change",
+      new SpaceApiError({ status: 403, code: "PERMISSION_DENIED", message: "no" }),
+      "data.v1.create",
+    ],
+    [
+      "a change the space refused as busy before it wrote",
+      new SpaceApiError({
+        status: 503,
+        code: "UNAVAILABLE",
+        message: "Other changes kept the space busy",
+        details: { reason: "busy", retryable: true },
+      }),
+      "data.v1.create",
+    ],
+    ["a failed read", new TypeError("Failed to fetch"), "data.v1.get"],
+  ])("does not say %s may have been applied", async (_, failure, method) => {
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      method === "data.v1.get"
+        ? request("r1", method, { collection: "cards", id: "c1" })
+        : request("r1", method, {
+            collection: "cards",
+            value: { title: "x" },
+            operationId: "add-1",
+          }),
+    );
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+    expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
+  });
+
+  it("says a change the server answered may have been applied, though its result was unreadable", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ unexpected: true });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      request("r1", "data.v1.create", {
+        collection: "cards",
+        value: { title: "x" },
+        operationId: "add-1",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INTERNAL", mayHaveApplied: true },
+      }),
+    );
+  });
+
+  it("says a change that ran past its deadline may have been applied, and a read need not", async () => {
+    vi.useFakeTimers();
+    try {
+      const callRpc = vi.fn<CallRpc>(
+        (_method, _params, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+      port.fromFrame(request("r2", "data.v1.get", { collection: "cards", id: "c1" }));
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED", mayHaveApplied: true },
+      });
+      expect(port.responseFor("r2")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+      expect(port.responseFor("r2")).not.toHaveProperty("error.mayHaveApplied");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("refuses a call to start a session, which no host supports", async () => {
@@ -582,6 +767,43 @@ describe("startSpaceBridge", () => {
         error: { code: "INVALID_ARGUMENT" },
       });
       expect(requestAction).not.toHaveBeenCalled();
+    });
+
+    it("says an action whose delivery failed after it was queued may have been applied", async () => {
+      const uncertain = Object.assign(
+        new BridgeError("UNAVAILABLE", "The session stopped answering"),
+        {
+          notSent: false,
+        },
+      );
+      const requestAction = vi.fn(() => Promise.reject(uncertain));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "UNAVAILABLE", mayHaveApplied: true },
+        }),
+      );
+    });
+
+    it("does not say an action refused before it was sent may have been applied", async () => {
+      const refused = Object.assign(new BridgeError("UNAVAILABLE", "The session is not running"), {
+        notSent: true,
+      });
+      const requestAction = vi.fn(() => Promise.reject(refused));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+      expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
     });
 
     it("passes the frame's idempotency key to the host, and aborts it when the frame cancels", async () => {

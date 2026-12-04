@@ -1,7 +1,7 @@
 name: web Tests
 
 # Web frontend tests: PRs run sharded Vitest without coverage; pushes to main
-# run coverage once and publish the UI coverage artifact.
+# run sharded coverage and publish the merged UI coverage artifact.
 
 on:
   pull_request:
@@ -132,17 +132,98 @@ jobs:
       - name: Check formatting
         run: pnpm --filter web run format:check
 
-      # Coverage instruments every src file, so pull requests run the same
-      # suite sharded and uncovered. Pushes still publish the artifact.
+  # Vitest's --shard index is 1-based. Only pushes collect coverage.
+  web-vitest:
+    name: web vitest (${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: scope
+    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.web == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: pnpm install --frozen-lockfile --filter web
+
+      - name: Run tests
+        if: github.event_name == 'pull_request'
+        # `pnpm run test -- --shard` forwards a literal `--`, which makes Vitest
+        # ignore --shard and execute the whole suite. exec passes the flag through.
+        run: pnpm --filter web exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+
       - name: Run tests with coverage
         if: github.event_name == 'push'
-        run: pnpm --filter web run test:coverage
+        run: >-
+          pnpm --filter web exec vitest run
+          --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          --coverage --reporter=blob
+          --outputFile=vitest-reports/blob-${{ matrix.shard }}.json
+
+      - name: Upload coverage blob
+        if: always() && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ui-coverage-blob-${{ github.run_id }}-${{ matrix.shard }}
+          path: web/vitest-reports/
+          retention-days: 1
+
+  web-coverage:
+    name: Merge UI coverage
+    needs: [scope, web-vitest]
+    if: ${{ always() && github.event_name == 'push' && needs.scope.outputs.web == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: pnpm install --frozen-lockfile --filter web
+
+      - name: Download coverage blobs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: ui-coverage-blob-${{ github.run_id }}-*
+          path: web/vitest-reports/
+          merge-multiple: true
+
+      - name: Require all coverage blobs
+        id: coverage-blobs
+        run: |
+          shopt -s nullglob
+          blobs=(web/vitest-reports/blob-*.json)
+          if [[ ${#blobs[@]} -ne 4 ]]; then
+            echo "::error::Expected 4 coverage blobs, found ${#blobs[@]}; refusing to publish incomplete coverage."
+            exit 1
+          fi
+
+      - name: Merge coverage reports
+        run: pnpm --filter web exec vitest --merge-reports=vitest-reports --coverage
 
       # Distill the v8 json-summary into a single total.txt, mirroring the
       # backend's coverage-report job. ui-code-coverage.yml (privileged
       # workflow_run) consumes this artifact and posts the report-only status.
       - name: Summarize coverage
-        if: always() && github.event_name == 'push'
+        if: always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'
         run: |
           cd web
           mkdir -p ui-coverage-summary
@@ -166,43 +247,12 @@ jobs:
           ' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload UI coverage summary
-        if: always() && github.event_name == 'push'
+        if: always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ui-coverage-summary-${{ github.run_id }}
           path: web/ui-coverage-summary/
           retention-days: 14
-
-  # Pull-request Vitest shards. Vitest's --shard index is 1-based. The push
-  # job above runs the same files with coverage, so this job is skipped there.
-  web-vitest:
-    name: web vitest (${{ matrix.shard }}/${{ strategy.job-total }})
-    needs: scope
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.scope.outputs.web == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up pnpm
-        uses: ./.github/actions/setup-pnpm
-
-      - name: Install dependencies
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-        run: pnpm install --frozen-lockfile --filter web
-
-      - name: Run tests
-        # `pnpm run test -- --shard` forwards a literal `--`, which makes Vitest
-        # ignore --shard and execute the whole suite. exec passes the flag through.
-        run: pnpm --filter web exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   ios:
     name: iOS dependency tools
@@ -232,7 +282,7 @@ jobs:
   result:
     name: Web result
     if: always()
-    needs: [scope, web-test, web-vitest, ios]
+    needs: [scope, web-test, web-vitest, web-coverage, ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -250,3 +300,9 @@ jobs:
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_NAME: ${{ github.event_name }}
         run: python3 .github/scripts/ci/require_results.py web
+      - name: Require push coverage results
+        if: github.event_name == 'push' && needs.scope.outputs.web == 'true'
+        env:
+          SHARD_RESULT: ${{ needs.web-vitest.result }}
+          COVERAGE_RESULT: ${{ needs.web-coverage.result }}
+        run: test "$SHARD_RESULT" = success && test "$COVERAGE_RESULT" = success

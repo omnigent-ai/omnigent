@@ -17,6 +17,9 @@ export function useFactoryFeature(): boolean {
   return info.factory_available === true;
 }
 
+/** The prefix of every shared-project lookup by name. */
+export const FACTORY_SHARED_PROJECT_KEY = ["factory-shared-project"] as const;
+
 export class AmbiguousFactoryProjectError extends Error {
   constructor() {
     super(
@@ -64,7 +67,7 @@ export function useFactoryProject(projectName: string): {
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
   const shared = useQuery({
-    queryKey: ["factory-shared-project", projectName],
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
     queryFn: () => findSharedProject(projectName),
     enabled: lookShared,
     retry: false,

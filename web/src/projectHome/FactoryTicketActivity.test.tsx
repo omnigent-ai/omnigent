@@ -9,7 +9,13 @@ import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys, listTicketEvents, markTicketSeen, type TicketEvent } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  listIdentities,
+  listTicketEvents,
+  markTicketSeen,
+  type TicketEvent,
+} from "@/lib/factoryApi";
 import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
@@ -19,6 +25,7 @@ vi.mock("@/lib/factoryApi", async (original) => ({
   ...(await original<typeof FactoryApi>()),
   listTicketEvents: vi.fn(),
   markTicketSeen: vi.fn(),
+  listIdentities: vi.fn(),
 }));
 
 vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
@@ -49,18 +56,58 @@ function entry(position: number): TicketEvent {
   };
 }
 
+/** A project whose Engineer role writes from the session eng-1. */
+const ROLES = {
+  object: "list" as const,
+  data: [
+    {
+      id: "b".repeat(32),
+      name: "Engineer",
+      is_lead: false,
+      instructions: "",
+      session_overrides: {},
+      active_session_id: "eng-1",
+      created_by_session_id: null,
+      router: false,
+      retired: null,
+    },
+  ],
+  next_cursor: null,
+  router_identity_id: null,
+};
+
+/** An entry at *position* of *kind*, by a person or, with *session*, an agent session. */
+function activity(
+  position: number,
+  kind: string,
+  payload: Record<string, unknown>,
+  by: { user?: string; session?: string } = { user: "owner@example.test" },
+): TicketEvent {
+  return {
+    id: `event-${position}`,
+    position,
+    kind,
+    user_id: by.user ?? null,
+    session_id: by.session ?? null,
+    payload,
+    created_at: 1,
+  };
+}
+
 function open({
   newest = true,
   search = "",
   push = false,
   lastPosition = 10,
   queryClient,
+  viewerId = null,
 }: {
   newest?: boolean;
   search?: string;
   push?: boolean;
   lastPosition?: number;
   queryClient?: QueryClient;
+  viewerId?: string | null;
 } = {}) {
   const client =
     queryClient ??
@@ -81,11 +128,13 @@ function open({
         >
           <MemoryRouter initialEntries={[`/projects/Example?ticket=ticket${search}`]}>
             <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
+            <Link to="?ticket=ticket&event=3">Jump to event 3</Link>
             <div data-testid="activity-scroller" style={{ overflowY: "auto" }}>
               <FactoryTicketActivity
                 projectId="project"
                 ticketId="ticket"
                 lastPosition={lastPosition}
+                viewerId={viewerId}
               />
             </div>
           </MemoryRouter>
@@ -109,6 +158,7 @@ function intersect() {
 beforeEach(() => {
   observers.length = 0;
   fetchEvents.mockReset();
+  vi.mocked(listIdentities).mockResolvedValue(ROLES);
   pushFrame = undefined;
   vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
     pushFrame = listener;
@@ -789,6 +839,204 @@ describe("Factory activity paging", () => {
       expect(fetchEvents).toHaveBeenCalledTimes(1);
     },
   );
+});
+
+describe("Factory activity presentation", () => {
+  it("shows who did each thing, what it changed, and comments as Markdown", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [
+        activity(0, "created", { labels: [{ key: "kind", value: "fix" }] }),
+        activity(
+          1,
+          "comment",
+          { text: "Fixed in **two** places.", audience: "human" },
+          {
+            session: "eng-1",
+          },
+        ),
+        activity(
+          2,
+          "updated",
+          {
+            changes: {
+              labels: [
+                { key: "kind", value: "fix" },
+                { key: "assignee", value: "Engineer" },
+              ],
+            },
+          },
+          { user: "reader@example.test" },
+        ),
+        activity(
+          3,
+          "comment",
+          { text: "All done.", audience: "human", final: true },
+          {
+            session: "gone-1",
+          },
+        ),
+      ],
+      next_cursor: null,
+    });
+    open({ newest: false, viewerId: "reader@example.test" });
+    await screen.findByText("All done.");
+    const items = screen.getAllByTestId("factory-ticket-event");
+    expect(items[0]).toHaveTextContent("Owner filed the ticket");
+    await waitFor(() => expect(items[1]).toHaveTextContent("Engineer commented"));
+    expect(items[1].querySelector('[data-streamdown="strong"]')).toHaveTextContent("two");
+    expect(items[2]).toHaveTextContent("You assigned it to Engineer");
+    // A session no role holds any more still reads as an agent's.
+    expect(items[3]).toHaveTextContent("An agent commented Final update");
+  });
+
+  it("folds each run of agent notes behind one control", async () => {
+    const notes = {
+      data: [
+        activity(0, "comment", { text: "Can you look?", audience: "human" }),
+        activity(
+          1,
+          "comment",
+          { text: "Plan for agents", audience: "agents" },
+          { session: "eng-1" },
+        ),
+        activity(2, "comment", { text: "Handoff notes", audience: "agents" }, { session: "eng-1" }),
+        activity(3, "comment", { text: "Fixed it.", audience: "human" }, { session: "eng-1" }),
+      ],
+      next_cursor: null,
+    };
+    fetchEvents.mockResolvedValueOnce(notes);
+    open({ newest: false });
+    const fold = await screen.findByRole("button", { name: "2 agent notes" });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Plan for agents")).toBeNull();
+    expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(2);
+    fireEvent.click(fold);
+    expect(screen.getByRole("button", { name: "Hide 2 agent notes" })).toBeInTheDocument();
+    expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(4);
+  });
+
+  it("keeps an open fold open, in place, when an earlier page adds notes to it", async () => {
+    fetchEvents
+      .mockResolvedValueOnce({
+        data: [
+          activity(4, "comment", { text: "Thanks", audience: "human" }),
+          activity(3, "comment", { text: "Newer note", audience: "agents" }, { session: "eng-1" }),
+        ],
+        next_cursor: "older",
+      })
+      .mockResolvedValueOnce({
+        data: [
+          activity(2, "comment", { text: "Older note", audience: "agents" }, { session: "eng-1" }),
+          activity(1, "comment", { text: "Filed it", audience: "human" }),
+        ],
+        next_cursor: null,
+      });
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: "1 agent note" }));
+    const fold = screen.getByRole("button", { name: "Hide 1 agent note" });
+    // Each entry is 50px tall, and the reader has scrolled 40px into the fold at the top.
+    const scroller = screen.getByTestId("activity-scroller");
+    Object.defineProperty(scroller, "clientHeight", { value: 500 });
+    scroller.scrollTop = 40;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const index = this.tagName === "LI" ? [...this.parentElement!.children].indexOf(this) : 0;
+      const top = this === scroller ? 0 : index * 50 - scroller.scrollTop;
+      return { top, bottom: top + 50, height: 50 } as DOMRect;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    await screen.findByText("Older note");
+    // The same control, now over both notes, stays open, and the page above it keeps the place.
+    expect(fold.isConnected).toBe(true);
+    expect(fold).toHaveTextContent("Hide 2 agent notes");
+    expect(scroller.scrollTop).toBe(90);
+  });
+
+  it("keeps an open fold open, in place, when a live update adds a note to it", async () => {
+    const note = (position: number) =>
+      activity(
+        position,
+        "comment",
+        { text: `Note ${position}`, audience: "agents" },
+        {
+          session: "eng-1",
+        },
+      );
+    const filed = activity(1, "comment", { text: "Filed it", audience: "human" });
+    fetchEvents
+      .mockResolvedValueOnce({ data: [note(3), note(2), filed], next_cursor: null })
+      .mockResolvedValueOnce({ data: [note(4), note(3), note(2), filed], next_cursor: null });
+    const { client } = open();
+    fireEvent.click(await screen.findByRole("button", { name: "2 agent notes" }));
+    const fold = screen.getByRole("button", { name: "Hide 2 agent notes" });
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") }),
+    );
+    await screen.findByText("Note 4");
+    expect(fold.isConnected).toBe(true);
+    expect(fold).toHaveTextContent("Hide 3 agent notes");
+  });
+
+  it("opens a fold again for a second link into it", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [
+        activity(0, "comment", { text: "Can you look?", audience: "human" }),
+        activity(
+          1,
+          "comment",
+          { text: "Plan for agents", audience: "agents" },
+          { session: "eng-1" },
+        ),
+        activity(2, "comment", { text: "Handoff notes", audience: "agents" }, { session: "eng-1" }),
+        activity(3, "comment", { text: "Fixed it.", audience: "human" }, { session: "eng-1" }),
+      ],
+      next_cursor: null,
+    });
+    open({ newest: false, search: "&event=1" });
+    // A link into a fold opens it at the linked note, and the reader can fold it away again.
+    expect((await screen.findByText("Plan for agents")).closest("li")).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
+    expect(screen.queryByText("Handoff notes")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Jump to event 2" }));
+    expect((await screen.findByText("Handoff notes")).closest("li")).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    // Closed again, a link elsewhere and then back to the same note opens it once more.
+    fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
+    fireEvent.click(screen.getByRole("link", { name: "Jump to event 3" }));
+    await waitFor(() =>
+      expect(screen.getByText("Fixed it.").closest("li")).toHaveAttribute("aria-current", "true"),
+    );
+    expect(screen.queryByText("Handoff notes")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Jump to event 2" }));
+    expect(await screen.findByText("Handoff notes")).toBeInTheDocument();
+  });
+
+  it("folds a long comment behind Show more", async () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `Step ${index + 1}.`);
+    fetchEvents.mockResolvedValueOnce({
+      data: [activity(0, "comment", { text: lines.join("\n\n"), audience: "human" })],
+      next_cursor: null,
+    });
+    open({ newest: false });
+    const more = await screen.findByRole("button", { name: "Show more" });
+    expect(screen.queryByText("Step 20.")).toBeNull();
+    fireEvent.click(more);
+    expect(screen.getByText("Step 20.")).toBeInTheDocument();
+    const less = screen.getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    expect(screen.queryByText("Step 20.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Show more" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
 });
 
 it.each(["", "-1", "1.2", "Infinity", "2147483648", "9007199254740992", null])(
