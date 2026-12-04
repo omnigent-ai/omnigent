@@ -194,9 +194,8 @@ def run_sweep(
     Each page of projects is checked against ``projects``. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
     finished walk starts over. A walk of the workspace-wide claims then renews each
-    held claim and releases those whose holder is gone, one workspace at a time. A
-    separate primary-key walk removes orphaned queue rows, including projects with
-    no documents or events. Returns rows deleted.
+    held claim and releases those whose holder is gone, one workspace at a time.
+    Returns rows deleted.
 
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
@@ -253,12 +252,9 @@ def run_sweep(
             sleep(pacing.pause_seconds)
         if state.get("projects_complete") is True and state.get("claims_complete") is not True:
             _sweep_claims(run, store, state, monotonic)
-        while state.get("claims_complete") is True and not run.out_of_time():
-            run.batch(partial(store.sweep_queue, state), state=state)
-            if state.get("queue_complete"):
-                # A finished walk deletes its lease, so the next run starts over.
-                completed = True
-                break
+        # Older servers saved queue_after and queue_complete here. They no longer
+        # affect completion: only the project and claim walks have work left to do.
+        completed = state.get("claims_complete") is True and not run.stopped
     finally:
         run.finish(completed=completed)
     return run.deleted

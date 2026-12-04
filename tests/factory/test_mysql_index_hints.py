@@ -234,10 +234,7 @@ def test_beta_queries_pin_indexes(
         store.read_events(
             project, "usage", first_day=day, last_day=day, after=events.next_cursor, limit=1
         )
-        store.enqueue("jobs", project, {"v": 1})
-        assert store.claim("jobs")
         store.deleted_projects()
-        store.sweep_queue({})
         while store.delete_project(project):
             pass
         clock.now += 100 * 86400
@@ -249,7 +246,6 @@ def test_beta_queries_pin_indexes(
         ("beta_factory_events", "PRIMARY"),
         ("beta_factory_events", "ix_beta_factory_events_purge"),
         ("beta_factory_events", "ix_beta_factory_events_purge_by_stream"),
-        ("beta_factory_queue", "PRIMARY"),
         ("beta_factory_queue", "ix_beta_factory_queue_due"),
     }
 

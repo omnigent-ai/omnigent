@@ -438,17 +438,8 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
             )
             .values(payload=sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary))
         )
-    queue_states = []
-    sweep_queue = store.sweep_queue
-
-    def queue_swept(state: dict[str, Any]) -> Any:
-        queue_states.append(dict(state))
-        return sweep_queue(state)
-
-    monkeypatch.setattr(store, "sweep_queue", queue_swept)
     clock.now += 86_400
     assert _sweep(store) == 0
-    assert queue_states and all(state["claims_complete"] for state in queue_states)
     for workspace in (4, 9):
         assert _expiry(db_uri, "C0HELD", workspace) == day_of(clock.now) + CLAIM_TTL_DAYS
     with get_or_create_engine(db_uri).connect() as connection:
@@ -517,15 +508,6 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
     monkeypatch.setattr(
         cipher, "decrypt", lambda *args: require_principal(decrypt, "decrypt", *args)
     )
-    queue_states = []
-    sweep_queue = store.sweep_queue
-
-    def queue_swept(state: dict[str, Any]) -> Any:
-        result = sweep_queue(state)
-        queue_states.append(dict(state))
-        return result
-
-    monkeypatch.setattr(store, "sweep_queue", queue_swept)
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
     pages = []
     sweep_claims = store.sweep_claims
@@ -562,7 +544,6 @@ def test_a_workspace_that_can_t_be_opened_doesn_t_hold_up_the_others(
         expected = original_expiry + (workspace == 9 or down is None)
         assert _expiry(db_uri, "C0HELD", workspace) == expected
     assert set(visited) == {4, 9} and principal.get() is None
-    assert queue_states[-1]["queue_complete"] is True
     if down in ("create", "enter"):
         assert "Background principal unavailable in workspace 4" in caplog.text
         assert "private principal details" not in caplog.text
