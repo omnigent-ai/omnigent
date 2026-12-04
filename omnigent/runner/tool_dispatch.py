@@ -110,6 +110,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_rrule,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
@@ -371,7 +372,7 @@ _SESSION_QUERY_TOOLS = frozenset(
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name(), SysSessionCompactTool.name()})
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -717,6 +718,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionListTool,
             SysSessionGetHistoryTool,
             SysSessionGetInfoTool,
+            SysSessionCompactTool,
             SysSessionRenameTool,
             SysSessionMessageTool,
             SysProjectListTool,
@@ -8566,6 +8568,7 @@ async def execute_tool(
     filesystem_registry: FilesystemRegistry | None = None,
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
     call_id: str | None = None,
     invocation_id: str | None = None,
     caller_user_id: str | None = None,
@@ -8600,6 +8603,8 @@ async def execute_tool(
     :param wake_on_async_result: Callback a ``sys_call_async`` background
         task invokes after queueing its completed or failed result, so the
         runner can wake a session that is no longer in a turn.
+    :param request_compaction: Queue compaction for the calling session once its
+        current turn finishes; unavailable when the runner cannot schedule it.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
     :param invocation_id: The harness's output item ID for this call (see
@@ -8766,7 +8771,16 @@ async def execute_tool(
             )
         elif tool_name in _UI_TOOLS:
             output = await _open_file_via_rest(args, conversation_id, server_client)
-        elif tool_name in _SESSION_SELF_WRITE_TOOLS:
+        elif tool_name == SysSessionCompactTool.name():
+            if args:
+                output = json.dumps({"error": "sys_session_compact takes no arguments"})
+            elif not conversation_id:
+                output = json.dumps({"error": "sys_session_compact requires a session id"})
+            elif request_compaction is None:
+                output = json.dumps({"error": "sys_session_compact is unavailable on this runner"})
+            else:
+                output = json.dumps(request_compaction(conversation_id))
+        elif tool_name == SysSessionRenameTool.name():
             output = await _rename_current_session_via_rest(
                 args,
                 conversation_id,
@@ -9050,6 +9064,7 @@ async def dispatch_tool_locally(
     filesystem_registry: FilesystemRegistry | None = None,
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
     caller_user_id: str | None = None,
     invocation_id: str | None = None,
 ) -> str:
@@ -9077,6 +9092,7 @@ async def dispatch_tool_locally(
         ``execute_tool`` for the granted-surface check.
     :param wake_on_async_result: Forwarded to ``execute_tool`` so a
         ``sys_call_async`` result can wake the session after its turn ends.
+    :param request_compaction: Forwarded to ``execute_tool`` for self-compaction.
     :param invocation_id: The event's output item ID (:func:`get_item_id`), forwarded
         to ``execute_tool``.
     :returns: The tool output string.
@@ -9107,6 +9123,7 @@ async def dispatch_tool_locally(
         publish_event=publish_event,
         effective_harness=effective_harness,
         wake_on_async_result=wake_on_async_result,
+        request_compaction=request_compaction,
         call_id=call_id,
         invocation_id=invocation_id,
         caller_user_id=caller_user_id,
@@ -10789,6 +10806,8 @@ def _spawn_async_tool(
         return 'Error: sys_call_async requires string "args" argument'
     if target_tool == SysCallAsyncTool.name():
         return "Error: sys_call_async cannot dispatch itself"
+    if target_tool == SysSessionCompactTool.name():
+        return "Error: call sys_session_compact directly so compaction follows the current turn"
     if session_inbox is None or session_async_tasks is None:
         return "Error: async inbox not initialized for this session"
     if mcp_manager is None:
