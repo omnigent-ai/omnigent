@@ -6,11 +6,8 @@ const RULE = "─".repeat(60);
 const FOOTER = "  ⏸ manual mode on";
 const CLEAR_ONE_ROW = ` ${"\x1b[107;5u".repeat(2)}${"\x1b[117;5u".repeat(2)}`;
 
-function screen(rows: string[], dimRows: number[] = []): TerminalScreen {
-  return {
-    rows,
-    typedRows: rows.map((row, index) => (dimRows.includes(index) ? " ".repeat(row.length) : row)),
-  };
+function screen(rows: string[]): TerminalScreen {
+  return { rows, typedRows: [...rows] };
 }
 
 function box(...rows: string[]): TerminalScreen {
@@ -21,6 +18,8 @@ class FakeTerminal implements DraftTerminal {
   current: TerminalScreen;
   pasteResult: "pasted" | "deferred" | "failed" = "pasted";
   connected = true;
+  inputAt = 0;
+  outputAt = 0;
   readonly pasted: string[] = [];
   readonly sent: string[] = [];
   deferredPaste: { text: string; onResult: (error: string | null) => void } | null = null;
@@ -47,16 +46,18 @@ class FakeTerminal implements DraftTerminal {
       };
     }
     this.pasted.push(text);
+    this.inputAt = performance.now();
     onResult(null);
     return () => {};
   }
 
-  finishPaste(): void {
-    const paste = this.deferredPaste;
-    if (!paste) throw new Error("no paste is waiting");
-    this.deferredPaste = null;
-    this.pasted.push(paste.text);
-    paste.onResult(null);
+  /** A keystroke sent from this attach, before the screen shows it. */
+  type(): void {
+    this.inputAt = performance.now();
+  }
+
+  lastActivity(): { inputAt: number; outputAt: number } {
+    return { inputAt: this.inputAt, outputAt: this.outputAt };
   }
 
   sendInput(data: string): boolean {
@@ -72,6 +73,7 @@ class FakeTerminal implements DraftTerminal {
 
   show(next: TerminalScreen): void {
     this.current = next;
+    this.outputAt = performance.now();
     for (const listener of [...this.listeners]) listener();
   }
 }
@@ -166,7 +168,10 @@ describe("composerDraftText", () => {
 
 describe("handOffClaudeDraft", () => {
   beforeEach(() => sessionStorage.clear());
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it("moves the chat draft into an empty input box once the box shows it", async () => {
     const { getSessionDraft, handOffClaudeDraft, registerClaudeDraftTerminal, setSessionDraft } =
@@ -367,6 +372,63 @@ describe("handOffClaudeDraft", () => {
     expect(terminal.sent).toHaveLength(1);
   });
 
+  it("stops trusting a moved draft once the box sends, replaces or stops watching it", async () => {
+    const { getSessionDraft, handOffClaudeDraft, registerClaudeDraftTerminal, setSessionDraft } =
+      await load();
+    const moved = "one\ntwo\nthree\nfour";
+    const terminal = new FakeTerminal(box("❯"));
+    const release = registerClaudeDraftTerminal("s1", terminal);
+    const moveIn = (placeholder: string) => {
+      setSessionDraft("s1", { text: moved, files: [] });
+      terminal.show(box("❯"));
+      handOffClaudeDraft("s1", "terminal");
+      terminal.show(box(`❯ ${placeholder}`));
+    };
+
+    moveIn("[Pasted text #1 +3 lines]");
+    terminal.show(box("❯"));
+    terminal.show(box("❯ [Pasted text #1 +3 lines]"));
+    handOffClaudeDraft("s1", "chat");
+    moveIn("[Pasted text #2 +3 lines]");
+    terminal.show(box("❯ [Pasted text #3 +3 lines]"));
+    handOffClaudeDraft("s1", "chat");
+    expect(getSessionDraft("s1")).toBeUndefined();
+    expect(terminal.sent).toEqual([]);
+
+    moveIn("[Pasted text #4 +3 lines]");
+    release();
+    const reconnected = new FakeTerminal(box("❯ [Pasted text #4 +3 lines]"));
+    registerClaudeDraftTerminal("s1", reconnected);
+    handOffClaudeDraft("s1", "chat");
+    expect(getSessionDraft("s1")).toBeUndefined();
+    expect(reconnected.sent).toEqual([]);
+  });
+
+  it("keeps the chat draft and empties the box when Chat returns before the paste shows", async () => {
+    const { getSessionDraft, handOffClaudeDraft, registerClaudeDraftTerminal, setSessionDraft } =
+      await load();
+    const terminal = new FakeTerminal(box("❯"));
+    registerClaudeDraftTerminal("s1", terminal);
+    setSessionDraft("s1", { text: "chat draft", files: [] });
+    handOffClaudeDraft("s1", "terminal");
+    handOffClaudeDraft("s1", "chat");
+
+    terminal.show(box("❯ chat draft"));
+    expect(terminal.sent).toEqual([CLEAR_ONE_ROW]);
+    expect(getSessionDraft("s1")?.text).toBe("chat draft");
+
+    const returning = new FakeTerminal(box("❯"));
+    registerClaudeDraftTerminal("s2", returning);
+    setSessionDraft("s2", { text: "second draft", files: [] });
+    handOffClaudeDraft("s2", "terminal");
+    handOffClaudeDraft("s2", "chat");
+    handOffClaudeDraft("s2", "terminal");
+    returning.show(box("❯ second draft"));
+    expect(returning.pasted).toEqual(["second draft"]);
+    expect(returning.sent).toEqual([]);
+    expect(getSessionDraft("s2")).toBeUndefined();
+  });
+
   it("moves the input box draft into Chat and empties the box", async () => {
     const { getSessionDraft, handOffClaudeDraft, registerClaudeDraftTerminal } = await load();
     const terminal = new FakeTerminal(box("❯ terminal draft"));
@@ -376,6 +438,31 @@ describe("handOffClaudeDraft", () => {
 
     expect(terminal.sent).toEqual([CLEAR_ONE_ROW]);
     expect(getSessionDraft("s1")?.text).toBe("terminal draft");
+  });
+
+  it("leaves the box alone while a keystroke may not be on screen yet", async () => {
+    const { getSessionDraft, handOffClaudeDraft, registerClaudeDraftTerminal } = await load();
+    let now = 10_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const other = new FakeTerminal(box("❯ draft"));
+    const terminal = new FakeTerminal(box("❯ draft"));
+    registerClaudeDraftTerminal("s1", other);
+    registerClaudeDraftTerminal("s1", terminal);
+
+    terminal.type();
+    now += 100;
+    terminal.show(box("❯ draft"));
+    handOffClaudeDraft("s1", "chat");
+    other.type();
+    now += 5_000;
+    handOffClaudeDraft("s1", "chat");
+    expect(terminal.sent).toEqual([]);
+    expect(getSessionDraft("s1")).toBeUndefined();
+
+    for (const attach of [other, terminal]) attach.show(box("❯ draft and more"));
+    handOffClaudeDraft("s1", "chat");
+    expect(terminal.sent).toEqual([CLEAR_ONE_ROW]);
+    expect(getSessionDraft("s1")?.text).toBe("draft and more");
   });
 
   it("leaves both drafts alone when Chat already holds its own", async () => {

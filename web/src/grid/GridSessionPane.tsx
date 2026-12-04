@@ -156,6 +156,7 @@ export function GridSessionPane({
   const unreachable = liveness.kind === "host_offline" || liveness.kind === "local_stranded";
   const permission = useGridPermissionControl(session, permissionLevel, unreachable);
   const wrapper = session?.labels?.["omnigent.wrapper"];
+  const isClaudeNative = wrapper === "claude-code-native-ui";
   const terminalFirst = session?.labels?.["omnigent.ui"] === "terminal";
   const rootSessionId = useRootSessionId(sessionId, session?.parentSessionId);
   const { children: childSessions } = useChildSessions(rootSessionId);
@@ -187,7 +188,7 @@ export function GridSessionPane({
   });
   const setView = useCallback(
     (next: TerminalFirstView) => {
-      if (terminalFirst && wrapper === "claude-code-native-ui" && next !== view) {
+      if (terminalFirst && isClaudeNative && next !== view) {
         handOffClaudeDraft(sessionId, next);
       }
       setViewState(next);
@@ -200,7 +201,7 @@ export function GridSessionPane({
         /* The view still works without persistence. */
       }
     },
-    [sessionId, terminalFirst, wrapper, view],
+    [sessionId, terminalFirst, isClaudeNative, view],
   );
   const showTerminal = terminalFirst && view === "terminal";
   const [terminalOpened, setTerminalOpened] = useState(showTerminal);
@@ -478,7 +479,7 @@ export function GridSessionPane({
   return (
     <TerminalFirstContextProvider
       value={{
-        isClaudeNative: wrapper === "claude-code-native-ui",
+        isClaudeNative,
         isNativeWrapper: isNativeWrapper(wrapper),
         isTerminalFirst: terminalFirst,
         isShellView: false,

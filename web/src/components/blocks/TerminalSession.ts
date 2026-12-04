@@ -676,6 +676,8 @@ export class TerminalSession implements DraftTerminal {
   private focusOnConnect: boolean;
   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
   private lastUserInputAt = 0;
+  /** ``performance.now()`` of the last output parsed onto the screen. */
+  private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
   private disposed = false;
   /**
@@ -856,6 +858,10 @@ export class TerminalSession implements DraftTerminal {
       },
       { signal },
     );
+
+    this.term.onWriteParsed(() => {
+      this.lastOutputAt = performance.now();
+    });
 
     this.dataDispose = this.term.onData((d) => {
       onInput?.();
@@ -1040,6 +1046,11 @@ export class TerminalSession implements DraftTerminal {
     if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
     this.ws.send(INPUT_ENCODER.encode(data));
     return true;
+  }
+
+  /** When this attach last sent input and last drew output, in `performance.now()` time (0 for never). */
+  lastActivity(): { inputAt: number; outputAt: number } {
+    return { inputAt: this.lastUserInputAt, outputAt: this.lastOutputAt };
   }
 
   /** Call *listener* each time output has been written to the screen. */

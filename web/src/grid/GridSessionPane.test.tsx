@@ -847,6 +847,7 @@ it("moves a Claude Code cell's draft into its terminal input and back to chat", 
         screenWritten = listener;
         return () => {};
       },
+      lastActivity: () => ({ inputAt: 0, outputAt: 0 }),
     }),
   );
   onTestFinished(clearSessionDrafts);

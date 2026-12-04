@@ -15,6 +15,8 @@ export interface DraftTerminal {
   pasteCommand: (text: string, onResult: (error: string | null) => void) => () => void;
   sendInput: (data: string) => boolean;
   onScreenWrite: (listener: () => void) => () => void;
+  /** When this attach last sent input and last drew output, in `performance.now()` time (0 for never). */
+  lastActivity: () => { inputAt: number; outputAt: number };
 }
 
 /** Claude Code's input box as the screen shows it. */
@@ -36,6 +38,8 @@ const COLLAPSED_PASTE_RE = /^\[Pasted text #\d+(?: \+(\d+) lines)?\]$/;
 const KILL_TO_LINE_END = "\x1b[107;5u";
 const KILL_TO_LINE_START = "\x1b[117;5u";
 const MOVE_TIMEOUT_MS = 30_000;
+// The client cannot see when the TUI reads a keystroke, so it waits for a later frame and this long.
+const INPUT_SETTLE_MS = 1_000;
 
 /** A frame rule's label (such as the session title), "" when unlabelled, or null for no rule. */
 function frameRuleLabel(row: string): string | null {
@@ -79,10 +83,16 @@ function composerIsEmpty(composer: ClaudeComposer): boolean {
   return composer.lines.every((line) => line === "");
 }
 
+/** The box's only content when it is a collapsed paste such as `[Pasted text #2 +3 lines]`. */
+function collapsedPaste(composer: ClaudeComposer): string | null {
+  const shown = composer.lines.filter((line) => line !== "");
+  const placeholder = shown.length === 1 ? shown[0].trim() : "";
+  return COLLAPSED_PASTE_RE.test(placeholder) ? placeholder : null;
+}
+
 /** Whether the box holds only Claude Code's collapsed placeholder for pasting *text*. */
 function showsCollapsedPaste(composer: ClaudeComposer, text: string): boolean {
-  const shown = composer.lines.filter((line) => line !== "");
-  const match = shown.length === 1 ? COLLAPSED_PASTE_RE.exec(shown[0].trim()) : null;
+  const match = COLLAPSED_PASTE_RE.exec(collapsedPaste(composer) ?? "");
   return match !== null && Number(match[1] ?? 0) === text.split("\n").length - 1;
 }
 
@@ -138,40 +148,69 @@ export function movableChatText(draft: SessionDraft | undefined): string | null 
   return text === "" || text.startsWith("!") ? null : text;
 }
 
-interface PendingMove {
+interface DraftMove {
   text: string;
   terminal: DraftTerminal | null;
-  paste: "waiting" | "sending" | "sent";
+  // "sent": written to the TUI but not yet shown; "shown": the box shows it and Chat let it go.
+  paste: "waiting" | "sending" | "sent" | "shown";
+  // When the paste was sent, and the collapsed placeholder the box first showed it as.
+  pastedAt: number;
+  placeholder: string | null;
+  // Chat came back before the paste showed, so it keeps the draft and the box is emptied.
+  recall: boolean;
+  check: () => void;
   stop: () => void;
   timer: number;
 }
 
 const terminals = new Map<string, DraftTerminal[]>();
-// What this tab pasted into each session's TUI, so a wrapped draft returns verbatim.
-const movedTexts = new Map<string, string>();
-const pendingMoves = new Map<string, PendingMove>();
+// A chat draft on its way into each session's TUI, kept while the box still shows it.
+const moves = new Map<string, DraftMove>();
 
 function liveTerminal(sessionId: string): DraftTerminal | undefined {
   return terminals.get(sessionId)?.at(-1);
 }
 
-function cancelPendingMove(sessionId: string): void {
-  const move = pendingMoves.get(sessionId);
+function dropMove(sessionId: string): void {
+  const move = moves.get(sessionId);
   if (!move) return;
-  pendingMoves.delete(sessionId);
+  moves.delete(sessionId);
   move.stop();
   window.clearTimeout(move.timer);
 }
 
+/** Whether the box still shows a moved draft, under the placeholder it was first shown as. */
+function stillShown(move: DraftMove, composer: ClaudeComposer): boolean {
+  return composerShows(composer, move.text) && collapsedPaste(composer) === move.placeholder;
+}
+
+/** Whether each attach's screen can show the input it sent after *knownInputAt*. */
+function inputSettled(sessionId: string, knownInputAt: number): boolean {
+  const now = performance.now();
+  return (terminals.get(sessionId) ?? []).every((terminal) => {
+    const { inputAt, outputAt } = terminal.lastActivity();
+    return inputAt <= knownInputAt || (outputAt > inputAt && now - inputAt >= INPUT_SETTLE_MS);
+  });
+}
+
+function sendClear(terminal: DraftTerminal, composer: ClaudeComposer): boolean {
+  const presses = 2 * composer.lines.length;
+  return terminal.sendInput(
+    ` ${KILL_TO_LINE_END.repeat(presses)}${KILL_TO_LINE_START.repeat(presses)}`,
+  );
+}
+
 function startMove(sessionId: string, terminal: DraftTerminal): void {
-  const move = pendingMoves.get(sessionId);
+  const move = moves.get(sessionId);
   if (!move) return;
   move.stop();
   move.terminal = terminal;
   window.clearTimeout(move.timer);
-  move.timer = window.setTimeout(() => cancelPendingMove(sessionId), MOVE_TIMEOUT_MS);
+  if (move.paste !== "shown") {
+    move.timer = window.setTimeout(() => dropMove(sessionId), MOVE_TIMEOUT_MS);
+  }
   let cancelPaste = () => {};
-  const active = () => pendingMoves.get(sessionId) === move && move.terminal === terminal;
+  const active = () => moves.get(sessionId) === move && move.terminal === terminal;
   const check = () => {
     if (!active() || move.paste === "sending") return;
     const composer = readClaudeComposer(terminal.readScreen());
@@ -179,27 +218,41 @@ function startMove(sessionId: string, terminal: DraftTerminal): void {
     if (move.paste === "waiting") {
       // A draft already in the box is the TUI's own; the chat draft stays in Chat.
       if (!composerIsEmpty(composer) || movableChatText(getSessionDraft(sessionId)) !== move.text) {
-        return cancelPendingMove(sessionId);
+        return dropMove(sessionId);
       }
       move.paste = "sending";
       cancelPaste = terminal.pasteCommand(move.text, (error) => {
         if (!active()) return;
-        if (error) return cancelPendingMove(sessionId);
+        if (error) return dropMove(sessionId);
         move.paste = "sent";
-        movedTexts.set(sessionId, move.text);
+        move.pastedAt = terminal.lastActivity().inputAt;
       });
       return;
     }
+    // Once sent, edited away or replaced in the TUI, the box's next draft is not the moved text.
+    if (move.paste === "shown") return stillShown(move, composer) ? undefined : dropMove(sessionId);
     if (!composerShows(composer, move.text)) return;
+    if (move.recall) {
+      if (movableChatText(getSessionDraft(sessionId)) !== move.text) return dropMove(sessionId);
+      const exact = composerDraftText(composer, move.text) === move.text;
+      if (exact && inputSettled(sessionId, move.pastedAt) && sendClear(terminal, composer)) {
+        dropMove(sessionId);
+      }
+      return;
+    }
     if (movableChatText(getSessionDraft(sessionId)) === move.text) {
       setSessionDraft(sessionId, { text: "", files: [] });
     }
-    cancelPendingMove(sessionId);
+    move.paste = "shown";
+    move.placeholder = collapsedPaste(composer);
+    window.clearTimeout(move.timer);
   };
   const unsubscribe = terminal.onScreenWrite(check);
+  move.check = check;
   move.stop = () => {
     unsubscribe();
     move.terminal = null;
+    move.check = () => {};
     // An unfinished paste sent nothing, so another attach can paste it afresh.
     if (move.paste === "sending") {
       move.paste = "waiting";
@@ -215,53 +268,70 @@ export function registerClaudeDraftTerminal(
   terminal: DraftTerminal,
 ): () => void {
   terminals.set(sessionId, [...(terminals.get(sessionId) ?? []), terminal]);
-  if (pendingMoves.get(sessionId)?.terminal === null) startMove(sessionId, terminal);
+  if (moves.get(sessionId)?.terminal === null) startMove(sessionId, terminal);
   return () => {
     const remaining = (terminals.get(sessionId) ?? []).filter((entry) => entry !== terminal);
     if (remaining.length > 0) terminals.set(sessionId, remaining);
     else terminals.delete(sessionId);
-    const move = pendingMoves.get(sessionId);
+    const move = moves.get(sessionId);
     if (move?.terminal !== terminal) return;
     const next = liveTerminal(sessionId);
     if (next) startMove(sessionId, next);
+    // Unwatched, the box could be sent or replaced, so a shown draft is no longer known.
+    else if (move.paste === "shown") dropMove(sessionId);
     else move.stop();
   };
 }
 
 /** Paste the chat draft into an empty Claude Code input box, then clear it from Chat. */
 function moveChatDraftToTerminal(sessionId: string): void {
-  cancelPendingMove(sessionId);
   const text = movableChatText(getSessionDraft(sessionId));
+  const move = moves.get(sessionId);
+  // The earlier paste is still on its way to the box.
+  if (move?.paste === "sent") {
+    if (text === move.text) move.recall = false;
+    return;
+  }
+  if (move?.paste === "shown" && text === null) return;
+  dropMove(sessionId);
   if (text === null) return;
-  const timer = window.setTimeout(() => cancelPendingMove(sessionId), MOVE_TIMEOUT_MS);
-  pendingMoves.set(sessionId, { text, terminal: null, paste: "waiting", stop: () => {}, timer });
+  const timer = window.setTimeout(() => dropMove(sessionId), MOVE_TIMEOUT_MS);
+  moves.set(sessionId, {
+    text,
+    terminal: null,
+    paste: "waiting",
+    pastedAt: 0,
+    placeholder: null,
+    recall: false,
+    check: () => {},
+    stop: () => {},
+    timer,
+  });
   const terminal = liveTerminal(sessionId);
   if (terminal) startMove(sessionId, terminal);
 }
 
 /** Take the draft in Claude Code's input box into the chat draft, then empty the box. */
 function moveTerminalDraftToChat(sessionId: string): void {
-  cancelPendingMove(sessionId);
+  const move = moves.get(sessionId);
+  // The paste has not shown yet, so Chat keeps the draft and the box is emptied once it shows.
+  if (move?.paste === "sent") {
+    move.recall = true;
+    return move.check();
+  }
   const terminal = liveTerminal(sessionId);
   const composer = terminal ? readClaudeComposer(terminal.readScreen()) : null;
+  const moved =
+    move?.paste === "shown" && (composer === null || stillShown(move, composer)) ? move : undefined;
+  if (!moved) dropMove(sessionId);
   if (!terminal || composer === null || composerIsEmpty(composer)) return;
-  const movedText = movedTexts.get(sessionId);
-  const chatDraft = getSessionDraft(sessionId);
-  // Chat keeps its own draft unless it is the unconfirmed copy of a paste still in the box.
-  if (
-    chatDraft !== undefined &&
-    (movedText === undefined ||
-      movableChatText(chatDraft) !== movedText ||
-      !composerShows(composer, movedText))
-  ) {
-    return;
-  }
-  const text = composerDraftText(composer, movedText);
+  if (getSessionDraft(sessionId) !== undefined) return;
+  const text = composerDraftText(composer, moved?.text);
   if (text === null) return;
-  const presses = 2 * composer.lines.length;
-  const clear = ` ${KILL_TO_LINE_END.repeat(presses)}${KILL_TO_LINE_START.repeat(presses)}`;
-  if (!terminal.sendInput(clear)) return;
-  movedTexts.delete(sessionId);
+  // Clearing the box also erases any keystroke the screen does not show yet.
+  const knownInputAt = moved && text === moved.text ? moved.pastedAt : 0;
+  if (!inputSettled(sessionId, knownInputAt) || !sendClear(terminal, composer)) return;
+  dropMove(sessionId);
   setSessionDraft(sessionId, { text, files: [] });
 }
 
