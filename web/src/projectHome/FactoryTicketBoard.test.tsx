@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import { factoryKeys } from "@/lib/factoryApi";
+import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
@@ -16,6 +18,11 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 
+const viewport = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof MobileViewportModule>()),
+  useIsMobileViewport: () => viewport.phone,
+}));
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
 vi.mock("@/shell/NewChatDialog", () => ({
   NewChatLandingScreen: ({ onClose }: { onClose: () => void }) => (
@@ -1809,49 +1816,67 @@ describe("Factory board retained state", () => {
   });
 });
 
+/**
+ * A project the caller manages whose board has *stages*, with *counts* tickets by stage and
+ * the ticket listed in *ticketStage*. Opening the ticket reads *opened*, which stage moves
+ * update; a move back to Open clears its finish, as the server does.
+ */
+function serveStages({
+  stages,
+  ticketStage,
+  counts,
+  opened = { stage_id: ticketStage },
+}: {
+  stages: { id: string; name: string; is_complete: boolean; outcome: string | null }[];
+  ticketStage: string;
+  counts: Record<string, number>;
+  opened?: Record<string, unknown>;
+}) {
+  const project = `/v1/projects/${PROJECT_ID}`;
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  return serve({
+    owned: true,
+    level: LEVEL_MANAGE,
+    override: (method, path, body, url) => {
+      const stage = url.searchParams.get("stage_id");
+      if (path === `${project}/factory`) {
+        return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
+      }
+      if (path === `${project}/tickets/summary`) {
+        const summary = stages.map(({ id }) => ({ id, count: counts[id] ?? 0, more: false }));
+        return [200, { stages: summary }];
+      }
+      if (path === `${project}/tickets` && method === "GET") {
+        return [200, list(stage === ticketStage ? [ticket({ stage_id: ticketStage })] : [])];
+      }
+      if (path === `${project}/read-state`) return [200, list([])];
+      if (path === `${project}/tickets/search`) return [200, list([])];
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
+        const move = body as { stage_id?: string };
+        Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
+        return [200, ticket(opened)];
+      }
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
+        return [200, ticket(opened)];
+      }
+      return undefined;
+    },
+  });
+}
+
 describe("Factory end stages", () => {
-  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise,
-  // and stage moves update it, with a move back to Open clearing its finish as the server does.
-  function serveEndStages(opened: Record<string, unknown> = { stage_id: "cancelled" }) {
-    const project = `/v1/projects/${PROJECT_ID}`;
-    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-    return serve({
-      owned: true,
-      level: LEVEL_MANAGE,
-      override: (method, path, body, url) => {
-        const stage = url.searchParams.get("stage_id");
-        if (path === `${project}/factory`) {
-          const stages = [
-            { id: "open", name: "Open", is_complete: false, outcome: null },
-            { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
-            { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
-          ];
-          return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
-        }
-        if (path === `${project}/tickets/summary`) {
-          const counts = { open: 0, merged: 2, cancelled: 1 };
-          return [
-            200,
-            { stages: Object.entries(counts).map(([id, count]) => ({ id, count, more: false })) },
-          ];
-        }
-        if (path === `${project}/tickets` && method === "GET") {
-          return [200, list(stage === "cancelled" ? [ticket({ stage_id: "cancelled" })] : [])];
-        }
-        if (path === `${project}/read-state`) return [200, list([])];
-        if (path === `${project}/tickets/search`) return [200, list([])];
-        if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
-          const move = body as { stage_id?: string };
-          Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
-          return [200, ticket(opened)];
-        }
-        if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
-          return [200, ticket(opened)];
-        }
-        return undefined;
-      },
+  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise.
+  const serveEndStages = (opened: Record<string, unknown> = { stage_id: "cancelled" }) =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "cancelled",
+      counts: { open: 0, merged: 2, cancelled: 1 },
+      opened,
     });
-  }
 
   it("folds several end stages into one Finished strip that opens and folds them together", async () => {
     const recorded = serveEndStages();
@@ -1948,5 +1973,307 @@ describe("Factory end stages", () => {
     );
     // The refetched ticket has no finish, so the row goes.
     await waitFor(() => expect(within(panel).queryByTestId("factory-ticket-finished")).toBeNull());
+  });
+});
+
+describe("Factory board controls", () => {
+  afterEach(() => {
+    viewport.phone = false;
+    localStorage.clear();
+  });
+
+  /** Lays out the lanes side by side, so a drag can land on one. */
+  function layOutLanes() {
+    const boxes: Record<string, [number, number, number, number]> = {
+      "factory-lane-open": [0, 0, 200, 600],
+      "factory-lane-done": [300, 0, 200, 600],
+      "factory-ticket-card": [10, 60, 180, 60],
+    };
+    const labeled = Object.keys(boxes)
+      .map((id) => `[data-testid="${id}"]`)
+      .join(",");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // An element without a box of its own, such as the drag overlay, takes its content's.
+      const own = this.dataset.testid ?? this.querySelector<HTMLElement>(labeled)?.dataset.testid;
+      const [x, y, width, height] = boxes[own ?? ""] ?? [0, 0, 0, 0];
+      return {
+        x,
+        y,
+        left: x,
+        top: y,
+        width,
+        height,
+        right: x + width,
+        bottom: y + height,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+
+  // Each step renders before the next, as a real drag does, so the drop target is known.
+  async function dragCardToDone(card: HTMLElement) {
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+  }
+
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let that pass between tests.
+  function dragSettled() {
+    return act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 60);
+      });
+    });
+  }
+
+  it("lets an Editor drag a card to another stage, through the ticket's stage write", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "done" },
+      }),
+    );
+    // The drop doesn't also open the card it moved.
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
+  it("doesn't let a Viewer drag cards", async () => {
+    const recorded = serve({ owned: false, level: LEVEL_READ });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+  });
+
+  it("holds drags while a move is in flight, then shows its refusal or the moved card", async () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    let stageNow = "open";
+    let refuse!: (reply: Reply) => void;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, body, url) => {
+        if (path === `${project}/tickets` && method === "GET") {
+          const stage = url.searchParams.get("stage_id");
+          return [200, list(stage === stageNow ? [ticket({ stage_id: stageNow })] : [])];
+        }
+        if (path !== `${project}/tickets/${TICKET_ID}` || method !== "PATCH") return undefined;
+        if (recorded.filter((request) => request.method === "PATCH").length === 1) {
+          return new Promise<Reply>((resolve) => {
+            refuse = resolve;
+          });
+        }
+        stageNow = (body as { stage_id: string }).stage_id;
+        return [200, ticket({ stage_id: stageNow })];
+      },
+    });
+    const moves = () => recorded.filter((request) => request.method === "PATCH");
+    renderHome(true);
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await waitFor(() => expect(moves()).toHaveLength(1));
+    // A second drag waits for the first move's answer.
+    await dragCardToDone(card);
+    expect(moves()).toHaveLength(1);
+    await act(async () => {
+      refuse([403, { error: { code: "forbidden", message: "Not allowed to move it" } }]);
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t move Fix the login redirect: You can't do this: Not allowed to move it",
+    );
+    expect(within(open).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    await dragCardToDone(within(open).getByRole("link", { name: /Fix the login redirect/ }));
+    expect(moves()).toHaveLength(2);
+    const done = screen.getByRole("region", { name: "Done" });
+    await within(done).findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(open).queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+  });
+
+  it("collapses a lane to a strip, remembers it for the project, and expands it again", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    fireEvent.click(within(lane).getByRole("button", { name: "Collapse Open" }));
+    const strip = screen.getByRole("region", { name: "Open" });
+    expect(strip).toHaveAttribute("data-collapsed");
+    // The strip's control still says how many tickets it holds.
+    await waitFor(() =>
+      expect(within(strip).getByRole("button", { name: "Expand Open, 1" })).toHaveFocus(),
+    );
+    expect(
+      JSON.parse(localStorage.getItem(`omnigent.factoryBoard.collapsed.${PROJECT_ID}`) ?? "{}"),
+    ).toEqual({ open: true });
+    cleanup();
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const again = await screen.findByRole("region", { name: "Open" });
+    expect(again).toHaveAttribute("data-collapsed");
+    // A strip shows only the count, so it loads no cards until it opens.
+    const laneReads = () =>
+      recorded.filter((request) =>
+        request.path.startsWith(`/v1/projects/${PROJECT_ID}/tickets?stage_id=open`),
+      );
+    expect(laneReads()).toEqual([]);
+    fireEvent.click(within(again).getByRole("button", { name: /Expand Open/ }));
+    const opened = screen.getByRole("region", { name: "Open" });
+    expect(opened).not.toHaveAttribute("data-collapsed");
+    await within(opened).findByRole("link", { name: /Fix the login redirect/ });
+    expect(laneReads()).toHaveLength(1);
+  });
+
+  // Two active and two end stages, with the ticket in Open.
+  const serveTwoEnds = () =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "working", name: "Working", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "open",
+      counts: { open: 1 },
+    });
+
+  /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
+  function narrowBoard(px = 800) {
+    return vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "factory-ticket-board" ? px : 0;
+    });
+  }
+
+  it("keeps end lanes open when Finished opens on a narrow board, with its fold control", async () => {
+    serveTwoEnds();
+    const width = narrowBoard();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).not.toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
+    // An active lane makes the room instead.
+    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+    await waitFor(() =>
+      expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
+    );
+    width.mockRestore();
+  });
+
+  it.each([800, 532])(
+    "doesn't collapse an active lane when a drag shows the end lanes (%ipx)",
+    async (boardPx) => {
+      serveTwoEnds();
+      const width = narrowBoard(boardPx);
+      renderHome(true);
+      const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+        "link",
+        { name: /Fix the login redirect/ },
+      );
+      layOutLanes();
+      await act(async () => {
+        fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
+      expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute(
+        "data-collapsed",
+      );
+      expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
+      expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
+      });
+      await dragSettled();
+      width.mockRestore();
+    },
+  );
+
+  it("keeps the fold control on a first end lane someone collapsed", async () => {
+    localStorage.setItem(
+      `omnigent.factoryBoard.collapsed.${PROJECT_ID}`,
+      JSON.stringify({ merged: true }),
+    );
+    serveTwoEnds();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).toHaveAttribute("data-collapsed");
+    fireEvent.click(within(merged).getByRole("button", { name: "Fold finished stages" }));
+    expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
+  });
+
+  it("offers no lane collapse or drag while searching", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [200, { data: [ticket()], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments");
+    await screen.findByRole("region", { name: "Open" });
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
+    // The same drag that moves a card on the board leaves a search result where it is.
+    const lane = screen.getByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+  });
+
+  it("shows one stage at a time on phones, from tabs that remember the last one", async () => {
+    viewport.phone = true;
+    // The phone header shows the project's menu, whose actions come from the sidebar.
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
+    expect(await screen.findByText("No tickets")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+    cleanup();
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    expect(await screen.findByRole("tab", { selected: true })).toHaveTextContent("Done");
   });
 });

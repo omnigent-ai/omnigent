@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
-import { filterSessionScope, sessionVisibility } from "./sessionVisibility";
+import { filterSessionScope, sessionVisibility, viewerFromOwnedRows } from "./sessionVisibility";
 
 describe("frontend session scope", () => {
   it.each([
@@ -30,5 +30,15 @@ describe("frontend session scope", () => {
     ] as Conversation[];
     expect(filterSessionScope(rows, "mine", "alice").map((r) => r.id)).toEqual(["mine"]);
     expect(filterSessionScope(rows, "shared", "alice").map((r) => r.id)).toEqual(["shared"]);
+  });
+  it("names the viewer from owner-level rows that agree on their owner", () => {
+    const owned = { owner: "alice", permission_level: 4 };
+    expect(viewerFromOwnedRows([{ owner: null, permission_level: null }, owned, owned])).toBe(
+      "alice",
+    );
+    expect(viewerFromOwnedRows([owned, { owner: "bob", permission_level: 4 }])).toBeNull();
+    expect(viewerFromOwnedRows([{ owner: "bob", permission_level: 1 }])).toBeNull();
+    expect(viewerFromOwnedRows([{ owner: "bob", permission_level: null }])).toBeNull();
+    expect(viewerFromOwnedRows([])).toBeNull();
   });
 });

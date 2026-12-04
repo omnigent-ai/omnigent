@@ -6,10 +6,11 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import and_, asc, desc, func, or_, select
+from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     generate_file_id,
@@ -71,6 +72,40 @@ def _delete_rows_returning_orphans(
         if still_referenced is None:
             orphaned.append(blob_key)
     return orphaned
+
+
+def merge_file_metadata(
+    session: Session,
+    file_id: str,
+    session_id: str,
+    key: str,
+    changes: dict[str, Any],
+    *,
+    max_bytes: int,
+) -> StoredFile | None:
+    """Merge metadata in the caller's transaction after a locked scope check."""
+    with query_name_scope("omnigent.file_store.lock_file_by_id"):
+        row = session.scalar(
+            select(SqlFile)
+            .where(
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.id == file_id,
+                SqlFile.session_id == normalize_uuid(session_id),
+            )
+            .with_for_update()
+        )
+    if row is None or row.session_id != normalize_uuid(session_id):
+        return None
+    metadata = json.loads(row.source_metadata) if row.source_metadata else {}
+    nested = metadata.get(key)
+    merged = dict(nested) if isinstance(nested, dict) else {}
+    merged.update(changes)
+    metadata[key] = {name: value for name, value in merged.items() if value is not None}
+    encoded = json.dumps(metadata)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        raise ValueError("The file's metadata is too large to store")
+    row.source_metadata = encoded
+    return _to_entity(row)
 
 
 class SqlAlchemyFileStore(FileStore):
@@ -238,30 +273,20 @@ class SqlAlchemyFileStore(FileStore):
                 )
             else:
                 stmt = stmt.where(SqlFile.session_id == session_id)
-            if after:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == after,
+            for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
+                if not cursor_id:
+                    continue
+                cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
+                if cursor is None:
+                    return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlFile.created_at, SqlFile.id),
+                        (cursor.created_at, cursor.id),
+                        descending=descending,
                     )
-                    .scalar_subquery()
                 )
-                ts_cmp = SqlFile.created_at < sub if is_desc else SqlFile.created_at > sub
-                id_cmp = SqlFile.id < after if is_desc else SqlFile.id > after
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
-            if before:
-                sub = (
-                    select(SqlFile.created_at)
-                    .where(
-                        SqlFile.workspace_id == current_workspace_id(),
-                        SqlFile.id == before,
-                    )
-                    .scalar_subquery()
-                )
-                ts_cmp = SqlFile.created_at > sub if is_desc else SqlFile.created_at < sub
-                id_cmp = SqlFile.id > before if is_desc else SqlFile.id < before
-                stmt = stmt.where(or_(ts_cmp, and_(SqlFile.created_at == sub, id_cmp)))
             stmt = stmt.order_by(
                 sort_fn(SqlFile.created_at),
                 sort_fn(SqlFile.id),
@@ -277,6 +302,24 @@ class SqlAlchemyFileStore(FileStore):
                 last_id=entities[-1].id if entities else None,
                 has_more=has_more,
             )
+
+    def merge_source_metadata(
+        self,
+        file_id: str,
+        session_id: str,
+        key: str,
+        changes: dict[str, Any],
+        *,
+        max_bytes: int,
+    ) -> StoredFile | None:
+        """Merge *changes* into a session file's metadata dict. See base class for contract."""
+
+        def write(session: Session) -> StoredFile | None:
+            return merge_file_metadata(
+                session, file_id, session_id, key, changes, max_bytes=max_bytes
+            )
+
+        return run_write_transaction(self._session_immediate, "merge_file_metadata", write)
 
     def delete(
         self,

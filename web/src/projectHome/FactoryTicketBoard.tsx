@@ -1,13 +1,36 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { ChevronsLeftRightIcon, ChevronsRightLeftIcon } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
+import {
+  DndContext,
+  DragOverlay,
+  MouseSensor,
+  TouchSensor,
+  useDraggable,
+  useDroppable,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ChevronsLeftIcon,
+  ChevronsLeftRightIcon,
+  ChevronsRightIcon,
+  ChevronsRightLeftIcon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
@@ -20,6 +43,8 @@ import {
   getTicketSummary,
   listTickets,
   searchTickets,
+  updateTicket,
+  writeErrorMessage,
   type FactoryStage,
   type StageCount,
   type Ticket,
@@ -27,10 +52,18 @@ import {
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
+import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
+import {
+  BOARD_PADDING_PX,
+  collapsedLanes,
+  useLanePreferences,
+  usePhoneLane,
+} from "./factoryBoardLanes";
 import {
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
@@ -251,6 +284,7 @@ function FactoryProjectHome({
           projectId={projectId}
           projectName={projectName}
           stages={stages}
+          canEdit={canEditBoard(level)}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
           teamButton={
@@ -318,12 +352,16 @@ function FactoryProjectHome({
   );
 }
 
+/** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
+const DRAG_CLICK_SUPPRESS_MS = 250;
+
 function FactoryTicketBoard({
   teamButton,
   shareButton,
   projectId,
   projectName,
   stages,
+  canEdit,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -331,6 +369,8 @@ function FactoryTicketBoard({
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
+  /** Editors move cards between lanes by dragging them. */
+  canEdit: boolean;
   teamButton: ReactNode;
   shareButton: ReactNode;
   searchQuery: string;
@@ -359,10 +399,68 @@ function FactoryTicketBoard({
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
   const [finishedOpen, setFinishedOpen] = useState(false);
-  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen;
+  const phone = useIsMobileViewport();
+  const [dragged, setDragged] = useState<Ticket | null>(null);
+  // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
+  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen && dragged === null;
   const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
-  // The control a person used unmounts, so focus follows to the one that replaces it.
+  const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
+  );
+  const queryClient = useQueryClient();
+  // The same stage write as the panel's picker, which stays the keyboard way to move a ticket.
+  const move = useMutation({
+    mutationFn: ({ ticket, stageId }: { ticket: Ticket; stageId: string }) =>
+      updateTicket(projectId, ticket.id, { stage_id: stageId }),
+    onSettled: (_result, _error, { ticket }) => {
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
+    },
+  });
+  // Phones show one stage at a time, so there's nowhere to drag a card to.
+  const dragEnabled = canEdit && searchTerm === "" && !phone;
+  // A move in flight holds further drags, so its result or refusal is the one shown.
+  const dragHeld = move.isPending;
+  const [preferences, setCollapsed] = useLanePreferences(projectId);
   const laneRow = useRef<HTMLDivElement>(null);
+  // The lanes' row, inside its padding.
+  const boardWidth = useElementWidth(laneRow) - 2 * BOARD_PADDING_PX;
+  const fitted =
+    searchTerm === "" && !phone
+      ? collapsedLanes(
+          shown.map((stage) => stage.id),
+          preferences,
+          boardWidth > 0 ? boardWidth : null,
+          folded ? 1 : 0,
+          // End lanes someone opened stay open, so active lanes make room.
+          new Set(finishedOpen && ends.length > 1 ? ends.map((stage) => stage.id) : []),
+        )
+      : new Set<string>();
+  // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
+  // as strips, which take drops, so no open lane collapses mid-drag.
+  const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  const collapsed = dragLayout ?? fitted;
+  // Collapsing or opening a lane swaps its control, so focus follows to the new one.
+  const refocusLane = useRef<string | null>(null);
+  useEffect(() => {
+    const laneId = refocusLane.current;
+    if (laneId === null) return;
+    refocusLane.current = null;
+    laneRow.current
+      ?.querySelector<HTMLElement>(`[data-lane-toggle="${CSS.escape(laneId)}"]`)
+      ?.focus();
+  });
+  const toggleLane = (laneId: string, collapse: boolean) => {
+    refocusLane.current = laneId;
+    setCollapsed(laneId, collapse);
+  };
+  const [phoneLane, pickPhoneLane] = usePhoneLane(
+    projectId,
+    stages.map((stage) => stage.id),
+  );
+  // The control a person used unmounts, so focus follows to the one that replaces it.
   const refocus = useRef(false);
   useEffect(() => {
     if (!refocus.current) return;
@@ -397,59 +495,138 @@ function FactoryTicketBoard({
         )}
         {teamButton}
         {shareButton}
-      </div>
-      <div
-        role="region"
-        aria-label={`${projectName} ticket board`}
-        ref={laneRow}
-        data-testid="factory-ticket-board"
-        className="flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
-      >
-        {shown.map((stage) => {
-          const count = counts.get(stage.id);
-          const cancelled = stageOutcome(stages, stage) === "cancelled";
-          return searchTerm === "" ? (
-            <TicketLane
-              key={stage.id}
-              projectId={projectId}
-              stage={stage}
-              countLabel={count && formatCount(count)}
-              cancelled={cancelled}
-              onFold={stage === ends[0] ? foldFinished : undefined}
-              selectedTicketId={selectedTicketId}
-              overlayClearance={overlayClearance}
-            />
-          ) : (
-            <LaneShell
-              key={stage.id}
-              stage={stage}
-              countLabel={undefined}
-              overlayClearance={search.hasNextPage ? undefined : overlayClearance}
-            >
-              {search.data !== undefined && (
-                <TicketCards
-                  tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
-                  unread={[]}
-                  cancelled={cancelled}
-                  selectedTicketId={selectedTicketId}
-                  emptyLabel={
-                    search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
-                  }
-                />
-              )}
-              {search.isPending && (
-                <Spinner
-                  className="m-2 size-4 text-muted-foreground"
-                  aria-label={`Searching ${stage.name}`}
-                />
-              )}
-            </LaneShell>
-          );
-        })}
-        {folded && (
-          <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+        {move.isError && (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
+          </p>
         )}
       </div>
+      <DndContext
+        sensors={sensors}
+        onDragStart={({ active }) => {
+          move.reset();
+          const unfolding = folded ? ends.map((stage) => stage.id) : [];
+          setDragLayout(new Set([...fitted, ...unfolding]));
+          setDragged((active.data.current?.ticket as Ticket | undefined) ?? null);
+        }}
+        onDragCancel={() => {
+          setDragged(null);
+          setDragLayout(null);
+        }}
+        onDragEnd={({ over }) => {
+          const ticket = dragged;
+          setDragged(null);
+          setDragLayout(null);
+          dragEndedAt.current = Date.now();
+          const stageId = over?.data.current?.stageId as string | undefined;
+          if (ticket && stageId && stageId !== ticket.stage_id) move.mutate({ ticket, stageId });
+        }}
+      >
+        <div
+          role="region"
+          aria-label={`${projectName} ticket board`}
+          ref={laneRow}
+          data-testid="factory-ticket-board"
+          className={
+            phone && searchTerm === ""
+              ? "flex min-h-0 flex-1 flex-col"
+              : "flex min-h-0 flex-1 justify-center-safe gap-3 overflow-x-auto overflow-y-hidden px-4 pb-4"
+          }
+        >
+          {phone && searchTerm === "" && phoneLane !== null ? (
+            <LaneTabs
+              lanes={stages.map((stage) => {
+                const count = counts.get(stage.id);
+                return {
+                  id: stage.id,
+                  label: (
+                    <span className="flex items-center gap-1.5">
+                      <StageIcon stage={stage} />
+                      {stage.name}
+                    </span>
+                  ),
+                  count: count && formatCount(count),
+                };
+              })}
+              value={phoneLane}
+              onValueChange={pickPhoneLane}
+              componentId="factory_board.lane_tabs"
+              testIdPrefix="factory-lane-tab-"
+              renderLane={(laneId) => {
+                const stage = stages.find((candidate) => candidate.id === laneId)!;
+                return (
+                  <TicketLane
+                    inTab
+                    projectId={projectId}
+                    stage={stage}
+                    countLabel={undefined}
+                    cancelled={stageOutcome(stages, stage) === "cancelled"}
+                    selectedTicketId={selectedTicketId}
+                    overlayClearance={overlayClearance}
+                  />
+                );
+              }}
+            />
+          ) : (
+            shown.map((stage) => {
+              const count = counts.get(stage.id);
+              const cancelled = stageOutcome(stages, stage) === "cancelled";
+              return searchTerm === "" ? (
+                <TicketLane
+                  key={stage.id}
+                  projectId={projectId}
+                  stage={stage}
+                  countLabel={count && formatCount(count)}
+                  cancelled={cancelled}
+                  onFold={stage === ends[0] ? foldFinished : undefined}
+                  collapsed={collapsed.has(stage.id)}
+                  onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
+                  draggable={dragEnabled}
+                  dragHeld={dragHeld}
+                  suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
+                  selectedTicketId={selectedTicketId}
+                  overlayClearance={overlayClearance}
+                />
+              ) : (
+                <LaneShell
+                  key={stage.id}
+                  stage={stage}
+                  countLabel={undefined}
+                  overlayClearance={search.hasNextPage ? undefined : overlayClearance}
+                >
+                  {search.data !== undefined && (
+                    <TicketCards
+                      tickets={results.filter((ticket) => ticket.stage_id === stage.id)}
+                      unread={[]}
+                      cancelled={cancelled}
+                      selectedTicketId={selectedTicketId}
+                      emptyLabel={
+                        search.hasNextPage ? "No matching tickets yet" : "No matching tickets"
+                      }
+                    />
+                  )}
+                  {search.isPending && (
+                    <Spinner
+                      className="m-2 size-4 text-muted-foreground"
+                      aria-label={`Searching ${stage.name}`}
+                    />
+                  )}
+                </LaneShell>
+              );
+            })
+          )}
+          {folded && !(phone && searchTerm === "") && (
+            <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+          )}
+        </div>
+        <DragOverlay dropAnimation={null}>
+          {dragged && (
+            <div className="w-64 rotate-1 shadow-xl">
+              <TicketCard ticket={dragged} unread={false} cancelled={false} selected={false} />
+            </div>
+          )}
+        </DragOverlay>
+      </DndContext>
       {searchTerm !== "" && search.hasNextPage && (
         <div
           className="flex shrink-0 justify-center pb-4"
@@ -524,6 +701,12 @@ function TicketLane({
   countLabel,
   cancelled,
   onFold,
+  collapsed = false,
+  onCollapsedChange,
+  draggable = false,
+  dragHeld = false,
+  suppressClick,
+  inTab = false,
   selectedTicketId,
   overlayClearance,
 }: {
@@ -533,6 +716,16 @@ function TicketLane({
   cancelled: boolean;
   /** Folds this and the other end lanes back into the Finished strip. */
   onFold?: () => void;
+  /** Shown as a narrow strip, with its count and a way to open it. */
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
+  /** Its cards can be dragged to another lane. */
+  draggable?: boolean;
+  /** Dragging waits, as for a move still in flight. */
+  dragHeld?: boolean;
+  suppressClick?: () => boolean;
+  /** Fills a phone's lane tab, whose trigger already names it. */
+  inTab?: boolean;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
@@ -552,6 +745,8 @@ function TicketLane({
     },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
+    // A strip shows only the stage's count, so its cards load once it opens.
+    enabled: !collapsed,
   });
   const pages = lane.data?.pages ?? [];
   let content: ReactNode = (
@@ -559,6 +754,9 @@ function TicketLane({
       tickets={pages.flatMap((page) => page.tickets)}
       unread={pages.flatMap((page) => page.unread)}
       cancelled={cancelled}
+      draggable={draggable}
+      dragHeld={dragHeld}
+      suppressClick={suppressClick}
       selectedTicketId={selectedTicketId}
       emptyLabel="No tickets"
     />
@@ -582,6 +780,10 @@ function TicketLane({
       stage={stage}
       countLabel={countLabel}
       onFold={onFold}
+      collapsed={collapsed}
+      onCollapsedChange={onCollapsedChange}
+      droppable={draggable}
+      inTab={inTab}
       overlayClearance={overlayClearance}
     >
       {content}
@@ -618,26 +820,60 @@ function LaneShell({
   stage,
   countLabel,
   onFold,
+  collapsed = false,
+  onCollapsedChange,
+  droppable = false,
+  inTab = false,
   children,
   overlayClearance,
 }: {
   stage: FactoryStage;
   countLabel: string | undefined;
   onFold?: () => void;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
+  /** A dragged card can be dropped here, moving it to this stage. */
+  droppable?: boolean;
+  inTab?: boolean;
   children: ReactNode;
   overlayClearance?: string;
 }) {
-  return (
-    <section
-      aria-label={stage.name}
-      data-testid={`factory-lane-${stage.id}`}
-      className="flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl bg-muted/30 px-2 pt-2"
-    >
-      <div className="flex shrink-0 items-center gap-1 px-1.5 pt-1.5 pb-3">
-        <h2 className="flex min-w-0 flex-1 items-center justify-between text-sm font-medium text-muted-foreground">
-          <Badge className="border-transparent bg-muted text-foreground">{stage.name}</Badge>
+  const drop = useDroppable({
+    id: `lane:${stage.id}`,
+    data: { stageId: stage.id },
+    disabled: !droppable,
+  });
+  const dropTarget = droppable && drop.isOver;
+  if (collapsed) {
+    return (
+      <section
+        ref={drop.setNodeRef}
+        aria-label={stage.name}
+        data-testid={`factory-lane-${stage.id}`}
+        data-collapsed=""
+        className={cn(
+          "flex w-12 shrink-0 flex-col items-center rounded-xl bg-muted/30 py-2",
+          dropTarget && "ring-2 ring-primary",
+        )}
+      >
+        <Button
+          variant="ghost"
+          data-lane-toggle={stage.id}
+          aria-label={
+            countLabel === undefined
+              ? `Expand ${stage.name}`
+              : `Expand ${stage.name}, ${countLabel}`
+          }
+          title={`Expand ${stage.name}`}
+          className="h-auto flex-col gap-2 px-1 py-2 text-sm font-medium text-muted-foreground"
+          onClick={() => onCollapsedChange?.(false)}
+        >
+          <ChevronsRightIcon aria-hidden />
+          <StageIcon stage={stage} />
+          <span className="[writing-mode:vertical-rl]">{stage.name}</span>
           {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
-        </h2>
+        </Button>
+        {/* A collapsed first end lane keeps the control that folds Finished away. */}
         {onFold && (
           <Button
             variant="ghost"
@@ -650,7 +886,53 @@ function LaneShell({
             <ChevronsRightLeftIcon aria-hidden />
           </Button>
         )}
-      </div>
+      </section>
+    );
+  }
+  return (
+    <section
+      ref={drop.setNodeRef}
+      aria-label={inTab ? undefined : stage.name}
+      data-testid={`factory-lane-${stage.id}`}
+      className={cn(
+        inTab
+          ? "flex min-h-0 flex-1 flex-col px-4 pt-3"
+          : "flex max-w-[calc(440px+1rem)] min-w-52 flex-1 basis-0 flex-col rounded-xl bg-muted/30 px-2 pt-2",
+        dropTarget && "ring-2 ring-primary",
+      )}
+    >
+      {!inTab && (
+        <div className="flex shrink-0 items-center gap-1 px-1.5 pt-1.5 pb-3">
+          <h2 className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm font-medium text-muted-foreground">
+            <StageBadge stage={stage} showInstructions />
+            {countLabel !== undefined && <span className="tabular-nums">{countLabel}</span>}
+          </h2>
+          {onFold && (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              data-fold-finished=""
+              aria-label="Fold finished stages"
+              title="Fold finished stages"
+              onClick={onFold}
+            >
+              <ChevronsRightLeftIcon aria-hidden />
+            </Button>
+          )}
+          {onCollapsedChange && (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              data-lane-toggle={stage.id}
+              aria-label={`Collapse ${stage.name}`}
+              title={`Collapse ${stage.name}`}
+              onClick={() => onCollapsedChange(true)}
+            >
+              <ChevronsLeftIcon aria-hidden />
+            </Button>
+          )}
+        </div>
+      )}
       <div
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
@@ -665,6 +947,9 @@ function TicketCards({
   tickets,
   unread,
   cancelled = false,
+  draggable = false,
+  dragHeld = false,
+  suppressClick,
   selectedTicketId,
   emptyLabel,
 }: {
@@ -672,6 +957,10 @@ function TicketCards({
   unread: string[];
   /** The lane is a cancelled end stage. */
   cancelled?: boolean;
+  /** Each card can be dragged to another lane. */
+  draggable?: boolean;
+  dragHeld?: boolean;
+  suppressClick?: () => boolean;
   selectedTicketId: string | null;
   emptyLabel: string;
 }) {
@@ -682,15 +971,62 @@ function TicketCards({
     <ul className="flex flex-col gap-3">
       {tickets.map((ticket) => (
         <li key={ticket.id}>
-          <TicketCard
-            ticket={ticket}
-            unread={unread.includes(ticket.id)}
-            cancelled={cancelled}
-            selected={ticket.id === selectedTicketId}
-          />
+          {draggable ? (
+            <DraggableTicketCard
+              ticket={ticket}
+              unread={unread.includes(ticket.id)}
+              cancelled={cancelled}
+              selected={ticket.id === selectedTicketId}
+              held={dragHeld}
+              suppressClick={suppressClick}
+            />
+          ) : (
+            <TicketCard
+              ticket={ticket}
+              unread={unread.includes(ticket.id)}
+              cancelled={cancelled}
+              selected={ticket.id === selectedTicketId}
+            />
+          )}
         </li>
       ))}
     </ul>
+  );
+}
+
+/** A card an Editor drags to another lane; it keeps its link, and a drop doesn't open it. */
+function DraggableTicketCard({
+  suppressClick,
+  held = false,
+  ...card
+}: {
+  ticket: Ticket;
+  unread: boolean;
+  cancelled: boolean;
+  selected: boolean;
+  /** Stays mounted but can't be picked up, so a move in flight keeps its focus. */
+  held?: boolean;
+  suppressClick?: () => boolean;
+}) {
+  const { setNodeRef, listeners, isDragging } = useDraggable({
+    id: card.ticket.id,
+    data: { ticket: card.ticket },
+    disabled: held,
+  });
+  return (
+    <TicketCard
+      {...card}
+      linkRef={setNodeRef}
+      // Listeners only: the card keeps its link semantics rather than dnd-kit's button role.
+      linkProps={{
+        ...listeners,
+        draggable: false,
+        onClick: (event) => {
+          if (suppressClick?.()) event.preventDefault();
+        },
+      }}
+      dragging={isDragging}
+    />
   );
 }
 
@@ -699,15 +1035,23 @@ function TicketCard({
   unread,
   cancelled,
   selected,
+  linkRef,
+  linkProps,
+  dragging = false,
 }: {
   ticket: Ticket;
   unread: boolean;
   cancelled: boolean;
   selected: boolean;
+  linkRef?: (element: HTMLElement | null) => void;
+  linkProps?: Omit<ComponentProps<"a">, "ref" | "href">;
+  dragging?: boolean;
 }) {
   const needsPerson = ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL);
   return (
     <Link
+      {...linkProps}
+      ref={linkRef}
       to={projectTicketPanelSearch(ticket.id)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
@@ -716,6 +1060,7 @@ function TicketCard({
         "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
         cancelled && "bg-muted/40 text-muted-foreground",
         selected && "ring-2 ring-primary",
+        dragging && "opacity-40",
       )}
     >
       <span className="flex items-start gap-2">
