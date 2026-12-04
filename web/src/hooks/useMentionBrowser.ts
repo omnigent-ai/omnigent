@@ -19,6 +19,7 @@ import {
   mentionItemPath,
   mentionMarkerFor,
   mentionTokenAtCaret,
+  matchesMentionToken,
   mergeTaggedDrafts,
   newFileMentionToken,
   NO_SESSION_MENTIONS,
@@ -642,10 +643,13 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       const session = copiedSession && findSession?.(copiedSession.id);
       const existing = session && live.sessions.find((item) => item.id === session.id);
       return {
-        file: fileMentionsEnabled && file && label === fileMentionToken(file) ? file : undefined,
+        file:
+          fileMentionsEnabled && file && matchesMentionToken(file, label)
+            ? { ...file, token: label }
+            : undefined,
         session:
           session &&
-          label === sessionMentionToken(session, []) &&
+          matchesMentionToken(session, label) &&
           (!existing || sessionTagToken(existing) === label)
             ? (existing ?? { ...session, token: label })
             : undefined,
