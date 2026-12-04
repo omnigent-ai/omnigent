@@ -11,6 +11,7 @@ import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AppShell } from "@/shell/AppShell";
+import { useSettingsRoute } from "@/shell/settingsNav";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
@@ -22,7 +23,7 @@ import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
 // kept mounted across a param change (ChatPage across `/` ↔ `/c/:id`) still emits
 // one view per destination under the same id.
 //
-// SettingsPage and TasksPage own their page-view IDs because their section
+// SettingsRoute and TasksPage own their page-view IDs because their section
 // depends on route/query parameters.
 function withPageView<P extends object>(id: string, Component: ComponentType<P>): ComponentType<P> {
   return function WithPageView(props: P) {
@@ -179,6 +180,22 @@ function AppRedirect({ to }: { to: string }) {
     navigate({ pathname: to, search, hash }, { replace: true });
   }, [navigate, to, search, hash]);
   return null;
+}
+
+// Bare /settings renders General at once and canonicalizes the URL afterwards. A
+// redirect-only route would paint an empty outlet beside the swapped settings nav.
+function SettingsRoute({ canonicalPath }: { canonicalPath: string }) {
+  const { section: sectionSegment } = useParams<{ section?: string }>();
+  const { section } = useSettingsRoute();
+  const canonical = sectionSegment !== undefined;
+  // One view per section; `section` is a closed union, so the id carries no PII.
+  useOmnigentPageView(canonical ? `settings.${section}` : null);
+  return (
+    <>
+      {!canonical && <AppRedirect to={canonicalPath} />}
+      <SettingsPage />
+    </>
+  );
 }
 
 interface AppProps {
@@ -401,16 +418,13 @@ function AppRoutes({ basename }: AppProps) {
               </FeatureGatedPage>
             }
           />
-          {/* Settings renders into the chat outlet so the conversations
-              sidebar stays put — entering settings only swaps the card's
-              content (the section nav) and the main area. The active section
-              is carried in the URL (/settings/<section>); bare /settings
-              redirects to the canonical General section. */}
+          {/* Settings renders into the shell outlet, so the sidebar stays mounted
+              and swaps to the section nav. The URL carries the section; bare
+              /settings shows General and is replaced with /settings/general. */}
           <Route
-            path={`${prefix}/settings`}
-            element={<AppRedirect to={`${prefix}/settings/general`} />}
+            path={`${prefix}/settings/:section?/:subSection?`}
+            element={<SettingsRoute canonicalPath={`${prefix}/settings/general`} />}
           />
-          <Route path={`${prefix}/settings/:section/:subSection?`} element={<SettingsPage />} />
           <Route path={`${prefix}/extensions/:extensionId/*`} element={<ExtensionPageRoute />} />
           {/* Members / Policies are now settings sub-categories
               (/settings/members, /settings/policies) so entering them

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { setOmnigentHostConfig } from "@/lib/host";
+import type * as AnalyticsModule from "@/lib/analytics";
 import { RoutingProvider, basenamedRouting, reactRouterRouting } from "@/lib/routing";
 
 vi.mock("@/lib/analytics", () => ({
@@ -533,10 +535,24 @@ describe("Settings routes", () => {
     });
   });
 
-  it("redirects bare settings to the canonical General section", async () => {
-    renderRoute("/settings");
+  it("redirects bare settings to General and reports one page view", async () => {
+    const actual = await vi.importActual<typeof AnalyticsModule>("@/lib/analytics");
+    vi.mocked(useOmnigentPageView).mockImplementation(actual.useOmnigentPageView);
+    const analytics = vi.fn(() => screen.queryByTestId("settings-location")?.textContent);
+    setOmnigentHostConfig({ analytics });
+    try {
+      renderRoute("/settings");
 
-    expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/general");
+      expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/general");
+      expect(analytics).toHaveBeenCalledExactlyOnceWith({
+        type: "page_view",
+        pageId: "settings.general",
+      });
+      expect(analytics).toHaveReturnedWith("/settings/general");
+    } finally {
+      setOmnigentHostConfig({});
+      vi.mocked(useOmnigentPageView).mockReset();
+    }
   });
 
   it("preserves an explicit settings section", async () => {
