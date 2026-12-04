@@ -1,6 +1,7 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 
@@ -77,6 +78,16 @@ export interface FactorySpend {
   total_micros: number;
   approximate: boolean;
   approximation_reasons: string[];
+}
+
+/** Display the beta API's integer millionths of a US dollar. */
+export function formatMicroUsd(micros: number): string {
+  return formatSessionCostUsd(micros / 1_000_000);
+}
+
+/** Display an API epoch day as an ISO date, independent of the viewer's time zone. */
+export function formatUtcDay(day: number): string {
+  return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
 export interface TicketLabel {

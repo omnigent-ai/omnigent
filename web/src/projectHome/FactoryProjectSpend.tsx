@@ -1,8 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { factoryKeys, getFactorySpend } from "@/lib/factoryApi";
-import { formatSessionCostUsd } from "@/lib/formatCost";
+import { factoryKeys, formatMicroUsd, formatUtcDay, getFactorySpend } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 
 const SPEND_DAYS = 7;
@@ -34,7 +33,8 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
     );
   }
   const data = spend.data;
-  const label = `${data.approximate ? "Approximate spend" : "Spend"}: ${formatSessionCostUsd(data.total_micros / 1_000_000)} · 7 days`;
+  const unreadable = data.approximation_reasons.includes("unreadable_totals");
+  const label = `${data.approximate ? "Approximate spend" : "Spend"}: ${formatMicroUsd(data.total_micros)} · ${SPEND_DAYS} days`;
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -43,7 +43,7 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" aria-label="Project spend">
-        <h2 className="font-medium">Project spend · last 7 days</h2>
+        <h2 className="font-medium">Project spend · last {SPEND_DAYS} days</h2>
         <table className="w-full text-xs tabular-nums">
           <thead>
             <tr>
@@ -58,19 +58,21 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
           <tbody>
             {data.by_day.map(({ day, micros }) => (
               <tr key={day}>
-                <td>{new Date(day * 86_400_000).toISOString().slice(0, 10)}</td>
-                <td className="text-right">{formatSessionCostUsd(micros / 1_000_000)}</td>
+                <td>{formatUtcDay(day)}</td>
+                <td className="text-right">{formatMicroUsd(micros)}</td>
               </tr>
             ))}
           </tbody>
         </table>
-        {data.total_micros === 0 && <p className="text-xs">No spend recorded in this window.</p>}
+        {data.total_micros === 0 && !unreadable && (
+          <p className="text-xs">No spend recorded in this window.</p>
+        )}
         {data.approximate && (
           <p className="text-xs text-muted-foreground">
             Approximate totals; some usage may not have been collected. Today is still in progress.
           </p>
         )}
-        {data.approximation_reasons.includes("unreadable_totals") && (
+        {unreadable && (
           <p className="text-xs text-muted-foreground">
             Some recorded totals could not be read and are excluded.
           </p>

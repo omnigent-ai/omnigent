@@ -652,11 +652,12 @@ describe("Factory project spend", () => {
   });
 
   it.each([
-    [0, "$0.00"],
-    [123, "<$0.01"],
+    [0, "$0.00", false],
+    [123, "<$0.01", false],
+    [0, "$0.00", true],
   ] as const)(
     "formats %s micro-dollars and distinguishes an empty window",
-    async (micros, amount) => {
+    async (micros, amount, unreadable) => {
       serve({
         owned: true,
         level: LEVEL_READ,
@@ -672,7 +673,9 @@ describe("Factory project spend", () => {
                     day,
                     micros: day === spend.last_day ? micros : 0,
                   })),
-                  approximation_reasons: ["lossy_collection"],
+                  approximation_reasons: unreadable
+                    ? ["lossy_collection", "unreadable_totals"]
+                    : ["lossy_collection"],
                 },
               ]
             : undefined,
@@ -683,9 +686,9 @@ describe("Factory project spend", () => {
       );
       const details = await screen.findByRole("dialog", { name: "Project spend" });
       expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
-        micros === 0,
+        micros === 0 && !unreadable,
       );
-      expect(details).not.toHaveTextContent("could not be read");
+      expect(details.textContent?.includes("could not be read")).toBe(unreadable);
     },
   );
 
