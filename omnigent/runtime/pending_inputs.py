@@ -898,6 +898,7 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    report_ambiguity: bool = False,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -924,6 +925,8 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them; see :func:`_is_command_entry`.
+    :param report_ambiguity: Mark duplicate normalized matches in ``match_method``
+        without changing normal queue consumption. This is checked under the queue lock.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -983,6 +986,19 @@ def resolve_matching_text(
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
+        if report_ambiguity:
+            matches = 0
+            for _pid, entry in candidates:
+                plain = _collapse_whitespace(_content_text(entry.content))
+                attachments = _attachment_count(entry.content)
+                if plain == exact_needle or (
+                    attachments
+                    and plain
+                    and _collapse_whitespace(_strip_generated_markers(text, attachments)) == plain
+                ):
+                    matches += 1
+            if matches > 1:
+                match_method = f"ambiguous_{match_method}"
         # Bound one drain's work: report at most a cap's worth of skipped
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an

@@ -864,3 +864,54 @@ async def test_stage_cursors_are_deterministic_and_reject_invalid_or_stale_pages
     assert edited.status_code == 200, edited.text
     stale = await board.client.get(url, headers=board.agent, params={"after": cursor})
     assert stale.status_code == 400, stale.text
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+async def test_an_outstanding_slack_input_refuses_the_otherwise_allowed_intake_read(
+    board: Board,
+    db_uri: str,
+    transport: str,
+) -> None:
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+
+    # A foreign target's owner cannot turn off the source owner's cap.
+    board.client._transport.app.state.factory_forwarded_caps_enabled_for = lambda owner: (
+        owner == ALICE
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    # The fixture grants both projects and marks this session as the active Lead.
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    if transport == "http":
+        assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert not failed, output
+    reserve_input(store, board.session_id, "a" * 32, LEVEL_EDIT)
+    if transport == "http":
+        response = await board.client.get(board.url("get"), headers=board.agent)
+        assert response.status_code == 403, response.text
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert failed and "active Lead" in output, output
+        before = board.factory.tickets.list_tickets(board.target).items
+        failed, output = await _call(
+            board.client,
+            board.agent,
+            "project_ticket_file",
+            project_id=board.target,
+            title="Must not file",
+        )
+        assert failed and "Capped turns cannot file" in output, output
+        assert board.factory.tickets.list_tickets(board.target).items == before
+    finish_input(store, board.session_id, "a" * 32)
+    if transport == "http":
+        assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert not failed, output

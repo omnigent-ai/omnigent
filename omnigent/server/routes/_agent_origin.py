@@ -94,6 +94,7 @@ def resolve_agent_origin(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> AgentOrigin:
     """Verify the session and runner an agent's request claims to come from.
 
@@ -134,7 +135,7 @@ def resolve_agent_origin(
                 conversation_store,
                 permission_store,
                 allow_inactive=allow_inactive,
-                label_keys=(_TURN_LEVEL_CAP_LABEL,),
+                label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
             )
         except OmnigentError:
             return None
@@ -278,6 +279,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -306,6 +308,7 @@ def require_agent_origin(
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
+        extra_label_keys=extra_label_keys,
     )
     request.state.verified_agent_origin = origin
     if origin.missing is not None:

@@ -1,0 +1,500 @@
+"""Durable outstanding-input caps, independent of turn order or process-local state."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from starlette.datastructures import Headers
+
+from omnigent.errors import OmnigentError
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.factory_turn_cap import (
+    MAX_OUTSTANDING_INPUTS,
+    collapse_inputs,
+    effective_level_cap,
+    entries,
+    finish_input,
+    reserve_input,
+    terminal_input,
+)
+from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
+
+
+@pytest.fixture
+def capped_input(db_uri: str) -> tuple[SqlAlchemyConversationStore, str]:
+    store = SqlAlchemyConversationStore(db_uri)
+    return store, store.create_conversation(agent_id="a" * 32).id
+
+
+@pytest.mark.parametrize("session_cap,actor_cap", [(None, None), (1, None), (None, "1")])
+def test_one_effective_cap_preserves_every_lower_level(session_cap, actor_cap):
+    labels = {FORWARDED_INPUT_CAP_LABEL: json.dumps({"a" * 32: LEVEL_EDIT})}
+    if session_cap is not None:
+        labels[TURN_LEVEL_CAP_LABEL] = str(session_cap)
+    assert effective_level_cap(
+        labels, forwarded=True, actor={"level_cap": actor_cap} if actor_cap else None
+    ) == (LEVEL_READ if session_cap or actor_cap else LEVEL_EDIT)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "",
+        "[]",
+        '{"bad":2}',
+        '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":true}',
+        '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":3}',
+    ],
+)
+def test_damaged_outstanding_metadata_refuses(written: str):
+    with pytest.raises(OmnigentError, match="cannot be saved or read"):
+        effective_level_cap({FORWARDED_INPUT_CAP_LABEL: written}, forwarded=True)
+    assert effective_level_cap({FORWARDED_INPUT_CAP_LABEL: written}, forwarded=False) is None
+
+
+def test_cas_retry_keeps_a_concurrent_input(capped_input, db_uri, monkeypatch):
+    store, sid = capped_input
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    other_replica = SqlAlchemyConversationStore(db_uri)
+    replace = store.replace_label_if
+    raced = False
+
+    def replace_after_another_writer(*args, **kwargs):
+        nonlocal raced
+        if not raced:
+            raced = True
+            reserve_input(other_replica, sid, "b" * 32, LEVEL_EDIT)
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(store, "replace_label_if", replace_after_another_writer)
+    finish_input(store, sid, "a" * 32)
+    assert entries(
+        other_replica.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)).get(FORWARDED_INPUT_CAP_LABEL)
+    ) == {"b" * 32: LEVEL_EDIT}
+    finish_input(other_replica, sid, "a" * 32)
+    assert entries(
+        store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)).get(FORWARDED_INPUT_CAP_LABEL)
+    ) == {"b" * 32: LEVEL_EDIT}
+
+
+def test_stale_entries_count_toward_the_bound(capped_input):
+    store, sid = capped_input
+    # Maximum-width opaque markers and full input ids share the six-entry budget.
+    full = {
+        ("@" if n % 2 else "") + f"{n:032x}": LEVEL_EDIT for n in range(MAX_OUTSTANDING_INPUTS)
+    }
+    written = json.dumps(full, separators=(",", ":"))
+    assert MAX_OUTSTANDING_INPUTS == 6 and len(written) <= 256
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: written})
+    with pytest.raises(OmnigentError, match="Starting the Lead again"):
+        reserve_input(store, sid, "f" * 32, LEVEL_EDIT)
+    assert (
+        entries(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL])
+        == full
+    )
+
+
+def test_a_serialized_size_overflow_is_retryable_without_a_partial_write(
+    capped_input, monkeypatch
+):
+    from omnigent.errors import ErrorCode
+    from omnigent.server import factory_turn_cap
+
+    store, sid = capped_input
+    monkeypatch.setattr(factory_turn_cap, "LABEL_VALUE_MAX_LEN", 1)
+    with pytest.raises(OmnigentError) as refused:
+        reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    assert refused.value.code == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
+
+
+def test_a_candidate_keeps_the_lowest_cap_and_makes_room_for_another_forward(capped_input):
+    store, sid = capped_input
+    for n in range(MAX_OUTSTANDING_INPUTS):
+        reserve_input(store, sid, f"{n:032x}", LEVEL_READ if n == 0 else LEVEL_EDIT)
+    marker = "@" + "a" * 32
+    collapse_inputs(store, sid, [f"{n:032x}" for n in range(MAX_OUTSTANDING_INPUTS)], marker)
+    assert entries(
+        store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    ) == {marker: LEVEL_READ}
+    # One full marker plus five full stable ids still fits the existing label.
+    for n in range(6, 11):
+        reserve_input(store, sid, f"{n:032x}", LEVEL_EDIT)
+    written = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    assert len(written) <= 256 and len(entries(written)) == MAX_OUTSTANDING_INPUTS
+    with pytest.raises(OmnigentError):
+        reserve_input(store, sid, "f" * 32, LEVEL_EDIT)
+    finish_input(store, sid, "a" * 32)  # A receipt for an old full id proves no finality.
+    assert marker in entries(
+        store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    )
+    finish_input(store, sid, marker)
+    reserve_input(store, sid, "f" * 32, LEVEL_EDIT)
+    assert (
+        effective_level_cap(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)), forwarded=True)
+        == LEVEL_EDIT
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", ["factory", "owner", "switch"])
+async def test_an_end_while_off_does_no_cap_io_and_leaves_a_safe_overcap(
+    capped_input, db_uri, off
+):
+    store, sid = capped_input
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            factory=SimpleNamespace(
+                may_be_enabled=lambda: off != "factory", enabled_for=lambda _owner: off != "owner"
+            ),
+            factory_forwarded_caps_enabled_for=lambda _owner: off != "switch",
+        )
+    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        for event in (
+            {"type": "response.completed", "input_stable_id": "a" * 32},
+            {
+                "type": "input.native_turn_candidate",
+                "input_ids": ["a" * 32],
+                "marker": "@" + "b" * 32,
+            },
+            {"type": "input.native_turn_ended", "input_stable_id": "a" * 32},
+        ):
+            await terminal_input(app, store, sid, event, "owner@example.com")
+    assert statements == []
+    restored = SqlAlchemyConversationStore(db_uri).get_conversation(sid)
+    assert restored is not None
+    assert effective_level_cap(restored.labels, forwarded=True) == LEVEL_EDIT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["completed", "failed", "cancelled", "incomplete"])
+async def test_only_its_own_terminal_event_clears_an_input_on_another_replica(
+    capped_input, db_uri, end
+):
+    store, sid = capped_input
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    reserve_input(store, sid, "b" * 32, LEVEL_EDIT)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
+            factory_forwarded_caps_enabled_for=lambda _owner: True,
+        )
+    )
+    replica = SqlAlchemyConversationStore(db_uri)
+    for event in (
+        {"type": "response.in_progress", "input_stable_id": "a" * 32},
+        {"type": "response.completed"},
+        {"type": "response.completed", "input_stable_id": "c" * 32},
+    ):
+        await terminal_input(app, replica, sid, event, "owner@example.com")
+    assert (
+        len(
+            entries(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL])
+        )
+        == 2
+    )
+    for _ in range(2):
+        await terminal_input(
+            app,
+            replica,
+            sid,
+            {"type": f"response.{end}", "input_stable_id": "a" * 32},
+            "owner@example.com",
+        )
+    assert entries(
+        store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    ) == {"b" * 32: LEVEL_EDIT}
+    await terminal_input(
+        app,
+        replica,
+        sid,
+        {"type": f"response.{end}", "input_stable_id": "b" * 32},
+        "owner@example.com",
+    )
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
+
+
+@pytest.mark.asyncio
+async def test_unsavable_cap_refuses_before_the_input_is_saved(capped_input, monkeypatch):
+    store, sid = capped_input
+    inputs = ManagedStartupInputs(store, None)
+    monkeypatch.setattr(store, "replace_label_if", lambda *args, **kwargs: False)
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Investigate."}]},
+    )
+    with pytest.raises(OmnigentError, match="cannot be saved or read"):
+        await inputs.enqueue(
+            sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+        )
+    assert store.list_pending_inputs(sid) == []
+
+
+@pytest.mark.asyncio
+async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
+    capped_input, db_uri
+):
+    store, sid = capped_input
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Investigate."}],
+            "startup_options": {"factory_level_cap": LEVEL_READ},
+        },
+    )
+    saved = await ManagedStartupInputs(store, None).enqueue(
+        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+    )
+    replica = SqlAlchemyConversationStore(db_uri)
+    recovered = ManagedStartupInputs(replica, None)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
+            factory_forwarded_caps_enabled_for=lambda _owner: True,
+        )
+    )
+    observed = []
+
+    async def dispatch(context, session_id, body):
+        assert context.factory_level_cap == LEVEL_EDIT
+        assert await context.claim(replica, session_id)
+        observed.append(
+            entries(
+                replica.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+            )
+        )
+        return {"queued": True, "item_id": saved.id}
+
+    recovered.dispatch = dispatch
+    [restored] = replica.list_pending_inputs(sid)
+    assert restored.data.startup_options.factory_level_cap == LEVEL_EDIT
+    await recovered._deliver(app, sid, restored)
+    assert observed == [{saved.id: LEVEL_EDIT}]
+    await recovered.shutdown()
+
+
+@pytest.mark.parametrize("session_cap", [None, LEVEL_READ])
+def test_a_fork_drops_stale_inputs_but_keeps_the_immutable_session_cap(capped_input, session_cap):
+    from omnigent.server.session_level_cap import continuation_level_cap
+
+    store, sid = capped_input
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    if session_cap is not None:
+        store.set_labels(sid, {TURN_LEVEL_CAP_LABEL: str(session_cap)})
+    source = store.get_conversation(sid)
+    cap = continuation_level_cap(source)
+    continued = store.fork_conversation(
+        sid,
+        continue_source=True,
+        extra_labels={TURN_LEVEL_CAP_LABEL: str(cap)} if cap is not None else {},
+    )
+    assert FORWARDED_INPUT_CAP_LABEL not in continued.labels
+    assert effective_level_cap(continued.labels, forwarded=True) == session_cap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exact", ["matched", "fifo-fallback", "duplicate"])
+async def test_only_an_exact_native_mirror_can_attribute_a_receipt(capped_input, exact):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+
+    store, sid = capped_input
+    input_id = uuid4().hex
+    pending_id = pending_inputs.record(
+        sid, [{"type": "input_text", "text": "Queued prompt"}], stable_id=input_id
+    )
+    duplicate_input_id = uuid4().hex
+    duplicate = (
+        pending_inputs.record(
+            sid, [{"type": "input_text", "text": "Queued prompt"}], stable_id=duplicate_input_id
+        )
+        if exact == "duplicate"
+        else None
+    )
+    reserve_input(store, sid, input_id, LEVEL_EDIT)
+    if duplicate is not None:
+        reserve_input(store, sid, duplicate_input_id, LEVEL_EDIT)
+    before = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))
+    receipt = AsyncMock()
+    try:
+        await _persist_external_conversation_item(
+            sid,
+            store.get_conversation(sid),
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "source_id": uuid4().hex,
+                    "response_id": "native-turn",
+                    "item_data": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": "Different native text"
+                                if exact == "fifo-fallback"
+                                else "Queued prompt",
+                            }
+                        ],
+                    },
+                },
+            ),
+            store,
+            enabled=False,
+            on_input_receipt=receipt,
+        )
+        assert receipt.await_args_list == ([((input_id,), {})] if exact == "matched" else [])
+        assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == before
+    finally:
+        pending_inputs.resolve(sid, pending_id)
+        if duplicate is not None:
+            pending_inputs.resolve(sid, duplicate)
+
+
+@pytest.mark.asyncio
+async def test_client_input_options_cannot_introduce_a_cap(capped_input):
+    from omnigent.session_level_cap import reject_level_cap_labels
+
+    store, sid = capped_input
+    with pytest.raises(OmnigentError, match="server-internal"):
+        reject_level_cap_labels([FORWARDED_INPUT_CAP_LABEL])
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Ordinary input"}],
+            "startup_options": {"factory_level_cap": LEVEL_EDIT},
+        },
+    )
+    inputs = ManagedStartupInputs(store, None)
+    saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
+    assert saved.data.startup_options.factory_level_cap is None
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-sdk", "codex-native", "claude-native"])
+async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_no_off_io(
+    app,
+    capped_input,
+    monkeypatch,
+    harness,
+):
+    from omnigent.server.routes._sessions import helpers, orchestration
+
+    store, sid = capped_input
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    monkeypatch.setattr(
+        app.state,
+        "factory",
+        SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
+    )
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: True)
+    monkeypatch.setattr(app.state.runner_router, "runner_owner", lambda _runner: None)
+    monkeypatch.setattr(helpers, "_resolve_harness", lambda *args, **kwargs: harness)
+    hook = orchestration._relay_input_terminal_hook
+    assert hook is not None
+    receipt = {"type": "response.completed", "input_stable_id": "a" * 32}
+    await hook(sid, receipt, store, "runner")
+    assert bool(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))) is (harness != "claude-sdk")
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: False)
+    from omnigent.inner.executor import NativeTurnAcceptance
+    from omnigent.native.input_completion import arm, disarm, observe
+    from omnigent.runner.native_input_completion import NativeInputCompletions
+
+    # A previously armed runner cannot observe the flag flip, but the server can.
+    mappings = NativeInputCompletions()
+    mappings.accept_codex(sid, NativeTurnAcceptance(sid, "thread", "codex_turn"), "a" * 32)
+    reports = []
+    arm(
+        sid,
+        lambda _kind, evidence: reports.extend(
+            mappings.end_codex(sid, {**evidence, "native_turn_ended": True})
+        ),
+    )
+    try:
+        observe(sid, "codex_end", {"status": "idle", "response_id": "codex_turn"})
+    finally:
+        disarm(sid)
+    assert len(reports) == 1
+    with recorded_statements(engines=[store._engine]) as statements:
+        for report in reports:
+            await hook(sid, report, store, "runner")
+        await hook(sid, receipt, store, "runner")
+        await hook(
+            sid, {"type": "input.native_turn_ended", "input_stable_id": "a" * 32}, store, "runner"
+        )
+    assert statements == []
+    monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: True)
+    await hook(
+        sid,
+        receipt
+        if harness == "claude-sdk"
+        else {"type": "input.native_turn_ended", "input_stable_id": "a" * 32},
+        store,
+        "runner",
+    )
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["armed", "unarmed", "off"])
+async def test_a_receipt_callback_requires_the_loaded_cap_and_both_gates(
+    client, app, capped_input, monkeypatch, gate
+):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from omnigent.runtime import pending_inputs
+    from omnigent.server import factory_turn_cap
+    from omnigent.server.routes.sessions import routes_events
+
+    store, sid = capped_input
+    input_id = uuid4().hex
+    if gate != "unarmed":
+        reserve_input(store, sid, input_id, LEVEL_EDIT)
+    monkeypatch.setattr(factory_turn_cap, "enabled", lambda *_args: gate != "off")
+    callback = AsyncMock()
+    monkeypatch.setattr(routes_events, "_forward_session_change_to_runner", callback)
+    pending_id = pending_inputs.record(
+        sid, [{"type": "input_text", "text": "Exact input"}], stable_id=input_id
+    )
+    try:
+        response = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "source_id": "native-source",
+                    "response_id": "native-turn",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Exact input"}],
+                    },
+                },
+            },
+        )
+        assert response.is_success, response.text
+        assert callback.await_count == (1 if gate == "armed" else 0)
+        if gate == "armed":
+            assert callback.call_args.args[2] == {
+                "type": "factory_input_receipt",
+                "input_stable_id": input_id,
+                "source_id": "native-source",
+            }
+    finally:
+        pending_inputs.resolve(sid, pending_id)

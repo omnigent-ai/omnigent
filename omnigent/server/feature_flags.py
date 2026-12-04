@@ -77,6 +77,7 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
 
 
 class FeatureIntent(StrEnum):
@@ -480,6 +481,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "hides notification_batch metadata. Keep compatible readers during rollback "
             "until writers are fenced and all manifests are removed"
         ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description="Cap Slack-forwarded Factory turns at Editor until their own end events",
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,

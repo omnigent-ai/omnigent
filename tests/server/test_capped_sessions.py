@@ -206,3 +206,82 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
     assert response.status_code == status, response.text
     if damaged:
         assert "can't be read" in response.text
+
+
+@pytest.mark.parametrize("session_cap", [None, LEVEL_READ])
+async def test_a_forwarded_input_caps_factory_tools_and_routes_until_its_own_end(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    session_cap: int | None,
+) -> None:
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, session_cap)
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    sid = agent[ORCHESTRATION_SOURCE_HEADER]
+    store = SqlAlchemyConversationStore(db_uri)
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    failed, output = await _call(client, agent, "ticket_create", title="Investigate")
+    assert failed is (session_cap == LEVEL_READ), output
+    if not failed:
+        from omnigent.factory.ticket_store import ACTOR_LEVEL_CAP_PAYLOAD_KEY
+
+        [created] = app.state.factory.tickets.list_events(project_id, output["id"]).items
+        assert created.actor.level_cap == LEVEL_EDIT
+        failed, public = await _call(client, agent, "ticket_events", ticket_id=output["id"])
+        assert not failed and ACTOR_LEVEL_CAP_PAYLOAD_KEY not in json.dumps(public)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert (
+        failed
+        and "earlier Slack request" in str(output)
+        and "Starting the Lead again" in str(output)
+    ), output
+    refused = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Worker"}, headers=agent
+    )
+    assert refused.status_code == 403 and "earlier Slack request" in refused.text, refused.text
+    # The foreign-board boundary consumes the same actor cap.
+    failed, output = await _call(client, agent, "project_board_read", project_id=project_id)
+    assert failed, output
+    finish_input(store, sid, "b" * 32)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed, output
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+
+    saved_label = store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
+    failed, problem = await _call(client, agent, "ticket_list")
+    assert failed and "cannot be saved or read" in problem, problem
+    refused = await client.get(f"/v1/projects/{project_id}/tickets", headers=agent)
+    assert refused.status_code == 403, refused.text
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: saved_label})
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    continued = store.fork_conversation(
+        sid,
+        continue_source=True,
+        project_id=project_id,
+        created_by=ALICE,
+        extra_labels={TURN_LEVEL_CAP_LABEL: str(session_cap)} if session_cap is not None else {},
+    )
+    assert FORWARDED_INPUT_CAP_LABEL not in continued.labels
+    from omnigent.server.auth import LEVEL_OWNER
+
+    app.state.permission_store.grant(ALICE, continued.id, LEVEL_OWNER)
+    continued_agent = {
+        **HEADERS,
+        **_bind_runner(db_uri, continued.id),
+        ORCHESTRATION_SOURCE_HEADER: continued.id,
+    }
+    failed, problem = await _call(client, continued_agent, "identity_create", name="After restart")
+    assert failed is (session_cap == LEVEL_READ), problem
+    finish_input(store, sid, "a" * 32)
+    failed, output = await _call(client, agent, "identity_create", name="Worker")
+    assert failed is (session_cap == LEVEL_READ), output

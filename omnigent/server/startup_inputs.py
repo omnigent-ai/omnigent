@@ -162,6 +162,7 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    factory_level_cap: int | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -169,6 +170,13 @@ class StartupInputContext:
     async def claim(self, store: ConversationStore, session_id: str) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
+        if self.factory_level_cap is not None:
+            from omnigent.server.factory_turn_cap import enabled, reserve_input
+
+            if enabled(self.app, self.user_id):
+                await to_thread_joined(
+                    reserve_input, store, session_id, self.input_id, self.factory_level_cap
+                )
         start_fire_stage("input_claim", session_id=session_id)
         self.submitted = await to_thread_joined(
             store.transition_pending_input,
@@ -280,6 +288,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        factory_level_cap: int | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -322,9 +331,16 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    factory_level_cap=factory_level_cap,
                 )
             }
         )
+        if factory_level_cap is not None:
+            from omnigent.server.factory_turn_cap import reserve_input
+
+            await to_thread_joined(
+                reserve_input, self.conversations, session_id, input_id, factory_level_cap
+            )
         # Joined, so a create undone after a cancellation deletes this input too.
         saved = await to_thread_joined(self.conversations.append, session_id, [item])
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
@@ -865,6 +881,7 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
+                factory_level_cap=options.factory_level_cap if options else None,
             )
             event = SessionEventInput(
                 type=item.type,

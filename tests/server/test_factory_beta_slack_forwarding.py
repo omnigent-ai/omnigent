@@ -587,3 +587,104 @@ async def test_unavailable_router_refuses_without_queueing(
     assert audit["action"] == "forwarding_refused"
     assert audit["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
     assert "123.45" not in json.dumps(audit)
+
+
+@pytest.mark.asyncio
+async def test_hardened_forward_saves_its_cap_before_delivery(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.startup_inputs import session_inputs
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    inputs = session_inputs(env.app)
+    assert inputs is not None
+    monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))
+    runner = _stub_runner(monkeypatch)
+    try:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=env.headers,
+            json={"type": "session_message", "data": {"message": "Please investigate."}},
+        )
+        assert response.is_success, response.text
+        [saved] = env.conversations.list_pending_inputs(env.router)
+        assert saved.data.startup_options.factory_level_cap == 2
+        labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
+        assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: 2}
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
+    manager: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.factory_turn_cap import terminal_input
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled_for = lambda _owner: True
+    inputs = session_inputs(env.app)
+    assert inputs is not None
+    monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))
+    runner = _stub_runner(monkeypatch)
+    try:
+        for n in range(6):
+            response = await env.client.post(
+                "/v1/sessions/lead/events",
+                headers=env.headers,
+                json={"type": "session_message", "data": {"message": f"Request {n}"}},
+            )
+            assert response.is_success, response.text
+        [written] = env.conversations.get_labels(env.router, (FORWARDED_INPUT_CAP_LABEL,)).values()
+        assert len(written) <= 256 and len(json.loads(written)) == 6
+        event = {"type": "session_message", "data": {"message": "Seventh request"}}
+        refused = await env.client.post(
+            "/v1/sessions/lead/events", headers=env.headers, json=event
+        )
+        assert refused.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE, (
+            refused.text
+        )
+        pending = env.conversations.list_pending_inputs(env.router)
+        marker = "@" + "a" * 32
+        await terminal_input(
+            env.app,
+            env.conversations,
+            env.router,
+            {
+                "type": "input.native_turn_candidate",
+                "input_ids": [item.id for item in pending[:2]],
+                "marker": marker,
+            },
+            ALICE,
+        )
+        retry = await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+        assert retry.is_success, retry.text
+        assert marker in json.loads(
+            env.conversations.get_labels(env.router, (FORWARDED_INPUT_CAP_LABEL,))[
+                FORWARDED_INPUT_CAP_LABEL
+            ]
+        )
+        # A full set also makes progress when one exact own end is received.
+        first = pending[2]
+        await terminal_input(
+            env.app,
+            env.conversations,
+            env.router,
+            {"type": "response.completed", "input_stable_id": first.id},
+            ALICE,
+        )
+        event["data"]["message"] = "Eighth request"
+        retry = await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
+        assert retry.is_success, retry.text
+    finally:
+        await runner.aclose()

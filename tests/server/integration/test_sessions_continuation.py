@@ -42,6 +42,7 @@ from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
@@ -968,6 +969,10 @@ async def test_a_continuation_keeps_its_cap_configuration_and_tools(
         if cap is not None:
             # Written as the server's capped create writes them.
             store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(cap)})
+        # No pending input moves to a continuation, including stale capped inputs.
+        store.set_labels(
+            source_id, {FORWARDED_INPUT_CAP_LABEL: '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":2}'}
+        )
         source = store.get_conversation(source_id)
         assert source is not None
         runner = {RUNNER_TUNNEL_TOKEN_HEADER: token} if caller == "runner" else {}
@@ -976,6 +981,7 @@ async def test_a_continuation_keeps_its_cap_configuration_and_tools(
         assert continued.status_code == (202 if command == "clear" else 200), continued.text
         new = store.get_conversation(continued.json()["session_id"])
         assert new is not None
+        assert FORWARDED_INPUT_CAP_LABEL not in new.labels
         assert live_runner.superseded == [(source_id, new.id, command)]
         if cap is None:
             assert _TURN_LEVEL_CAP_LABEL not in new.labels
