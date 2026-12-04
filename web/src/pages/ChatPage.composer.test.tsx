@@ -11683,8 +11683,11 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(editor).toHaveAttribute("role", "combobox");
     expect(editor).toHaveAttribute("aria-expanded", "true");
     expect(editor.getAttribute("aria-controls")).toBe(within(menu).getByRole("listbox").id);
-    // The desktop shell yields Ctrl-N to a marked pick list while the list is open.
-    expect(document.querySelector("[data-composer-card]")).toHaveAttribute("data-pick-list-input");
+    // The desktop shell yields Ctrl-N to a marked pick list while the list is open,
+    // and the approve hotkey leaves Esc to an open suggestions menu.
+    const card = document.querySelector("[data-composer-card]");
+    expect(card).toHaveAttribute("data-pick-list-input");
+    expect(card).toHaveAttribute("data-suggestions-open", "true");
     expect(within(menu).getByRole("status")).toHaveTextContent("5 models match");
     type(editor, "s");
     expect(
@@ -11692,7 +11695,7 @@ describe("Composer /model list in the CodeMirror editor", () => {
     ).toHaveTextContent("3 models match");
   });
 
-  it("keeps the list closed and today's send while the draft carries an attachment", async () => {
+  it("keeps the list closed and sends a draft with an attachment as a message", async () => {
     const onSend = vi.fn();
     const { editor } = await renderModelComposer({ onSend });
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
@@ -11720,8 +11723,12 @@ describe("Composer /model list in the CodeMirror editor", () => {
       pendingApproval ? { onSend } : { onSend, sendDisabledReason: "Waiting for the runner" },
       store,
     );
-    type(editor, "/model");
+    // The expanded draft would open the list in an eligible session.
+    type(editor, "/model ");
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => insertComposerText(target, "/model", 0, target.value.length));
     const form = editor.closest("form");
     if (form === null) throw new Error("composer form missing");
     fireEvent.submit(form);
