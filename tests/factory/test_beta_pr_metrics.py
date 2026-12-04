@@ -20,7 +20,7 @@ from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
     SqlBetaFactoryDoc,
 )
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import tickets
@@ -38,6 +38,7 @@ from omnigent.factory.beta.store import (
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor, Page
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.session_pull_requests import parse_reports
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -269,6 +270,95 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     }
 
 
+def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
+    runtime: FactoryRuntime, project: str, db_uri: str
+) -> None:
+    session = _session(runtime, project)
+    conversations = runtime.conversation_store
+    assert conversations is not None
+    unsynced = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
+    conversations.set_conversation_project(unsynced.id, project)
+    prs = SessionPullRequestStore(conversations.storage_location)
+    assert prs.read_many([unsynced.id])[unsynced.id].synced is False
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["count"] == 1
+    cached = runtime.beta.list_docs(project, "merged_prs").items
+    scope = (SqlConversationMetadata.workspace_id == 0, SqlConversationMetadata.id == session)
+    with get_or_create_engine(db_uri).begin() as connection:
+        original = connection.scalar(
+            sa.select(SqlConversationMetadata.pull_requests).where(*scope)
+        )
+        assert isinstance(original, str)
+        connection.execute(
+            sa.update(SqlConversationMetadata).where(*scope).values(pull_requests='{"prs":"bad"}')
+        )
+    try:
+        with pytest.raises(BetaStoreError, match="source"):
+            refresh(runtime, entity)
+        assert runtime.beta.list_docs(project, "merged_prs").items == cached
+        marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+        assert marker is not None and marker.payload["complete"] is False
+    finally:
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlConversationMetadata).where(*scope).values(pull_requests=original)
+            )
+    assert refresh(runtime, entity)["complete"] is True
+    assert runtime.beta.list_docs(project, "merged_prs").items == cached
+
+
+@pytest.mark.parametrize("source", ["session", "ticket"])
+def test_refresh_skips_invalid_source_urls_accepted_by_host_reports(
+    runtime: FactoryRuntime, project: str, source: str
+) -> None:
+    session = _session(runtime, project)
+    ticket = _ticket(runtime, project)
+    invalid = "https://#x"
+    reports = parse_reports(
+        [
+            {
+                "url": invalid,
+                "provider": "github",
+                "host": "example.com",
+                "repository": "team/repo",
+                "number": 8,
+                "relationship": "created",
+                "first_seen_at": 1,
+                "last_seen_at": 2,
+            }
+        ]
+    )
+    assert len(reports) == 1 and reports[0].url == invalid
+    if source == "session":
+        conversations = runtime.conversation_store
+        assert conversations is not None
+        SessionPullRequestStore(conversations.storage_location).apply_report(
+            session,
+            reports,
+            fetched=FetchedState(invalid, 8, "MERGED", False),
+            requested_at=20,
+        )
+    else:
+        runtime.tickets.append_event(
+            project,
+            ticket,
+            kind="output",
+            actor=EventActor(),
+            payload={"type": "pull_request", "url": invalid},
+        )
+    result = refresh(runtime, _project(runtime, project))
+    assert result["complete"] is True and result["count"] == 1
+    assert result["skipped_invalid_urls"] == 1
+    docs = runtime.beta.list_docs(project, "merged_prs").items
+    assert len(docs) == 1 and docs[0].key == pr_key(URL)
+    assert docs[0].payload["session_id"] == session
+    assert docs[0].payload["ticket_ids"] == [ticket]
+    assert docs[0].payload["ticket_count"] == 1
+    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload == result
+    assert pr_metrics._refresh_status(marker) == result
+
+
 def test_rate_refusal_leaves_an_incomplete_marker_and_retry_skips_finished_writes(
     runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -416,7 +506,7 @@ def test_refresh_checks_every_payload_before_deleting_stale_rows(
         }
         for url in (URL + "8", oversized_url)
     }
-    monkeypatch.setattr(pr_metrics, "derive", lambda *_args: wanted)
+    monkeypatch.setattr(pr_metrics, "derive", lambda *_args, **_kwargs: wanted)
     with pytest.raises(BetaValueTooLargeError):
         refresh(runtime, entity)
     assert runtime.beta.list_docs(project, "merged_prs").items == previous
@@ -430,7 +520,9 @@ def test_refresh_checks_every_payload_before_deleting_stale_rows(
 
     monkeypatch.setitem(envelope._ciphers, "factory", OversizeCipher())
     monkeypatch.setattr(
-        pr_metrics, "derive", lambda *_args: {pr_key(URL + "8"): wanted[pr_key(URL + "8")]}
+        pr_metrics,
+        "derive",
+        lambda *_args, **_kwargs: {pr_key(URL + "8"): wanted[pr_key(URL + "8")]},
     )
     with pytest.raises(BetaValueTooLargeError, match="envelope"):
         refresh(runtime, entity)
@@ -603,7 +695,7 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     interrupted, winner_running = False, False
     winner_marker: dict[str, Any] = {}
 
-    def derive_rows(*_args: Any) -> dict[str, dict[str, Any]]:
+    def derive_rows(*_args: Any, **_kwargs: Any) -> dict[str, dict[str, Any]]:
         url = winner if winner_running else late
         return {pr_key(url): payload(url)}
 

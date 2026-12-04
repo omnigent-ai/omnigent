@@ -314,6 +314,10 @@ def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db
     stored = store.read(SESSION)
     assert stored is not None and (stored.entries, stored.synced) == ([], False)
     assert not store.summaries([SESSION])[SESSION].synced
+    fallback = store.read_many([SESSION])[SESSION]
+    assert (fallback.entries, fallback.synced) == ([], False)
+    with pytest.raises(UnreadablePullRequestsError):
+        store.read_many([SESSION], strict=True)
     with pytest.raises(UnreadablePullRequestsError):
         store.apply_report(SESSION, [_report(B)])
     with pytest.raises(UnreadablePullRequestsError):
@@ -392,6 +396,8 @@ def test_read_many_reads_each_session_in_one_query(
     assert read[SESSION].entries[0].state == "OPEN"
     assert (read[OTHER].synced, read[SESSION].synced) == (True, False)
     assert store.read_many([]) == {}
+    assert store.read_many([SESSION, OTHER, MISSING], strict=True) == read
+    assert store.read_many([], strict=True) == {}
 
 
 @conversation_databases

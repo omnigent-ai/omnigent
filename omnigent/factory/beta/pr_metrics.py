@@ -54,7 +54,10 @@ from omnigent.git_providers import EnvInstances
 from omnigent.git_providers.github import PROVIDER as GITHUB_PROVIDER
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.session_pull_requests import open_store
-from omnigent.stores.session_pull_request_store import _RELATIONSHIP_RANK
+from omnigent.stores.session_pull_request_store import (
+    _RELATIONSHIP_RANK,
+    UnreadablePullRequestsError,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -108,6 +111,9 @@ class RefreshStatus(BaseModel):
     generation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     refreshed_at: int | None = None
     count: int | None = Field(default=None, ge=0)
+    skipped_invalid_urls: int | None = Field(
+        default=None, ge=0, description="Invalid URL references skipped during this refresh."
+    )
 
     @model_validator(mode="after")
     def completion_has_metadata(self) -> "RefreshStatus":
@@ -119,7 +125,7 @@ class RefreshStatus(BaseModel):
 class MergedPrPage(BaseModel):
     items: list[MergedPr]
     next_cursor: str | None
-    refresh: dict[str, Any] | None
+    refresh: RefreshStatus | None
     unreadable: int
 
 
@@ -162,7 +168,9 @@ def _ticket_events(
     raise BetaCapError("PR source events per refresh", EVENT_MAX)
 
 
-def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str, Any]]:
+def derive(
+    runtime: "FactoryRuntime", project: "Project", *, diagnostics: dict[str, int] | None = None
+) -> dict[str, dict[str, Any]]:
     """Read bounded project sources and return one encrypted payload per canonical URL."""
     prs = open_store(runtime.conversation_store)
     if prs is None:
@@ -185,13 +193,33 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
         )
     if len(session_ids) > SOURCE_MAX:
         raise BetaCapError("PR source sessions per refresh", SOURCE_MAX)
+    skipped_invalid_urls = 0
+
+    def source_url(value: object) -> str | None:
+        nonlocal skipped_invalid_urls
+        if isinstance(value, str):
+            try:
+                normalized = canonical_pr_url(value)
+                normalized.encode("utf-8")
+                return normalized
+            except (BetaStoreError, UnicodeError):
+                pass
+        skipped_invalid_urls += 1
+        return None
+
+    try:
+        linked_sessions = prs.read_many(session_ids, strict=True)
+    except UnreadablePullRequestsError as exc:
+        raise BetaStoreError("Session PR sources cannot be read") from exc
     items: dict[str, dict[str, Any]] = {}
     claims: dict[str, tuple[int, float, str]] = {}
-    for session_id, linked in prs.read_many(session_ids).items():
+    for session_id, linked in linked_sessions.items():
         for pr in linked.entries:
             if pr.state != "MERGED":
                 continue
-            url = canonical_pr_url(pr.url)
+            url = source_url(pr.url)
+            if url is None:
+                continue
             claim = (-_RELATIONSHIP_RANK.get(pr.relationship, 0), pr.first_seen_at, session_id)
             if url not in claims or claim < claims[url]:
                 claims[url] = claim
@@ -230,9 +258,9 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
                 ):
                     moved_at = event.created_at
                 if event.kind == "output" and event.payload.get("type") == "pull_request":
-                    url = event.payload.get("url")
-                    if isinstance(url, str):
-                        urls.add(canonical_pr_url(url))
+                    url = source_url(event.payload.get("url"))
+                    if url is not None:
+                        urls.add(url)
             if moved_at is None:
                 continue
             for url in sorted(urls):
@@ -261,6 +289,8 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
         raise BetaCapError("PR source tickets per refresh", SOURCE_MAX)
     if len(items) > DOC_KINDS["merged_prs"].cap:
         raise BetaCapError("merged_prs", DOC_KINDS["merged_prs"].cap)
+    if diagnostics is not None:
+        diagnostics["skipped_invalid_urls"] = skipped_invalid_urls
     return {
         pr_key(url): {**item, "ticket_ids": [ticket for _, ticket in item["ticket_ids"]]}
         for url, item in items.items()
@@ -334,7 +364,8 @@ def _refresh(
     pending = {"v": 1, "complete": False, "generation": generation}
     if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending, lease=lease):
         raise BetaStoreError("Factory is off for this project")
-    wanted = derive(runtime, project)
+    diagnostics = {"skipped_invalid_urls": 0}
+    wanted = derive(runtime, project, diagnostics=diagnostics)
     for payload in wanted.values():
         check()
         _check_payload(payload)
@@ -350,6 +381,7 @@ def _refresh(
     check()
     completed = {
         **pending,
+        **diagnostics,
         "complete": True,
         "refreshed_at": int(time.time()),
         "count": len(wanted),
