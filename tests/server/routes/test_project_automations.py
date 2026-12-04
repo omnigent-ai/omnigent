@@ -131,7 +131,7 @@ async def test_strangers_and_other_projects_agents_get_nothing(
 
     assert (await client.get(url, headers=_as_user(CAROL))).status_code == 404
     elsewhere = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: other["main_session_id"]}
-    assert (await client.get(url, headers=elsewhere)).status_code == 404
+    assert (await client.get(url, headers=elsewhere)).status_code == 403
     here = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
     assert [r["name"] for r in (await client.get(url, headers=here)).json()["data"]] == [
         "Daily report"

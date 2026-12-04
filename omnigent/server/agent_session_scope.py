@@ -12,6 +12,10 @@ its ordinary permissions.
 A verified Otto request (see ``assistant_source``) reaches only the projects its owner
 owns, and unfiled sessions as any unfiled agent does. On ``/projects/{project_id}/…`` it
 changes only a project its owner owns, Factory on or off; reads keep each route's rule.
+
+A project route (``/projects/{project_id}/…``) refuses an agent whose session is filed in
+another project, on either board. The routes agents use across projects on purpose
+(intake, Lead messages and board reads) keep their own rules.
 """
 
 from __future__ import annotations
@@ -46,13 +50,18 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.project_store import ProjectStore
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 _MAX_LINEAGE = 32
 _MAX_MUTATION_SUBTREE = 256
 SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
 _READ_METHODS = frozenset({"GET", "HEAD"})
 SessionOperation = Literal["read", "change", "own"]
+# Project routes an agent from another project calls on purpose. Intake and Lead messages
+# need the target owned by or shared with the person; board reads need the target's owner
+# to list the caller's project. Each route checks that itself.
+_CROSS_PROJECT_ROUTES = frozenset({("POST", "/tickets/intake"), ("POST", "/lead-messages")})
+_CROSS_PROJECT_READ_PATH = "/board-reads"
 
 
 @dataclass(frozen=True)
@@ -142,6 +151,44 @@ def hidden_from_agent(
         for item in lineage
     )
     return not started_by_source
+
+
+def _cross_project_by_design(connection: HTTPConnection) -> bool:
+    """Whether the matched project route is one another project's agent calls on purpose."""
+    template = getattr(connection.scope.get("route"), "path", "")
+    _, found, rest = template.partition("/projects/{project_id}")
+    if not found:
+        return False
+    method = connection.scope.get("method")
+    if (method, rest) in _CROSS_PROJECT_ROUTES:
+        return True
+    return method in {"GET", "HEAD"} and (
+        rest == _CROSS_PROJECT_READ_PATH or rest.startswith(_CROSS_PROJECT_READ_PATH + "/")
+    )
+
+
+def _source_header_malformed(connection: HTTPConnection) -> bool:
+    """Whether the source header is present but not a session ID; the store can't look it up."""
+    raw = connection.headers.get(ORCHESTRATION_SOURCE_HEADER)
+    if raw is None:
+        return False
+    try:
+        uuid_to_bytes(raw)
+    except InvalidUuidError:
+        return True
+    return False
+
+
+def _other_project_refusal() -> OmnigentError:
+    return OmnigentError(
+        "An agent can only use the project its session is filed in", code=ErrorCode.FORBIDDEN
+    )
+
+
+def _unverified_project_refusal() -> OmnigentError:
+    return OmnigentError(
+        "An agent's session could not be verified for this project", code=ErrorCode.FORBIDDEN
+    )
 
 
 def agent_session_scope(conversations: ConversationStore):
@@ -254,7 +301,12 @@ class AgentSessionScope:
         owner = assistant_source(connection)
         if owner is not None:
             return AgentSource((), assistant_owner=owner)
-        cache = {} if cache is None else cache
+        return self._verified_source(connection, {} if cache is None else cache)
+
+    def _verified_source(
+        self, connection: HTTPConnection, cache: dict[str, Any]
+    ) -> AgentSource | None:
+        """The verified origins of an agent call, whatever Factory's flag; None if all unfiled."""
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
@@ -267,6 +319,32 @@ class AgentSessionScope:
         if filed and all(project is None for _, project in filed):
             return None
         return AgentSource(tuple(filed))
+
+    def project_refusal(self, connection: HTTPConnection, project_id: str) -> OmnigentError | None:
+        """The error that refuses an agent's call to *project_id*'s routes, or ``None``.
+
+        Every filed origin must be in that project, else 403. With Factory on the origins are
+        verified, and an agent whose origins don't verify is refused too, as session routes
+        refuse it. With Factory off, the header-based origin of the session scope is used, and
+        an agent with no filed origin is left alone. A malformed source header is left to the
+        route with Factory off.
+        """
+        if _source_header_malformed(connection):
+            return _unverified_project_refusal() if agent_scope_enabled(connection) else None
+        target = normalize_uuid(project_id)
+        if not agent_scope_enabled(connection):
+            source = agent_source(connection, self._conversations)
+            if source is None or all(project == target for project in source[1]):
+                return None
+            return _other_project_refusal()
+        source = self._verified_source(connection, {})
+        if source is None:
+            return None
+        if source.unresolved or not source.sessions:
+            return _unverified_project_refusal()
+        if all(project in (None, target) for _, project in source.sessions):
+            return None
+        return _other_project_refusal()
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
         if ORCHESTRATION_SOURCE_HEADER in connection.headers:
@@ -536,8 +614,21 @@ class AgentSessionScope:
                     "An agent can only change a project its owner owns", code=ErrorCode.FORBIDDEN
                 )
 
+        async def refuse_other_project_route(connection: HTTPConnection) -> None:
+            project_id = connection.path_params.get("project_id")
+            if not isinstance(project_id, str) or not is_agent_connection(connection):
+                return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
+            if _cross_project_by_design(connection):
+                return
+            refusal = await asyncio.to_thread(self.project_refusal, connection, project_id)
+            if refusal is not None:
+                raise refusal
+
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             await refuse_assistant_shared_project_write(connection)
+            await refuse_other_project_route(connection)
             if not agent_scope_enabled(connection):
                 await refuse_while_factory_off(connection)
                 return

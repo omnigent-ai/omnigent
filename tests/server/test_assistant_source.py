@@ -319,6 +319,27 @@ async def test_the_scope_gives_an_otto_its_owners_projects(world: Any) -> None:
     assert hidden.value.code == ErrorCode.NOT_FOUND
 
 
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_project_routes_let_an_otto_into_its_owners_projects(
+    world: Any, factory_on: bool
+) -> None:
+    """The project scope leaves Otto, an unfiled agent, alone; only its writes are owner-only."""
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+    for project in (world.own, world.theirs):
+        read = await world.client.get(f"/v1/projects/{project}", headers=otto)
+        assert read.status_code == 200, (project, read.text)
+    renamed = await world.client.patch(
+        f"/v1/projects/{world.own}", json={"name": "Own, renamed"}, headers=otto
+    )
+    assert renamed.status_code == 200, renamed.text
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    # The feature board's ticket routes keep their own calling-session rule, so they're not here.
+    factory = await world.client.get(f"/v1/projects/{world.own}/factory", headers=otto)
+    assert factory.status_code == 200, factory.text
+
+
 async def test_an_ordinary_unfiled_agent_keeps_its_scope(world: Any) -> None:
     plain = _session(world.db_uri, ALICE)
     connection = _connection(world.app, _runner_headers(world.db_uri, plain, ALICE))

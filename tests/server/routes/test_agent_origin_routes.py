@@ -167,17 +167,14 @@ async def test_unnamed_agents_cant_change_a_projects_people_only_settings(
         for action, (method, url, body) in actions.items():
             refused = await multi_user_client.request(method, url, json=body, headers=headers)
             assert refused.status_code == 403, (caller, action, refused.text)
-        # An agent may create a role, but only as itself: never one that counts as owner-made.
+        # An agent may create a role in its own project, only as itself: never owner-made.
+        # A session filed in another project is refused by the project scope.
         created = await multi_user_client.post(
             f"{path}/identities",
             json={"name": f"QA {caller}", "instructions": "x"},
             headers=headers,
         )
-        if caller == "another project's session":
-            assert created.status_code == 200, created.text
-            assert created.json()["created_by_session_id"] == headers[ORCHESTRATION_SOURCE_HEADER]
-        else:
-            assert created.status_code == 403, (caller, created.text)
+        assert created.status_code == 403, (caller, created.text)
     roles = (await multi_user_client.get(f"{path}/identities", headers=_as_user(ALICE))).json()
     kept = next(entry for entry in roles["data"] if entry["id"] == role["id"])
     assert kept["instructions"] == "x"

@@ -15,6 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
@@ -714,6 +715,195 @@ async def test_a_runner_token_call_without_a_source_header_is_scoped_too(
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, child.id, LEVEL_OWNER)
     as_child = {**token_only, ORCHESTRATION_SOURCE_HEADER: child.id}
     assert (await client.get(path, headers=as_child)).status_code == 404
+
+
+def _unfiled_agent_headers(db_uri: str, user: str) -> dict[str, str]:
+    """Headers of an agent session with no project, owned by *user*, on its bound runner."""
+    source = SqlAlchemyConversationStore(db_uri).create_conversation()
+    SqlAlchemyPermissionStore(db_uri).grant(user, source.id, LEVEL_OWNER)
+    return {
+        **_as_user(user),
+        **_bind_runner(db_uri, source.id),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+    }
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_an_agent_works_in_its_own_project_and_is_refused_another_on_the_board(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """A session filed in project A reaches A's board and settings, not project B's."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    agent = _agent_headers(db_uri, own, ALICE)
+
+    assert (await client.get(f"/v1/projects/{own}/tickets", headers=agent)).status_code == 200
+    assert (await client.get(f"/v1/projects/{own}", headers=agent)).status_code == 200
+    for path in (f"/v1/projects/{other}/tickets", f"/v1/projects/{other}"):
+        refused = await client.get(path, headers=agent)
+        assert refused.status_code == 403, (path, refused.text)
+        assert "filed in" in refused.text
+    owner_view = await client.get(f"/v1/projects/{other}/tickets", headers=_as_user(ALICE))
+    assert owner_view.status_code == 200, owner_view.text
+
+
+async def test_a_factory_route_refuses_an_agent_filed_in_another_project(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    for project_id in (own, other):
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+    agent = _agent_headers(db_uri, own, ALICE)
+
+    assert (await client.get(f"/v1/projects/{own}/factory", headers=agent)).status_code == 200
+    refused = await client.get(f"/v1/projects/{other}/factory", headers=agent)
+    assert refused.status_code == 403, refused.text
+    owner_view = await client.get(f"/v1/projects/{other}/factory", headers=_as_user(ALICE))
+    assert owner_view.status_code == 200, owner_view.text
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_an_unfiled_agent_reaches_every_project_its_person_can(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    agent = _unfiled_agent_headers(db_uri, ALICE)
+
+    # The project read, which the route itself allows an unfiled agent; its tickets are scoped
+    # by the board's own rule for unfiled calls.
+    for project_id in (own, other):
+        response = await client.get(f"/v1/projects/{project_id}", headers=agent)
+        assert response.status_code == 200, (project_id, response.text)
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_persons_project_requests_never_reach_the_project_scope(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    factory: bool,
+) -> None:
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+
+    def unreachable(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("the project scope ran for a person's request")
+
+    monkeypatch.setattr(AgentSessionScope, "project_refusal", unreachable)
+    for project_id in (own, other):
+        response = await client.get(f"/v1/projects/{project_id}/tickets", headers=_as_user(ALICE))
+        assert response.status_code == 200, (project_id, response.text)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}, {ORCHESTRATION_SOURCE_HEADER: "session"}],
+    ids=["unbound_token", "malformed_source"],
+)
+async def test_with_factory_on_an_agent_whose_session_does_not_verify_reaches_no_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    headers: dict[str, str],
+) -> None:
+    """Factory on refuses an unverified agent every project, as session routes refuse it."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+
+    for project_id in (own, other):
+        refused = await client.get(
+            f"/v1/projects/{project_id}/tickets", headers={**_as_user(ALICE), **headers}
+        )
+        assert refused.status_code == 403, (project_id, refused.text)
+        assert "could not be verified" in refused.text
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}, {ORCHESTRATION_SOURCE_HEADER: "session"}],
+    ids=["unbound_token", "malformed_source"],
+)
+async def test_with_factory_off_an_agent_whose_session_does_not_verify_keeps_its_reach(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    headers: dict[str, str],
+) -> None:
+    """Factory off takes the header-based origin, and an agent with none is left as it was."""
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+
+    for project_id in (own, other):
+        response = await client.get(
+            f"/v1/projects/{project_id}", headers={**_as_user(ALICE), **headers}
+        )
+        assert response.status_code == 200, (project_id, response.text)
+
+
+def test_only_the_routes_agents_use_across_projects_on_purpose_skip_the_project_scope(
+    multi_user_app: FastAPI,
+) -> None:
+    """Intake, Lead messages and board reads keep their own rules; nothing else is exempt."""
+    from fastapi.routing import APIRoute
+    from starlette.requests import HTTPConnection
+
+    from omnigent.server.agent_session_scope import _cross_project_by_design
+
+    exempt: set[tuple[str, str]] = set()
+    for route in multi_user_app.routes:
+        if not isinstance(route, APIRoute) or "/projects/{project_id}" not in route.path:
+            continue
+        for method in route.methods:
+            connection = HTTPConnection({"type": "http", "method": method, "route": route})
+            if _cross_project_by_design(connection):
+                exempt.add((method, route.path.partition("/projects/{project_id}")[2]))
+    reads = {item for item in exempt if item[1].startswith("/board-reads")}
+    assert exempt - reads == {("POST", "/tickets/intake"), ("POST", "/lead-messages")}
+    assert reads and all(method == "GET" for method, _ in reads)
+
+
+def test_every_project_route_carries_the_agent_scope(multi_user_app: FastAPI) -> None:
+    """Project routes on any router get the scope dependency, like session routes."""
+    from fastapi.routing import APIRoute, APIWebSocketRoute
+
+    named = [
+        route
+        for route in multi_user_app.routes
+        if isinstance(route, (APIRoute, APIWebSocketRoute))
+        and "/projects/{project_id}" in route.path
+    ]
+    assert len(named) > 50
+    unscoped = [
+        route.path
+        for route in named
+        if not any(
+            getattr(dependency.call, "__name__", "") == "refuse_other_project_session"
+            for dependency in getattr(getattr(route, "dependant", None), "dependencies", [])
+        )
+    ]
+    assert unscoped == []
 
 
 def test_every_named_session_route_carries_the_agent_scope(multi_user_app):

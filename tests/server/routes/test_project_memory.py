@@ -156,7 +156,7 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
         await client.post("/v1/projects", json={"name": "Other"}, headers=_as_user(ALICE))
     ).json()
     outsider = _session_headers(db_uri, other["main_session_id"], ALICE)
-    assert (await client.get(f"{base}/entries", headers=outsider)).status_code == 404
+    assert (await client.get(f"{base}/entries", headers=outsider)).status_code == 403
     unbound = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: pm["active_session_id"]}
     assert (await put(unbound, "/project/stack")).status_code == 403
 
