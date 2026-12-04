@@ -1,7 +1,7 @@
 """Add nullable storage for GitHub issue polling and durable delivery.
 
 Revision ID: 32f4857f0291
-Revises: 7a1d9c4e82b6
+Revises: 2f989bb985f7
 
 Deploy this migration before the poller starts writing issue deliveries. Disable
 enrollment and drain issue deliveries before rolling back the poller. A schema
@@ -13,7 +13,7 @@ from alembic import op
 from sqlalchemy.dialects.mysql import VARBINARY
 
 revision: str = "32f4857f0291"
-down_revision: str | None = "7a1d9c4e82b6"
+down_revision: str | None = "2f989bb985f7"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
