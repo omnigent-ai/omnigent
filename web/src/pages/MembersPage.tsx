@@ -53,6 +53,7 @@ import {
   subscribeIdentity,
 } from "@/lib/identity";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { writeClipboardText } from "@/lib/clipboard";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { withBasePath } from "@/lib/basePath";
 import { isSingleUserMode } from "@/lib/capabilities";
@@ -494,7 +495,7 @@ function useCopyValue(value: string) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      await writeClipboardText(value);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {

@@ -62,7 +62,11 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle, type PersonMentionForm } from "@/lib/mentionPills";
+import {
+  mentionPillMarker,
+  parseMentionPillTitle,
+  type PersonMentionForm,
+} from "@/lib/mentionPills";
 import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
@@ -985,11 +989,14 @@ function FileMentionPill({
   path,
   isDir,
   lineSpan,
+  marker,
   children,
 }: {
   path: string;
   isDir: boolean;
   lineSpan?: string;
+  /** The sent marker this pill stands for, which a copy of the pill carries. */
+  marker?: string;
   children: React.ReactNode;
 }) {
   const { open } = useWorkspaceFileOpener(path, true);
@@ -998,6 +1005,7 @@ function FileMentionPill({
     <button
       type="button"
       data-testid="mention-pill"
+      data-omnigent-mention={marker}
       className={MENTION_PILL_CLASS}
       // Disabled until the existence check says how to open the path.
       aria-disabled={open ? undefined : true}
@@ -1020,15 +1028,21 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
   if (personName !== null) return <PersonMentionPill name={personName} />;
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
+  const marker = mentionPillMarker(target);
   if (target.kind === "file") {
     return (
-      <FileMentionPill path={target.path} isDir={target.isDir} lineSpan={target.lineSpan}>
+      <FileMentionPill
+        path={target.path}
+        isDir={target.isDir}
+        lineSpan={target.lineSpan}
+        marker={marker}
+      >
         {props.children}
       </FileMentionPill>
     );
   }
   return (
-    <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
+    <SessionMentionPill id={target.id} isSubagent={target.isSubagent} marker={marker}>
       {props.children}
     </SessionMentionPill>
   );
@@ -1059,6 +1073,8 @@ interface SessionMentionPillProps {
   children: React.ReactNode;
   /** Extra pill classes, e.g. ``"min-w-0"`` so a long title truncates in a flex row. */
   className?: string;
+  /** The sent marker the pill stands for, which a copy of the pill carries. */
+  marker?: string;
 }
 
 /** A session pill (e.g. ``@Fix CI``) that opens session ``id`` without reloading the page. */
@@ -1078,11 +1094,13 @@ function RoutedSessionMentionPill({
   isSubagent,
   children,
   className,
+  marker,
 }: SessionMentionPillProps) {
   return (
     <Link
       to={`/c/${encodeURIComponent(id)}`}
       data-testid="mention-pill"
+      data-omnigent-mention={marker}
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}
       onClick={(event) => event.stopPropagation()}
@@ -1092,10 +1110,11 @@ function RoutedSessionMentionPill({
   );
 }
 
-function SessionPillLink({ id, isSubagent, children, className }: SessionMentionPillProps) {
+function SessionPillLink({ id, isSubagent, children, className, marker }: SessionMentionPillProps) {
   return (
     <a
       data-testid="mention-pill"
+      data-omnigent-mention={marker}
       href={withBasePath(`/c/${encodeURIComponent(id)}`)}
       className={cn(MENTION_PILL_CLASS, className)}
       title={isSubagent ? "Subagent" : "Session"}

@@ -5771,6 +5771,7 @@ function NewChatLandingContent({
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention,
@@ -5781,6 +5782,8 @@ function NewChatLandingContent({
     textareaRef,
     initialMentions:
       restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
+    fileMentionsEnabled: mentionEnabled,
+    sessionMentionsEnabled: true,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
@@ -7801,6 +7804,7 @@ function NewChatLandingContent({
                 value: message,
                 ...highlight.input,
                 mentionTokens,
+                mentionCopy,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   noteMentionTextChange(e);

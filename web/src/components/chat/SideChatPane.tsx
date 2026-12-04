@@ -1280,6 +1280,7 @@ function SideChatComposer({
     handleKeyDown: handleMentionKeyDown,
     handleTokenBackspace,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention: setTypedMention,
@@ -1299,6 +1300,11 @@ function SideChatComposer({
             ),
         }
       : undefined,
+    fileMentionsEnabled,
+    // Only a grid cell's composer tags sessions; a plain side chat stays plain.
+    sessionMentionsEnabled: gridCell,
+    hasReplyQuotes: quotes.length > 0,
+    currentSessionId: childId,
   });
   const mentionMenuOpen = mentionOpen || mentionListingPending;
   const {
@@ -1620,6 +1626,7 @@ function SideChatComposer({
         input={{
           ref: bindTailTextarea,
           value: text,
+          mentionCopy,
           onChange: (event) => {
             if (commandNotice !== null) setCommandNotice(null);
             slashCompletion.onSelectionChange(event.currentTarget);

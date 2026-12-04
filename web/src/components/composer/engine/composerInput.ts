@@ -54,6 +54,17 @@ export interface ComposerPasteEvent {
   preventDefault: () => void;
 }
 
+/** Mention chips across copy and paste, for an input whose engine can record a copy. */
+export interface MentionCopyCapability {
+  /**
+   * Remember the chips of `draft`'s range, or clear the record when the copy isn't a single
+   * non-empty range (null) or has nothing to restore.
+   */
+  recordCopy: (draft: string, range: { from: number; to: number } | null) => void;
+  /** Restore the remembered chips into `target` when the pasted text matches; false leaves the paste plain. */
+  restorePaste: (clipboardData: DataTransfer, target: ComposerTextTarget) => boolean;
+}
+
 /** Marks the focusable node of every composer input, whichever engine renders it. */
 export const COMPOSER_INPUT_ATTRIBUTE = "data-composer-input";
 export const COMPOSER_INPUT_SELECTOR = `[${COMPOSER_INPUT_ATTRIBUTE}]`;
@@ -174,6 +185,8 @@ export interface ComposerInputProps {
   mentionTokens?: readonly string[];
   /** The value is a reply draft's document, whose quote tokens the editor shows as cards. */
   replyQuotes?: boolean;
+  /** Mention chips across copy and paste; only the CodeMirror engine takes it. */
+  mentionCopy?: MentionCopyCapability;
   /** Leading command to tint, such as "/context"; a `{token, start}` pins it to an offset. */
   commandToken?: string | ComposerTokenAt | null;
   onChange?: (event: ComposerInputEvent) => void;
