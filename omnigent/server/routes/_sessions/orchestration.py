@@ -449,6 +449,7 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
+    automatic_kind,
     input_content,
     late_native_receipt,
     restore_pending_inputs,
@@ -1882,7 +1883,7 @@ def _build_session_response(
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
         # (their message is already persisted into ``items``).
-        pending_inputs=pending_inputs.snapshot_for(conv.id),
+        pending_inputs=pending_inputs.snapshot_for(conv.id, with_times=True),
         workspace=conv.workspace,
         git_branch=conv.git_branch,
         archived=conv.archived,
@@ -15813,8 +15814,24 @@ async def _get_session_snapshot(
     saved = None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs, saved = await startup.snapshot(conv)
-        known = {item["pending_id"] for item in response.pending_inputs}
-        response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)
+        # Saved automatic updates have their own cards, not user bubbles.
+        automatic = {
+            pending_inputs.make_pending_id(conv.id, item.id)
+            for item in saved
+            if automatic_kind(item, conv.id) is not None
+        }
+        listed = {
+            entry["pending_id"]: entry
+            for entry in response.pending_inputs
+            if entry["pending_id"] not in automatic
+        }
+        for entry in queued:
+            if (sent := listed.get(entry["pending_id"])) is not None:
+                # Sent and awaiting its echo: keep the time it was queued, and its state.
+                sent.update({key: entry[key] for key in ("created_at", "queued") if key in entry})
+            else:
+                listed[entry["pending_id"]] = entry
+        response.pending_inputs = list(listed.values())
     response.queue_stats = session_queue_limits.queue_stats(conv, saved)
     return response
 

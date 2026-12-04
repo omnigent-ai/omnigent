@@ -124,6 +124,16 @@ def peer_sender(item: ConversationItem) -> str | None:
     return options.from_session if options is not None else None
 
 
+def is_person_input(item: ConversationItem, session_id: str) -> bool:
+    """Whether a saved input is a person's message: not automatic, and not from a peer.
+
+    The input a session was created for counts as a person's even when a peer sent it.
+    """
+    if automatic_kind(item, session_id) is not None:
+        return False
+    return peer_sender(item) is None or item.id == initial_input_id(session_id)
+
+
 def _expired_ledger(conv: Conversation | None) -> tuple[int, int] | None:
     raw = conv.labels.get(EXPIRED_AUTOMATIC_LABEL) if conv is not None else None
     try:
@@ -542,15 +552,19 @@ class ManagedStartupInputs:
 
         :param conv: The session, as the caller just read it.
         :returns: ``(queued, failed, saved)``: the first two each a list of
-            ``{"pending_id", "content", "created_by"?}`` in submission order.
-            ``failed`` holds inputs no launch or delivery could hand over, so
-            clients can show them as undelivered instead of dropping them.
-            ``saved`` is the rows they came from.
+            ``{"pending_id", "content", "created_by"?}``. ``queued`` is in delivery
+            order, people's messages before other sessions', and leaves out
+            automatic inputs, which have their own cards; each entry also has
+            ``"created_at"`` (unix seconds), and a person's has ``"queued": True``.
+            ``failed`` is in submission order and holds inputs no launch or
+            delivery could hand over, so clients can show them as undelivered
+            instead of dropping them. ``saved`` is every row they came from.
         """
         if conv.labels.get(STARTUP_LABEL) == "cancelled":
             return [], [], []
         session_id = conv.id
         queued: list[dict[str, Any]] = []
+        from_peers: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         saved = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         for item in saved:
@@ -559,8 +573,13 @@ class ManagedStartupInputs:
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
-            (failed if item.status == "failed" else queued).append(entry)
-        return queued, failed, saved
+            if item.status == "failed":
+                failed.append(entry)
+            elif is_person_input(item, session_id):
+                queued.append({**entry, "created_at": int(item.created_at), "queued": True})
+            elif automatic_kind(item, session_id) is None:
+                from_peers.append({**entry, "created_at": int(item.created_at)})
+        return queued + from_peers, failed, saved
 
     async def has_waiting_automatic(
         self,

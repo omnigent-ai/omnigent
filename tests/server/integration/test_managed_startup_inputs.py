@@ -2138,6 +2138,56 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
+async def test_the_snapshot_redraws_saved_messages_in_delivery_order_without_automatic_ones(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reload shows queued messages in delivery order with their queue times, minus automatic."""
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda *_: None)
+    saved = {}
+    for text, automatic, from_session in (
+        ("Digest", "ticket_update", None),
+        ("From a worker", None, uuid4().hex),
+        ("Typed first", None, None),
+        ("Typed second", None, None),
+    ):
+        saved[text] = await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+            from_session=from_session,
+        )
+    # The digest and the first typed message were handed to the agent and await their echo.
+    for text in ("Digest", "Typed first"):
+        pending_inputs.record(
+            session_id, [{"type": "input_text", "text": text}], stable_id=saved[text].id
+        )
+
+    snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+
+    entries = [
+        entry for entry in snapshot["pending_inputs"] if entry["content"][-1]["text"] != _TEXT
+    ]
+    assert [
+        (entry["content"][-1]["text"], entry.get("queued"), entry.get("created_at"))
+        for entry in entries
+    ] == [
+        ("Typed first", True, int(saved["Typed first"].created_at)),
+        ("Typed second", True, int(saved["Typed second"].created_at)),
+        ("From a worker", None, int(saved["From a worker"].created_at)),
+    ]
+
+
 async def test_a_woken_session_is_recovered_before_the_rest_of_the_walk(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2629,12 +2629,16 @@ class SessionResponse(BaseModel):
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
     :param pending_inputs: Accepted messages awaiting consumption, each
-        ``{"pending_id", "content"}``. Includes durable managed-startup
-        inputs and native messages awaiting a transcript receipt. Clients
-        restore their pending bubbles from this list after reconnecting.
-        Ordinary native sends use the in-memory
-        :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
-        survive server restart in the conversation store.
+        ``{"pending_id", "content", "created_by"?, "created_at"?, "queued"?}``.
+        Includes native messages awaiting a transcript receipt, then saved
+        messages in delivery order: people's before other sessions'. Saved
+        automatic updates are left out.
+        ``created_at`` is when the message was queued, in unix seconds.
+        ``queued`` is ``true`` for a person's saved message still waiting for
+        the agent to take it in. Clients restore their pending bubbles from
+        this list after reconnecting. Ordinary native sends use the in-memory
+        :mod:`omnigent.runtime.pending_inputs` index; saved inputs also survive
+        server restart in the conversation store.
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks

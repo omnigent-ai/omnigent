@@ -26,6 +26,7 @@ route tests; this file tests the module in isolation.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -494,6 +495,18 @@ def test_created_by_absent_from_snapshot_when_none() -> None:
 
     snap = pending_inputs.snapshot_for("conv_a")
     assert "created_by" not in snap[0]
+
+
+def test_snapshot_adds_the_queue_time_only_when_asked() -> None:
+    """A reconnecting client can show when a message was queued; other readers keep the shape."""
+    before = int(time.time())
+    pending_inputs.record("conv_a", [_text_block("hi")])
+    after = int(time.time())
+
+    assert "created_at" not in pending_inputs.snapshot_for("conv_a")[0]
+    assert (
+        before <= pending_inputs.snapshot_for("conv_a", with_times=True)[0]["created_at"] <= after
+    )
 
 
 def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> None:

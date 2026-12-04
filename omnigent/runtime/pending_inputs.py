@@ -1195,7 +1195,7 @@ def has_pending(conversation_id: str) -> bool:
 
 
 @_reports_drops
-def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+def snapshot_for(conversation_id: str, *, with_times: bool = False) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.
 
@@ -1214,6 +1214,8 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
 
     :param conversation_id: Conversation/session id to query, e.g.
         ``"conv_abc123"``.
+    :param with_times: Add ``"created_at"``, when the message was queued in unix
+        seconds, to each entry whose queue time is known.
     :returns: Insertion-ordered list of dicts, each with ``"pending_id"``
         and ``"content"`` keys, plus an optional ``"created_by"`` key
         when the sender identity was recorded at
@@ -1234,6 +1236,11 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
+                **(
+                    {"created_at": entry.input_enqueued_at_ms // 1000}
+                    if with_times and entry.input_enqueued_at_ms is not None
+                    else {}
+                ),
             }
             for entry in entries.values()
             if not entry.interrupted
