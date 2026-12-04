@@ -1397,6 +1397,92 @@ async def test_ticket_cards_show_a_renamed_role_and_a_new_session_on_the_next_re
     assert sorted(await card_agents(), key=str) == sorted([shipper, unnamed], key=str)
 
 
+async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sessions(
+    multi_user_client, db_uri, monkeypatch
+):
+    from omnigent.stores import project_ticket_store
+
+    client = multi_user_client
+    alice, bob = _as_user(ALICE), _as_user(BOB)
+    project = (await client.post("/v1/projects", json={"name": "Shared"}, headers=alice)).json()
+    await client.post(f"/v1/projects/{project['id']}/shares", json={"user_id": BOB}, headers=alice)
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await client.post(base, json={"title": "Linked"}, headers=alice)).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    worker, personal = (
+        conversations.create_conversation(
+            project_id=project["id"], agent_id=PROJECT_AGENT_ID, harness_override="codex"
+        )
+        for _ in range(2)
+    )
+    for session in (worker, personal):
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+        assert (
+            await client.post(
+                f"{base}/{ticket['id']}/sessions", json={"session_id": session.id}, headers=alice
+            )
+        ).status_code == 200
+    # The running one leaves the project as Alice's own chat: Bob has no access to it.
+    conversations.set_conversation_project(personal.id, None)
+    conversations.set_session_live_status(worker.id, "idle")
+    conversations.set_session_live_status(personal.id, "running")
+    monkeypatch.setattr(ticket_routes, "_session_status_cache", {})
+    builds = []
+    original_links = ProjectTicketStore.activity_sessions
+    original_activity = SqlAlchemyConversationStore.get_session_activity
+    write_during_build = False
+
+    def capture_links(store, project_id, ticket_ids, *, user_id):
+        if write_during_build:
+            project_ticket_store._bump_ticket_version(
+                project_ticket_store.current_workspace_id(), project_id
+            )
+        return original_links(store, project_id, ticket_ids, user_id=user_id)
+
+    def capture_activity(store, session_ids):
+        builds.append(sorted(session_ids))
+        return original_activity(store, session_ids)
+
+    monkeypatch.setattr(ProjectTicketStore, "activity_sessions", capture_links)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_session_activity", capture_activity)
+
+    async def card(headers):
+        rows = (await client.get(base, headers=headers)).json()["data"]
+        row = next(row for row in rows if row["id"] == ticket["id"])
+        return row["has_running_agents"], row["agents"]
+
+    identity = [{"agent_name": "project-agent", "harness": "codex", "persona": None}]
+    assert await card(alice) == (True, identity)
+    # A linked session the viewer can't open leaves its running state unknown.
+    assert await card(bob) == (None, identity)
+    # One build for both viewers, over every linked session.
+    assert builds == [sorted([worker.id, personal.id])]
+    # Losing access takes effect at once, without a new build.
+    permissions.revoke(ALICE, personal.id)
+    assert await card(alice) == (None, identity)
+    assert len(builds) == 1
+    # A ticket write starts a new build; one spanning a write isn't kept.
+    await client.post(f"{base}/{ticket['id']}/comments", json={"text": "Progress."}, headers=alice)
+    write_during_build = True
+    assert await card(bob) == (None, identity)
+    write_during_build = False
+    assert await card(bob) == (None, identity)
+    assert len(builds) == 3
+    assert (await client.get(base, headers=_as_user("carol@example.com"))).status_code == 404
+
+
+def test_card_activity_is_kept_for_its_version_and_a_few_seconds(monkeypatch):
+    key = (0, uuid4().hex, ("ticket",))
+    activity = ticket_routes._CardActivity({}, {}, {})
+    ticket_routes._keep_card_activity(key, 3, activity)
+    assert ticket_routes._kept_card_activity(key, 3) is activity
+    assert ticket_routes._kept_card_activity(key, 4) is None
+    later = time.monotonic() + ticket_routes._CARD_ACTIVITY_TTL_S + 0.1
+    monkeypatch.setattr(ticket_routes.time, "monotonic", lambda: later)
+    assert ticket_routes._kept_card_activity(key, 3) is None
+
+
 async def test_board_cards_carry_a_stall_clock_and_who_is_working(
     project_client, db_uri, monkeypatch
 ):

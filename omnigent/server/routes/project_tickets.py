@@ -7,15 +7,20 @@ import contextlib
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.exc import StatementError
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
@@ -141,7 +146,7 @@ from omnigent.server.ticket_summary import TicketSummarizer, build_ticket_summar
 from omnigent.server.usage_events import COST_EVENT, record_usage_event, usage_event_store
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import SessionActivity
-from omnigent.stores.project_ticket_store import ProjectTicketStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore, TicketActivitySessions
 from omnigent.telemetry.surface import resolve_client_surface, resolve_sign_off_client
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -284,6 +289,40 @@ def attributed_ticket_spend(
         turns,
         finished_spans(histories),
     )
+
+
+@dataclass(frozen=True)
+class _CardActivity:
+    """A page of cards' linked sessions, their activity and agents: the same for every viewer."""
+
+    links: dict[str, TicketActivitySessions]
+    sessions: dict[str, SessionActivity]
+    identities: dict[str, tuple[str, str | None, str | None]]
+
+
+# One build of card activity serves every viewer of the same tickets until a ticket write;
+# the time limit bounds staleness from other server processes and session-only changes.
+_CARD_ACTIVITY_MAX = 512
+_CARD_ACTIVITY_TTL_S = 3.0
+_card_activity: OrderedDict[tuple[Any, ...], tuple[int, float, _CardActivity]] = OrderedDict()
+_card_activity_lock = threading.Lock()
+
+
+def _kept_card_activity(key: tuple[Any, ...], version: int) -> _CardActivity | None:
+    with _card_activity_lock:
+        kept = _card_activity.get(key)
+        if kept is None or kept[0] != version or kept[1] <= time.monotonic():
+            return None
+        _card_activity.move_to_end(key)
+        return kept[2]
+
+
+def _keep_card_activity(key: tuple[Any, ...], version: int, activity: _CardActivity) -> None:
+    with _card_activity_lock:
+        _card_activity[key] = (version, time.monotonic() + _CARD_ACTIVITY_TTL_S, activity)
+        _card_activity.move_to_end(key)
+        while len(_card_activity) > _CARD_ACTIVITY_MAX:
+            _card_activity.popitem(last=False)
 
 
 def _has_running_agents(
@@ -998,26 +1037,24 @@ def create_project_tickets_router(
                 levels[sid] = level
         return levels
 
-    async def enrich(
-        project_id: str,
-        tickets: list[dict[str, Any]],
-        who: TicketActor,
-        *,
-        board: BoardStall | None = None,
-    ) -> None:
-        """Add agents, running state and seen state; with *board*, the stall and working fields."""
-        if not tickets:
-            return
+    async def card_activity(
+        project_id: str, ticket_ids: list[str], who: TicketActor
+    ) -> _CardActivity:
+        """
+        Every linked session of these tickets, with its activity and agent, for any viewer.
+
+        Kept until the project's next ticket write, and for a few seconds at most. Callers
+        have already checked *who*'s access to the project, and filter by session access.
+        """
+        version = store.ticket_version(project_id)
+        key = (current_workspace_id(), uuid_to_bytes(project_id).hex(), tuple(sorted(ticket_ids)))
+        kept = _kept_card_activity(key, version)
+        if kept is not None:
+            return kept
         links = await asyncio.to_thread(
-            store.activity_sessions,
-            project_id,
-            [ticket["id"] for ticket in tickets],
-            user_id=who.user_id,
+            store.activity_sessions, project_id, ticket_ids, user_id=who.user_id
         )
-        levels = await session_levels(
-            who, sorted({sid for link in links.values() for sid in link.session_ids})
-        )
-        session_ids = sorted(levels)
+        session_ids = sorted({sid for link in links.values() for sid in link.session_ids})
         sessions = await asyncio.to_thread(conversations.get_session_activity, session_ids)
 
         def identities() -> dict[str, tuple[str, str | None, str | None]]:
@@ -1064,7 +1101,31 @@ def create_project_tickets_router(
                     names[session_id] = LEAD_NAME
             return names
 
-        metadata = await asyncio.to_thread(identities)
+        activity = _CardActivity(links, sessions, await asyncio.to_thread(identities))
+        # A build that spans a ticket write may predate it, so it isn't kept.
+        if store.ticket_version(project_id) == version:
+            _keep_card_activity(key, version, activity)
+        return activity
+
+    async def enrich(
+        project_id: str,
+        tickets: list[dict[str, Any]],
+        who: TicketActor,
+        *,
+        board: BoardStall | None = None,
+    ) -> None:
+        """Add agents, running state and seen state; with *board*, the stall and working fields."""
+        if not tickets:
+            return
+        shared = await card_activity(project_id, [ticket["id"] for ticket in tickets], who)
+        links = shared.links
+        # Each viewer sees only the linked sessions they may open.
+        levels = await session_levels(
+            who, sorted({sid for link in links.values() for sid in link.session_ids})
+        )
+        sessions = {sid: shared.sessions[sid] for sid in levels if sid in shared.sessions}
+        metadata = {sid: shared.identities[sid] for sid in levels if sid in shared.identities}
+
         # Seen state belongs to the person viewing the board, not to agents reading tickets.
         unseen = (
             await asyncio.to_thread(

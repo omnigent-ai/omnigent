@@ -3344,6 +3344,10 @@ class ProjectTicketStore:
             session.scalars(stmt.with_hint(SqlProjectTicket, f"FORCE INDEX ({index})", "mysql"))
         )
 
+    def ticket_version(self, project_id: str) -> int:
+        """How many ticket writes to the project this process has seen commit or start."""
+        return _ticket_version(current_workspace_id(), _identifier(project_id))
+
     def activity_sessions(
         self, project_id: str, ticket_ids: builtins.list[str], *, user_id: str | None
     ) -> dict[str, TicketActivitySessions]:
