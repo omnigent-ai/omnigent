@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 import pytest
 
+from omnigent.host.connect import _build_runner_env
 from omnigent.onboarding.sandboxes.base import (
     DEFAULT_HOST_IMAGE,
     SandboxCapabilityError,
@@ -549,7 +550,10 @@ def test_provision_image_resolution_order(
 def test_provision_outbound_proxy_url_from_server_env(
     fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The server env's proxy URL (credentials included) is forwarded verbatim."""
+    """
+    The server env's proxy URL (credentials included) is forwarded verbatim,
+    and the proxy variables Daytona sets in the sandbox reach its runners.
+    """
     proxy_url = "https://user:pass@proxy.example.com:28431"
     monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, proxy_url)
 
@@ -557,6 +561,20 @@ def test_provision_outbound_proxy_url_from_server_env(
 
     [create] = fake_daytona.create_calls
     assert create.params.outbound_proxy_url == proxy_url
+    daytona_proxy_env = {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    runner_env = _build_runner_env(
+        {**(create.params.env_vars or {}), **daytona_proxy_env},
+        server_url="https://omnigent.example.com",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/home/daytona/workspace",
+        parent_pid=42,
+    )
+    assert {name: runner_env.get(name) for name in daytona_proxy_env} == daytona_proxy_env
 
 
 def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
@@ -569,6 +587,24 @@ def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
 
     [create] = fake_daytona.create_calls
     assert create.params.outbound_proxy_url is None
+    assert create.params.env_vars is None
+
+
+def test_provision_outbound_proxy_keeps_configured_runner_passthrough(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passthrough names injected through ``env`` stay first and are not repeated."""
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, "http://proxy.example.com:3128")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "MY_API_KEY, HTTP_PROXY")
+
+    DaytonaSandboxLauncher(env=["OMNIGENT_RUNNER_ENV_PASSTHROUGH"]).provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.env_vars == {
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+            "MY_API_KEY,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy"
+        )
+    }
 
 
 def test_provision_env_passthrough_resolves_from_server_env(
