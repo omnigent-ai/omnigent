@@ -3999,7 +3999,7 @@ def test_list_conversations_filter_orders_by_sort_by(
 def test_cascade_delete_removes_descendants(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Deleting a parent recursively removes children + grandchildren (FK CASCADE)."""
+    """Deleting a parent removes children + grandchildren without a recursive CTE."""
     import asyncio
 
     parent = conversation_store.create_conversation()
@@ -4009,9 +4009,18 @@ def test_cascade_delete_removes_descendants(
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
     )
-    # Delete the root — both descendants must vanish via the
-    # ON DELETE CASCADE on parent_conversation_id.
-    asyncio.run(conversation_store.delete_conversation(parent.id))
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", record)
+    try:
+        asyncio.run(conversation_store.delete_conversation(parent.id))
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", record)
+    # MySQL 8.4 fails a recursive CTE whose temporary table is created on disk.
+    assert not [statement for statement in statements if "RECURSIVE" in statement.upper()]
     assert conversation_store.get_conversation(parent.id) is None
     assert conversation_store.get_conversation(child.id) is None, (
         "Child not cascaded — FK ondelete=CASCADE missing or migration didn't apply it"
