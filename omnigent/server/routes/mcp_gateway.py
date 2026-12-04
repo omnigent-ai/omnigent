@@ -25,6 +25,9 @@ def create_mcp_gateway_router(adapter: McpPolicyAdapter) -> APIRouter:
             str, Header(alias="X-Omnigent-Session-Id", min_length=1, max_length=128)
         ],
     ) -> Response:
+        early_refusal = await adapter.preflight(request, service_id)
+        if early_refusal is not None:
+            return early_refusal
         await require_session_scope(request, session_id, "own")
         context = await adapter.authorize(request, session_id, service_id)
         try:

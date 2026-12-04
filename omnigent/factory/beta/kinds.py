@@ -264,6 +264,8 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         held_by=HeldBy("slack_binding", "channel_id"),
     ),
+    # One rolling read window per source project, retained through a short outage.
+    "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
 }
 
 
@@ -287,6 +289,7 @@ check_doc_kinds(DOC_KINDS)
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
+    "board_reads": EventStream(code=103, ttl_days=30),
 }
 
 #: Feature work queues by name.
