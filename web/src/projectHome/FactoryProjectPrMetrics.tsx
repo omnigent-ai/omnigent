@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -81,10 +81,11 @@ export function FactoryProjectPrMetrics({
     // A refused or interrupted rebuild may have made the stored marker incomplete.
     onSettled: () => client.resetQueries({ queryKey: mergedKey, exact: true }),
   });
-  if (denied(merged.error) || denied(stats.error) || denied(rebuild.error)) {
-    if (open) setOpen(false);
-    return null;
-  }
+  const refused = denied(merged.error) || denied(stats.error) || denied(rebuild.error);
+  useEffect(() => {
+    if (refused) setOpen(false);
+  }, [refused]);
+  if (refused) return null;
   const pages = merged.data?.pages ?? [];
   const consistent = sameSnapshot(pages);
   // Never expose a mixed snapshot's rows or its continuation cursor.

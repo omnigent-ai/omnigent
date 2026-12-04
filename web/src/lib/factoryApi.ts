@@ -113,10 +113,10 @@ export interface FactoryMergedPr {
 
 export interface FactoryPrRefresh {
   complete: boolean;
-  generation?: string;
-  refreshed_at?: number;
-  count?: number;
-  skipped_invalid_urls?: number;
+  generation?: string | null;
+  refreshed_at?: number | null;
+  count?: number | null;
+  skipped_invalid_urls?: number | null;
 }
 
 export interface FactoryMetricPage<T> {

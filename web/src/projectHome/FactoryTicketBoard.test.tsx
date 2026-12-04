@@ -910,6 +910,7 @@ describe("Factory project insights", () => {
     });
     renderHome(false, undefined, { factoryAvailable: true });
     const button = await screen.findByRole("button", { name: "Insights · Beta" });
+    expect(screen.getByRole("button", { name: "PR metrics · Beta" })).toBeInTheDocument();
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", {
