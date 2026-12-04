@@ -7482,6 +7482,37 @@ def test_get_session_connectivity_reports_imported(
     assert result[plain.id].imported is False
 
 
+def test_get_session_connectivity_reports_roots_and_both_markers(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each row carries its root, and a session with both markers reports both.
+
+    The root decides who may read a sub-agent. The markers and the root come from one
+    joined read, so a session with both labels is two joined rows that must fold into one.
+    """
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    grandchild = conversation_store.create_conversation(parent_conversation_id=child.id)
+    both = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        both.id,
+        {
+            "omnigent.fork.source_id": "e9f8f58523cec9a57d3bdf93be543e8c",
+            "omnigent.import.source": "claude",
+        },
+    )
+
+    result = conversation_store.get_session_connectivity(
+        [parent.id, child.id, grandchild.id, both.id]
+    )
+
+    assert result[parent.id].root_conversation_id == parent.id
+    assert result[child.id].root_conversation_id == parent.id
+    assert result[grandchild.id].root_conversation_id == parent.id
+    assert (result[both.id].needs_workspace, result[both.id].imported) == (True, True)
+    assert (result[parent.id].needs_workspace, result[parent.id].imported) == (False, False)
+
+
 def test_get_session_connectivity_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

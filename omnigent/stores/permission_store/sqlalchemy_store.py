@@ -1184,6 +1184,10 @@ class SqlAlchemyPermissionStore(PermissionStore):
         """Drop cached access decisions after a project share changes."""
         self._invalidate_resolve_cache_all()
 
+    def access_generation(self) -> int:
+        """Bumped by every grant change this store makes and every cache invalidation."""
+        return self._resolve_cache_generation_now()
+
     def has_any_grants(self, conversation_id: str) -> bool:
         """Check for any permission rows. See base class for contract."""
         with self._session("select_user_grant_presence") as session:

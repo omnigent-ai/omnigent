@@ -138,6 +138,7 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
+from omnigent.server.permissions import acts_as_admin
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.request_ids import new_request_id
@@ -240,6 +241,9 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+# Session ids one /health request may ask about: well above the web app's poll (the open
+# session and the agents it added) and older clients' polls of the visible sidebar.
+HEALTH_MAX_SESSION_IDS = 100
 
 
 @dataclass(frozen=True)
@@ -4186,8 +4190,73 @@ def create_app(
             )
         return result
 
+    def _readable_session_ids(
+        user_id: str | None, connectivity: dict[str, SessionConnectivity]
+    ) -> set[str]:
+        """The sessions in *connectivity* the caller may read, as :func:`check_session_access`.
+
+        A session is readable when its root is, so one batched grant read covers a session
+        and its sub-agents. Granted answers are kept with the liveness reads until a grant
+        changes (see :class:`HealthLivenessReads`); refusals never are. The admin check runs
+        only when something is refused; a store that doesn't report roots has the refused
+        ids' roots loaded instead.
+        """
+        if auth_provider is None or permission_store is None:
+            return set(connectivity)
+        if user_id is None:
+            return set()
+        roots = {
+            sid: connection.root_conversation_id or sid for sid, connection in connectivity.items()
+        }
+        # Sampled before the read: a grant changing meanwhile leaves nothing kept.
+        generation = permission_store.access_generation()
+        viewer = user_id
+        allowed_roots = health_liveness_reads.readable_roots(
+            viewer,
+            roots.values(),
+            generation,
+            lambda missing: permission_store.accessible_sessions(viewer, missing, LEVEL_READ),
+        )
+        readable = {sid for sid, root in roots.items() if root in allowed_roots}
+        refused = [sid for sid in connectivity if sid not in readable]
+        if not refused:
+            return readable
+        if acts_as_admin(user_id, permission_store):
+            return set(connectivity)
+        unreported = [sid for sid in refused if connectivity[sid].root_conversation_id is None]
+        if unreported:
+            found = {
+                sid: conversation.root_conversation_id
+                for sid, conversation in conversation_store.get_conversations(unreported).items()
+                if conversation.parent_conversation_id is not None
+            }
+            unchecked = [root for root in set(found.values()) if root not in allowed_roots]
+            if unchecked:
+                allowed_roots = allowed_roots | permission_store.accessible_sessions(
+                    user_id, unchecked, LEVEL_READ
+                )
+            readable |= {sid for sid, root in found.items() if root in allowed_roots}
+        return readable
+
+    def _readable_session_liveness(
+        user_id: str | None, ids: list[str]
+    ) -> dict[str, SessionLiveness]:
+        """Liveness for the *ids* the caller may read; the others are left out.
+
+        Uses the same kept reads as the liveness check, so the access check adds no
+        connectivity read of its own.
+        """
+        connectivity = health_liveness_reads.connectivity(
+            ids, conversation_store.get_session_connectivity
+        )
+        readable = _readable_session_ids(user_id, connectivity)
+        return _bulk_session_liveness(
+            [sid for sid in dict.fromkeys(ids) if sid in readable], kept_reads=True
+        )
+
     @app.get("/health")
     async def health(
+        request: Request,
         session_id: str | None = Query(default=None),
         session_ids: str | None = Query(default=None),
     ) -> dict[str, Any]:
@@ -4206,6 +4275,11 @@ def create_app(
         ``None`` when the session has no host binding) — see
         :class:`~omnigent.server.routes.sessions.SessionLiveness`.
 
+        A session the caller can't read is answered like an unknown id, with
+        no host details. One request may ask about at most 100 sessions
+        (``HEALTH_MAX_SESSION_IDS``). The bare answer needs no sign-in.
+
+        :param request: The incoming request, which says who is asking.
         :param session_id: Optional single session id, e.g.
             ``"conv_abc123"``.
         :param session_ids: Optional comma-separated session ids
@@ -4231,10 +4305,17 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
+        if len(all_ids) > HEALTH_MAX_SESSION_IDS:
+            raise OmnigentError(
+                f"Ask about at most {HEALTH_MAX_SESSION_IDS} sessions per health check",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # The poll re-asks every second or two, so it may reuse reads a couple of seconds
         # old (see health_liveness_cache); this server's runner tunnels are checked live.
+        # Who may read each session is checked on every request; only liveness reads are reused.
+        user_id = auth_provider.get_user_id(request) if auth_provider is not None else None
         liveness = (
-            await asyncio.to_thread(_bulk_session_liveness, all_ids, kept_reads=True)
+            await asyncio.to_thread(_readable_session_liveness, user_id, all_ids)
             if all_ids
             else {}
         )

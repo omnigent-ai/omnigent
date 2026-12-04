@@ -25,14 +25,17 @@ from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
-from omnigent.server.app import DEFAULT_HOST_INSTALL_SPEC
+from omnigent.server.app import DEFAULT_HOST_INSTALL_SPEC, HEALTH_MAX_SESSION_IDS
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
 from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 
 @pytest.mark.asyncio
@@ -199,11 +202,14 @@ class _LivenessApp:
 
     app: FastAPI
     conversation_store: SqlAlchemyConversationStore
+    permission_store: SqlAlchemyPermissionStore | None = None
 
 
 def _build_liveness_app(
     db_uri: str,
     tmp_path: Path,
+    *,
+    signed_in: bool = False,
 ) -> _LivenessApp:
     """
     Build a real app + conversation store wired for liveness tests.
@@ -211,6 +217,8 @@ def _build_liveness_app(
     :param db_uri: SQLite URI for the shared test db (the ``db_uri``
         fixture).
     :param tmp_path: Per-test temp dir for artifacts and cache.
+    :param signed_in: Sign callers in by their ``X-Forwarded-Email`` header and check
+        session access, as a shared server does.
     :returns: A :class:`_LivenessApp` carrying the app to drive
         ``/health`` against and the store to seed conversations in.
     """
@@ -229,6 +237,7 @@ def _build_liveness_app(
         "3d9665477127e41f42de3f4109418173", "old-laptop", "alice@example.com"
     )
     host_store.set_offline("3d9665477127e41f42de3f4109418173")
+    permission_store = SqlAlchemyPermissionStore(db_uri) if signed_in else None
 
     app = create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -240,8 +249,15 @@ def _build_liveness_app(
             artifact_store=artifact_store,
             cache_dir=tmp_path / "cache",
         ),
+        permission_store=permission_store,
+        # Not the single-user posture: a request without the header is signed out.
+        auth_provider=(
+            UnifiedAuthProvider(source="header", local_single_user=False) if signed_in else None
+        ),
     )
-    return _LivenessApp(app=app, conversation_store=conversation_store)
+    return _LivenessApp(
+        app=app, conversation_store=conversation_store, permission_store=permission_store
+    )
 
 
 @pytest.mark.asyncio
@@ -415,6 +431,124 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "host_version": None,
         "host_project_tools": None,
     }
+
+
+# What /health reports for a session it has no row for, or one the caller can't read.
+UNKNOWN_SESSION = {
+    "runner_online": True,
+    "host_online": None,
+    "host_version": None,
+    "host_project_tools": None,
+}
+LIVE_HOST = "2fd786c75c03cfbbec099a6820c08b62"
+OFFLINE_HOST = "3d9665477127e41f42de3f4109418173"
+
+
+@pytest.mark.asyncio
+async def test_health_answers_only_for_sessions_the_caller_can_read(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Each caller gets liveness for the sessions it may read, a sub-agent through its parent.
+
+    A session it can't read reads exactly like an unknown id, with no host details.
+    """
+    wired = _build_liveness_app(db_uri, tmp_path, signed_in=True)
+    store, grants = wired.conversation_store, wired.permission_store
+    assert grants is not None
+    owner, member = "owner@example.com", "member@example.com"
+    # The owner's own session and its sub-agent, both on a live host with the runner down.
+    owned = store.create_conversation(runner_id="rnr_a", host_id=LIVE_HOST, workspace="/tmp/ws")
+    owned_child = store.create_conversation(
+        parent_conversation_id=owned.id, runner_id="rnr_b", host_id=LIVE_HOST, workspace="/tmp/ws"
+    )
+    # Another of the owner's sessions, shared with the member to read, on an offline host.
+    shared = store.create_conversation(
+        runner_id="rnr_c", host_id=OFFLINE_HOST, workspace="/tmp/ws"
+    )
+    shared_child = store.create_conversation(
+        parent_conversation_id=shared.id,
+        runner_id="rnr_d",
+        host_id=OFFLINE_HOST,
+        workspace="/tmp/ws",
+    )
+    for session in (owned, shared):
+        grants.grant(owner, session.id, LEVEL_OWNER)
+    grants.grant(member, shared.id, LEVEL_READ)
+    on_live_host = {**UNKNOWN_SESSION, "runner_online": False, "host_online": True}
+    on_offline_host = {**UNKNOWN_SESSION, "runner_online": False, "host_online": False}
+    everything = {
+        owned.id: on_live_host,
+        owned_child.id: on_live_host,
+        shared.id: on_offline_host,
+        shared_child.id: on_offline_host,
+    }
+    nothing = dict.fromkeys(everything, UNKNOWN_SESSION)
+    stranger = "stranger@example.com"
+    callers = {
+        "owner": ({"X-Forwarded-Email": owner}, everything),
+        # An agent acting for the owner reads as the owner does.
+        "agent": ({"X-Forwarded-Email": owner, ORCHESTRATION_SOURCE_HEADER: owned.id}, everything),
+        "member": (
+            {"X-Forwarded-Email": member},
+            {**nothing, shared.id: on_offline_host, shared_child.id: on_offline_host},
+        ),
+        "stranger": ({"X-Forwarded-Email": stranger}, nothing),
+        # A stranger naming the owner's session as its source still reads as itself.
+        "stranger as agent": (
+            {"X-Forwarded-Email": stranger, ORCHESTRATION_SOURCE_HEADER: owned.id},
+            nothing,
+        ),
+        "signed out": ({}, nothing),
+    }
+    ids = ",".join(everything)
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for caller, (headers, expected) in callers.items():
+            batch = await client.get(f"/health?session_ids={ids}", headers=headers)
+            assert batch.status_code == 200, (caller, batch.text)
+            assert batch.json()["sessions"] == expected, caller
+            single = await client.get(f"/health?session_id={owned.id}", headers=headers)
+            assert single.json()["session"] == {"id": owned.id, **expected[owned.id]}, caller
+        # The member's access is kept between polls, but a revoke shows on the very next one.
+        grants.revoke(member, shared.id)
+        revoked = await client.get(f"/health?session_ids={ids}", headers=callers["member"][0])
+        assert revoked.json()["sessions"] == nothing
+        # A refusal isn't kept, so a new grant shows on the next poll too.
+        grants.grant(stranger, owned.id, LEVEL_READ)
+        granted = await client.get(f"/health?session_ids={ids}", headers=callers["stranger"][0])
+        assert granted.json()["sessions"] == {
+            **nothing,
+            owned.id: on_live_host,
+            owned_child.id: on_live_host,
+        }
+        # The bare answer still needs no sign-in.
+        bare = await client.get("/health")
+    assert bare.json() == {"status": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_health_refuses_more_session_ids_than_its_cap(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """One request may ask about at most ``HEALTH_MAX_SESSION_IDS`` sessions."""
+    wired = _build_liveness_app(db_uri, tmp_path)
+    ids = [f"{index:032x}" for index in range(HEALTH_MAX_SESSION_IDS + 1)]
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        at_cap = await client.get(f"/health?session_ids={','.join(ids[:-1])}")
+        over_cap = await client.get(f"/health?session_ids={','.join(ids)}")
+        # The single id counts toward the cap too.
+        single_tips_over = await client.get(
+            f"/health?session_id={ids[-1]}&session_ids={','.join(ids[:-1])}"
+        )
+
+    assert at_cap.status_code == 200
+    assert len(at_cap.json()["sessions"]) == HEALTH_MAX_SESSION_IDS
+    assert over_cap.status_code == 400
+    assert f"at most {HEALTH_MAX_SESSION_IDS} sessions" in over_cap.text
+    assert single_tips_over.status_code == 400
 
 
 @pytest.mark.asyncio

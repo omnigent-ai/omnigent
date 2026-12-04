@@ -11,6 +11,10 @@ the TTL. A failed read keeps nothing.
 
 Only the polled ``/health`` route should use it. The session list and the live-update
 pushes read the same check without re-polling, so a stale answer could stick there.
+
+It also keeps, per viewer, which root sessions that viewer may read, for the same TTL.
+Only granted answers are kept, each with the permission store's access generation, so a
+grant or share change on this server drops them at once and a new grant shows at once.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ DEFAULT_HEALTH_LIVENESS_TTL_S = 2.0
 # Enough for every session a busy server's tabs show; LRU beyond that.
 MAX_KEPT_SESSIONS = 20_000
 MAX_KEPT_HOSTS = 5_000
+MAX_KEPT_ACCESS = 20_000
 
 
 def health_liveness_ttl_s() -> float:
@@ -72,6 +77,10 @@ class HealthLivenessReads:
         )
         self._hosts: WorkspaceScopedCache[str, tuple[float, bool]] = WorkspaceScopedCache(
             lambda: LRUCache(maxsize=MAX_KEPT_HOSTS), reset_on_error=True
+        )
+        # (viewer, root session) -> (expires_at, access generation) for granted reads only.
+        self._readable: WorkspaceScopedCache[tuple[str, str], tuple[float, int]] = (
+            WorkspaceScopedCache(lambda: LRUCache(maxsize=MAX_KEPT_ACCESS), reset_on_error=True)
         )
 
     def connectivity(
@@ -138,3 +147,39 @@ class HealthLivenessReads:
                 self._hosts[host_id] = (expires_at, host_id in fresh)
             online |= fresh & set(missing)
         return online
+
+    def readable_roots(
+        self,
+        viewer: str,
+        roots: Iterable[str],
+        generation: int,
+        read: Callable[[list[str]], set[str]],
+    ) -> set[str]:
+        """The subset of *roots* *viewer* may read, reading only those not kept as readable.
+
+        :param viewer: The signed-in caller, e.g. ``"alice@example.com"``.
+        :param roots: Root session ids, e.g. ``["conv_abc"]``.
+        :param generation: The permission store's access generation, sampled before the
+            read, so a change during the read leaves nothing kept.
+        :param read: The batch access check returning the readable ids.
+        :returns: The roots *viewer* may read.
+        """
+        wanted = list(dict.fromkeys(roots))
+        if not self._ttl_s:
+            return read(wanted)
+        started = self._clock()
+        readable: set[str] = set()
+        missing: list[str] = []
+        for root in wanted:
+            kept = self._readable.get((viewer, root))
+            if kept is not None and kept[0] > started and kept[1] == generation:
+                readable.add(root)
+            else:
+                missing.append(root)
+        if missing:
+            fresh = read(missing) & set(missing)
+            expires_at = started + self._ttl_s
+            for root in fresh:
+                self._readable[(viewer, root)] = (expires_at, generation)
+            readable |= fresh
+        return readable

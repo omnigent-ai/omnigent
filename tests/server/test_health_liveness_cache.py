@@ -109,6 +109,47 @@ def test_rows_kept_in_one_workspace_are_not_seen_from_another() -> None:
     assert len(rows.asked) == 2
 
 
+class _Access:
+    """A batch access check over a fixed readable set that records what it was asked."""
+
+    def __init__(self, readable: set[str]) -> None:
+        self.readable = readable
+        self.asked: list[list[str]] = []
+
+    def __call__(self, roots: list[str]) -> set[str]:
+        self.asked.append(roots)
+        return self.readable & set(roots)
+
+
+def test_granted_access_is_kept_per_viewer_until_the_ttl_or_a_grant_changes() -> None:
+    clock = _Clock()
+    reads = HealthLivenessReads(2.0, clock=clock)
+    access = _Access({"a"})
+
+    assert reads.readable_roots("ann", ["a", "b"], 5, access) == {"a"}
+    # "a" is kept for ann; the refused "b" is asked again, and another viewer asks for both.
+    assert reads.readable_roots("ann", ["a", "b"], 5, access) == {"a"}
+    assert reads.readable_roots("bob", ["a"], 5, access) == {"a"}
+    assert access.asked == [["a", "b"], ["b"], ["a"]]
+    # A grant changing anywhere drops what was kept, so a revoke shows on the next poll.
+    access.readable = set()
+    assert reads.readable_roots("ann", ["a"], 6, access) == set()
+    # A refusal isn't kept either, so a new grant shows on the next poll too.
+    access.readable = {"a"}
+    assert reads.readable_roots("ann", ["a"], 6, access) == {"a"}
+    clock.now += 2.0
+    assert reads.readable_roots("ann", ["a"], 6, access) == {"a"}
+    assert access.asked[-3:] == [["a"], ["a"], ["a"]]
+
+
+def test_access_is_read_through_when_keeping_is_off() -> None:
+    reads = HealthLivenessReads(0.0, clock=_Clock())
+    access = _Access({"a"})
+    reads.readable_roots("ann", ["a"], 1, access)
+    reads.readable_roots("ann", ["a"], 1, access)
+    assert access.asked == [["a"], ["a"]]
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [("", DEFAULT_HEALTH_LIVENESS_TTL_S), ("0", 0.0), ("1.5", 1.5), ("x", 2.0), ("-1", 2.0)],

@@ -481,6 +481,14 @@ class PermissionStore(ABC):
     def invalidate_access_cache(self) -> None:  # noqa: B027 — optional hook
         """Drop any cached access decisions; called when a project share changes."""
 
+    def access_generation(self) -> int:
+        """A number that changes whenever a grant or a share may have changed.
+
+        Lets a caller keep an access answer only while nothing changed since it was
+        read. A store that doesn't track changes always returns ``0``.
+        """
+        return 0
+
     @abstractmethod
     def has_any_grants(self, conversation_id: str) -> bool:
         """Check whether a session has any permission rows at all.

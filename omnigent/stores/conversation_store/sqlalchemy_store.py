@@ -1643,24 +1643,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Connectivity markers are in the AP DB. Both signal on presence:
         # the fork-source label forces an unbound clone to pick a workspace;
         # the import-source label marks a transcript with no live executor.
+        # The same read carries each session's root, which decides who may read it.
         with self._conv_session("get_session_connectivity") as ap_sess:
-            label_rows = ap_sess.execute(
+            ap_rows = ap_sess.execute(
                 select(
-                    SqlConversationLabel.conversation_id,
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
                     SqlConversationLabel.key,
-                    SqlConversationLabel.value,
-                ).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(unique_ids),
-                    SqlConversationLabel.key.in_([FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]),
+                )
+                .outerjoin(
+                    SqlConversationLabel,
+                    and_(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                        SqlConversationLabel.key.in_(
+                            [FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]
+                        ),
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(unique_ids),
                 )
             ).all()
-        needs_workspace_ids = {
-            row.conversation_id for row in label_rows if row.key == FORK_SOURCE_LABEL_KEY
-        }
-        imported_ids = {
-            row.conversation_id for row in label_rows if row.key == IMPORT_SOURCE_LABEL_KEY
-        }
+        roots = {row.id: row.root_conversation_id for row in ap_rows}
+        needs_workspace_ids = {row.id for row in ap_rows if row.key == FORK_SOURCE_LABEL_KEY}
+        imported_ids = {row.id for row in ap_rows if row.key == IMPORT_SOURCE_LABEL_KEY}
         return {
             row.id: SessionConnectivity(
                 runner_id=row.runner_id,
@@ -1668,6 +1676,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 needs_workspace=row.id in needs_workspace_ids,
                 imported=row.id in imported_ids,
                 runner_last_seen=row.runner_last_seen,
+                root_conversation_id=roots.get(row.id),
             )
             for row in meta_rows
         }

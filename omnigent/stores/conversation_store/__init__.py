@@ -384,6 +384,9 @@ class SessionConnectivity:
         Lets a replica that does NOT hold the tunnel derive
         ``runner_online`` from freshness (see
         :func:`runner_seen_is_fresh`) instead of its own empty registry.
+    :param root_conversation_id: The top-level session this one belongs to (itself
+        when it is top-level), whose access decides who may read it. ``None`` when
+        the store doesn't report it.
     """
 
     runner_id: str | None
@@ -391,6 +394,7 @@ class SessionConnectivity:
     needs_workspace: bool
     imported: bool = False
     runner_last_seen: int | None = None
+    root_conversation_id: str | None = None
 
 
 @dataclass(frozen=True)
