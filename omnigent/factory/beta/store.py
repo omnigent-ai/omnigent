@@ -1520,9 +1520,9 @@ class SqlAlchemyBetaFactoryStore:
                 SqlBetaFactoryEvent.workspace_id == current_workspace_id(),
                 SqlBetaFactoryEvent.project_id == project,
                 SqlBetaFactoryEvent.stream == spec.code,
-                SqlBetaFactoryEvent.day.between(first_day, last_day),
             )
         )
+        cursor: tuple[int, str] | None = None
         if after is not None:
             day, _, last_id = after.partition(":")
             # Match the event day's signed 32-bit column range.
@@ -1532,9 +1532,37 @@ class SqlAlchemyBetaFactoryStore:
                 cursor = (int(day), _project(last_id))
             except ValueError as exc:
                 raise BetaStoreError("malformed cursor") from exc
-            stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
         with self._session("read_events") as session:
-            rows = list(session.execute(stmt.order_by(*columns).limit(limit + 1)))
+            if cursor is not None and first_day <= cursor[0] <= last_day:
+                # Fix the day before seeking by id, including on older SQLite versions.
+                rows = list(
+                    session.execute(
+                        stmt.where(
+                            SqlBetaFactoryEvent.day == cursor[0],
+                            SqlBetaFactoryEvent.id > cursor[1],
+                        )
+                        .order_by(*columns)
+                        .limit(limit + 1)
+                    )
+                )
+                if len(rows) < limit + 1 and cursor[0] < last_day:
+                    rows.extend(
+                        session.execute(
+                            stmt.where(SqlBetaFactoryEvent.day.between(cursor[0] + 1, last_day))
+                            .order_by(*columns)
+                            .limit(limit + 1 - len(rows))
+                        )
+                    )
+            elif cursor is None or cursor[0] < first_day:
+                rows = list(
+                    session.execute(
+                        stmt.where(SqlBetaFactoryEvent.day.between(first_day, last_day))
+                        .order_by(*columns)
+                        .limit(limit + 1)
+                    )
+                )
+            else:
+                rows = []
         page = rows[:limit]
         payloads = open_json_envelope_page(
             current_workspace_id(),
