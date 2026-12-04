@@ -185,6 +185,11 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTicketDetails.test.tsx`,
   `web/src/projectHome/FactoryTicketActivity.test.tsx`).
+  When beta is available, the board's spend control is marked **Beta** and shows
+  the last seven UTC days of approximate spend. Its daily breakdown identifies
+  unreadable totals and offers retry after service errors. Shared Viewers can
+  read it. Disabled beta and older servers without beta availability show no
+  spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
@@ -546,6 +551,8 @@ the header menu), and each place is a separate entry point.
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Select a ticket card to open
   `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  When available, select the spend control marked **Beta** to open its seven-day
+  UTC breakdown and collection notices; Escape or clicking outside closes it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
