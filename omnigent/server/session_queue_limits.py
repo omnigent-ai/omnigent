@@ -257,11 +257,14 @@ async def delivery_note(
     if STARTUP_LABEL in conv.labels:
         saved = await asyncio.to_thread(conversations.list_pending_inputs, conv.id)
     waiting = count_waiting(conv, saved, excluding=delivering)
+    # The message being handed over holds its place against the caps until its echo,
+    # so a send now is refused by the same counts.
+    queued = waiting if delivering is None else count_waiting(conv, saved)
     oldest = min(waiting.oldest_at.values(), default=None)
-    most_from_one = max(waiting.person_by_sender.values(), default=0)
+    most_from_one = max(queued.person_by_sender.values(), default=0)
     people_limit: tuple[int, int] | None = None
-    if waiting.person >= PERSON_CAP_ALL:
-        people_limit = (waiting.person, PERSON_CAP_ALL)
+    if queued.person >= PERSON_CAP_ALL:
+        people_limit = (queued.person, PERSON_CAP_ALL)
     elif most_from_one >= PERSON_CAP_PER_PERSON:
         people_limit = (most_from_one, PERSON_CAP_PER_PERSON)
     return queue_note(
@@ -272,5 +275,5 @@ async def delivery_note(
         queued_while_busy_s=busy.get("queued_while_busy_5m_s") or 0.0,
         window_s=session_queue_stats.UTILIZATION_WINDOW_S,
         people_limit=people_limit,
-        one_person=people_limit is not None and waiting.person < PERSON_CAP_ALL,
+        one_person=people_limit is not None and queued.person < PERSON_CAP_ALL,
     )
