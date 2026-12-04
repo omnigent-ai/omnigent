@@ -1538,8 +1538,9 @@ describe("app theme in an embedded app", () => {
 });
 
 describe("watchSpaceTheme", () => {
+  const originalMatchMedia = window.matchMedia;
   afterEach(() => {
-    delete (window as Partial<Window>).matchMedia;
+    window.matchMedia = originalMatchMedia;
   });
 
   it("reports a crossing of the mobile breakpoint and stops listening once stopped", () => {

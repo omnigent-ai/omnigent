@@ -134,7 +134,8 @@ function loadRuntime(
       data: { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: FRAME_ID, nonce: NONCE },
       ports: [framePort],
     });
-    hostPort.postMessage({ v: 1, kind: "init", context });
+    // A copy per connect: the runtime updates the scheme it was given, and tests must not share it.
+    hostPort.postMessage({ v: 1, kind: "init", context: structuredClone(context) });
     return hostPort;
   };
   return { sdk, frameWindow, parent, parentPosted, deliver, connectHost };

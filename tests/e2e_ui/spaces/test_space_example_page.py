@@ -209,6 +209,7 @@ def test_the_kit_page_takes_the_app_colours_in_light_and_then_dark_without_reloa
     page.goto(f"{base}/space/{space_id}")
     frame = _space_frame(page)
     expect(frame.get_by_role("button", name="Add")).to_be_visible(timeout=_UI_MS)
+    expect(page.locator("html")).not_to_have_class(re.compile(r"\bdark\b"), timeout=_UI_MS)
 
     _expect_app_colours(page, frame)
     _shot(page, "design_kit_light")

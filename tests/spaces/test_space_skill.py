@@ -254,7 +254,10 @@ def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
     classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
     page = EXAMPLE_PAGE.read_text()
     assert '<body class="omni-page">' in page
-    used = set(_DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class="([^"]*)"', page))))
+    # Class names in HTML attributes and in the script's `className =` assignments.
+    used = set(
+        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
+    )
     assert used <= classes, used - classes
 
 
