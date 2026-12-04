@@ -2469,6 +2469,11 @@ describe("Factory board groups", () => {
     expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    expect(await screen.findByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "pat@example.com lane" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Ticket search results" })).toBeNull();
   });
 
   it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
@@ -3806,36 +3811,45 @@ describe("Factory board controls", () => {
     expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
   });
 
-  it("offers no lane collapse or drag while searching", async () => {
-    const recorded = serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (_method, path) =>
-        path.endsWith("/tickets/search")
-          ? [
-              200,
-              {
-                data: [
-                  {
-                    ...ticket(),
-                    match: { field: "description", snippet: "The login redirect is broken" },
-                  },
-                ],
-                next_cursor: null,
-              },
-            ]
-          : undefined,
-    });
+  it("cleans up a drag when search replaces the board and restores lane controls", async () => {
+    const recorded = serveTwoEnds();
     renderHome(true, "/projects/Payments");
-    await screen.findByRole("region", { name: "Open" });
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    expect(await screen.findByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    layOutLanes({ "factory-lane-working": [300, 0, 200, 600] });
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    expect(card).toHaveClass("opacity-40");
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    expect(screen.getByRole("region", { name: "Working" })).toHaveClass("ring-2");
+
     act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
-    // The same drag that moves a card on the board leaves a search result where it is.
-    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
-    layOutLanes();
-    await dragCardToDone(card);
-    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+
     act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    const returned = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+      "link",
+      { name: /Fix the login redirect/ },
+    );
+    expect(returned).not.toHaveClass("opacity-40");
+    expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([returned]);
+    expect(screen.getByRole("button", { name: "Collapse Open" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Open" }));
+    expect(screen.getByRole("region", { name: "Open" })).toHaveAttribute("data-collapsed");
   });
 
   it("shows one stage at a time on phones, from tabs that remember the last one", async () => {

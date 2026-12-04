@@ -411,6 +411,7 @@ function FactoryTicketBoard({
   const ends = endStages(stages);
   const phone = useIsMobileViewport();
   const [dragged, setDragged] = useState<Ticket | null>(null);
+  const activeTicket = useRef<Ticket | null>(null);
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
   const fold = useFinishedFold({ ends, searching: searchTerm !== "", holdOpen: dragged !== null });
   const { folded } = fold;
@@ -454,6 +455,7 @@ function FactoryTicketBoard({
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
   useEffect(() => {
     if (searchTerm === "") return;
+    activeTicket.current = null;
     setDragged(null);
     setDragLayout(null);
   }, [searchTerm]);
@@ -544,15 +546,18 @@ function FactoryTicketBoard({
         onDragStart={({ active }) => {
           move.reset();
           const unfolding = folded ? ends.map((stage) => stage.id) : [];
+          activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
           setDragLayout(new Set([...fitted, ...unfolding]));
-          setDragged((active.data.current?.ticket as Ticket | undefined) ?? null);
+          setDragged(activeTicket.current);
         }}
         onDragCancel={() => {
+          activeTicket.current = null;
           setDragged(null);
           setDragLayout(null);
         }}
         onDragEnd={({ over }) => {
-          const ticket = dragged;
+          const ticket = activeTicket.current;
+          activeTicket.current = null;
           setDragged(null);
           setDragLayout(null);
           dragEndedAt.current = Date.now();
