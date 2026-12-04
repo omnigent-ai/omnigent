@@ -1,8 +1,15 @@
 import { act, renderHook } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { acceptLaunchOffer } from "@/shell/floatingComposer/floatingLaunch";
-import { consumePendingInitialPrompt, type PendingInitialPrompt } from "@/store/chatStore";
+import {
+  consumePendingInitialPrompt,
+  initChatStore,
+  useChatStore,
+  type PendingInitialPrompt,
+} from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { initialPromptAgentId, useInitialPromptDispatch } from "./ChatPage";
 
 const bridge = vi.hoisted(() => ({
@@ -58,14 +65,25 @@ beforeEach(() => {
   bridge.takeLaunchOffer.mockResolvedValue(message);
   bridge.confirmLaunchOffer.mockResolvedValue(true);
   bridge.declineLaunchOffer.mockResolvedValue(true);
+  // The page shows the session while its snapshot is still loading.
+  initChatStore(new QueryClient());
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>(() => {})),
+  );
 });
 
 afterEach(() => {
   (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = undefined;
+  conversationRegistry.clear();
+  useChatStore.setState({ conversationId: null });
+  window.history.replaceState({}, "", "/");
+  vi.unstubAllGlobals();
 });
 
 describe("a floating-panel launch handed to its session page", () => {
   it("is sent once the session loads, with the bound agent when no agent is selected", async () => {
+    window.history.replaceState({}, "", "/c/conv_handoff_1");
     const dispatch = vi.fn<Dispatch>();
     const page = renderSessionPage(
       {
@@ -89,7 +107,12 @@ describe("a floating-panel launch handed to its session page", () => {
     });
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith(
-      { text: "Fix the build", skill: null, files: [expect.any(File)] },
+      {
+        text: "Fix the build",
+        skill: null,
+        files: [expect.any(File)],
+        pendingTempId: useChatStore.getState().pendingUserMessages[0]!.tempId,
+      },
       "agent_bound",
     );
     expect(consumePendingInitialPrompt("conv_handoff_1")).toBeNull();

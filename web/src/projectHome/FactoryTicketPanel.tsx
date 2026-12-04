@@ -37,10 +37,15 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
-import { FactoryTicketDecision } from "./FactoryTicketDecision";
-import { TicketAssigneePicker, TicketLabelChips, TicketLabelEditor } from "./FactoryTicketLabels";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import {
+  TicketAssigneePicker,
+  TicketLabelChips,
+  TicketLabelEditor,
+} from "./FactoryTicketLabelControls";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 
 const NO_RELATED: string[] = [];
@@ -73,8 +78,8 @@ export function FactoryTicketPanel({
   onFocusReturned?: () => void;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
-  // Removals arrive through the activity's watch, which pauses under a chat, so the
-  // ticket is read again once the chat closes.
+  // Removals arrive through the activity's watch, which pauses under a chat, so the ticket,
+  // the pull requests linked meanwhile and their statuses are read again once the chat closes.
   const wasPaused = useRef(activityPaused);
   useEffect(() => {
     if (wasPaused.current && !activityPaused) {
@@ -82,6 +87,7 @@ export function FactoryTicketPanel({
         queryKey: factoryKeys.ticket(projectId, ticketId),
         exact: true,
       });
+      void refreshTicketPullRequests(client, projectId, ticketId);
     }
     wasPaused.current = activityPaused;
   }, [activityPaused, client, projectId, ticketId]);
@@ -280,6 +286,7 @@ export function FactoryTicketPanel({
           </>
         )}
       </dl>
+      <FactoryTicketPullRequests projectId={projectId} ticketId={ticketId} />
       <FactoryTicketRoles
         projectId={projectId}
         ticketId={ticketId}
