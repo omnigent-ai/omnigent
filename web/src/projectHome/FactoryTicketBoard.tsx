@@ -47,6 +47,7 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
+import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryNewTicketDialog, FactoryNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
@@ -328,7 +329,10 @@ function FactoryProjectHome({
               selectedTicketId={ticketId}
               betaViews={
                 settings.data.beta_available === true ? (
-                  <FactoryProjectSpend projectId={projectId} />
+                  <>
+                    <FactoryProjectSpend projectId={projectId} />
+                    <FactoryProjectKpis key={projectId} projectId={projectId} access={teamAccess(owner, level)} />
+                  </>
                 ) : null
               }
               viewNavigation={

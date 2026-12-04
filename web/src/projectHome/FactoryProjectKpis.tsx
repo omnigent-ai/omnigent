@@ -1,0 +1,354 @@
+import { useState, type FormEvent } from "react";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  FACTORY_KPI_METRICS,
+  factoryKeys,
+  getFactoryKpis,
+  setFactoryKpis,
+  writeErrorMessage,
+  type FactoryKpi,
+  type FactoryKpis,
+} from "@/lib/factoryApi";
+import { ApiError } from "@/lib/sessionsApi";
+import type { TeamAccess } from "./FactoryTeamDialog";
+
+const MAX_KPIS = 6;
+type Draft = Omit<FactoryKpi, "target"> & { key: string; target: string };
+
+function draft(kpi?: FactoryKpi): Draft {
+  return {
+    name: "",
+    why: "",
+    metric: "merged_prs",
+    direction: "at_least",
+    not_measured_reason: null,
+    ...kpi,
+    key: crypto.randomUUID(),
+    target: kpi?.target?.toString() ?? "",
+  };
+}
+
+/** Definitions load only when opened from a beta-enabled Factory board. */
+export function FactoryProjectKpis({
+  projectId,
+  access,
+}: {
+  projectId: string;
+  access: TeamAccess;
+}) {
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<FactoryKpis | null>(null);
+  const busy = useIsMutating({ mutationKey: [...factoryKeys.kpis(projectId), "write"] }) > 0;
+  const kpis = useQuery({
+    queryKey: factoryKeys.kpis(projectId),
+    queryFn: () => getFactoryKpis(projectId),
+    enabled: open,
+    retry: false,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const denied = kpis.error instanceof ApiError && [401, 403, 404].includes(kpis.error.status);
+  if (open && denied) setOpen(false);
+  if (denied) return null;
+  const current = kpis.data;
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (busy) return;
+        setOpen(next);
+        if (!next) setEditing(null);
+      }}
+    >
+      <DialogTrigger asChild>
+        <Button variant="ghost" size="xs">
+          KPIs · Beta
+        </Button>
+      </DialogTrigger>
+      <DialogContent showCloseButton={!busy} className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Project KPI definitions · Beta</DialogTitle>
+          <DialogDescription>
+            Targets for this project. Only the project owner or its Lead can change them.
+          </DialogDescription>
+        </DialogHeader>
+        {editing && access.owner ? (
+          <KpiEditor projectId={projectId} current={editing} onClose={() => setEditing(null)} />
+        ) : kpis.isPending ? (
+          <p role="status">Loading KPIs…</p>
+        ) : kpis.isError ? (
+          <div className="space-y-2">
+            <p role="alert">KPI definitions unavailable.</p>
+            <Button variant="outline" onClick={() => void kpis.refetch()}>
+              Retry KPIs
+            </Button>
+          </div>
+        ) : current?.readable === false ? (
+          <p role="alert">These saved KPI definitions cannot be read. They have been preserved.</p>
+        ) : current ? (
+          <>
+            {current.kpis.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No KPI definitions yet.</p>
+            ) : (
+              <ul className="grid gap-3 sm:grid-cols-2">
+                {current.kpis.map((kpi) => (
+                  <li key={kpi.name} className="space-y-2 rounded-lg border p-3">
+                    <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
+                    <p className="text-sm text-muted-foreground">{kpi.why}</p>
+                    <p className="text-sm">{FACTORY_KPI_METRICS[kpi.metric].label}</p>
+                    {kpi.target !== null && (
+                      <p className="text-sm">
+                        Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
+                        {kpi.target.toLocaleString()} {FACTORY_KPI_METRICS[kpi.metric].unit}
+                      </p>
+                    )}
+                    {kpi.not_measured_reason && (
+                      <p className="text-sm text-muted-foreground">{kpi.not_measured_reason}</p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Definitions only. Measured values and trends are not shown here.
+            </p>
+            {access.owner && Number.isSafeInteger(current.revision) && (
+              <Button variant="outline" onClick={() => setEditing(current)}>
+                {current.kpis.length ? "Edit KPIs" : "Add KPIs"}
+              </Button>
+            )}
+          </>
+        ) : null}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function KpiEditor({
+  projectId,
+  current,
+  onClose,
+}: {
+  projectId: string;
+  current: FactoryKpis;
+  onClose: () => void;
+}) {
+  const [rows, setRows] = useState(() =>
+    current.kpis.length ? current.kpis.map(draft) : [draft()],
+  );
+  const client = useQueryClient();
+  const save = useMutation({
+    mutationKey: [...factoryKeys.kpis(projectId), "write"],
+    mutationFn: (definitions: FactoryKpi[]) =>
+      setFactoryKpis(projectId, definitions, current.revision),
+    onSuccess: (next) => {
+      client.setQueryData(factoryKeys.kpis(projectId), next);
+      onClose();
+    },
+  });
+  const reload = useMutation({
+    mutationFn: () => getFactoryKpis(projectId),
+    onSuccess: (next) => {
+      client.setQueryData(factoryKeys.kpis(projectId), next);
+      onClose();
+    },
+  });
+  const conflict = save.error instanceof ApiError && save.error.status === 409;
+  const busy = save.isPending || reload.isPending;
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || conflict || !event.currentTarget.reportValidity()) return;
+    save.mutate(
+      rows.map(({ key: _key, target, ...row }) => ({
+        ...row,
+        name: row.name.trim(),
+        why: row.why.trim(),
+        target: target.trim() === "" ? null : Number(target),
+        direction: target.trim() === "" ? null : (row.direction ?? "at_least"),
+        not_measured_reason: row.metric === "none" ? row.not_measured_reason?.trim() || null : null,
+      })),
+    );
+  }
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      {rows.map((row, index) => (
+        <KpiFields
+          key={row.key}
+          row={row}
+          index={index}
+          disabled={busy}
+          onChange={(change) =>
+            setRows((all) =>
+              all.map((item) => (item.key === row.key ? { ...item, ...change } : item)),
+            )
+          }
+          onRemove={() => setRows((all) => all.filter((item) => item.key !== row.key))}
+        />
+      ))}
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={busy || rows.length >= MAX_KPIS}
+        onClick={() => setRows((all) => [...all, draft()])}
+      >
+        Add a KPI
+      </Button>
+      {rows.length === 0 && (
+        <p className="text-sm">Saving will clear the current KPI definitions.</p>
+      )}
+      <p className="text-xs text-muted-foreground">
+        Saving keeps earlier definitions in the revision history.
+      </p>
+      {save.error && (
+        <p role="alert" className="text-sm text-destructive">
+          {conflict
+            ? "Definitions changed while you were editing. Discard this draft and reload before editing again."
+            : writeErrorMessage(save.error)}
+        </p>
+      )}
+      {reload.error && (
+        <p role="alert" className="text-sm text-destructive">
+          {writeErrorMessage(reload.error)}
+        </p>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        {conflict && (
+          <Button type="button" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
+            Discard draft and reload
+          </Button>
+        )}
+        <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={busy || conflict} loading={save.isPending}>
+          Save KPIs
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function KpiFields({
+  row,
+  index,
+  disabled,
+  onChange,
+  onRemove,
+}: {
+  row: Draft;
+  index: number;
+  disabled: boolean;
+  onChange: (change: Partial<Draft>) => void;
+  onRemove: () => void;
+}) {
+  const label = (name: string) => `KPI ${index + 1} ${name}`;
+  return (
+    <fieldset disabled={disabled} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
+      <legend className="px-1 text-sm font-medium">KPI {index + 1}</legend>
+      <label className="space-y-1 text-sm">
+        Name
+        <Input
+          aria-label={label("name")}
+          required
+          maxLength={80}
+          value={row.name}
+          onChange={(event) => onChange({ name: event.target.value })}
+        />
+      </label>
+      <div className="space-y-1 text-sm">
+        <span>Metric</span>
+        <Select
+          disabled={disabled}
+          value={row.metric}
+          onValueChange={(metric) => onChange({ metric: metric as FactoryKpi["metric"] })}
+        >
+          <SelectTrigger className="w-full" aria-label={label("metric")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {Object.entries(FACTORY_KPI_METRICS).map(([id, metric]) => (
+              <SelectItem key={id} value={id}>
+                {metric.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <label className="space-y-1 text-sm sm:col-span-2">
+        Why it matters
+        <Input
+          aria-label={label("why it matters")}
+          required
+          maxLength={500}
+          value={row.why}
+          onChange={(event) => onChange({ why: event.target.value })}
+        />
+      </label>
+      {row.metric === "none" && (
+        <label className="space-y-1 text-sm sm:col-span-2">
+          Why it is not measured yet
+          <Input
+            aria-label={label("reason it is not measured")}
+            required
+            maxLength={300}
+            value={row.not_measured_reason ?? ""}
+            onChange={(event) => onChange({ not_measured_reason: event.target.value })}
+          />
+        </label>
+      )}
+      <div className="space-y-1 text-sm">
+        <span>Direction</span>
+        <Select
+          disabled={disabled}
+          value={row.direction ?? "at_least"}
+          onValueChange={(direction) =>
+            onChange({ direction: direction as FactoryKpi["direction"] })
+          }
+        >
+          <SelectTrigger className="w-full" aria-label={label("direction")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="at_least">At least</SelectItem>
+            <SelectItem value="at_most">At most</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <label className="space-y-1 text-sm">
+        {row.metric === "none"
+          ? "Target (optional)"
+          : `Target (${FACTORY_KPI_METRICS[row.metric].unit})`}
+        <Input
+          aria-label={label("target")}
+          type="number"
+          required={row.metric !== "none"}
+          min={0}
+          step="any"
+          value={row.target}
+          onChange={(event) => onChange({ target: event.target.value })}
+        />
+      </label>
+      <Button type="button" variant="ghost" className="justify-self-start" onClick={onRemove}>
+        Remove KPI {index + 1}
+      </Button>
+    </fieldset>
+  );
+}
