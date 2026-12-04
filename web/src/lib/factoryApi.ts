@@ -215,9 +215,10 @@ export interface FactoryKpi {
 
 /** Definitions only; measured values are provided separately. */
 export interface FactoryKpis {
-  revision: number;
+  revision: number | null;
   kpis: FactoryKpi[];
   readable?: boolean;
+  unreadable_reason?: string;
 }
 
 export interface TicketLabel {
