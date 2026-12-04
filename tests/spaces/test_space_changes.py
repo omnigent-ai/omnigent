@@ -96,10 +96,11 @@ def test_a_create_moves_its_collection(spaces: Fixture) -> None:
     assert advance(owner, app, start)["changed"] == ["catalog"]
 
 
-def test_a_replace_moves_its_collection(spaces: Fixture) -> None:
+def test_a_replace_moves_its_collection(spaces: Fixture, clock: list[float]) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    settle(clock)  # the setup create is no longer in the window this test reads
     start = changes(owner, app)["cursor"]
 
     call(
@@ -116,10 +117,11 @@ def test_a_replace_moves_its_collection(spaces: Fixture) -> None:
     assert advance(owner, app, start)["changed"] == ["catalog"]
 
 
-def test_a_delete_moves_its_collection(spaces: Fixture) -> None:
+def test_a_delete_moves_its_collection(spaces: Fixture, clock: list[float]) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    settle(clock)  # the setup create is no longer in the window this test reads
     start = changes(owner, app)["cursor"]
 
     call(
@@ -424,10 +426,11 @@ def test_a_note_retries_past_a_slot_another_writer_took_first(
 
     writer._end = first_probe_is_stale  # type: ignore[method-assign]
     writer.note("catalog")
+    writer.note("notes")  # appended after the retry, so the contested append must have landed
 
     reader = ChangeLog(files, "data")
     assert reader.read(ChangeLog.current_bucket()).collections == frozenset(
-        {"catalog", "progress"}
+        {"catalog", "progress", "notes"}
     )
 
 
