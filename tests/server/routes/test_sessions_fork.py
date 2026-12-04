@@ -91,6 +91,10 @@ class _AgentStore:
         """
         return self._agents.get(agent_id)
 
+    def get_for_factory(self, agent_id: str) -> Agent | None:
+        """Return the agent with its project, as :meth:`AgentStore.get_for_factory` does."""
+        return self.get(agent_id)
+
     def create(
         self,
         agent_id: str,

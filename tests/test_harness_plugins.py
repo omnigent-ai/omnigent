@@ -4,6 +4,7 @@ import importlib
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -31,11 +32,18 @@ def _install_entry_points(
     monkeypatch: pytest.MonkeyPatch,
     *entry_points: _EntryPoint,
 ) -> None:
-    monkeypatch.setattr(
-        hp.importlib.metadata,
-        "entry_points",
-        lambda: {hp.COMMUNITY_ENTRY_POINT_GROUP: entry_points},
-    )
+    real_entry_points = hp.importlib.metadata.entry_points
+
+    def fake_entry_points(**params: Any) -> Any:
+        # The patch is process-wide: other libraries, such as keyring finding its
+        # backends, ask for their own groups and get the real ones.
+        if not params:
+            return {hp.COMMUNITY_ENTRY_POINT_GROUP: entry_points}
+        if params == {"group": hp.COMMUNITY_ENTRY_POINT_GROUP}:
+            return entry_points
+        return real_entry_points(**params)
+
+    monkeypatch.setattr(hp.importlib.metadata, "entry_points", fake_entry_points)
 
 
 def test_community_harness_contribution_is_merged(monkeypatch: pytest.MonkeyPatch) -> None:
