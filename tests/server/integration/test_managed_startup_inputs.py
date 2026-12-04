@@ -24,6 +24,7 @@ from omnigent.entities.conversation import ErrorData, MessageData, NewConversati
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -1127,6 +1128,45 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         await runner.aclose()
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
+@pytest.mark.parametrize("flag", ["is_meta", "user_authored"])
+async def test_bound_runner_hidden_message_is_saved_behind_pending_startup_input(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    """A runner's own flagged message is accepted while the first input is still saved."""
+    env = startup_env
+    session_id = await _create(env)
+    token = "runner-binding-token-startup"
+    env.conv_store.set_runner_id(session_id, token_bound_runner_id(token))
+    wake_text = "[System: timer t1 fired]"
+    response = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                flag: True,
+                "content": [{"type": "input_text", "text": wake_text}],
+            },
+        },
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["pending_id"]
+
+    _bind(env, session_id)
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        for item in env.conv_store.list_pending_inputs(session_id):
+            await env.app.state.startup_inputs._deliver(env.app, session_id, item)
+    finally:
+        await runner.aclose()
+    turns = [event for event in forwarded if event.get("type") == "message"]
+    assert [turn["content"][-1]["text"] for turn in turns] == [_TEXT, wake_text]
+    assert turns[-1][flag] is True
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 

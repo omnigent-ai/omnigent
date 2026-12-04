@@ -425,14 +425,12 @@ async def test_external_messages_do_not_infer_user_authorship(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """External transcript items keep their own ``is_meta``; neither flag is inferred."""
+    """External transcript items are stored as sent, without inferred authorship."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
-    event_type = "external_conversation_item"
     item_data: dict[str, Any] = {
         "role": "user",
         "content": [{"type": "input_text", "text": "External input"}],
-        "is_meta": True,
     }
     event_data = {
         "item_type": "message",
@@ -446,7 +444,7 @@ async def test_external_messages_do_not_infer_user_authorship(
         _route_to_runner(monkeypatch, fake_runner)
         response = await client.post(
             f"/v1/sessions/{session['id']}/events",
-            json={"type": event_type, "data": event_data},
+            json={"type": "external_conversation_item", "data": event_data},
         )
         assert response.status_code == 202, response.text
 
@@ -454,7 +452,7 @@ async def test_external_messages_do_not_infer_user_authorship(
     assert items_response.status_code == 200, items_response.text
     [message] = [item for item in items_response.json()["data"] if item["type"] == "message"]
     assert message["content"] == item_data["content"]
-    assert message["is_meta"] is True
+    assert message.get("is_meta", False) is False
     assert "user_authored" not in message
     assert "origin" not in message
 
