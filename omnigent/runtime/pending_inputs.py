@@ -113,7 +113,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -281,6 +281,7 @@ class MatchedDrain:
     skipped: list[DrainedInput]
     uncertain: list[DrainedInput] = field(default_factory=list)
     match_method: str | None = None
+    retained_input_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -898,6 +899,7 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    has_receipt_deadline: Callable[[str], bool] | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -924,6 +926,8 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them; see :func:`_is_command_entry`.
+    :param has_receipt_deadline: Trusted, nonblocking lookup of an active saved-input
+        deadline by stable input id. Its older plain inputs stay queued for that deadline.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -987,9 +991,24 @@ def resolve_matching_text(
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an
         # unbounded append downstream. The matched entry itself always drains.
-        skipped_entries = (
-            [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
-        )
+        # A later mirror cannot prove loss while an earlier receipt owns a deadline.
+        # Keep the existing quiet settlement for interrupted, uncertain and command input.
+        skipped_entries: list[tuple[str, _Entry]] = []
+        retained_input_ids: list[str] = []
+        for pending_id, entry in [] if shell_command else ordered[:match_index]:
+            if (
+                has_receipt_deadline is not None
+                and entry.stable_id is not None
+                and not entry.uncertain
+                and not entry.interrupted
+                and not _is_command_entry(entry, claude_commands=claude_commands)
+                and has_receipt_deadline(entry.stable_id)
+            ):
+                retained_input_ids.append(entry.stable_id)
+                continue
+            skipped_entries.append((pending_id, entry))
+            if len(skipped_entries) == _MAX_ENTRIES_PER_CONVERSATION:
+                break
         matched_id, matched_entry = ordered[match_index]
         for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
             if hold:
@@ -1016,6 +1035,7 @@ def resolve_matching_text(
             match_method=match_method,
             skipped=lost,
             uncertain=uncertain,
+            retained_input_ids=retained_input_ids,
         )
 
 
