@@ -399,7 +399,13 @@ def _fenced_json(result: dict[str, Any]) -> Any:
 async def test_beta_tools_act_at_the_sessions_level_cap(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    edit = BetaTool("Edit", {}, lambda _call: "edited", min_level=LEVEL_EDIT)
+    calls: list[BetaToolCall] = []
+
+    def record(call: BetaToolCall) -> str:
+        calls.append(call)
+        return "edited"
+
+    edit = BetaTool("Edit", {}, record, min_level=LEVEL_EDIT)
     monkeypatch.setattr(tools, "TOOLS", {"sample_edit": edit})
     _, client, _, session_id = await make("factory", opted_in=True)
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -416,11 +422,14 @@ async def test_beta_tools_act_at_the_sessions_level_cap(
             conversations.delete_label(session_id, _TURN_LEVEL_CAP_LABEL)
         else:
             conversations.set_labels(session_id, {_TURN_LEVEL_CAP_LABEL: cap})
+        calls.clear()
         result = (await _rpc(client, session_id, "tools/call", params)).json()["result"]
         if refusal is None:
             assert not result.get("isError") and _text(result) == "edited", (cap, result)
+            assert len(calls) == 1 and calls[0].conversation.id == session_id
         else:
             assert result["isError"] and refusal in _text(result), (cap, result)
+            assert calls == [], cap
 
 
 @pytest.mark.asyncio
