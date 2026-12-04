@@ -2146,11 +2146,14 @@ class SqlAlchemyBetaFactoryStore:
                 select(docs.project_id, docs.doc_key, _RAW_DOC_PAYLOAD)
                 .with_hint(docs, "FORCE INDEX (PRIMARY)", "mysql")
                 .where(
-                    docs.workspace_id == workspace,
-                    docs.kind == pair.holder.code,
                     or_(
                         *(
-                            and_(docs.project_id == project, docs.doc_key.in_(keys))
+                            and_(
+                                docs.workspace_id == workspace,
+                                docs.project_id == project,
+                                docs.kind == pair.holder.code,
+                                docs.doc_key.in_(keys),
+                            )
                             for project, keys in wanted.items()
                         )
                     ),

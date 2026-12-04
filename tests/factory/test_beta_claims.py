@@ -582,8 +582,29 @@ def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_
     clock.now += 86_400
     cipher.calls.clear()
 
-    with _statements([store._engine]) as statements:
-        assert store.sweep_claims(CLAIM) == PurgeBatch(0, 4, None)
+    plans: list[Any] = []
+
+    def explain(conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if not statement.startswith(
+            "SELECT beta_factory_docs.project_id, beta_factory_docs.doc_key,"
+        ):
+            return
+        probe = conn.connection.cursor()
+        try:
+            probe.execute("EXPLAIN QUERY PLAN " + statement, parameters)
+            plans.extend(probe.fetchall())
+        finally:
+            probe.close()
+
+    sqlite = store._engine.dialect.name == "sqlite"
+    if sqlite:
+        sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        with _statements([store._engine]) as statements:
+            assert store.sweep_claims(CLAIM) == PurgeBatch(0, 4, None)
+    finally:
+        if sqlite:
+            sa.event.remove(store._engine, "before_cursor_execute", explain)
     assert cipher.calls == [("decrypt", 0, 4), ("decrypt", 0, 4)]
     lookups = [
         statement
@@ -592,8 +613,16 @@ def test_the_sweep_opens_a_page_s_claims_and_their_holders_with_one_cipher_call_
     ]
     assert len(lookups) == 1
     lookup = lookups[0]
+    if sqlite:
+        details = [str(row[-1]) for row in plans]
+        searches = [detail for detail in details if "SEARCH" in detail]
+        assert searches and all("doc_key=?" in detail for detail in searches), details
+        assert not any("SCAN" in detail or "(workspace_id=?)" in detail for detail in details), (
+            details
+        )
     assert "(beta_factory_docs.project_id, beta_factory_docs.doc_key) IN" not in lookup
-    assert "beta_factory_docs.workspace_id =" in lookup and "beta_factory_docs.kind =" in lookup
+    assert lookup.count("beta_factory_docs.workspace_id =") == 2
+    assert lookup.count("beta_factory_docs.kind =") == 2
     assert lookup.count("beta_factory_docs.project_id =") == 2
     assert lookup.count("beta_factory_docs.doc_key IN") == 2 and " OR " in lookup
     assert _expiry(db_uri, "C0A") == day_of(clock.now) + CLAIM_TTL_DAYS
