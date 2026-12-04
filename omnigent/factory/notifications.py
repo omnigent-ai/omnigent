@@ -7,7 +7,7 @@ events in pages across workspaces and settles each one:
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
 - A move into the project's review stage hands the ticket to its Reviewer. While the
   ticket is there, an agent's comment passes between the Reviewer and the worker.
-- Anything else waits for the router's digest (``DIGEST``).
+- Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
 while Factory is on for that owner and the project has turned it on. Each turn acts as
@@ -66,18 +66,26 @@ from omnigent.factory.responder import (
     relay_turn,
     responder_order,
     review_turn,
+    ticket_batch_turn,
 )
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
+    BATCH_TEXT_MAX_BYTES,
     NOTIFICATION_AWAITING_WORKER,
+    NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
+    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
+    NOTIFICATION_SINGLETON_PENDING,
     NOTIFICATION_SKIPPED,
+    NotificationBatch,
     PendingNotification,
     Ticket,
     TicketEvent,
+    TicketValueTooLargeError,
+    notification_batch,
 )
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -92,7 +100,23 @@ _logger = logging.getLogger(__name__)
 PAGES_PER_PASS = 8
 #: Seconds before a pass retries events it couldn't deliver yet.
 RETRY_SECONDS = 30.0
-#: An event nobody could take for this long goes to the router's digest instead.
+POLL_SECONDS = 5.0
+# Fixed rollout boundary, 2026-12-04 07:15 UTC; never derived from server startup.
+LEGACY_DIGEST_CUTOFF = 1796368500
+NO_ROUTER_MAX_AGE_SECONDS = 24 * 3600
+PERSON_UPDATE_SECONDS = 15
+BACKGROUND_DIGEST_SECONDS = 180
+DIGEST_STATES = (
+    NOTIFICATION_DIGEST_PENDING,
+    NOTIFICATION_BATCH_PENDING,
+    NOTIFICATION_SINGLETON_PENDING,
+)
+_LANES = (
+    (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+    DIGEST_STATES,
+    (NOTIFICATION_DIGEST,),
+)
+#: Retry window for immediate comments and review handoffs.
 PENDING_MAX_AGE_SECONDS = 24 * 3600
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
@@ -197,6 +221,10 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._cursor: str | None = None
+        self._lane_cursors: dict[int, str | None] = {}
+        self._next_lane = 0
+        self._attempted_batches: set[str] = set()
+        self._retry_at: OrderedDict[str, float] = OrderedDict()
         self._candidate_cursors: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -236,7 +264,7 @@ class FactoryNotifications:
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), RETRY_SECONDS)
+                await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
             self._wake.clear()
 
     async def run_pass(self) -> bool:
@@ -245,21 +273,34 @@ class FactoryNotifications:
         :returns: Whether events are left that a later pass may deliver.
         """
         again = False
+        exhausted: set[int] = set()
+        self._attempted_batches.clear()
         for _ in range(PAGES_PER_PASS):
             if not await asyncio.to_thread(self._enabled):
                 return False
+            available = [
+                (self._next_lane + offset) % len(_LANES)
+                for offset in range(len(_LANES))
+                if (self._next_lane + offset) % len(_LANES) not in exhausted
+            ]
+            if not available:
+                return again
+            lane = available[0]
+            self._next_lane = (lane + 1) % len(_LANES)
             page = await asyncio.to_thread(
                 self._runtime.tickets.pending_notifications,
-                (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
-                after=self._cursor,
+                _LANES[lane],
+                after=self._lane_cursors.get(lane),
             )
             for (workspace_id, project_id), events in groupby(
                 page.items, key=lambda event: (event.workspace_id, event.project_id)
             ):
                 again |= await self._project_events(workspace_id, project_id, list(events))
-            self._cursor = page.next_cursor
-            if self._cursor is None:
-                return again
+            self._lane_cursors[lane] = page.next_cursor
+            if lane == 0:
+                self._cursor = page.next_cursor
+            if page.next_cursor is None:
+                exhausted.add(lane)
         return True
 
     async def _project_events(
@@ -281,7 +322,8 @@ class FactoryNotifications:
         again = False
         for event in events:
             if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-                await self._settle_all([event], NOTIFICATION_DIGEST)
+                await self._settle_all([event], NOTIFICATION_SKIPPED)
+                _logger.warning("Expired unopened ticket activity (%d events)", 1)
             else:
                 again = True
         return again
@@ -299,6 +341,18 @@ class FactoryNotifications:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 await self._settle_all(events, NOTIFICATION_SKIPPED)
                 return False
+            if events[0].notification_state == NOTIFICATION_DIGEST:
+                imported = False
+                for event in events:
+                    state = (
+                        NOTIFICATION_SKIPPED
+                        if event.created_at < LEGACY_DIGEST_CUTOFF
+                        or self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
+                        else NOTIFICATION_DIGEST_PENDING
+                    )
+                    await self._settle_all([event], state)
+                    imported |= state == NOTIFICATION_DIGEST_PENDING
+                return imported
             try:
                 decoded = await asyncio.to_thread(
                     self._runtime.tickets.notification_events, events
@@ -307,6 +361,7 @@ class FactoryNotifications:
                 _logger.warning("Notification storage unavailable for project %s", project_id)
                 return await self._expire_unopened(events)
             again = False
+            digests: list[TicketEvent] = []
             for event in events:
                 opened = decoded.get(event.id)
                 if opened is None:
@@ -316,6 +371,9 @@ class FactoryNotifications:
                         "Unreadable ticket event %s in project %s", event.id, project_id
                     )
                     await self._settle_all([event], NOTIFICATION_SKIPPED)
+                    continue
+                if opened.notification_state in DIGEST_STATES:
+                    digests.append(opened)
                     continue
                 try:
                     state = await self._event(project, opened)
@@ -331,22 +389,237 @@ class FactoryNotifications:
                     _logger.exception("Could not deliver ticket event %s", event.id)
                     state = None
                 if state is None and self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
-                    state = NOTIFICATION_DIGEST
+                    state = NOTIFICATION_SKIPPED
                 if state is None:
                     again = True
                 else:
                     await self._settle_all([event], state)
+            if digests:
+                try:
+                    again |= await self._digest_events(project, digests)
+                except EnvelopeWorkspaceError:
+                    raise
+                except (SQLAlchemyError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+                    _logger.warning("Could not deliver a digest page (%d events)", len(digests))
+                    again = True
             return again
 
-    async def _settle_all(self, events: Sequence[PendingNotification], state: int) -> None:
+    async def _settle_all(
+        self, events: Sequence[PendingNotification | TicketEvent], state: int
+    ) -> None:
         for event in events:
             self._candidate_cursors.pop((event.workspace_id, event.id), None)
             await asyncio.to_thread(
                 self._runtime.tickets.set_notification_state,
                 event,
                 state,
-                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING),
+                expected=(NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING)
+                if event.notification_state in (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING)
+                else event.notification_state,
             )
+
+    def _router(self, project: Project) -> Conversation | None:
+        roles = self._roles(project)
+        chosen = effective_router(factory_settings(project.config), list(roles))
+        return self._role_session(project, roles.get(chosen or ""))
+
+    def _digest_due(self, event: TicketEvent) -> bool:
+        person = event.actor.session_id is None and event.actor.agent_id is None
+        if person and event.kind == "created":
+            return True
+        window = (
+            PERSON_UPDATE_SECONDS
+            if person and event.kind == "updated"
+            else BACKGROUND_DIGEST_SECONDS
+        )
+        return self._clock() >= (event.created_at // window + 1) * window
+
+    async def _digest_events(self, project: Project, events: list[TicketEvent]) -> bool:
+        groups: dict[tuple[str | None, bool, int], list[TicketEvent]] = {}
+        again = False
+        for event in events:
+            if event.notification_state == NOTIFICATION_BATCH_PENDING:
+                try:
+                    batch = notification_batch(event)
+                except EnvelopeDecodeError:
+                    await self._settle_all([event], NOTIFICATION_SKIPPED)
+                    continue
+                again |= await self._deliver_batch(project, batch)
+            elif event.notification_state == NOTIFICATION_SINGLETON_PENDING:
+                again |= await self._deliver_singleton(project, event)
+            elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
+                await self._settle_all([event], NOTIFICATION_SKIPPED)
+                _logger.warning("Expired undelivered digest activity (%d events)", 1)
+            elif not self._digest_due(event):
+                again = True
+            else:
+                person = event.actor.session_id is None and event.actor.agent_id is None
+                window = PERSON_UPDATE_SECONDS if person else BACKGROUND_DIGEST_SECONDS
+                key = (event.actor.user_id, person, event.created_at // window)
+                groups.setdefault(key, []).append(event)
+        for group in groups.values():
+            actor = TurnActor(group[0].actor.user_id)
+            if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
+                await self._settle_all(group, NOTIFICATION_SKIPPED)
+                continue
+            router = await asyncio.to_thread(self._router, project)
+            if router is None:
+                again = True
+                continue
+            own_events = [event for event in group if event.actor.session_id == router.id]
+            await self._settle_all(own_events, NOTIFICATION_SKIPPED)
+            group = [event for event in group if event.actor.session_id != router.id]
+            if not group:
+                continue
+            text = ticket_batch_turn(group)
+            # A very long author label or fence must not push a batch past its byte bound.
+            if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
+                for event in group:
+                    again |= await self._reserve_digest(project, [event], router.id)
+            else:
+                again |= await self._reserve_digest(project, group, router.id)
+        return again
+
+    async def _reserve_digest(
+        self, project: Project, events: list[TicketEvent], session_id: str
+    ) -> bool:
+        try:
+            batch = await asyncio.to_thread(
+                self._runtime.tickets.reserve_notification_batch,
+                events,
+                session_id=session_id,
+                text=ticket_batch_turn(events),
+            )
+        except TicketValueTooLargeError:
+            if len(events) > 1:
+                again = False
+                for event in events:
+                    again |= await self._reserve_digest(project, [event], session_id)
+                return again
+            event = events[0]
+            reserved = await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                NOTIFICATION_SINGLETON_PENDING,
+                expected=NOTIFICATION_DIGEST_PENDING,
+            )
+            if not reserved:
+                return True
+            return await self._deliver_singleton(project, event)
+        if batch is None:
+            return True
+        return await self._deliver_batch(project, batch)
+
+    async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
+        if batch.input_id in self._attempted_batches:
+            return False
+        self._attempted_batches.add(batch.input_id)
+        actor = TurnActor(batch.user_id)
+        access = await asyncio.to_thread(turn_level, self._runtime, project, actor)
+        expired = self._clock() - batch.created_at >= NO_ROUTER_MAX_AGE_SECONDS
+        if access is None or expired:
+            if expired:
+                # A saved automatic input keeps its normal queue lifecycle after expiry.
+                try:
+                    saved = await asyncio.to_thread(
+                        self._runtime.notification_input_saved,
+                        project,
+                        batch.session_id,
+                        batch.input_id,
+                    )
+                except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
+                    saved = False
+                    _logger.warning(
+                        "Expired digest receipt unavailable (%d events)", len(batch.members)
+                    )
+                _logger.warning(
+                    "Digest retry window expired (%d events, %d saved inputs)",
+                    len(batch.members),
+                    int(saved),
+                )
+            await asyncio.to_thread(
+                self._runtime.tickets.settle_notification_batch, batch, NOTIFICATION_SKIPPED
+            )
+            return False
+        if self._clock() < self._retry_at.get(batch.input_id, 0):
+            return True
+        session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
+        accepted = None
+        if session is not None:
+            accepted = await self._deliver(
+                session,
+                batch.text,
+                actor=actor,
+                stable_id=batch.input_id,
+                automatic="ticket_update",
+            )
+        if accepted is True:
+            await asyncio.to_thread(
+                self._runtime.tickets.settle_notification_batch, batch, NOTIFICATION_QUEUED
+            )
+            self._retry_at.pop(batch.input_id, None)
+            return False
+        self._defer_batch(batch.input_id)
+        return True
+
+    def _defer_batch(self, input_id: str) -> None:
+        self._retry_at[input_id] = self._clock() + RETRY_SECONDS
+        self._retry_at.move_to_end(input_id)
+        while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
+            self._retry_at.popitem(last=False)
+
+    async def _deliver_singleton(self, project: Project, event: TicketEvent) -> bool:
+        # Without payload headroom the event alone is the durable reservation.
+        key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
+        input_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+        if input_id in self._attempted_batches:
+            return False
+        self._attempted_batches.add(input_id)
+        actor = TurnActor(event.actor.user_id)
+        access = await asyncio.to_thread(turn_level, self._runtime, project, actor)
+        expired = self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS
+        if access is None or expired:
+            await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                NOTIFICATION_SKIPPED,
+                expected=NOTIFICATION_SINGLETON_PENDING,
+            )
+            if expired:
+                _logger.warning("Expired singleton digest activity (%d events)", 1)
+            return False
+        if self._clock() < self._retry_at.get(input_id, 0):
+            return True
+        router = await asyncio.to_thread(self._router, project)
+        accepted = None
+        if router is not None:
+            if event.actor.session_id == router.id:
+                await asyncio.to_thread(
+                    self._runtime.tickets.set_notification_state,
+                    event,
+                    NOTIFICATION_SKIPPED,
+                    expected=NOTIFICATION_SINGLETON_PENDING,
+                )
+                self._retry_at.pop(input_id, None)
+                return False
+            accepted = await self._deliver(
+                router,
+                ticket_batch_turn([event]),
+                actor=actor,
+                stable_id=input_id,
+                automatic="ticket_update",
+            )
+        if accepted is True:
+            await asyncio.to_thread(
+                self._runtime.tickets.set_notification_state,
+                event,
+                NOTIFICATION_QUEUED,
+                expected=NOTIFICATION_SINGLETON_PENDING,
+            )
+            self._retry_at.pop(input_id, None)
+            return False
+        self._defer_batch(input_id)
+        return True
 
     async def _event(self, project: Project, event: TicketEvent) -> int | None:
         """Deliver *event*; its new state, or ``None`` while nobody could take it."""
@@ -410,7 +683,7 @@ class FactoryNotifications:
 
     def _plan(self, project: Project, event: TicketEvent) -> _Plan | int:
         if event.kind not in ("comment", "updated"):
-            return NOTIFICATION_DIGEST
+            return NOTIFICATION_DIGEST_PENDING
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if ticket is None:
             return NOTIFICATION_SKIPPED
@@ -550,24 +823,24 @@ class FactoryNotifications:
         stage = review_stage(settings, project_stages(settings))
         reviewer_id = reviewer_identity(settings)
         if stage is None or reviewer_id is None:
-            return NOTIFICATION_DIGEST
+            return NOTIFICATION_DIGEST_PENDING
         changes = event.payload.get("changes")
         moved_to = changes.get("stage_id") if isinstance(changes, dict) else None
         moved_in = event.kind == "updated" and moved_to == stage.id
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
-            return NOTIFICATION_DIGEST
+            return NOTIFICATION_DIGEST_PENDING
         reviewer = self._role_session(
             project, self._runtime.identities.get_identity(project.id, reviewer_id)
         )
         author = event.actor.session_id
         if reviewer is not None and author == reviewer.id and moved_in:
-            return NOTIFICATION_DIGEST
+            return NOTIFICATION_DIGEST_PENDING
         if moved_in:
             deliveries = [_Delivery(reviewer, review_turn(ticket, stage.name))] if reviewer else []
             return _Plan([deliveries], automatic="ticket_update")
         assert author is not None
         if not self._relay_allowed(event):
-            return NOTIFICATION_DIGEST
+            return NOTIFICATION_DIGEST_PENDING
         text = str(event.payload.get("text") or "")
         if reviewer is None or author != reviewer.id:
             turn = relay_turn(ticket, author, text, to_reviewer=True)

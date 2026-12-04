@@ -9,7 +9,9 @@ what an event means); those belong to the Factory module.
 
 from __future__ import annotations
 
+import hashlib
 import heapq
+import json
 import logging
 import re
 import time
@@ -93,7 +95,12 @@ NOTIFICATION_AWAITING_WORKER = 4
 NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
+NOTIFICATION_DIGEST_PENDING = 7
+NOTIFICATION_BATCH_PENDING = 8
+NOTIFICATION_SINGLETON_PENDING = 9
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+BATCH_PAYLOAD_KEY = "notification_batch"
+BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -105,6 +112,9 @@ NOTIFICATION_STATES = frozenset(
         NOTIFICATION_AWAITING_WORKER,
         NOTIFICATION_ESCALATED,
         NOTIFICATION_HANDOFF_PENDING,
+        NOTIFICATION_DIGEST_PENDING,
+        NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_SINGLETON_PENDING,
     }
 )
 
@@ -283,6 +293,73 @@ class PendingNotification:
     actor: EventActor
     created_at: int
     notification_state: int
+
+
+@dataclass(frozen=True)
+class NotificationBatch:
+    """A frozen delivery shared by its reserved events, including its original text."""
+
+    workspace_id: int
+    project_id: str
+    user_id: str | None
+    session_id: str
+    members: tuple[tuple[str, str], ...]
+    text: str
+    created_at: int
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "workspace": self.workspace_id,
+            "project": self.project_id,
+            "author": self.user_id,
+            "session": self.session_id,
+            "members": [list(member) for member in self.members],
+            "text": self.text,
+            "created_at": self.created_at,
+        }
+
+    @property
+    def input_id(self) -> str:
+        manifest = json.dumps(self.metadata, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(manifest.encode()).hexdigest()[:32]
+
+
+def notification_batch(event: TicketEvent) -> NotificationBatch:
+    """Read a worker-owned reservation from an event opened inside its project gates."""
+    try:
+        manifest = event.payload[BATCH_PAYLOAD_KEY]
+        members = tuple(tuple(member) for member in manifest["members"])
+        if (
+            manifest["version"] != 1
+            or manifest["workspace"] != event.workspace_id
+            or manifest["project"] != event.project_id
+            or manifest["author"] != event.actor.user_id
+            or not isinstance(manifest["session"], str)
+            or not 0 < len(members) <= OUTBOX_PAGE_MAX
+            or len(set(members)) != len(members)
+            or (event.ticket_id, event.id) not in members
+            or any(
+                len(member) != 2 or any(parse_id(key) != key for key in member)
+                for member in members
+            )
+            or not isinstance(manifest["text"], str)
+            or len(manifest["text"].encode()) > BATCH_TEXT_MAX_BYTES
+            or not isinstance(manifest["created_at"], int)
+        ):
+            raise ValueError("invalid batch")
+        return NotificationBatch(
+            event.workspace_id,
+            event.project_id,
+            event.actor.user_id,
+            manifest["session"],
+            members,
+            manifest["text"],
+            manifest["created_at"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EnvelopeDecodeError("invalid notification reservation") from exc
 
 
 @dataclass(frozen=True)
@@ -1576,6 +1653,105 @@ class SqlAlchemyProjectTicketStore:
 
         return run_write_transaction(
             self._session_immediate, "update_ticket_notification_state", write
+        )
+
+    def reserve_notification_batch(
+        self, events: Sequence[TicketEvent], *, session_id: str, text: str
+    ) -> NotificationBatch | None:
+        """Reserve a bounded, single-author batch atomically, or lose an overlapping claim.
+
+        Every member holds the same encrypted manifest. Deleting one ticket cannot
+        strand the other members, and a retry never adds newly arrived events.
+        """
+        if not events or len(events) > OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification batch exceeds its bound")
+        first = events[0]
+        if current_workspace_id() != first.workspace_id:
+            raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
+        if any(
+            (event.workspace_id, event.project_id, event.actor.user_id)
+            != (first.workspace_id, first.project_id, first.actor.user_id)
+            for event in events
+        ):
+            raise TicketStoreError("notification batch requires one project and author")
+        if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
+            raise TicketValueTooLargeError("notification batch text exceeds its bound")
+        members = tuple(sorted({(event.ticket_id, event.id) for event in events}))
+        batch = NotificationBatch(
+            first.workspace_id,
+            first.project_id,
+            first.actor.user_id,
+            session_id,
+            members,
+            text,
+            min(event.created_at for event in events),
+        )
+
+        def write(session: Session) -> NotificationBatch | None:
+            rows = select_envelope_rows(
+                session, self._batch_rows(batch).with_for_update(), SqlProjectTicketEvent
+            )
+            if len(rows) != len(members) or any(
+                row.notification_state != NOTIFICATION_DIGEST_PENDING
+                or row.user_id != batch.user_id
+                for row in rows
+            ):
+                return None
+            for row in rows:
+                row.payload = {**row.payload, BATCH_PAYLOAD_KEY: batch.metadata}
+                row.notification_state = NOTIFICATION_BATCH_PENDING
+            flush_envelope_rows(session)
+            return batch
+
+        return _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "reserve_ticket_notification_batch", write
+            )
+        )
+
+    @staticmethod
+    def _batch_rows(batch: NotificationBatch) -> Any:
+        table = SqlProjectTicketEvent
+        return (
+            select(table)
+            .where(
+                table.workspace_id == batch.workspace_id,
+                table.project_id == batch.project_id,
+                tuple_(table.ticket_id, table.id).in_(batch.members),
+            )
+            .with_hint(table, "FORCE INDEX (PRIMARY)", "mysql")
+            .order_by(table.workspace_id, table.project_id, table.ticket_id, table.id)
+            .limit(OUTBOX_PAGE_MAX)
+        )
+
+    def settle_notification_batch(self, batch: NotificationBatch, state: int) -> bool:
+        """Settle all surviving members together; stale replicas cannot settle them twice."""
+        if state not in (NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED):
+            raise TicketStoreError("invalid batch settlement")
+        if current_workspace_id() != batch.workspace_id:
+            raise EnvelopeWorkspaceError("notification batch requires its workspace scope")
+        if not 0 < len(batch.members) <= OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification batch exceeds its bound")
+
+        def write(session: Session) -> bool:
+            rows = list(
+                session.execute(
+                    self._batch_rows(batch)
+                    .options(defer(SqlProjectTicketEvent.payload, raiseload=True))
+                    .with_for_update()
+                ).scalars()
+            )
+            pending = [row for row in rows if row.notification_state == NOTIFICATION_BATCH_PENDING]
+            if not pending:
+                return False
+            # An unreadable or expired member may already be skipped. Do not strand
+            # the rest of its reservation, or overwrite an earlier terminal state.
+            for row in pending:
+                row.notification_state = state
+            return True
+
+        return run_write_transaction(
+            self._session_immediate, "settle_ticket_notification_batch", write
         )
 
     def _set_notification_handoff(

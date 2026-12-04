@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from omnigent.factory.stages import REVIEW_STAGE_SETTING
 from omnigent.factory.ticket_store import (
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
+    NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
@@ -169,6 +171,15 @@ class _Board:
 
     def ticket(self, project: Project, *links: str) -> str:
         ticket = tickets.create_ticket(self.factory, self.person(project), title="Fix the login")
+        if self.worker._clock is time.time:
+            # Responder scenarios advance time explicitly instead of crossing a digest window.
+            created_at = ticket["created_at"]
+            self.worker._clock = lambda: created_at
+        # Existing responder scenarios start after ticket creation was delivered.
+        for event in self.factory.tickets.list_events(project.id, ticket["id"]).items:
+            self.factory.tickets.set_notification_state(
+                event, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING
+            )
         for session_id in links:
             tickets.link_session(self.factory, self.person(project), ticket["id"], session_id)
         return ticket["id"]
@@ -430,7 +441,7 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
     while not board.sent.turns and passes < 5:
         await board.worker.run_pass()
         passes += 1
-    assert board.sent.to() == [lead] and passes == 2
+    assert board.sent.to() == [lead] and passes == 4
     page = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
     assert page.items == []
     skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
@@ -574,7 +585,9 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     if interrupted:
         assert await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_HANDOFF_PENDING
-        board.worker = FactoryNotifications(board.factory, reply_during_delivery)
+        board.worker = FactoryNotifications(
+            board.factory, reply_during_delivery, clock=board.worker._clock
+        )
     await board.worker.run_pass()
     assert replies == ["human"]
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
@@ -736,7 +749,7 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         assert "Retry after reconnect" in board.sent.turns[-1].text
         board.comment(project, ticket, "Budget reached", by=worker)
         await board.worker.run_pass()
-        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST
+        assert board.states(project, ticket)[-1] == NOTIFICATION_DIGEST_PENDING
 
 
 @pytest.mark.asyncio
@@ -765,7 +778,7 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="testing")
     await board.worker.run_pass()
     assert board.sent.turns == []
-    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST]
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
 
 
 @pytest.mark.asyncio
@@ -1061,6 +1074,8 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     if phase == "query":
         assert board.worker._cursor == expected_cursor
         assert {turn.workspace_id for turn in board.sent.turns} == {0}
+        # Subsequent calls can visit all three lanes as well as the next immediate page.
+        monkeypatch.setattr(notifications, "PAGES_PER_PASS", 8)
         assert not await board.worker.run_pass()
     assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 9}
@@ -1082,7 +1097,7 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
     assert not await board.worker.run_pass()
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
     assert (
@@ -1091,16 +1106,16 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     monkeypatch.setattr(board.worker, "_clock", clock)
     with workspace_scope(7):
         board.comment(project, ticket, "Deliver after principal recovery")
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_PENDING]
     assert await board.worker.run_pass()
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_PENDING]
     unavailable = False
     assert not await board.worker.run_pass()
     assert principal.get() is None
     assert {turn.workspace_id for turn in board.sent.turns} == {0, 7, 9}
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_DIGEST, NOTIFICATION_QUEUED]
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_QUEUED]
 
 
 @pytest.mark.asyncio
@@ -1177,7 +1192,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         assert not await board.worker.run_pass()
         assert good["id"] in {
             event.id
-            for event in board.factory.tickets.pending_notifications([NOTIFICATION_DIGEST]).items
+            for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
         }
         assert board.sent.turns == []
         return
@@ -1195,3 +1210,309 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         event.id
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
     ] == [bad["id"]]
+
+
+@pytest.mark.asyncio
+async def test_new_tickets_reach_the_configured_router_without_a_comment(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    board.lead(project)
+    router = board.role(project, "Coordinator")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
+    second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
+    await board.worker.run_pass()
+    assert board.sent.to() == [router.active_session_id]
+    turn = board.sent.turns[0]
+    assert first["id"] in turn.text and second["id"] in turn.text
+    assert "New < < < ticket" in turn.text
+    assert turn.user_id == OWNER and turn.automatic == "ticket_update"
+    assert len(turn.text.encode()) <= ticket_store.BATCH_TEXT_MAX_BYTES
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
+async def test_digest_does_not_send_the_router_its_own_edits(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    router = board.lead(project)
+    if configured:
+        role = board.role(project, "Coordinator")
+        assert role.active_session_id is not None
+        router = role.active_session_id
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: role.id}
+        )
+    worker = board.session(project)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory, board.agent(project, router), ticket, title="Router's own edit"
+    )
+    await board.worker.run_pass()
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
+
+    # A mixed batch still carries another session's work, without echoing the router.
+    tickets.update_ticket(
+        board.factory, board.agent(project, router), ticket, title="Another router edit"
+    )
+    tickets.update_ticket(
+        board.factory, board.agent(project, worker), ticket, title="Worker's edit"
+    )
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    await board.worker.run_pass()
+    assert board.sent.to() == [router]
+    assert "Worker's edit" in board.sent.turns[0].text
+    assert "Another router edit" not in board.sent.turns[0].text
+    assert board.states(project, ticket, "updated") == [
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_QUEUED,
+    ]
+
+    # A singleton reserved before its sender became the router must not echo on retry.
+    reserved = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=board.agent(project, router).actor,
+        payload={"text": "Reserved router activity"},
+        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+    )
+    assert reserved is not None
+    await board.worker.run_pass()
+    assert board.sent.to() == [router]
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_SKIPPED]
+    await board.worker.run_pass()
+    assert board.sent.to() == [router]
+
+
+@pytest.mark.asyncio
+async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    board.share(project, EDITOR, LEVEL_EDIT)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    for number in range(35):
+        tickets.update_ticket(board.factory, board.person(project), ticket, title=f"Edit {number}")
+    editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
+    tickets.update_ticket(board.factory, editor, ticket, title="Editor edit")
+    agent = board.session(project)
+    board.comment(project, ticket, "Background activity", by=agent)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    board.share(project, EDITOR, LEVEL_READ)
+    clock[0] = 1_800_000_015
+    await board.worker.run_pass()
+    assert {turn.user_id for turn in board.sent.turns} == {OWNER, EDITOR}
+    assert all(turn.session_id == lead for turn in board.sent.turns)
+    assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
+    assert all(turn.text.count("Ticket `") <= 32 for turn in board.sent.turns)
+    assert board.states(project, ticket, "comment") == [NOTIFICATION_DIGEST_PENDING]
+    board.sent.turns.clear()
+    clock[0] = 1_800_000_180
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    assert "Background activity" in board.sent.turns[0].text
+    assert f"session {agent}" in board.sent.turns[0].text
+    board.share(project, EDITOR, LEVEL_EDIT)
+    tickets.update_ticket(board.factory, editor, ticket, title="No longer shared")
+    board.share(project, EDITOR, None)
+    clock[0] += 15
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_digest_waits_for_an_owner_started_session_then_expires_without_one(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = board.project()
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    first = tickets.create_ticket(board.factory, board.person(project), title="Wait for Lead")
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    lead = board.lead(project)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    other = board.project()
+    expired = tickets.create_ticket(board.factory, board.person(other), title="PRIVATE CONTENT")
+    await board.worker.run_pass()
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await board.worker.run_pass()
+    assert board.states(other, expired["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert len(board.sent.turns) == 1
+    assert "PRIVATE CONTENT" not in caplog.text
+    role = board.factory.identities.get_identity(other.id, LEAD_IDENTITY_UUID)
+    assert role is not None and role.active_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = board.project()
+    lead = board.lead(project)
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    old = tickets.create_ticket(board.factory, board.person(project), title="Old ticket")
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS - 1
+    new = tickets.create_ticket(board.factory, board.person(project), title="New ticket")
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    assert board.states(project, old["id"], "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    assert board.states(project, new["id"], "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    clock[0] += 2
+    board.sent.refused.clear()
+
+    def damaged_receipt(*_args):
+        raise ValueError("private damaged receipt")
+
+    monkeypatch.setattr(board.factory, "notification_input_saved", damaged_receipt)
+    replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    await replica.run_pass()
+    assert board.states(project, old["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, new["id"], "created") == [NOTIFICATION_QUEUED]
+    assert len(board.sent.turns) == 1 and new["id"] in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    lead = board.lead(project)
+    first = tickets.create_ticket(board.factory, board.person(project), title="First")
+    settle = board.factory.tickets.settle_notification_batch
+    accepted: list[str] = []
+
+    def crash(batch, state):
+        accepted.append(batch.input_id)
+        raise OperationalError("", {}, RuntimeError("crash after acceptance"))
+
+    monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", crash)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    router = board.role(project, "Coordinator")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    second = tickets.create_ticket(board.factory, board.person(project), title="Second")
+    monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", settle)
+    replica = FactoryNotifications(board.factory, board.sent)
+    await replica.run_pass()
+    first_turns = [turn for turn in board.sent.turns if first["id"] in turn.text]
+    second_turns = [turn for turn in board.sent.turns if second["id"] in turn.text]
+    assert len(first_turns) == 2 and first_turns[0].stable_id == first_turns[1].stable_id
+    assert {turn.session_id for turn in first_turns} == {lead}
+    assert second_turns[0].session_id == router.active_session_id
+    assert len(second_turns) == 1 and second_turns[0].stable_id not in accepted
+    assert all(
+        not (first["id"] in turn.text and second["id"] in turn.text) for turn in board.sent.turns
+    )
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_QUEUED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.asyncio
+async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import random
+
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    payload = {"text": base64.b64encode(random.Random(0).randbytes(16_000)).decode()}
+    event = board.factory.tickets.append_event(
+        project.id, ticket, kind="created", actor=EventActor(user_id=OWNER), payload=payload
+    )
+    assert event is not None
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    assert (
+        board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
+    )
+    saved_ids: list[str] = []
+    deliver = board.sent.__call__
+
+    async def uncertain(session, text, **options):
+        saved_ids.append(options["stable_id"])
+        await deliver(session, text, **options)
+        return
+
+    board.sent.refused.clear()
+    first_replica = FactoryNotifications(board.factory, uncertain)
+    await first_replica.run_pass()
+    second_replica = FactoryNotifications(board.factory, board.sent)
+    await second_replica.run_pass()
+    assert len(board.sent.turns) == 2
+    assert {turn.stable_id for turn in board.sent.turns} == set(saved_ids)
+    assert board.states(project, ticket, "created")[-1] == NOTIFICATION_QUEUED
+
+
+@pytest.mark.asyncio
+async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_disabled(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    # Usage has its own background worker; this recorder measures notification work.
+    monkeypatch.setattr(board.factory, "queue_usage", lambda *_args, **_options: None)
+    project = board.project(project_id="f" * 32)
+    lead = board.lead(project)
+    old = board.project(project_id="1" * 32)
+    clock = [notifications.LEGACY_DIGEST_CUTOFF - 1]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    ticket = board.ticket(old)
+    for _ in range(100):
+        board.factory.tickets.append_event(
+            old.id,
+            ticket,
+            kind="execution",
+            actor=EventActor(user_id=OWNER),
+            payload={},
+            notification_state=NOTIFICATION_DIGEST,
+        )
+    clock[0] += 2
+    new = tickets.create_ticket(board.factory, board.person(project), title="Fresh")
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_enabled", lambda: False)
+    with recorded_statements(board.db_uri) as statements:
+        assert not await board.worker.run_pass()
+    assert statements == [] and board.sent.turns == []
+    monkeypatch.setattr(board.worker, "_enabled", lambda: True)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead]
+    assert new["id"] in board.sent.turns[0].text
+    assert NOTIFICATION_SKIPPED in board.states(old, ticket, "execution")

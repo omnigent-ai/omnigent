@@ -39,6 +39,154 @@ PERSON = EventActor(user_id="owner@example.com")
 AGENT = EventActor(session_id=uuid.uuid4().hex, agent_id=uuid.uuid4().hex)
 
 
+def test_digest_reservations_do_not_overlap_and_settle_once(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+
+    ticket = _create(store, project, "Batch")
+    events = [
+        store.append_event(
+            project,
+            ticket.id,
+            kind="execution",
+            actor=PERSON,
+            payload={"number": number},
+            notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+        )
+        for number in range(3)
+    ]
+    assert all(event is not None for event in events)
+    started = threading.Barrier(2)
+
+    def reserve(selected):
+        started.wait(timeout=20)
+        return store.reserve_notification_batch(selected, session_id="recipient", text="Snapshots")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reserve, events[:2])
+        second = pool.submit(reserve, list(reversed(events[1:])))
+        batches = [
+            result for result in (first.result(timeout=30), second.result(timeout=30)) if result
+        ]
+    assert len(batches) == 1
+    batch = batches[0]
+    assert len(batch.members) == 2
+    pending = store.pending_notifications([ticket_store.NOTIFICATION_BATCH_PENDING]).items
+    assert len(pending) == 2
+    with store._engine.connect() as connection:
+        stored = connection.execute(
+            sa.select(sa.type_coerce(SqlProjectTicketEvent.payload, sa.LargeBinary)).where(
+                SqlProjectTicketEvent.notification_state == ticket_store.NOTIFICATION_BATCH_PENDING
+            )
+        )
+        assert all(b"Snapshots" not in row[0] for row in stored)
+    for member in pending:
+        opened = store.notification_event(member)
+        assert opened is not None
+        assert ticket_store.notification_batch(opened) == batch
+    assert store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
+    assert not store.settle_notification_batch(batch, NOTIFICATION_SKIPPED)
+    [remaining] = store.pending_notifications([ticket_store.NOTIFICATION_DIGEST_PENDING]).items
+    extra = store.append_event(
+        project,
+        ticket.id,
+        kind="execution",
+        actor=PERSON,
+        payload={},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    opened = store.notification_event(remaining)
+    assert opened is not None and extra is not None
+    last = store.reserve_notification_batch(
+        [opened, extra], session_id="recipient", text="Remaining"
+    )
+    assert last is not None
+    assert store.set_notification_state(
+        remaining, NOTIFICATION_SKIPPED, expected=ticket_store.NOTIFICATION_BATCH_PENDING
+    )
+    assert store.settle_notification_batch(last, NOTIFICATION_SKIPPED)
+    assert store.pending_notifications([ticket_store.NOTIFICATION_BATCH_PENDING]).items == []
+
+
+def test_digest_reservations_enforce_scope_author_page_and_envelope_limits(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    import base64
+    import random
+
+    ticket = _create(store, project, "Bounds")
+    event = store.append_event(
+        project,
+        ticket.id,
+        kind="execution",
+        actor=PERSON,
+        payload={},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    assert event is not None
+    with _statements(store) as statements:
+        for invalid in ([], [event] * 33):
+            with pytest.raises(TicketStoreError, match="bound"):
+                store.reserve_notification_batch(invalid, session_id="recipient", text="")
+        with pytest.raises(TicketValueTooLargeError):
+            store.reserve_notification_batch([event], session_id="recipient", text="🦉" * 2049)
+        with workspace_scope(7), pytest.raises(ticket_store.EnvelopeWorkspaceError):
+            store.reserve_notification_batch([event], session_id="recipient", text="")
+    assert statements == []
+    other = store.append_event(
+        project,
+        ticket.id,
+        kind="execution",
+        actor=EventActor(user_id="other@example.com"),
+        payload={},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    assert other is not None
+    with pytest.raises(TicketStoreError, match="author"):
+        store.reserve_notification_batch([event, other], session_id="recipient", text="")
+    large = store.append_event(
+        project,
+        ticket.id,
+        kind="execution",
+        actor=PERSON,
+        payload={"text": base64.b64encode(random.Random(0).randbytes(16_000)).decode()},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    assert large is not None
+    with pytest.raises(TicketValueTooLargeError):
+        store.reserve_notification_batch(
+            [large],
+            session_id="recipient",
+            text=base64.b64encode(random.Random(1).randbytes(6000)).decode(),
+        )
+    # A failed seal rolls the entire reservation back; normal members remain available.
+    assert (
+        store.notification_event(large).notification_state
+        == ticket_store.NOTIFICATION_DIGEST_PENDING
+    )
+    for _ in range(35):
+        store.append_event(
+            project,
+            ticket.id,
+            kind="execution",
+            actor=PERSON,
+            payload={},
+            notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+        )
+    pages = _pages(
+        lambda cursor: store.pending_notifications(
+            [ticket_store.NOTIFICATION_DIGEST_PENDING], after=cursor
+        )
+    )
+    assert [len(page) for page in pages] == [32, 6]
+
+
 @pytest.fixture
 def store(db_uri: str) -> SqlAlchemyProjectTicketStore:
     return SqlAlchemyProjectTicketStore(db_uri)

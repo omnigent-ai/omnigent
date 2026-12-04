@@ -8,10 +8,16 @@ fenced block it can't close, marked as data rather than the owner's instructions
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 
 from omnigent.factory.instructions import fenced_data
-from omnigent.factory.ticket_store import Ticket
+from omnigent.factory.ticket_store import (
+    BATCH_PAYLOAD_KEY,
+    BATCH_TEXT_MAX_BYTES,
+    Ticket,
+    TicketEvent,
+)
 
 #: Why a session gets a person's comment.
 MENTIONED = "They @mentioned you."
@@ -92,6 +98,34 @@ def review_turn(ticket: Ticket, stage_name: str) -> str:
         "omnigent_factory__ticket_events, review the work it hands over, and post your "
         "findings as one comment with omnigent_factory__ticket_comment."
     )
+
+
+def ticket_batch_turn(events: list[TicketEvent]) -> str:
+    """Quote immutable event snapshots, with a byte budget shared by all members."""
+    heading = (
+        "Ticket activity for you as the project's router. Read the tickets and triage the work.\n"
+    )
+    budget = (BATCH_TEXT_MAX_BYTES - len(heading.encode())) // max(1, len(events))
+    parts = [heading]
+    for event in events:
+        payload = {key: value for key, value in event.payload.items() if key != BATCH_PAYLOAD_KEY}
+        # Leave room for the fence and for escaping marker runs in the quoted data.
+        snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        snapshot = snapshot.encode()[: max(0, (budget - 400) // 2)].decode(errors="ignore")
+        source = (
+            f"session {event.actor.session_id}"
+            if event.actor.session_id is not None
+            else event.actor.user_id or "the project owner"
+        )
+        parts.append(
+            f"\nTicket `{event.ticket_id}`: {event.kind}.\n"
+            + fenced(
+                "TICKET_EVENT",
+                f"Ticket activity from {source}",
+                snapshot,
+            )
+        )
+    return "".join(parts)
 
 
 def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
