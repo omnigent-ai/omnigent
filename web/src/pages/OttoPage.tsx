@@ -2,7 +2,7 @@
 // have to act on. On a phone, Needs you opens as a bottom sheet from a pill above the
 // composer.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronUpIcon } from "lucide-react";
+import { ChevronUpIcon, HistoryIcon } from "lucide-react";
 
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
 import { useAppWindowFocused } from "@/lib/windowFocus";
+import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
 import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
@@ -61,6 +62,11 @@ export function OttoPage() {
   const isMobile = useIsMobileViewport();
   const [draft, setDraft] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [activity, setActivity] = useState<{ open: boolean; counterpart: string | null }>({
+    open: false,
+    counterpart: null,
+  });
+  const openActivity = (counterpart: string | null) => setActivity({ open: true, counterpart });
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const entries = useMemo(() => toOttoChatEntries(items.data ?? []), [items.data]);
@@ -122,6 +128,16 @@ export function OttoPage() {
         <header className="flex items-center gap-2 px-4 pt-4 pb-2 md:px-6">
           <OttoIcon className={cn("size-6", working && "otto-working")} aria-hidden />
           <h1 className="text-2xl font-normal">Otto</h1>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="ml-auto"
+            onClick={() => openActivity(null)}
+            data-testid="otto-activity-button"
+          >
+            <HistoryIcon aria-hidden className="size-4" />
+            Activity
+          </Button>
         </header>
         {state === "offline" && (
           <OfflineBanner reason={offlineReason} onRetry={() => void status.refetch()} />
@@ -147,7 +163,7 @@ export function OttoPage() {
               </Button>
             </div>
           )}
-          <OttoChatEntries entries={entries} />
+          <OttoChatEntries entries={entries} onOpenThread={openActivity} />
           {send.isError && (
             <p role="alert" className="text-sm text-destructive">
               Your message wasn't sent. It's still in the box below, so you can try again.
@@ -178,6 +194,11 @@ export function OttoPage() {
           />
         </div>
       </section>
+      <ActivityDrawer
+        open={activity.open}
+        onOpenChange={(open) => setActivity((current) => ({ ...current, open }))}
+        focusCounterpart={activity.counterpart}
+      />
       {isMobile ? (
         <Dialog open={sheetOpen} onOpenChange={setSheetOpen}>
           <DialogContent

@@ -32,21 +32,40 @@ function receiptText(receipt: OttoReceipt): string {
     : `${who} · ${formatMessageTimestamp(Math.floor(receipt.atMs / 1000))}`;
 }
 
-function OttoMessage({ entry }: { entry: Extract<OttoChatEntry, { kind: "otto" }> }) {
+function OttoMessage({
+  entry,
+  onOpenThread,
+}: {
+  entry: Extract<OttoChatEntry, { kind: "otto" }>;
+  onOpenThread?: (counterpart: string) => void;
+}) {
   return (
     <div className="flex gap-2" data-testid="otto-message">
       <OttoAvatar />
       <div className="flex min-w-0 flex-col gap-1">
         <ProseMarkdown className="text-ui">{entry.text}</ProseMarkdown>
-        {entry.receipts.map((receipt) => (
-          <span
-            key={receipt.id}
-            className="text-sm text-muted-foreground"
-            data-testid="otto-receipt"
-          >
-            ↳ {receiptText(receipt)}
-          </span>
-        ))}
+        {entry.receipts.map((receipt) =>
+          onOpenThread ? (
+            <button
+              key={receipt.id}
+              type="button"
+              onClick={() => onOpenThread(receipt.label)}
+              className="self-start text-left text-sm text-muted-foreground hover:text-foreground hover:underline"
+              data-testid="otto-receipt"
+              aria-label={`${receiptText(receipt)}. Show in Activity`}
+            >
+              ↳ {receiptText(receipt)}
+            </button>
+          ) : (
+            <span
+              key={receipt.id}
+              className="text-sm text-muted-foreground"
+              data-testid="otto-receipt"
+            >
+              ↳ {receiptText(receipt)}
+            </span>
+          ),
+        )}
       </div>
     </div>
   );
@@ -136,7 +155,14 @@ export function OttoCardView({ card }: { card: OttoCard }) {
   );
 }
 
-export function OttoChatEntries({ entries }: { entries: OttoChatEntry[] }) {
+export function OttoChatEntries({
+  entries,
+  onOpenThread,
+}: {
+  entries: OttoChatEntry[];
+  /** Opens Activity at the thread with this counterpart, from a receipt line. */
+  onOpenThread?: (counterpart: string) => void;
+}) {
   return (
     <>
       {entries.map((entry) => {
@@ -144,7 +170,7 @@ export function OttoChatEntries({ entries }: { entries: OttoChatEntry[] }) {
           case "person":
             return <PersonMessage key={entry.id} text={entry.text} />;
           case "otto":
-            return <OttoMessage key={entry.id} entry={entry} />;
+            return <OttoMessage key={entry.id} entry={entry} onOpenThread={onOpenThread} />;
           case "status":
             return <StatusLine key={entry.id} steps={entry.steps} />;
           case "card":

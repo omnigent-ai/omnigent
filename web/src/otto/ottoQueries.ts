@@ -1,10 +1,11 @@
 // React Query hooks over Otto's client (`ottoApi`), kept in their own module so tests
 // can stub the client's functions.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
+import { type ActivityFilter, listOttoActivity } from "./activityApi";
 import {
   type OttoStatus,
   type SnoozeChoice,
@@ -21,6 +22,7 @@ export const OTTO_QUERY_KEYS = {
   status: ["otto", "status"] as const,
   needsYou: ["otto", "needs-you"] as const,
   items: (sessionId: string) => ["otto", "items", sessionId] as const,
+  activity: (filter: ActivityFilter) => ["otto", "activity", filter] as const,
 };
 
 /** Otto is off unless the server advertises the `assistant` feature. */
@@ -113,5 +115,16 @@ export function useSnoozeNeedsYou() {
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status }),
       ]);
     },
+  });
+}
+
+/** Otto's Activity for one filter, newest first, paged back with `fetchNextPage`. */
+export function useOttoActivity(filter: ActivityFilter, enabled: boolean) {
+  return useInfiniteQuery({
+    queryKey: OTTO_QUERY_KEYS.activity(filter),
+    queryFn: ({ pageParam }) => listOttoActivity({ before: pageParam, filter }),
+    initialPageParam: null as number | null,
+    getNextPageParam: (page) => page.nextBefore ?? undefined,
+    enabled,
   });
 }
