@@ -37,7 +37,7 @@ export interface NeedsYouItem {
   href: string | null;
 }
 
-/** `GET /v1/assistant` (proposed). */
+/** `GET /v1/assistant`. */
 export interface OttoStatusWire {
   session_id: string | null;
   state: OttoState;
@@ -47,7 +47,7 @@ export interface OttoStatusWire {
   first_run: boolean;
 }
 
-/** One row of `GET /v1/assistant/needs-you` (proposed). */
+/** One row of `GET /v1/assistant/needs-you`. */
 export interface NeedsYouItemWire {
   id: string;
   kind: NeedsYouKind;
@@ -57,6 +57,21 @@ export interface NeedsYouItemWire {
   waiting_since: number;
   why?: string | null;
   href?: string | null;
+  /** Extra context the page doesn't use yet. */
+  project?: { id: string; name: string; board: "factory" | "board" } | null;
+  refs?: { ticket_id?: string; session_id?: string; elicitation_id?: string };
+}
+
+/** `GET /v1/assistant/needs-you`: already in priority order, and capped. */
+export interface NeedsYouListWire {
+  items: NeedsYouItemWire[];
+  has_more: boolean;
+}
+
+export interface NeedsYouList {
+  items: NeedsYouItem[];
+  /** The server has more than it sent; they appear as these are cleared. */
+  hasMore: boolean;
 }
 
 const OTTO_STATES: readonly OttoState[] = ["ready", "starting", "working", "offline"];
@@ -95,6 +110,10 @@ export function needsYouFromWire(rows: NeedsYouItemWire[]): NeedsYouItem[] {
       // Only in-app paths: an absolute URL from the server is not followed.
       href: row.href && row.href.startsWith("/") ? row.href : null,
     }));
+}
+
+export function needsYouListFromWire(wire: NeedsYouListWire): NeedsYouList {
+  return { items: needsYouFromWire(wire.items), hasMore: wire.has_more === true };
 }
 
 /** When a snoozed Needs-you item comes back. */
@@ -267,8 +286,8 @@ export async function getOttoStatus(): Promise<OttoStatus> {
   });
 }
 
-export async function listNeedsYou(): Promise<NeedsYouItem[]> {
-  return needsYouFromWire(stubStore().needsYou);
+export async function listNeedsYou(): Promise<NeedsYouList> {
+  return needsYouListFromWire({ items: stubStore().needsYou, has_more: false });
 }
 
 export async function listOttoItems(_sessionId: string): Promise<ConversationItem[]> {
@@ -288,6 +307,11 @@ export async function sendToOtto(text: string): Promise<void> {
       nowS,
     ),
   );
+}
+
+/** `POST /v1/assistant/seen`: the person has seen the chat up to `position` items. */
+export async function markOttoSeen(_position: number): Promise<void> {
+  // The stub has no unread state to clear.
 }
 
 export async function snoozeNeedsYou(itemId: string, _until: Date): Promise<void> {

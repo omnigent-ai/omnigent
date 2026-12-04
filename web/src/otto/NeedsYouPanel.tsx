@@ -122,7 +122,7 @@ export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
       </div>
     );
   }
-  const items = needsYou.data;
+  const { items, hasMore } = needsYou.data;
   if (items.length === 0) {
     return <p className="px-3 py-2 text-sm text-muted-foreground">Nothing needs you right now.</p>;
   }
@@ -144,6 +144,11 @@ export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
         >
           +{hidden} more
         </Button>
+      )}
+      {hasMore && hidden === 0 && (
+        <p className="px-3 text-sm text-muted-foreground">
+          More will show here as you clear these.
+        </p>
       )}
     </>
   );

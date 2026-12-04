@@ -11,7 +11,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
-import { useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
+import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
 import { toOttoChatEntries } from "@/otto/ottoChat";
 
 export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
@@ -64,6 +64,14 @@ export function OttoPage() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const entries = useMemo(() => toOttoChatEntries(items.data ?? []), [items.data]);
   const announcement = useNewestOttoAnnouncement(entries, items.isSuccess);
+  const { mutate: markSeen } = useMarkOttoSeen();
+  const seenPosition = items.data?.length ?? 0;
+  const unread = status.data?.unread === true;
+
+  // Viewing the chat clears Otto's unread dot.
+  useEffect(() => {
+    if (items.isSuccess && unread) markSeen(seenPosition);
+  }, [items.isSuccess, unread, seenPosition, markSeen]);
 
   useEffect(() => {
     const scroller = scrollRef.current;

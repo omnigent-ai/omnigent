@@ -9,6 +9,7 @@ import {
   getOttoStatus,
   listNeedsYou,
   listOttoItems,
+  markOttoSeen,
   sendToOtto,
   snoozeNeedsYou,
   snoozeUntil,
@@ -62,6 +63,17 @@ export function useSendToOtto(sessionId: string | null) {
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.items(sessionId ?? "") }),
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status }),
       ]);
+    },
+  });
+}
+
+/** Tell the server the person has seen the chat, which clears Otto's unread dot. */
+export function useMarkOttoSeen() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: markOttoSeen,
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status });
     },
   });
 }

@@ -10,6 +10,7 @@ import {
   getOttoStatus,
   listNeedsYou,
   listOttoItems,
+  markOttoSeen,
   sendToOtto,
   snoozeNeedsYou,
 } from "@/otto/ottoApi";
@@ -22,6 +23,7 @@ vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   getOttoStatus: vi.fn(),
   listNeedsYou: vi.fn(),
   listOttoItems: vi.fn(),
+  markOttoSeen: vi.fn(),
   sendToOtto: vi.fn(),
   snoozeNeedsYou: vi.fn(),
 }));
@@ -76,7 +78,8 @@ const tool = (name: string, args: unknown) =>
 
 beforeEach(() => {
   vi.mocked(getOttoStatus).mockResolvedValue(status());
-  vi.mocked(listNeedsYou).mockResolvedValue([]);
+  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(markOttoSeen).mockResolvedValue();
   vi.mocked(listOttoItems).mockResolvedValue([]);
   vi.mocked(sendToOtto).mockResolvedValue();
   vi.mocked(snoozeNeedsYou).mockResolvedValue();
@@ -216,7 +219,7 @@ describe("announcements", () => {
 describe("Needs you", () => {
   it("lists what needs the person with links straight to each item", async () => {
     vi.mocked(getOttoStatus).mockResolvedValue(status({ needsYouCount: 1 }));
-    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [needsYou("T-14")], hasMore: false });
     renderWithOtto(<OttoPage />, { path: "/otto" });
 
     const panel = await screen.findByRole("complementary", { name: "Needs you" });
@@ -231,7 +234,7 @@ describe("Needs you", () => {
 
   it("snoozes an item for an hour", async () => {
     const user = userEvent.setup();
-    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [needsYou("T-14")], hasMore: false });
     renderWithOtto(<OttoPage />, { path: "/otto" });
     const item = await screen.findByRole("listitem", { name: "Choose T-14" });
     await user.click(within(item).getByRole("button", { name: "Not now" }));
@@ -240,14 +243,28 @@ describe("Needs you", () => {
   });
 
   it("shows seven items and offers the rest", async () => {
-    vi.mocked(listNeedsYou).mockResolvedValue(
-      Array.from({ length: 10 }, (_, index) => needsYou(`T-${index}`)),
-    );
+    vi.mocked(listNeedsYou).mockResolvedValue({
+      items: Array.from({ length: 10 }, (_, index) => needsYou(`T-${index}`)),
+      hasMore: false,
+    });
     renderWithOtto(<OttoPage />, { path: "/otto" });
     const more = await screen.findByRole("button", { name: "+3 more" });
     expect(screen.getAllByTestId("needs-you-item")).toHaveLength(7);
     fireEvent.click(more);
     expect(screen.getAllByTestId("needs-you-item")).toHaveLength(10);
+  });
+
+  it("says more will come when the server capped the list", async () => {
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [needsYou("T-14")], hasMore: true });
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    expect(await screen.findByText("More will show here as you clear these.")).toBeInTheDocument();
+  });
+
+  it("clears Otto's unread dot once the chat has loaded", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ unread: true }));
+    vi.mocked(listOttoItems).mockResolvedValue([text("user", "Hi"), text("assistant", "Hello.")]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await waitFor(() => expect(markOttoSeen).toHaveBeenCalledWith(2, expect.anything()));
   });
 
   it("says when nothing needs the person", async () => {
@@ -258,7 +275,7 @@ describe("Needs you", () => {
   it("opens as a bottom sheet from a pill on a phone", async () => {
     vi.mocked(useIsMobileViewport).mockReturnValue(true);
     vi.mocked(getOttoStatus).mockResolvedValue(status({ needsYouCount: 1 }));
-    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [needsYou("T-14")], hasMore: false });
     renderWithOtto(<OttoPage />, { path: "/otto" });
 
     expect(screen.queryByRole("complementary", { name: "Needs you" })).toBeNull();

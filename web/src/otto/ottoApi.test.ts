@@ -6,6 +6,7 @@ import {
   listNeedsYou,
   listOttoItems,
   needsYouFromWire,
+  needsYouListFromWire,
   ottoStatusFromWire,
   resetOttoStub,
   sendToOtto,
@@ -65,6 +66,26 @@ describe("Otto wire shapes", () => {
   });
 });
 
+describe("Needs-you list wire shape", () => {
+  it("reads has_more and ignores the extra project and refs fields", () => {
+    const list = needsYouListFromWire({
+      items: [
+        {
+          id: "a",
+          kind: "decision",
+          title: "Choose",
+          waiting_since: 1,
+          project: { id: "p1", name: "web-app", board: "factory" },
+          refs: { ticket_id: "t1" },
+        },
+      ],
+      has_more: true,
+    });
+    expect(list.hasMore).toBe(true);
+    expect(list.items[0]).not.toHaveProperty("project");
+  });
+});
+
 describe("snooze times", () => {
   // Wednesday 2026-12-02 15:30 local time.
   const wednesday = new Date(2026, 11, 2, 15, 30);
@@ -103,9 +124,9 @@ describe("the preview stub", () => {
   });
 
   it("drops a snoozed item from Needs you and its count", async () => {
-    const before = await listNeedsYou();
+    const before = (await listNeedsYou()).items;
     await snoozeNeedsYou(before[0].id, new Date());
-    expect((await listNeedsYou()).map((item) => item.id)).not.toContain(before[0].id);
+    expect((await listNeedsYou()).items.map((item) => item.id)).not.toContain(before[0].id);
     expect((await getOttoStatus()).needsYouCount).toBe(before.length - 1);
   });
 });
