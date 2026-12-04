@@ -559,6 +559,8 @@ the header menu), and each place is a separate entry point.
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Select a ticket card to open
   `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  In the ungrouped board, Editors can also choose **New ticket** from the empty
+  first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   Choose **Insights · Beta** when available to view recorded activity and its UTC
