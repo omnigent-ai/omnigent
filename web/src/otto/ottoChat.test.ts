@@ -34,6 +34,15 @@ function call(name: string, args: unknown): FunctionCallItem {
 
 const doorbell = () => message("user", "You have new mail.", { is_meta: true });
 
+/** A `tell_person` call and the message the server writes for it. */
+function told(text: string, refs: unknown[] = []): ConversationItem[] {
+  const written = message("assistant", text);
+  return [
+    call("tell_person", { text, refs }),
+    { ...written, content: [...written.content, ...refs] } as MessageItem,
+  ];
+}
+
 describe("Otto's chat", () => {
   it("shows the person's turn with Otto's reply, one status line and a receipt", () => {
     const entries = toOttoChatEntries([
@@ -60,10 +69,9 @@ describe("Otto's chat", () => {
       call("assistant_mail", { since: 0 }),
       message("assistant", "The Lead wants a confirmation; replying now."),
       call("assistant_send", { to: "web-app Lead", text: "Got it." }),
-      call("tell_person", {
-        text: "The Lead replied: the build is queued.",
-        refs: [{ direction: "from", label: "web-app Lead", at: 2_000 }],
-      }),
+      ...told("The Lead replied: the build is queued.", [
+        { type: "receipt", direction: "from", label: "web-app Lead", at: 2_000 },
+      ]),
     ]);
 
     expect(entries).toEqual([
@@ -140,16 +148,33 @@ describe("Otto's chat", () => {
     });
   });
 
-  it("drops malformed tool calls instead of showing them", () => {
+  it("drops malformed calls and receipts instead of showing them", () => {
     const entries = toOttoChatEntries([
       doorbell(),
       call("tell_person", "not json"),
-      call("tell_person", { text: "   " }),
       call("assistant_propose", { kind: "other", title: "Nope" }),
-      call("tell_person", { text: "Kept", refs: [{ direction: "sideways", label: "x" }, null] }),
+      ...told("Kept", [{ type: "receipt", direction: "sideways", label: "x" }]),
     ]);
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ text: "Kept", receipts: [] });
+  });
+
+  it("shows nothing for a tell the server refused, since nothing was written", () => {
+    const entries = toOttoChatEntries([
+      doorbell(),
+      call("tell_person", { text: "x".repeat(5_000) }),
+      message("assistant", "That was too long; I'll keep it for later."),
+    ]);
+    expect(entries).toEqual([]);
+  });
+
+  it("shows a tell once in the person's own turn", () => {
+    const entries = toOttoChatEntries([
+      message("user", "What did the Lead say?"),
+      ...told("The build is queued.", [{ type: "receipt", direction: "from", label: "Lead" }]),
+    ]);
+    expect(entries.map((entry) => entry.kind)).toEqual(["person", "otto"]);
+    expect(entries[1]).toMatchObject({ receipts: [{ direction: "from", label: "Lead" }] });
   });
 
   it("puts a turn's receipts on its last Otto message", () => {

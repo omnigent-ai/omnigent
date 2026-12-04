@@ -136,6 +136,13 @@ describe("Otto's chat", () => {
         text: "The Lead replied: the build is queued.",
         refs: [{ direction: "from", label: "web-app Lead" }],
       }),
+      {
+        ...text("assistant", "The Lead replied: the build is queued."),
+        content: [
+          { type: "output_text", text: "The Lead replied: the build is queued." },
+          { type: "receipt", direction: "from", label: "web-app Lead" },
+        ],
+      } as ConversationItem,
     ]);
     renderWithOtto(<OttoPage />, { path: "/otto" });
 

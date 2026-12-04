@@ -5,6 +5,9 @@
 // doorbell, starts a background turn, and a background turn shows only what Otto chose
 // to tell the person: `tell_person` messages and `assistant_propose` cards. Its other
 // text, tool calls and replies to agents belong in Activity, never in the chat.
+//
+// The server writes each `tell_person` as its own assistant message, its text followed by a
+// receipt block per reference, and only when the call is valid. That message is what shows.
 import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
 import { isErrorItem, isFunctionCallItem, isMessageItem } from "@/lib/conversationItems";
 
@@ -81,6 +84,21 @@ function messageText(item: MessageItem): string {
 
 function itemTimeMs(item: ConversationItem): number | null {
   return typeof item.created_at === "number" ? item.created_at * 1000 : null;
+}
+
+function isReceiptBlock(block: unknown): boolean {
+  return block !== null && typeof block === "object" && "type" in block && block.type === "receipt";
+}
+
+/** The texts Otto passed to `tell_person`, as the server writes them. */
+function toldTexts(items: ConversationItem[]): Set<string> {
+  const texts = new Set<string>();
+  for (const item of items) {
+    if (!isFunctionCallItem(item) || baseToolName(item.name) !== TELL_PERSON_TOOL) continue;
+    const text = stringField(parseArguments(item), "text");
+    if (text) texts.add(text.trim());
+  }
+  return texts;
 }
 
 function receiptsFromRefs(value: unknown, itemId: string): OttoReceipt[] {
@@ -191,6 +209,7 @@ function closeTurn(turn: Turn | null, out: OttoChatEntry[]): void {
 /** The chat as the person sees it. */
 export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
   const out: OttoChatEntry[] = [];
+  const told = toldTexts(items);
   let turn: Turn | null = null;
 
   for (const item of items) {
@@ -216,20 +235,8 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
     if (isFunctionCallItem(item)) {
       const name = baseToolName(item.name);
       const args = parseArguments(item);
-      if (name === TELL_PERSON_TOOL) {
-        const text = stringField(args, "text");
-        if (text) {
-          turn.entries.push({
-            kind: "otto",
-            id: item.id,
-            text,
-            receipts: receiptsFromRefs(args.refs, item.id),
-            atMs: itemTimeMs(item),
-            background,
-          });
-        }
-        continue;
-      }
+      // Shown through the message the server writes for it.
+      if (name === TELL_PERSON_TOOL) continue;
       if (name === PROPOSE_TOOL) {
         const card = cardFromArguments(args);
         if (card) turn.entries.push({ kind: "card", id: item.id, card });
@@ -249,22 +256,21 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
       continue;
     }
 
-    if (background) continue;
-
     if (isMessageItem(item) && item.role === "assistant") {
       const text = messageText(item);
-      if (text) {
+      if (text && (!background || told.has(text))) {
         turn.entries.push({
           kind: "otto",
           id: item.id,
           text,
-          receipts: [],
+          receipts: receiptsFromRefs(item.content.filter(isReceiptBlock), item.id),
           atMs: itemTimeMs(item),
-          background: false,
+          background,
         });
       }
       continue;
     }
+    if (background) continue;
     if (isErrorItem(item)) {
       turn.entries.push({ kind: "error", id: item.id, text: "Something went wrong on my side." });
     }
