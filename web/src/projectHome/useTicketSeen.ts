@@ -60,7 +60,9 @@ export function useTicketSeen({
       return;
     }
     scrolled.current = true;
-    dividerRef.current.scrollIntoView({ block: "start", behavior: "smooth" });
+    // A direct jump: a smooth one passes the earlier-activity loader, and the page it loads
+    // above leaves the jump short of the divider.
+    dividerRef.current.scrollIntoView({ block: "start" });
   }, [dividerPosition, scrollToNew]);
 
   const latestPosition = events.reduce((latest, event) => Math.max(latest, event.position), -1);

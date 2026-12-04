@@ -246,6 +246,20 @@ describe("ProjectHomePage views", () => {
       expect(scroller).not.toContainElement(screen.getByRole("tablist", { name: "Project views" }));
     },
   );
+
+  it.each(["", "?ticket=ticket-1", "?tab=summary", "?tab=files", "?tab=rules"])(
+    "clips the page frame so it can't scroll, for %s",
+    (search) => {
+      mocks.ticketsEnabled = true;
+      renderPage(`/projects/Payments${search}`);
+      // Hidden overflow still scrolls when a jump inside a panel reaches past the frame, which
+      // shifted the whole page and left a blank gap at the bottom.
+      const frame = screen.getByTestId("project-page-frame");
+      expect(frame).toHaveClass("overflow-clip");
+      expect(frame).not.toHaveClass("overflow-hidden");
+      expect(frame).not.toHaveClass("overflow-y-auto");
+    },
+  );
 });
 
 describe("ProjectHomePage agent side chats", () => {

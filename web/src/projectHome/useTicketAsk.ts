@@ -43,7 +43,8 @@ export function useTicketAsk({
     const item = containerRef.current?.querySelector(`[data-ticket-event-position="${target}"]`);
     if (!item) return;
     scrolled.current = true;
-    item.scrollIntoView({ block: "center", behavior: "smooth" });
+    // A direct jump, so an earlier page loading on the way can't leave it short.
+    item.scrollIntoView({ block: "center" });
   }, [target, containerRef]);
 
   return target;

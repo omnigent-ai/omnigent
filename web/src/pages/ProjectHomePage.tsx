@@ -91,6 +91,9 @@ import { useProjectAgentSession } from "@/projectHome/useProjectAgentSession";
 
 const SESSION_PANEL_DEFAULT_WIDTH_VW = 40;
 const SESSION_PANEL_MIN_WIDTH_PX = 360;
+// The page frame never scrolls; only the views inside it do. A hidden frame would still move
+// when a jump inside a panel, such as to a ticket's new activity, reaches past it.
+const PAGE_FRAME_CLASS = "overflow-clip";
 
 /**
  * Tickets are the project home; the saved orchestrator can open beside them.
@@ -433,7 +436,8 @@ function ProjectHomeContent({
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ProjectFileViewerHost projectId={projectId} />
         <PageScroll
-          className="overflow-hidden"
+          className={PAGE_FRAME_CLASS}
+          data-testid="project-page-frame"
           maxWidthClassName="max-w-none"
           contentClassName="flex h-full flex-col"
           extraTop={isMobile ? "0.25rem" : "0.5rem"}
@@ -472,7 +476,8 @@ function ProjectHomeContent({
         <ProjectFileViewerHost projectId={projectId} />
         {/* The tabs bar stays put; only the view below its divider scrolls, as on the board. */}
         <PageScroll
-          className="overflow-hidden"
+          className={PAGE_FRAME_CLASS}
+          data-testid="project-page-frame"
           maxWidthClassName="max-w-none"
           contentClassName="flex h-full flex-col"
           extraTop={isMobile ? "0.25rem" : "0.5rem"}
@@ -519,7 +524,8 @@ function ProjectHomeContent({
       <ProjectFileViewerHost projectId={projectId} />
       {/* Only the lanes and the panel scroll; the page stays put. */}
       <PageScroll
-        className="overflow-hidden"
+        className={PAGE_FRAME_CLASS}
+        data-testid="project-page-frame"
         maxWidthClassName="max-w-none"
         contentClassName="flex h-full flex-col"
         // Matches the compact project title row.
