@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Mapping
 from typing import Literal
 
 from omnigent.entities import (
@@ -136,6 +137,56 @@ async def _recorded_completion_status(
     return None
 
 
+def _is_request_item(row: ConversationItem) -> bool:
+    """Whether the item is an input a sub-agent run answered (user or slash command)."""
+    return isinstance(row.data, SlashCommandData) or (
+        isinstance(row.data, MessageData) and row.data.role == "user" and not row.data.is_meta
+    )
+
+
+_RESULT_STATUS_LABEL_KEY = "omnigent.claude_native.result_status"
+_FIRST_INPUT_PENDING_KEY = "omnigent.claude_native.first_input_pending"
+
+
+def claude_subagent_recorded_status(labels: Mapping[str, str]) -> str | None:
+    """The terminal status the parent last recorded for a Claude sub-agent's run."""
+    status = labels.get(_RESULT_STATUS_LABEL_KEY)
+    return status if status in _TERMINAL_STATUSES else None
+
+
+async def record_claude_subagent_result(
+    child: Conversation, status: str, store: ConversationStore
+) -> None:
+    """Record a run's terminal status on the child and republish its row."""
+    from omnigent.server.routes._sessions.helpers import _publish_child_status_to_parent
+
+    await asyncio.to_thread(store.set_labels, child.id, {_RESULT_STATUS_LABEL_KEY: status})
+    # The parent's result can land after the child's quiet row was published.
+    _publish_child_status_to_parent(child.id, None)
+
+
+async def discard_claude_subagent_result_status(
+    child: Conversation, store: ConversationStore
+) -> None:
+    """
+    Clear the recorded result when the child starts a newer run.
+
+    A resumed run begins with a new input in the child conversation, so a
+    freshly persisted input means the recorded result no longer describes the
+    child. The child's first input belongs to the run whose result discovery
+    adopted, so it is skipped once.
+    """
+    from omnigent.server.routes._sessions.helpers import _is_claude_native_subagent
+
+    if not _is_claude_native_subagent(child):
+        return
+    pending = await asyncio.to_thread(store.get_labels, child.id, (_FIRST_INPUT_PENDING_KEY,))
+    if pending.get(_FIRST_INPUT_PENDING_KEY):
+        await asyncio.to_thread(store.delete_label, child.id, _FIRST_INPUT_PENDING_KEY)
+        return
+    await asyncio.to_thread(store.delete_label, child.id, _RESULT_STATUS_LABEL_KEY)
+
+
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
     """Find the request preceding this response, skipping native context turns."""
     after: str | None = None
@@ -144,14 +195,7 @@ def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) ->
         page = store.list_items(child_id, order="desc", limit=100, after=after)
         for row in page.data:
             found_response = found_response or row.response_id == turn_id
-            if found_response and (
-                isinstance(row.data, SlashCommandData)
-                or (
-                    isinstance(row.data, MessageData)
-                    and row.data.role == "user"
-                    and not row.data.is_meta
-                )
-            ):
+            if found_response and _is_request_item(row):
                 return row.id
         if not page.has_more or page.last_id is None:
             return None
@@ -251,7 +295,25 @@ async def record_subagent_activity(
             )
         ):
             # A quick result may reach the parent before child discovery runs.
+            # First discovery adopts it: the label names the run whose result
+            # the parent already recorded, and the child's first input belongs
+            # to that run, so draining history must not clear it.
             completion_status = await _recorded_completion_status(parent_id, child, store)
+            if completion_status and not persisted.deduplicated:
+                await asyncio.to_thread(
+                    store.set_labels,
+                    child.id,
+                    {
+                        _RESULT_STATUS_LABEL_KEY: completion_status,
+                        _FIRST_INPUT_PENDING_KEY: "1",
+                    },
+                )
+                from omnigent.server.routes._sessions.helpers import (
+                    _publish_child_status_to_parent,
+                )
+
+                # The parent's result can land after the child's quiet row was published.
+                _publish_child_status_to_parent(child.id, None)
             if completion_status:
                 await record_subagent_activity(
                     child.id,
@@ -338,15 +400,21 @@ async def _record_claude_subagent_return(
             status = task_ids.get(
                 child.labels.get("omnigent.claude_native.subagent_id", "")
             ) or call_ids.get(child.labels.get("omnigent.claude_native.tool_use_id", ""))
-            if status:
-                await record_subagent_activity(
-                    child.id,
-                    "returned",
-                    store,
-                    parent_id=parent_id,
-                    turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
-                    status=status,
-                )
+            if status is None:
+                continue
+            if not getattr(item, "deduplicated", False):
+                # The label records the current run's completion; a replayed
+                # delivery leaves it alone — a newer run has already cleared
+                # it.
+                await record_claude_subagent_result(child, status, store)
+            await record_subagent_activity(
+                child.id,
+                "returned",
+                store,
+                parent_id=parent_id,
+                turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+                status=status,
+            )
         if not page.has_more or page.last_id is None:
             return
         after = page.last_id

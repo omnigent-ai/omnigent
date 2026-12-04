@@ -219,3 +219,61 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         "title": "Inspect authentication",
         **({"status": expected} if expected else {}),
     }
+
+
+async def test_childs_first_input_does_not_clear_an_adopted_result(db_uri: str) -> None:
+    """A result adopted at discovery survives the history drain, including its input."""
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "source_id": "result",
+            "response_id": "parent-turn",
+            "item_type": "function_call_output",
+            "item_data": {"call_id": "tool-1", "output": "Done"},
+            "subagent_return_id": "agent-1",
+        },
+    )
+    # The result reaches the parent before the child is discovered.
+    await _persist_external_conversation_item(parent.id, parent, body, store)
+    child = store.create_conversation(parent_conversation_id=parent.id, title="Explore:agent-1")
+    store.set_labels(
+        child.id,
+        {
+            "omnigent.wrapper": "claude-code-native-ui-subagent",
+            "omnigent.claude_native.subagent_id": "agent-1",
+            "omnigent.claude_native.tool_use_id": "tool-1",
+        },
+    )
+    store.set_session_live_status(child.id, "idle")
+
+    def user_input(text: str) -> SessionEventInput:
+        return SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "source_id": f"child-input-{text}",
+                "response_id": f"child-turn-{text}",
+                "item_type": "message",
+                "item_data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            },
+        )
+
+    # First discovery adopts the recorded result.
+    await record_subagent_activity(child.id, "delegated", store)
+    result_key = "omnigent.claude_native.result_status"
+    assert store.get_labels(child.id, (result_key,))[result_key] == "completed"
+
+    # The history drain forwards the child's own input: it belongs to the
+    # adopted run and must not clear the result.
+    child_conv = store.get_conversation(child.id)
+    assert child_conv is not None
+    await _persist_external_conversation_item(child.id, child_conv, user_input("prompt"), store)
+    assert store.get_labels(child.id, (result_key,))[result_key] == "completed"
+
+    # A later input is a newer run: it clears the adopted result.
+    await _persist_external_conversation_item(child.id, child_conv, user_input("follow-up"), store)
+    assert store.get_labels(child.id, (result_key,)) == {}
