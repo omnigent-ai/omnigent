@@ -1289,8 +1289,9 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
 - **`space-quotes`:** `tests/e2e_ui/spaces/test_space_selection_actions.py` drives
-  keyboard and touch selection to the actions. No browser test drives the quote
-  reaching the composer.
+  keyboard selection to the actions, and touch only as a tap-focused, programmatic
+  selection; native long-press and selection-handle behavior is not verified. No
+  browser test drives the quote reaching the composer.
   `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
   composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`

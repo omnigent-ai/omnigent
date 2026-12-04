@@ -161,6 +161,35 @@ function respond(hostPort: FakePort, response: Record<string, unknown>): void {
   hostPort.postMessage({ v: 1, kind: "response", ...response });
 }
 
+function progressRequestsOn(port: FakePort): unknown[] {
+  return (port.peer?.posted ?? []).filter(
+    (message) =>
+      typeof message === "object" &&
+      message !== null &&
+      "method" in message &&
+      message.method === "agent.v1.progress",
+  );
+}
+
+// The ID of the latest frame request with this method, for a test that sends other frames after it.
+function requestIdOf(port: FakePort, method: string): string {
+  const sent = port.peer?.posted ?? [];
+  for (let index = sent.length - 1; index >= 0; index -= 1) {
+    const message = sent[index];
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "method" in message &&
+      message.method === method &&
+      "id" in message &&
+      typeof message.id === "string"
+    ) {
+      return message.id;
+    }
+  }
+  throw new Error(`The frame has not sent ${method}`);
+}
+
 function lastFrameMessage(hostPort: FakePort): unknown {
   const sent = hostPort.peer?.posted ?? [];
   return sent[sent.length - 1];
@@ -420,6 +449,58 @@ describe("omnigent SDK runtime", () => {
       });
     });
 
+    it("says a change whose outcome is unknown may have been applied, and keeps its key for a retry", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: {
+          code: "UNAVAILABLE",
+          message: "Omnigent could not reach the server.",
+          mayHaveApplied: true,
+        },
+      });
+
+      await expect(result).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+        retryable: false,
+        operationId: "add-1",
+        message:
+          "Omnigent could not reach the server. The change may still have been applied; retry with the same idempotency key.",
+      });
+
+      // Retrying with the failed call's key sends that key, and the original result comes back.
+      const retry = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      expect(lastFrameMessage(hostPort)).toMatchObject({ params: { operationId: "add-1" } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { id: "c1", value: { title: "x" }, version: "v1" },
+      });
+      await expect(retry).resolves.toMatchObject({ id: "c1" });
+    });
+
+    it("does not add that note to a refused change", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data.collection("cards").create({ title: "x" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: { code: "PERMISSION_DENIED", message: "Read-only now." },
+      });
+
+      await expect(result).rejects.toMatchObject({ message: "Read-only now." });
+    });
+
     it("cancels and rejects CANCELLED when the caller aborts", async () => {
       const runtime = loadRuntime();
       const { hostPort, client } = await connected(runtime);
@@ -584,6 +665,14 @@ describe("omnigent SDK runtime", () => {
   });
 
   describe("watch", () => {
+    const RUNNING_ITEM = {
+      id: "a1",
+      status: "running",
+      reason: null,
+      action: "run_card",
+      params: {},
+      summary: null,
+    };
     let client: OmnigentClient;
     let hostPort: FakePort;
     const snapshots: OmnigentWatchSnapshot[] = [];
@@ -859,17 +948,224 @@ describe("omnigent SDK runtime", () => {
         },
         { intervalMs: 3_000 },
       );
-      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [] } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { items: [RUNNING_ITEM] },
+      });
       await vi.advanceTimersByTimeAsync(0);
       // The listener's refresh asked again; that answer is still on its way.
       expect(progressRequests()).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(progressRequests()).toHaveLength(2);
 
-      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [] } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { items: [RUNNING_ITEM] },
+      });
       await vi.advanceTimersByTimeAsync(3_000);
       expect(progressRequests()).toHaveLength(3);
       watch.dispose();
+    });
+
+    describe("cadence while no action is open", () => {
+      const progressRequests = () => progressRequestsOn(hostPort);
+      const answer = async (items: unknown[]) => {
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items } });
+        await vi.advanceTimersByTimeAsync(0);
+      };
+
+      it("checks the viewer's progress every 30 s while none is open, and at the requested cadence once one is", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        expect(progressRequests()).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(progressRequests()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        // An action seen open brings the requested cadence back.
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        // Once it has finished, the watch goes back to the idle cadence.
+        await answer([{ ...RUNNING_ITEM, status: "done" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(4);
+        watch.dispose();
+      });
+
+      it("brings the requested cadence back at once when this page queues an action", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        expect(progressRequests()).toHaveLength(1);
+
+        // The watch polls while the request is still waiting for its response.
+        const request = client.agent.request("run_card", {});
+        expect(progressRequests()).toHaveLength(2);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("wakes the viewer's watch when the server accepted a request whose response failed", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+
+        const request = client.agent.request("run_card", {});
+        expect(progressRequests()).toHaveLength(2);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "connection lost" },
+        });
+        await expect(request).rejects.toMatchObject({ code: "UNAVAILABLE" });
+
+        await answer([RUNNING_ITEM]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("holds the requested cadence for a bounded window after a request, then returns to idle", async () => {
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        await answer([]);
+        const request = client.agent.request("run_card", {});
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+        // The action is not visible yet: the requested cadence still holds.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        // Answers at 3 s to 57 s each schedule the next poll 3 s later, all inside the 60 s window.
+        const withinWindow = Array.from({ length: 19 }, () => 0);
+        await withinWindow.reduce(async (previous) => {
+          await previous;
+          const before = progressRequests().length;
+          await answer([]);
+          await vi.advanceTimersByTimeAsync(3_000);
+          expect(progressRequests()).toHaveLength(before + 1);
+        }, Promise.resolve());
+
+        // Answered at 60 s the window has closed, so the next poll waits for the idle cadence.
+        await answer([]);
+        const before = progressRequests().length;
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(before);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(before + 1);
+        watch.dispose();
+      });
+
+      it("keeps the requested cadence for a watch created right after an unawaited request", async () => {
+        const request = client.agent.request("run_card", {});
+        const watch = client.agent.watch(() => undefined, { intervalMs: 3_000 });
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.request"),
+          ok: true,
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        await request;
+        // The watch's first answer shows nothing yet; it still polls at the requested cadence.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+        watch.dispose();
+      });
+
+      it("keeps the requested cadence until every watched action has settled", async () => {
+        const watch = client.agent.watch(() => undefined, {
+          actionIds: ["a1", "a2"],
+          intervalMs: 3_000,
+        });
+        // a2 is not in the answer yet, so it counts as open.
+        await answer([{ id: "a1", status: "done" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([
+          { id: "a1", status: "done" },
+          { id: "a2", status: "running" },
+        ]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+
+        await answer([
+          { id: "a1", status: "done" },
+          { id: "a2", status: "failed" },
+        ]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(3);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(4);
+        watch.dispose();
+      });
+
+      it.each([["not_found"], ["a status a newer server reports"]])(
+        "treats a watched action reported as %s as finished",
+        async (status) => {
+          const watch = client.agent.watch(() => undefined, {
+            actionIds: ["a1"],
+            intervalMs: 3_000,
+          });
+          await answer([{ id: "a1", status }]);
+          await vi.advanceTimersByTimeAsync(3_000);
+          expect(progressRequests()).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(27_000);
+          expect(progressRequests()).toHaveLength(2);
+          watch.dispose();
+        },
+      );
+
+      it("keeps the requested cadence for an action watched by id until that action settles", async () => {
+        const watch = client.agent.watch(() => undefined, { actionIds: ["a1"], intervalMs: 3_000 });
+        // An action the answer does not name yet counts as open.
+        await answer([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+
+        await answer([{ ...RUNNING_ITEM, status: "failed" }]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(progressRequests()).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(27_000);
+        expect(progressRequests()).toHaveLength(3);
+        watch.dispose();
+      });
+
+      it("keeps the hidden-tab backoff on the idle cadence", async () => {
+        const hidden = loadRuntime({
+          document: { visibilityState: "hidden" } as unknown as Document,
+        });
+        const { client: hiddenClient, hostPort: hiddenPort } = await connected(hidden);
+        const watch = hiddenClient.agent.watch(() => undefined, { intervalMs: 3_000 });
+        const hiddenProgress = () => progressRequestsOn(hiddenPort);
+        respond(hiddenPort, { id: lastRequestId(hiddenPort), ok: true, result: { items: [] } });
+        await vi.advanceTimersByTimeAsync(0);
+        // Idle 30 s, multiplied by the hidden-tab factor of 5.
+        await vi.advanceTimersByTimeAsync(149_000);
+        expect(hiddenProgress()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(hiddenProgress()).toHaveLength(2);
+        watch.dispose();
+      });
     });
 
     interface WatchedAction {
@@ -1386,7 +1682,7 @@ describe("omnigent SDK selection reports", () => {
     vi.useRealTimers();
   });
 
-  // jsdom has no Selection, so this keeps one document's selected range the way a browser does.
+  // A detached document's Selection stand-in: it keeps one selected range, as a browser does.
   function selectionOf() {
     let range: Range | null = null;
     return {
@@ -1668,6 +1964,23 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort).filter((text) => text !== "")).toEqual([]);
   });
 
+  it.each(["ArrowLeft", "ArrowRight"])(
+    "dismisses the actions when the viewer scrolls with %s",
+    async (key) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      await vi.advanceTimersByTimeAsync(100);
+      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      doc.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(selectionReports(hostPort)).toEqual([""]);
+    },
+  );
+
   it("dismisses the actions when the viewer presses Shift+Space to scroll", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
@@ -1680,6 +1993,22 @@ describe("omnigent SDK selection reports", () => {
     await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("dismisses again when the viewer scrolls after an automatic scroll has reported", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
   });
 
   it("reports a selection the viewer makes after scrolling", async () => {

@@ -518,6 +518,7 @@ describe("Factory project home gate", () => {
     });
     expect(factoryRequests(recorded)).toEqual([]);
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
   });
 
   it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
@@ -753,6 +754,74 @@ describe("Factory ticket board levels", () => {
         within(lane).getByRole("link", { name: /Fix the login redirect/ }),
       ).not.toHaveTextContent("Unread"),
     );
+  });
+
+  it.each([
+    { name: "owner", owned: true, level: LEVEL_MANAGE, ownFlag: true, shown: true },
+    {
+      name: "Manager without their own flag",
+      owned: false,
+      level: LEVEL_MANAGE,
+      ownFlag: false,
+      shown: true,
+    },
+    { name: "Editor", owned: false, level: LEVEL_EDIT, ownFlag: true, shown: false },
+  ])("offers the $name Share beside Team only to manage access", async (access) => {
+    const recorded = serve({ owned: access.owned, level: access.level });
+    renderHome(access.ownFlag, undefined, { factoryAvailable: true });
+    expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(access.shown);
+    // The share list is read only once the dialog opens.
+    expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(false);
+  });
+
+  it("drops Share and keeps the board once a Manager gives up Manager", async () => {
+    // The caller's id is unknown here, so their own downgrade asks first.
+    const project = `/v1/projects/${PROJECT_ID}`;
+    let level = LEVEL_MANAGE;
+    serve({
+      owned: false,
+      level: LEVEL_MANAGE,
+      override: (method, path, body) => {
+        if (path === `${project}/factory/shares` && method === "GET") {
+          const own = level === LEVEL_MANAGE ? "manager" : "viewer";
+          const share = { user_id: "me@example.com", level: own, factory_enabled: true };
+          return [200, { object: "list", data: [share], next_cursor: null }];
+        }
+        if (path === `${project}/factory/shares/me%40example.com` && method === "PUT") {
+          level = LEVEL_READ;
+          const granted = (body as { level: string }).level;
+          return [200, { user_id: "me@example.com", level: granted, factory_enabled: true }];
+        }
+        if (path === `${project}/factory` && level !== LEVEL_MANAGE) {
+          const stages = [{ id: "open", name: "Open" }];
+          return [
+            200,
+            {
+              project_id: PROJECT_ID,
+              enabled: true,
+              mandate: "",
+              stages: { stages, initial_stage_id: "open" },
+              permission_level: level,
+            },
+          ];
+        }
+        return undefined;
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Share" }));
+    const dialog = await screen.findByTestId("factory-share-dialog");
+    fireEvent.pointerDown(
+      await within(dialog).findByRole("combobox", { name: "Level for me@example.com" }),
+      { button: 0, pointerType: "mouse" },
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "Viewer" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Change access" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Share" })).toBeNull());
+    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+    expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Team" })).toBeInTheDocument();
   });
 
   it.each([

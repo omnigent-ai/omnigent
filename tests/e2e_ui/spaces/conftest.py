@@ -1,4 +1,4 @@
-"""Shared fixtures for the Spaces browser tests."""
+"""Shared fixtures for the spaces browser tests."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 @pytest.fixture(scope="module")
 def spaces_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Run a server with ``OMNIGENT_FEATURES=spaces`` and yield its URL."""
+    """A dedicated server with ``OMNIGENT_FEATURES=spaces``; yields its URL."""
     with isolated_local_server(
         tmp_path_factory.mktemp("spaces_server"),
         env={

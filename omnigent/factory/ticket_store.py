@@ -465,6 +465,7 @@ class SqlAlchemyProjectTicketStore:
                 created_at=now,
                 updated_at=now,
             )
+            _keep_owner_filter(row)
             session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
@@ -500,7 +501,9 @@ class SqlAlchemyProjectTicketStore:
             return {}
         with self._session("watch_ticket_activity") as session:
             rows = session.execute(
-                select(SqlProjectTicket.id, SqlProjectTicket.next_event_position).where(
+                select(SqlProjectTicket.id, SqlProjectTicket.next_event_position)
+                .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
                     SqlProjectTicket.workspace_id == current_workspace_id(),
                     SqlProjectTicket.project_id == project,
                     SqlProjectTicket.id.in_(ids),
@@ -551,6 +554,7 @@ class SqlAlchemyProjectTicketStore:
         names = list(
             session.execute(
                 select(identity.id, type_coerce(identity.name, LargeBinary))
+                .with_hint(identity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                 .where(
                     identity.workspace_id == current_workspace_id(),
                     identity.project_id == project_id,
@@ -641,6 +645,8 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicket.workspace_id == current_workspace_id(),
             SqlProjectTicket.project_id == project_id,
         )
+        index = "ix_project_tickets_created" if stage_id is None else "ix_project_tickets_stage"
+        stmt = stmt.with_hint(SqlProjectTicket, f"FORCE INDEX ({index})", dialect_name="mysql")
         if stage_id is not None:
             stmt = stmt.where(SqlProjectTicket.stage_id == stage_id)
         if after is not None:
@@ -680,6 +686,11 @@ class SqlAlchemyProjectTicketStore:
             for stage_id in dict.fromkeys(stage_ids):
                 in_stage = (
                     select(SqlProjectTicket.id)
+                    .with_hint(
+                        SqlProjectTicket,
+                        "FORCE INDEX (ix_project_tickets_stage)",
+                        dialect_name="mysql",
+                    )
                     .where(
                         SqlProjectTicket.workspace_id == current_workspace_id(),
                         SqlProjectTicket.project_id == project_id,
@@ -731,6 +742,7 @@ class SqlAlchemyProjectTicketStore:
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for name, value in changes.items():
                 setattr(row, name, value)
+            _keep_owner_filter(row)
             _append(
                 session,
                 row,
@@ -837,6 +849,8 @@ class SqlAlchemyProjectTicketStore:
             ]
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
+            if changed or events:
+                _keep_owner_filter(row)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -912,6 +926,11 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketEvent.workspace_id == workspace_id,
             SqlProjectTicketEvent.project_id == project,
             SqlProjectTicketEvent.ticket_id == ticket,
+        )
+        stmt = stmt.with_hint(
+            SqlProjectTicketEvent,
+            "FORCE INDEX (ix_project_ticket_events_position)",
+            dialect_name="mysql",
         )
         cursor = None
         if after is not None:
@@ -1114,6 +1133,7 @@ class SqlAlchemyProjectTicketStore:
         table = SqlProjectTicketEvent
         query = (
             select(table)
+            .with_hint(table, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 table.workspace_id == workspace,
                 tuple_(table.project_id, table.ticket_id, table.id).in_(
@@ -1184,6 +1204,9 @@ class SqlAlchemyProjectTicketStore:
                 statement = statement.where(
                     SqlProjectTicketEvent.notification_state.in_(expected_states)
                 )
+            statement = statement.with_hint(
+                "FORCE INDEX (PRIMARY)", SqlProjectTicketEvent, dialect_name="mysql"
+            )
             result = session.execute(statement.values(notification_state=state))
             return cast(CursorResult, result).rowcount > 0
 
@@ -1317,6 +1340,10 @@ class SqlAlchemyProjectTicketStore:
             SqlProjectTicketSession.project_id == project,
             SqlProjectTicketSession.ticket_id == ticket,
         )
+        index = "ix_project_ticket_sessions_created" if newest_first else "PRIMARY"
+        stmt = stmt.with_hint(
+            SqlProjectTicketSession, f"FORCE INDEX ({index})", dialect_name="mysql"
+        )
         if newest_first:
             if after is not None:
                 created_at, session_id = _split_cursor(after, 2)
@@ -1370,7 +1397,11 @@ class SqlAlchemyProjectTicketStore:
                 map(
                     self._session_ids.to_public,
                     session.scalars(
-                        select(SqlProjectTicketSession.session_id).where(
+                        select(SqlProjectTicketSession.session_id)
+                        .with_hint(
+                            SqlProjectTicketSession, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                        )
+                        .where(
                             SqlProjectTicketSession.workspace_id == key[0],
                             SqlProjectTicketSession.project_id == key[1],
                             SqlProjectTicketSession.ticket_id == key[2],
@@ -1440,7 +1471,7 @@ class SqlAlchemyProjectTicketStore:
             return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
-        """Remove at most 5,000 rows, including activity, without decrypting them."""
+        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption."""
 
         def write(session: Session) -> dict[str, int]:
             if _lock_project(session, project_id) is None:
@@ -1450,13 +1481,14 @@ class SqlAlchemyProjectTicketStore:
             ids = list(
                 session.scalars(
                     select(model.id)
+                    .with_hint(model, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                     .where(*scope)
                     .order_by(model.id)
                     .limit(TICKET_PAGE_MAX)
                     .with_for_update()
                 )
             )
-            budget = 5_000
+            budget = DELETE_BATCH
             deleted = 0
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
@@ -1471,7 +1503,7 @@ class SqlAlchemyProjectTicketStore:
                 deleted += 1
             return {
                 "deleted": deleted,
-                "removed_rows": 5_000 - budget,
+                "removed_rows": DELETE_BATCH - budget,
                 "remaining": count_project_tickets(session, project_id),
             }
 
@@ -1504,6 +1536,7 @@ def count_project_tickets(session: Session, project_id: str, *, limit: int = 5_0
         raise ValueError("ticket count limit must be between 1 and 5000")
     page = (
         select(SqlProjectTicket.id)
+        .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
         .where(
             SqlProjectTicket.workspace_id == current_workspace_id(),
             SqlProjectTicket.project_id == project_id,
@@ -1538,11 +1571,27 @@ def _delete_child_batch(
     limit: int = DELETE_BATCH,
 ) -> int:
     """Delete up to *limit* of a ticket's child rows; return how many."""
-    batch = select(order).where(*_child_filter(model, key)).order_by(order).limit(limit)
+    batch = (
+        select(order)
+        .with_hint(model, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+        .where(*_child_filter(model, key))
+        .order_by(order)
+        .limit(limit)
+    )
     ids = list(session.execute(batch).scalars())
     if ids:
         session.execute(delete(model).where(*_child_filter(model, key), order.in_(ids)))
     return len(ids)
+
+
+def owner_filter_id(requested_by: str | None) -> str | None:
+    """Preserve the authenticated requester's canonical ID for its owner lane."""
+    return requested_by or None
+
+
+def _keep_owner_filter(row: SqlProjectTicket) -> None:
+    """Keep the owner filter aligned with the authenticated requester."""
+    row.owner_id = owner_filter_id(row.requested_by)
 
 
 def _lock_project(session: Session, project_id: str) -> Project | None:
@@ -1570,6 +1619,11 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
     workspace_id, project, ticket = key
     return (
         select(SqlProjectTicketEvent)
+        .with_hint(
+            SqlProjectTicketEvent,
+            "FORCE INDEX (ix_project_ticket_events_kind)",
+            dialect_name="mysql",
+        )
         .where(
             SqlProjectTicketEvent.workspace_id == workspace_id,
             SqlProjectTicketEvent.project_id == project,
@@ -1754,6 +1808,9 @@ def lock_stage_tickets(
     """
     stmt = (
         select(SqlProjectTicket)
+        .with_hint(
+            SqlProjectTicket, "FORCE INDEX (ix_project_tickets_stage)", dialect_name="mysql"
+        )
         .where(
             SqlProjectTicket.workspace_id == current_workspace_id(),
             SqlProjectTicket.project_id == project_id,
@@ -1786,6 +1843,7 @@ def move_locked_ticket(
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
+    _keep_owner_filter(ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False
