@@ -725,6 +725,32 @@ def test_events_take_consecutive_positions_and_count_comments(
             bounded_plan,
         )
 
+    # Corrupt persisted provenance after the normal write path has set the actor cap.
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    from omnigent.db.envelope import seal_envelopes
+
+    damaged = seal_envelopes(
+        0,
+        [{"text": "note 4", ACTOR_LEVEL_CAP_PAYLOAD_KEY: "editor"}],
+        max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        domain="factory",
+    )[0]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == latest.id,
+            )
+            .values(payload=sa.type_coerce(damaged, sa.LargeBinary))
+        )
+    decoded = store.latest_event(project, ticket.id, "comment")
+    assert decoded is not None and decoded.actor.level_cap == 0
+    assert decoded.payload == {"text": "note 4"}
+    assert ticket_store.public_event_payload(decoded) == {"text": "note 4"}
+
 
 def test_concurrent_appends_keep_positions_and_comment_counts(
     store: SqlAlchemyProjectTicketStore, project: str

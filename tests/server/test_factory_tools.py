@@ -625,6 +625,17 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     assert (settings["mandate"], settings["board_readers"]) == ("", [])
     assert (await client.get(f"{base}/shares", headers=HEADERS)).json()["data"] == []
 
+    # A Viewer-capped owner can read, but cannot add a comment through the real tool.
+    viewer = await _created_session(client, db_uri, project_id, LEVEL_READ)
+    failed, before_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
+    assert not failed, before_comment
+    failed, output = await _call(
+        client, viewer, "ticket_comment", ticket_id=ticket["id"], text="Viewer must not write."
+    )
+    assert failed and "Editor" in output, output
+    failed, after_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
+    assert not failed and after_comment == before_comment, after_comment
+
     # A user whose own level is lower than the cap keeps their own level.
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_READ)

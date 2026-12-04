@@ -74,7 +74,10 @@ class FactoryAccess:
 
 
 def _source_level_cap(request: Request, source_session_id: str) -> int | None:
-    """Read the cap from the source that origin verification already loaded.
+    """Read the verified source session's own cap, without following ancestors.
+
+    Independently authenticated owner requests and intentionally uncapped delegation
+    to other sessions are outside this boundary.
 
     :raises OmnigentError: ``FORBIDDEN`` for a cap that can't be read.
     """

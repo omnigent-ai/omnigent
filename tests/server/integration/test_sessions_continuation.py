@@ -1016,13 +1016,14 @@ async def test_a_runner_continuation_keeps_its_cap_configuration_and_tools(
 
 @pytest.mark.parametrize("factory_app", [True], indirect=True)
 @pytest.mark.parametrize("with_token", [False, True], ids=["person", "runner"])
-async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_once(
+async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a_completed_hook(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     with_token: bool,
 ) -> None:
+    """Replay a completed clear hook; this does not simulate a failed HTTP operation."""
     _app, client, live_runner = factory_app
     monkeypatch.setattr(
         sessions_module,
@@ -1148,7 +1149,13 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
         )
     ]
     assert catalog.get_session_snapshot(new_id) == profile
-    assert store.get_conversation(new_id).runner_id == token_bound_runner_id(token)
+    continued = store.get_conversation(new_id)
+    assert continued.runner_id == token_bound_runner_id(token)
+    assert (continued.host_id, continued.workspace, continued.git_branch) == (
+        _HOST_ID,
+        "/work/repo",
+        "feature/parser",
+    )
     assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
         _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
     }
