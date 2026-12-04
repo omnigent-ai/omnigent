@@ -109,9 +109,12 @@ def panes_session(
             respawned_runner.wait(timeout=10)
 
 
-def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
+def _set_flag(
+    page: Page, enabled: bool, *, floating: bool = False, header_splits: bool = False
+) -> None:
     """Answer ``/v1/info`` with the server's own payload and the flag set to ``enabled``; with
-    ``floating``, the ``floating_panes`` policy on too."""
+    ``floating``, the ``floating_panes`` policy on too, and with ``header_splits`` the classic
+    Terminal view's ``splittable_terminal_view_ui``."""
 
     def answer(route: Route) -> None:
         response = route.fetch()
@@ -119,6 +122,8 @@ def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
         features = {**(info.get("features") or {}), "workspace_sidebar_v2": enabled}
         if floating:
             features["floating_panes"] = True
+        if header_splits:
+            features["splittable_terminal_view_ui"] = True
         info["features"] = features
         route.fulfill(response=response, json=info)
 
@@ -126,10 +131,16 @@ def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
 
 
 def _open(
-    page: Page, base_url: str, session_id: str, *, flag: bool = True, floating: bool = False
+    page: Page,
+    base_url: str,
+    session_id: str,
+    *,
+    flag: bool = True,
+    floating: bool = False,
+    header_splits: bool = False,
 ) -> None:
     page.add_init_script(_REPORT_MAC)
-    _set_flag(page, flag, floating=floating)
+    _set_flag(page, flag, floating=floating, header_splits=header_splits)
     page.set_viewport_size(_DESKTOP)
     page.goto(f"{base_url}/c/{session_id}")
 
@@ -476,6 +487,28 @@ def test_flag_off_keeps_the_classic_terminal_view(
     _connected(page.locator(".main-terminal-view").get_by_test_id("terminal-view").first)
     expect(page.get_by_test_id("split-panes-main-view")).to_have_count(0)
     expect(page.locator("[data-pane-strip]")).to_have_count(0)
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_session_header_offers_splits_only_in_the_classic_terminal_view(
+    page: Page, panes_session: tuple[str, str], flag: bool
+) -> None:
+    """With the classic view's header splits on too, the panes view splits from its panes alone,
+    and the classic Terminal view keeps its header's Split right and Split down."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, flag=flag, floating=flag, header_splits=True)
+    _select_view(page, "terminal")
+    header_splits = page.get_by_test_id("terminal-split-controls").get_by_role(
+        "button", name=re.compile(r"^Split (right|down)$")
+    )
+    if flag:
+        agent = _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        expect(agent).to_be_attached()
+        expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
+        expect(header_splits).to_have_count(0)
+    else:
+        _connected(page.locator(".main-terminal-view").get_by_test_id("terminal-view").first)
+        expect(header_splits).to_have_count(2, timeout=30_000)
 
 
 def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
