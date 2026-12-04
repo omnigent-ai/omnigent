@@ -38,6 +38,7 @@ from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
+from omnigent.server.assistant_sessions import ASSISTANT_AGENT_IDS
 from omnigent.server.auth import AuthProvider
 from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
@@ -516,8 +517,10 @@ def create_builtin_agents_router(
                 data=[
                     _to_agent_object(a, agent_cache)
                     for a in page.data
-                    # The proactive agent runs only from its hidden tasks.
-                    if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                    # Proactive and Otto agents run only from server-owned tasks and sessions.
+                    if a.name not in suppressed
+                    and a.id not in PROACTIVE_AGENT_IDS
+                    and a.id not in ASSISTANT_AGENT_IDS
                 ],
                 first_id=page.first_id,
                 last_id=page.last_id,

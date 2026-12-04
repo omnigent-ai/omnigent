@@ -18,7 +18,7 @@ SPACES_HEADER = "X-Omnigent-Spaces"
 # bundle, because an older runner's parser refuses a group it doesn't know.
 ACCEPTED_TOOL_GROUPS_HEADER = "X-Omnigent-Accepted-Tool-Groups"
 # Tool groups a runner may not know; ones it doesn't list in that header are taken out.
-NEGOTIATED_TOOL_GROUPS: frozenset[str] = frozenset({"spaces"})
+NEGOTIATED_TOOL_GROUPS: frozenset[str] = frozenset({"spaces", "assistant"})
 
 
 def without_scheduled_task_tools(spec: AgentSpec) -> AgentSpec:

@@ -4988,6 +4988,7 @@ def server(
         load_server_config,
     )
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.assistant_profile_store import AssistantProfileStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         SqlAlchemyConversationStore,
@@ -5056,6 +5057,7 @@ def server(
     comment_store = SqlAlchemyCommentStore(db_uri)
     inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
     proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
+    assistant_profile_store = AssistantProfileStore(db_uri)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
@@ -5276,6 +5278,7 @@ def server(
         comment_store=comment_store,
         inbox_item_store=inbox_item_store,
         proactive_agent_settings_store=proactive_agent_settings_store,
+        assistant_profile_store=assistant_profile_store,
         policy_store=policy_store,
         artifact_store=artifact_store,
         agent_cache=agent_cache,

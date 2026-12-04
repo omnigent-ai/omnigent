@@ -387,6 +387,56 @@ class SqlUser(OmnigentBase):
     last_login_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+# Largest stored Otto settings value, in compressed bytes.
+ASSISTANT_SETTINGS_MAX_STORED_BYTES = 4096
+
+
+class SqlAssistantProfile(OmnigentBase):
+    """
+    SQLAlchemy model for the ``assistant_profiles`` table.
+
+    One row per person: the person's Otto session and its settings. The session
+    is NULL while the first one is being created, so two first opens never make two.
+
+    :param owner_user_id: The person, e.g. ``"alice@example.com"``. Compared exactly.
+    :param session_id: The current Otto session, or ``None`` while it is provisioned.
+    :param enabled: Whether Otto is on for the person.
+    :param last_seen_position: Exclusive transcript position the person has seen up to.
+    :param updated_at: Unix epoch seconds of the last change, also the provisioning lease.
+    """
+
+    __tablename__ = "assistant_profiles"
+
+    # Tenant partition key: Databricks workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    # Owner ids compare exactly on MySQL too, as project_tickets.owner_id does.
+    owner_user_id: Mapped[str] = mapped_column(
+        String(128).with_variant(
+            MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        ),
+        primary_key=True,
+    )
+    session_id: Mapped[str | None] = mapped_column(Uuid16().evaluates_none(), nullable=True)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    last_seen_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Otto's per-person settings as opaque JSON; never filtered in SQL.
+    settings: Mapped[str | None] = mapped_column(
+        CompressedText(max_stored_bytes=ASSISTANT_SETTINGS_MAX_STORED_BYTES), nullable=True
+    )
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class SqlPreference(OmnigentBase):
     """Named user preferences, scoped to a workspace and stored as opaque JSON."""
 

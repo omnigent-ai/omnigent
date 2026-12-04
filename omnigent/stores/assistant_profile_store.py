@@ -1,0 +1,215 @@
+"""Each person's Otto binding: the ``assistant_profiles`` row and its session.
+
+The row is the serialization point for provisioning. :meth:`AssistantProfileStore.claim`
+inserts it, so of two concurrent first opens only one gets the claim and creates the
+session. Its ``session_id`` stays NULL until :meth:`AssistantProfileStore.bind`, and the
+claim's lease (``updated_at``) lets a later open take over when the claimant died.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import cast
+
+from sqlalchemy import CursorResult, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from omnigent.db.account_authority import require_active_account
+from omnigent.db.db_models import SqlAssistantProfile, current_workspace_id
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    now_epoch,
+    run_write_transaction,
+)
+from omnigent.errors import ErrorCode, OmnigentError
+
+# A claim whose session is still missing after this long may be taken over.
+PROVISIONING_LEASE_S = 120
+
+
+@dataclass(frozen=True)
+class AssistantProfile:
+    """One person's Otto binding.
+
+    :param owner_user_id: The person, e.g. ``"alice@example.com"``.
+    :param session_id: The current Otto session, or ``None`` while it is provisioned.
+    :param enabled: Whether Otto is on for the person.
+    :param last_seen_position: Exclusive transcript position the person has seen up to.
+    :param updated_at: Unix epoch seconds of the last change.
+    """
+
+    owner_user_id: str
+    session_id: str | None
+    enabled: bool
+    last_seen_position: int
+    updated_at: int
+
+
+@dataclass(frozen=True)
+class AssistantClaim:
+    """The outcome of :meth:`AssistantProfileStore.claim`.
+
+    :param session_id: The bound session, when one exists.
+    :param claimed: ``True`` when this caller must create the session and bind it.
+    """
+
+    session_id: str | None
+    claimed: bool
+
+
+def _to_profile(row: SqlAssistantProfile) -> AssistantProfile:
+    return AssistantProfile(
+        owner_user_id=row.owner_user_id,
+        session_id=row.session_id,
+        enabled=row.enabled,
+        last_seen_position=row.last_seen_position,
+        updated_at=row.updated_at,
+    )
+
+
+def _insert_if_missing(session: Session, values: dict[str, object]) -> bool:
+    """Insert the profile unless one exists; ``True`` when this call inserted it."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "mysql":
+        stmt = mysql_insert(SqlAssistantProfile).values(**values).prefix_with("IGNORE")
+    else:
+        insert = sqlite_insert if dialect == "sqlite" else pg_insert
+        stmt = (
+            insert(SqlAssistantProfile)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["workspace_id", "owner_user_id"])
+        )
+    result = cast(CursorResult[tuple[object]], session.execute(stmt))
+    return result.rowcount == 1
+
+
+class AssistantProfileStore:
+    """Reads and writes the per-person Otto bindings in the current workspace."""
+
+    def __init__(self, storage_location: str, *, clock: Callable[[], int] = now_epoch) -> None:
+        """Initialize the store.
+
+        :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
+        :param clock: Unix epoch seconds now; injected so tests can age a lease.
+        """
+        self._engine = get_or_create_engine(storage_location)
+        self._clock = clock
+        self._session = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.assistant_profiles"
+        )
+        self._session_immediate = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.assistant_profiles", immediate=True
+        )
+
+    def get(self, owner_user_id: str) -> AssistantProfile | None:
+        """Return *owner_user_id*'s binding, or ``None`` when they have none yet."""
+        stmt = select(SqlAssistantProfile).where(
+            SqlAssistantProfile.workspace_id == current_workspace_id(),
+            SqlAssistantProfile.owner_user_id == owner_user_id,
+        )
+        with self._session("read_assistant_profile") as session:
+            row = session.scalar(stmt)
+            return None if row is None else _to_profile(row)
+
+    def claim(self, owner_user_id: str) -> AssistantClaim:
+        """Take the right to create *owner_user_id*'s Otto session, or report it bound or busy.
+
+        The first caller inserts the row and gets the claim. Later callers get the bound
+        session, or no claim while an earlier one's lease is still fresh.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> AssistantClaim:
+            require_active_account(session, owner_user_id)
+            inserted = _insert_if_missing(
+                session,
+                {
+                    "workspace_id": current_workspace_id(),
+                    "owner_user_id": owner_user_id,
+                    "session_id": None,
+                    "enabled": True,
+                    "last_seen_position": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+            if inserted:
+                return AssistantClaim(session_id=None, claimed=True)
+            row = session.get(
+                SqlAssistantProfile,
+                (current_workspace_id(), owner_user_id),
+                with_for_update=True,
+            )
+            if row is None:
+                raise OmnigentError("Otto's profile is missing", code=ErrorCode.CONFLICT)
+            if row.session_id is not None:
+                return AssistantClaim(session_id=row.session_id, claimed=False)
+            if row.updated_at > now - PROVISIONING_LEASE_S:
+                return AssistantClaim(session_id=None, claimed=False)
+            row.updated_at = now
+            return AssistantClaim(session_id=None, claimed=True)
+
+        return run_write_transaction(self._session_immediate, "claim_assistant_profile", write)
+
+    def bind(self, owner_user_id: str, session_id: str) -> str:
+        """Record *session_id* as the owner's Otto session, unless one is already bound.
+
+        :returns: The owner's bound session. It differs from *session_id* only when
+            another claimant bound first.
+        """
+        now = self._clock()
+
+        def write(session: Session) -> str:
+            row = session.get(
+                SqlAssistantProfile,
+                (current_workspace_id(), owner_user_id),
+                with_for_update=True,
+            )
+            if row is None:
+                raise OmnigentError("Otto's profile is missing", code=ErrorCode.CONFLICT)
+            bound = row.session_id
+            if bound is None:
+                row.session_id = session_id
+                row.updated_at = now
+                return session_id
+            return bound
+
+        return run_write_transaction(self._session_immediate, "bind_assistant_profile", write)
+
+    def release(self, owner_user_id: str) -> None:
+        """Expire an unbound claim so the next open provisions at once."""
+
+        def write(session: Session) -> None:
+            session.execute(
+                update(SqlAssistantProfile)
+                .where(
+                    SqlAssistantProfile.workspace_id == current_workspace_id(),
+                    SqlAssistantProfile.owner_user_id == owner_user_id,
+                    SqlAssistantProfile.session_id.is_(None),
+                )
+                .values(updated_at=0)
+            )
+
+        run_write_transaction(self._session_immediate, "release_assistant_profile", write)
+
+    def advance_last_seen(self, owner_user_id: str, position: int) -> None:
+        """Move the seen position forward to *position*; an older one changes nothing."""
+
+        def write(session: Session) -> None:
+            require_active_account(session, owner_user_id)
+            session.execute(
+                update(SqlAssistantProfile)
+                .where(
+                    SqlAssistantProfile.workspace_id == current_workspace_id(),
+                    SqlAssistantProfile.owner_user_id == owner_user_id,
+                    SqlAssistantProfile.last_seen_position < position,
+                )
+                .values(last_seen_position=position)
+            )
+
+        run_write_transaction(self._session_immediate, "advance_assistant_seen", write)

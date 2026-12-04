@@ -1,0 +1,218 @@
+"""Otto's person routes: ``GET /v1/assistant`` and ``POST /v1/assistant/seen``.
+
+Both are for the person, never an agent: an agent-origin call is refused. The first
+``GET`` provisions the person's Otto session, so the page needs no separate setup.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import Literal
+
+from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel, ConfigDict, StrictStr
+
+from omnigent.entities.conversation import Conversation, ConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.routes.sessions import SessionLiveness
+from omnigent.stores.assistant_profile_store import AssistantProfileStore
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
+# The chat's newest assistant message is found within this many pages of messages.
+_UNREAD_SCAN_PAGES = 5
+_UNREAD_PAGE_SIZE = 100
+_PREVIEW_MAX_CHARS = 140
+_WORKING_STATUSES = frozenset({"running", "waiting"})
+_HOST_OFFLINE_REASON = "Otto's host is offline. Connect it, or turn on managed sandboxes."
+_SESSION_MISSING_REASON = "Otto's session can't be found."
+
+OttoState = Literal["ready", "starting", "working", "offline"]
+
+
+class AssistantStatus(BaseModel):
+    """What the Otto page shows for the person.
+
+    :param session_id: Otto's session, or ``None`` until it can start.
+    :param state: ``ready``, ``starting`` (provisioning or launching), ``working``
+        (a turn is running) or ``offline`` (the host isn't reachable).
+    :param offline_reason: A short reason when ``state`` is ``offline``.
+    :param needs_you_count: Items that need the person. ``0`` until the needs-you read is served.
+    :param unread: Whether Otto has posted output after the person's last-seen position.
+    :param unread_preview: The first line of Otto's newest unread assistant message, as
+        plain text capped at 140 characters; ``None`` when ``unread`` is false.
+    :param first_run: Whether Otto's session has no messages yet.
+    """
+
+    session_id: str | None
+    state: OttoState
+    offline_reason: str | None
+    needs_you_count: int
+    unread: bool
+    unread_preview: str | None
+    first_run: bool
+
+
+class AssistantSeen(BaseModel):
+    """Body of ``POST /v1/assistant/seen``.
+
+    :param item_id: The newest item the chat has shown.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: StrictStr
+
+
+def _state_for(
+    conversation: Conversation, liveness: SessionLiveness
+) -> tuple[OttoState, str | None]:
+    if liveness.host_online is False:
+        return "offline", _HOST_OFFLINE_REASON
+    # A session with no host is still being bound to its sandbox, and a runner that is
+    # not connected yet is launched by the next message.
+    if conversation.host_id is None or not liveness.runner_online:
+        return "starting", None
+    if conversation.live_status in _WORKING_STATUSES:
+        return "working", None
+    return "ready", None
+
+
+def _newest_assistant_item(
+    conversations: ConversationStore, session_id: str
+) -> ConversationItem | None:
+    cursor: str | None = None
+    for _ in range(_UNREAD_SCAN_PAGES):
+        page = conversations.list_items(
+            session_id,
+            limit=_UNREAD_PAGE_SIZE,
+            after=cursor,
+            order="desc",
+            type="message",
+        )
+        for item in page.data:
+            if getattr(item.data, "role", None) == "assistant":
+                return item
+        if not page.has_more or not page.data:
+            return None
+        cursor = page.data[-1].id
+    return None
+
+
+def _first_line(item: ConversationItem) -> str:
+    """The item's first non-empty text line, capped; empty when it has no text."""
+    blocks = getattr(item.data, "content", None) or []
+    text = "\n".join(
+        block["text"]
+        for block in blocks
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    )
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return (lines[0] if lines else "")[:_PREVIEW_MAX_CHARS]
+
+
+def _unread_preview(
+    conversations: ConversationStore, session_id: str, last_seen: int
+) -> str | None:
+    """The preview of Otto's newest assistant message, when it sits at or after *last_seen*."""
+    item = _newest_assistant_item(conversations, session_id)
+    if item is None:
+        return None
+    # The store's boundary is the position after the item, so "at or after" is "above".
+    boundary = conversations.transcript_boundary_after_item(session_id, item.id)
+    if boundary is None or boundary <= last_seen:
+        return None
+    return _first_line(item)
+
+
+def create_assistant_router(
+    *,
+    conversations: ConversationStore,
+    profiles: AssistantProfileStore,
+    auth_provider: AuthProvider | None,
+    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]],
+) -> APIRouter:
+    """Build the Otto routes (mounted under ``/v1``).
+
+    :param conversations: Reads Otto's session, its messages and its label.
+    :param profiles: The per-person bindings and the seen position.
+    :param auth_provider: Auth provider; ``None`` when auth is off.
+    :param liveness_lookup: Resolves runner and host reachability for sessions.
+    """
+    router = APIRouter()
+
+    def _caller(request: Request) -> str | None:
+        """The caller's identity, or ``None`` on a local server. Refuses agent-origin calls."""
+        if request_from_agent(request):
+            raise OmnigentError(
+                "Otto's page is for the person; agents cannot use it", code=ErrorCode.FORBIDDEN
+            )
+        return require_user(request, auth_provider)
+
+    def _no_session(state: OttoState, reason: str | None) -> AssistantStatus:
+        return AssistantStatus(
+            session_id=None,
+            state=state,
+            offline_reason=reason,
+            needs_you_count=0,
+            unread=False,
+            unread_preview=None,
+            first_run=True,
+        )
+
+    def _status(session_id: str, owner: str) -> AssistantStatus:
+        conversation = conversations.get_conversation(session_id)
+        if conversation is None:
+            return _no_session("offline", _SESSION_MISSING_REASON)
+        state, reason = _state_for(conversation, liveness_lookup([session_id])[session_id])
+        profile = profiles.get(owner)
+        last_seen = profile.last_seen_position if profile is not None else 0
+        preview = _unread_preview(conversations, session_id, last_seen)
+        return AssistantStatus(
+            session_id=session_id,
+            state=state,
+            offline_reason=reason,
+            needs_you_count=0,
+            unread=preview is not None,
+            unread_preview=preview,
+            first_run=not conversations.list_items(session_id, limit=1, type="message").data,
+        )
+
+    def _seen_position(owner: str, item_id: str) -> int | None:
+        """The boundary after *item_id* in the owner's current Otto session, if it is there."""
+        profile = profiles.get(owner)
+        if profile is None or profile.session_id is None:
+            return None
+        try:
+            uuid_to_bytes(item_id)
+        except InvalidUuidError:
+            return None
+        return conversations.transcript_boundary_after_item(profile.session_id, item_id)
+
+    @router.get("/assistant", response_model=AssistantStatus)
+    async def read_assistant(request: Request) -> AssistantStatus:
+        user_id = _caller(request)
+        owner = user_id or RESERVED_USER_LOCAL
+        start: AssistantStart = await ensure_assistant_session(
+            request, owner, user_id=user_id, profiles=profiles, conversations=conversations
+        )
+        if start.session_id is None:
+            state: OttoState = "offline" if start.offline_reason is not None else "starting"
+            return _no_session(state, start.offline_reason)
+        return await asyncio.to_thread(_status, start.session_id, owner)
+
+    @router.post("/assistant/seen", status_code=204)
+    async def mark_assistant_seen(request: Request, body: AssistantSeen) -> Response:
+        owner = _caller(request) or RESERVED_USER_LOCAL
+        position = await asyncio.to_thread(_seen_position, owner, body.item_id)
+        if position is None:
+            raise OmnigentError("That item isn't in Otto's session", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(profiles.advance_last_seen, owner, position)
+        return Response(status_code=204)
+
+    return router

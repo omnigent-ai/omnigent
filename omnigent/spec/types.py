@@ -890,12 +890,12 @@ class ToolGroupsConfig:
     """
     Which framework-owned tool groups an agent advertises.
 
-    Every group except ``files`` defaults to ``True``: groups register on every
-    agent unless the spec opts out under a top-level ``tool_groups:`` block (a
-    mapping of group name to boolean). ``files`` is off until an agent opts in
-    with ``files: true``. Trimming a group the agent cannot use keeps the
-    advertised tool payload under a strict provider's byte limit and stops a
-    small model from picking an irrelevant tool.
+    Every group except ``files`` and ``assistant`` defaults to ``True``: groups
+    register on every agent unless the spec opts out under a top-level
+    ``tool_groups:`` block (a mapping of group name to boolean). ``files`` and
+    ``assistant`` are off until an agent opts in with ``true``. Trimming a group
+    the agent cannot use keeps the advertised tool payload under a strict
+    provider's byte limit and stops a small model from picking an irrelevant tool.
 
     :param browser: The ``browser_*`` embedded-browser tools (5).
     :param scheduled_tasks: The ``sys_scheduled_task_*`` tools (4) and ``sys_reminder_set``.
@@ -915,6 +915,9 @@ class ToolGroupsConfig:
         default.
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
+    :param assistant: The ``assistant_*`` tools of a person's assistant. Off by default,
+        and not an authority: any bundle can set it, so each tool checks the session's
+        assistant owner on the server.
     """
 
     browser: bool = True
@@ -928,6 +931,7 @@ class ToolGroupsConfig:
     memory: bool = True
     files: bool = False
     spaces: bool = True
+    assistant: bool = False
 
 
 @dataclass

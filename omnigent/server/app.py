@@ -84,6 +84,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.resources import assistant as _assistant_resources
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runtime import (
@@ -104,6 +105,12 @@ from omnigent.server import (
     shutdown_state,
     spaces,
     workflows,
+)
+from omnigent.server.assistant_sessions import (
+    ASSISTANT_AGENT_ID,
+    ASSISTANT_AGENT_NAME,
+    NoAssistantSessions,
+    ProfileAssistantSessions,
 )
 from omnigent.server.auth import (
     LEVEL_READ,
@@ -155,6 +162,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.assistant import create_assistant_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -225,6 +233,7 @@ from omnigent.stores import (
     ConversationStore,
     FileStore,
 )
+from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
@@ -990,6 +999,7 @@ _DEBBY_BUNDLE_SOURCE = resolve_repo_symlink(Path(_examples_resources.__file__).p
 _POLLY_BUNDLE_SOURCE = resolve_repo_symlink(Path(_examples_resources.__file__).parent / "polly")
 # Kept out of the package directory so __init__.py and bytecode never enter the bundle hash.
 _PROACTIVE_BUNDLE_SOURCE = Path(_proactive_resources.__file__).parent / "bundle"
+_ASSISTANT_BUNDLE_SOURCE = Path(_assistant_resources.__file__).parent / "bundle"
 
 
 class _FastAPICallNext(Protocol):
@@ -1481,6 +1491,8 @@ def _ensure_default_agents(
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
     _ensure_default_proactive_agent(agent_store, artifact_store, agent_cache)
+    # Hidden like the proactive agent: each person's Otto session runs it, never the picker.
+    _ensure_default_assistant_agent(agent_store, artifact_store, agent_cache)
     if allowlist is None:
         return frozenset()
     # Configured ACP agents and listed extras use built-in IDs but remain
@@ -1488,7 +1500,7 @@ def _ensure_default_agents(
     operator_owned = frozenset(agent.slug for agent in _configured_acp_agents()[0])
     operator_owned |= _listed_extra_builtin_agent_names()
     # The proactive agent's row is this boot's too; it is just never offered.
-    owned = packaged | extras | operator_owned | {PROACTIVE_AGENT_NAME}
+    owned = packaged | extras | operator_owned | {PROACTIVE_AGENT_NAME, ASSISTANT_AGENT_NAME}
     packaged |= _retired_builtin_agent_names(agent_store, agent_cache, owned)
     unknown = allowlist - packaged
     if unknown:
@@ -1952,6 +1964,40 @@ def _ensure_default_proactive_agent(
     )
 
 
+def _ensure_default_assistant_agent(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: Any,
+) -> None:
+    """Register Otto's built-in agent, which only each person's hidden assistant session runs.
+
+    Always seeded, so the first open finds it, and hidden from the picker. An operator
+    agent already using the name is left as it is, and Otto stays off.
+    """
+    import tempfile
+
+    from omnigent.spec import materialize_bundle
+
+    existing = agent_store.get_by_name(ASSISTANT_AGENT_NAME)
+    if existing is not None and existing.id != ASSISTANT_AGENT_ID:
+        _logger.warning(
+            "Not seeding the built-in assistant: agent %s already uses the name %r",
+            existing.id,
+            ASSISTANT_AGENT_NAME,
+        )
+        return
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_dir = materialize_bundle(_ASSISTANT_BUNDLE_SOURCE, Path(tmpdir) / "bundle")
+        bundle_bytes = _tar_gz_dir(bundle_dir)
+    _ensure_builtin_agent(
+        agent_store,
+        artifact_store,
+        agent_cache,
+        name=ASSISTANT_AGENT_NAME,
+        bundle_bytes=bundle_bytes,
+    )
+
+
 def proactive_agent_default_prompt() -> str:
     """The proactive agent's bundled prompt, before any admin override."""
     config = yaml.safe_load((_PROACTIVE_BUNDLE_SOURCE / "config.yaml").read_text())
@@ -2081,6 +2127,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
+    assistant_profile_store: AssistantProfileStore | None = None,
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
@@ -2164,6 +2211,9 @@ def create_app(
         creates their proactive task and as the task owner when a run starts.
         ``None`` leaves the settings routes unmounted and turns the agent off,
         whatever ``proactive_agent`` says.
+    :param assistant_profile_store: The per-person Otto bindings. With it, ``/v1/assistant``
+        is mounted and ``app.state.assistant_sessions`` resolves Otto's sessions; without
+        it, no session is anyone's assistant.
     :param scheduled_task_dispatch: Overrides for automations_v2: host ownership,
         the owner identity fires act under, or a replacement executor. ``None``
         uses the built-in executor with every host owned by this replica.
@@ -3236,6 +3286,11 @@ def create_app(
 
     app.state.scheduled_task_store = scheduled_task_store
     app.state.proactive_provisioner = ProactiveProvisioner()
+    app.state.assistant_sessions = (
+        ProfileAssistantSessions(conversation_store, permission_store, assistant_profile_store)
+        if assistant_profile_store is not None
+        else NoAssistantSessions()
+    )
 
     def reseed_proactive_agent(*, only_if_overridden: bool = False) -> None:
         """Rebuild the proactive agent's bundle with the workspace's prompt override.
@@ -5180,6 +5235,17 @@ def create_app(
                 prefix="/v1",
                 tags=["proactive_agent"],
             )
+    if assistant_profile_store is not None:
+        app.include_router(
+            create_assistant_router(
+                conversations=conversation_store,
+                profiles=assistant_profile_store,
+                auth_provider=auth_provider,
+                liveness_lookup=_bulk_session_liveness,
+            ),
+            prefix="/v1",
+            tags=["assistant"],
+        )
     if comment_store is not None:
         app.include_router(
             create_comments_router(

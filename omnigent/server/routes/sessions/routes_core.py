@@ -332,9 +332,7 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
-    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-)
-from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -348,6 +346,9 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
+)
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
@@ -492,8 +493,13 @@ async def _validate_factory_role_edit(
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
-    """Drop side chats, which surface as Workspace-rail tabs rather than sidebar rows."""
-    return [conv for conv in conversations if SIDE_CHAT_LABEL_KEY not in (conv.labels or {})]
+    """Drop side chats, which surface as Workspace-rail tabs, and Otto's hidden session."""
+    hidden_keys = (SIDE_CHAT_LABEL_KEY, ASSISTANT_LABEL_KEY)
+    return [
+        conv
+        for conv in conversations
+        if not any(key in (conv.labels or {}) for key in hidden_keys)
+    ]
 
 
 def _list_page_without_side_chats(
