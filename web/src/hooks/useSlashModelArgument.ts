@@ -84,7 +84,6 @@ export function useSlashModelArgument({
       setDismissed(null);
     }
   }
-  // The list stays closed while the dismissal still matches this draft.
   const isDismissed = dismissed?.text === text && dismissed.draftKey === draftKey;
   // No matching row closes the list, so arrows reach the editor and Enter sends as typed.
   const open = filter !== null && ranked.length > 0 && !isDismissed;
@@ -130,6 +129,7 @@ export function useSlashModelArgument({
       return false;
     }
     if (event.key === "Escape") {
+      if (event.ctrlKey) return false;
       event.preventDefault();
       setDismissed({ text, draftKey });
       return true;

@@ -38,21 +38,10 @@ import {
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
-import { ApprovalCard } from "@/components/blocks/ApprovalCard";
-import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import type * as ComposerMicButtonModule from "@/components/ComposerMicButton";
 
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  renderHook,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createElement,
@@ -11696,6 +11685,11 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(editor.getAttribute("aria-controls")).toBe(within(menu).getByRole("listbox").id);
     // The desktop shell yields Ctrl-N to a marked pick list while the list is open.
     expect(document.querySelector("[data-composer-card]")).toHaveAttribute("data-pick-list-input");
+    expect(within(menu).getByRole("status")).toHaveTextContent("5 models match");
+    type(editor, "s");
+    expect(
+      within(await screen.findByTestId("slash-model-menu")).getByRole("status"),
+    ).toHaveTextContent("3 models match");
   });
 
   it("keeps the list closed and today's send while the draft carries an attachment", async () => {
@@ -11713,9 +11707,12 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
   });
 
-  it("Esc closes the list until the draft changes, without declining a pending approval", async () => {
+  it.each([
+    ["a pending approval", true],
+    ["a send-disabled session", false],
+  ] as const)("%s keeps the /model list closed", async (_name, pendingApproval) => {
+    const onSend = vi.fn();
     const submitApproval = vi.fn().mockResolvedValue(undefined);
-    renderHook(() => useApproveHotkey());
     const elicitation: ElicitationBlock = {
       type: "elicitation",
       ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
@@ -11730,31 +11727,27 @@ describe("Composer /model list in the CodeMirror editor", () => {
       status: "pending",
       response: null,
     };
-    const { editor } = await renderModelComposer({}, { blocks: [elicitation], submitApproval });
-    render(
-      <TooltipProvider>
-        <ApprovalCard
-          inChat
-          elicitationId="elic_1"
-          message="Allow shell command?"
-          phase="tool_call"
-          policyName="ask-before-shell"
-          contentPreview="{}"
-          requestedSchema={{}}
-          status="pending"
-          response={null}
-        />
-      </TooltipProvider>,
+    const store: Parameters<typeof setComposerState>[0] = pendingApproval
+      ? { blocks: [elicitation], submitApproval }
+      : {};
+    const { editor } = await renderModelComposer(
+      pendingApproval ? { onSend } : { onSend, sendDisabledReason: "Waiting for the runner" },
+      store,
     );
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(submitApproval).not.toHaveBeenCalled();
+  });
+
+  it("Esc closes the list until the draft changes", async () => {
+    const { editor } = await renderModelComposer();
     type(editor, "/model ");
     await screen.findByTestId("slash-model-menu");
     fireEvent.keyDown(editor, { key: "Escape" });
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
-    expect(submitApproval).not.toHaveBeenCalled();
-    // An edit to the same draft reopens the list.
     type(editor, "s");
     expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
-    expect(submitApproval).not.toHaveBeenCalled();
   });
 
   it("a Default-only catalog keeps the list and the bare-command intercept off", async () => {

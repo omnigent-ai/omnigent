@@ -107,6 +107,15 @@ describe("modelArgumentRows", () => {
     );
   });
 
+  it("keeps the first row per id when the catalog repeats one", () => {
+    const rows = modelArgumentRows(
+      [option("opus", { displayName: "First" }), option("opus", { displayName: "Second" })],
+      { current: "opus", offersDefault: false },
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ value: "opus", label: "First", checked: true });
+  });
+
   it("checks nothing while Smart Routing is on", () => {
     const rows = modelArgumentRows([option("opus"), option("sonnet")], {
       current: "sonnet",

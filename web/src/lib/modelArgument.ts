@@ -42,10 +42,14 @@ export function modelArgumentRows(
 ): ModelArgumentRow[] {
   const checked = (value: string | null) => !routingOn && current === value;
   const rows: ModelArgumentRow[] = [];
+  const seenIds = new Set<string>();
   for (const option of options) {
     if (option.fusion !== undefined) continue;
     if (!/^\S+$/.test(option.id)) continue;
     if (MODEL_RESET_KEYWORDS.includes(option.id.toLowerCase())) continue;
+    // One row per id: the first wins, so keys never collide and no id is doubly checked.
+    if (seenIds.has(option.id)) continue;
+    seenIds.add(option.id);
     const label = nativeModelLabel(option);
     rows.push({
       value: option.id,

@@ -190,7 +190,7 @@ it("Esc dismisses the draft until it or the session changes", () => {
 
 it("a modified Esc never dismisses the list", () => {
   const { view } = stage();
-  for (const mods of [{ shiftKey: true }, { metaKey: true }, { altKey: true }]) {
+  for (const mods of [{ shiftKey: true }, { metaKey: true }, { altKey: true }, { ctrlKey: true }]) {
     const event = key("Escape", mods);
     expect(view.result.current.handleKey(event, intent)).toBe(false);
     expect(event.preventDefault).not.toHaveBeenCalled();

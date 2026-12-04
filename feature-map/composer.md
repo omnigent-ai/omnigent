@@ -527,6 +527,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own
   catalog can answer. A pick is saved for the launch.
+- With `chat_composer_codemirror` on, in a session with a model picker, type
+  `/model ` (the command menu adds the space) or submit a bare `/model` with
+  Enter or Send to list the session's models inline (see `model-argument-menu`).
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort; keep typing while
   the temporary menu shows the selected choice.
 - For a Codex session, open the Terminal view and change effort there, then
@@ -794,6 +797,12 @@ picker is hidden or the catalog is empty. Host and sandbox runners must support
 managed MCP services. Use a fictional local OAuth provider for live sign-in
 checks and allow popups; the browser tests below stub the catalog and callbacks.
 Other connection providers alone do not enable the managed MCP picker.
+
+For the inline `/model` list, turn `chat_composer_codemirror` on in ⌘K and open
+a session with a model catalog; component coverage lives in
+`web/src/pages/ChatPage.composer.test.tsx` under "Composer /model list in the
+CodeMirror editor" (list, filtering, Enter/Tab/Esc, the bare-`/model`
+intercept, and the blocked-submit gates).
 
 - **`touch-targets`, new-session and in-session composers:**
   `tests/browser_ui/chat/test_composer_geometry_contract.py::test_landing_and_live_cards_share_the_geometry_contract`

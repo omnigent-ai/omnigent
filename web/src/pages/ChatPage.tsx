@@ -2561,7 +2561,6 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
  * clip the last line. Only the pill itself takes pointer events so the
  * transcript underneath stays interactive.
  */
-
 /**
  * The message-input composer: textarea, attachments, slash-command
  * suggestions menu, and the send/stop controls. Exported for direct
@@ -4275,13 +4274,16 @@ function ComposerImpl(
     onSendSlashCommand,
     slashCommandNames,
   ]);
-  // The one gate for both opening the list and intercepting a bare "/model". Like the
-  // submit path's slash branch, it stays off a draft carrying quotes, files or mentions.
+  // The one gate for both opening the list and intercepting a bare "/model". It mirrors
+  // submit's early returns, so a pick can only submit where a typed command would run.
   const modelListAvailable =
     replyDocument !== null &&
     showModel &&
     !isReadOnly &&
     !inputDisabled &&
+    !disabled &&
+    sendDisabledReason === null &&
+    !hasPendingElicitation &&
     hasCatalogRow(modelRows) &&
     !carriesMessageContext(draft, files, sendContext);
   // A multi-word skill that matches the draft outranks the built-in, as in submit.
@@ -4698,6 +4700,9 @@ function ComposerImpl(
       }
     }
 
+    // A menu-chosen command only runs as a command; an unhandled one must not
+    // reach the agent as an ordinary message.
+    if (command !== undefined) return;
     setCommandError(null);
     // Each "@" token becomes its marker where it sits in the sentence: files as
     // the harness's "[Attached: <path>]" wording (the vendor reads the on-disk
