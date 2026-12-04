@@ -58,8 +58,7 @@ class FactoryCaller:
 
     @property
     def actor(self) -> EventActor:
-        """The caller as recorded on activity it causes, with its session's level cap, so
-        the activity reaches other sessions no higher than the cap."""
+        """The caller and private cap provenance recorded on the activity it causes."""
         return EventActor(
             user_id=self.user_id, session_id=self.source_session_id, level_cap=self.level_cap
         )

@@ -2141,26 +2141,6 @@ def register_hooks_routes(
         # the same invariant ``omnigent.server.smart_routing`` keeps at each of
         # its own three log sites.
         _logger.debug("route-turn: session=%s rationale=%s", session_id, decision.rationale)
-        from dataclasses import replace
-
-        from omnigent.server.routing_replay import bind_replay
-        from omnigent.server.session_level_cap import (
-            has_level_cap,
-            hosted_by_requesting_runner,
-            level_caps_enabled_for,
-        )
-
-        if (
-            decision.action == "route"
-            and conv is not None
-            and has_level_cap(conv.labels)
-            and level_caps_enabled_for(request, user_id)
-            and hosted_by_requesting_runner(request, conv)
-        ):
-            replay_id = await asyncio.to_thread(
-                bind_replay, conversation_store, conv, route_request.prompt, decision.model
-            )
-            decision = replace(decision, replay_id=replay_id)
         return Response(
             content=json.dumps(decision.to_payload()),
             media_type="application/json",

@@ -238,8 +238,8 @@ class EventActor:
     """Who caused an event: a person, an agent's session, or both.
 
     :param level_cap: The level cap of the session the event came from, as a level
-        number, or ``None``. It's saved with the event, so whoever delivers the event
-        to other sessions later still knows the cap.
+        number, or ``None``. The private event metadata preserves this provenance;
+        notification routing does not currently enforce it.
     """
 
     user_id: str | None = None

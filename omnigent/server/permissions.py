@@ -16,7 +16,7 @@ from typing import Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, RESERVED_USER_PUBLIC, effective_admin
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -32,35 +32,6 @@ def session_owner_id(
     if permission_store is None:
         return None
     return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
-
-
-MAX_CAPPED_SESSION_GRANTS = 100
-
-
-def capped_session_owner_id(
-    permission_store: PermissionStore, conversation: Conversation
-) -> str | None:
-    """Resolve a capped session's root owner from one bounded grant page.
-
-    An incomplete page or missing active owner cannot establish ownership. Account
-    state is checked only for the owner candidates in the page, in one batch.
-    """
-    grants, cursor = permission_store.list_direct_for_session(
-        conversation.root_conversation_id, limit=MAX_CAPPED_SESSION_GRANTS, cap_owner=True
-    )
-    if cursor is not None:
-        return None
-    candidates = sorted(
-        (
-            grant
-            for grant in grants
-            if grant.level >= LEVEL_OWNER and grant.user_id != RESERVED_USER_PUBLIC
-        ),
-        key=lambda grant: grant.level,
-        reverse=True,
-    )
-    deleted = permission_store.deleted_accounts([grant.user_id for grant in candidates])
-    return next((grant.user_id for grant in candidates if grant.user_id not in deleted), None)
 
 
 class ProjectSessionAccess(Protocol):

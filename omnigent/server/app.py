@@ -72,11 +72,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
-from omnigent.factory.notifications import (
-    FactoryNotifications,
-    TurnActor,
-    session_takes_capped_turn,
-)
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -151,15 +147,10 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
-from omnigent.server.permissions import (
-    ProjectSessionAccessMiddleware,
-    capped_session_owner_id,
-    session_owner_id,
-)
+from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
-from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -219,7 +210,6 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
-from omnigent.server.session_level_cap import capped_session_run_refusal
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2881,24 +2871,13 @@ def create_app(
         stable_id: str,
         automatic: str | None,
     ) -> bool | None:
-        """Save a Factory turn that acts as *actor*; the tools read their level at each call.
-
-        A capped turn goes only to a session created with the same cap or a lower one,
-        since the tools apply the session's cap, not the turn's.
-        """
+        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
         if factory_inputs is None:
             return False
         if actor.level_cap is not None:
-            session_cap = session.labels.get(_TURN_LEVEL_CAP_LABEL)
-            if not session_takes_capped_turn(session_cap, actor.level_cap):
-                _logger.warning(
-                    "Not delivering a Factory turn capped at level %r to session %s, "
-                    "whose own level cap is %r",
-                    actor.level_cap,
-                    session.id,
-                    session_cap,
-                )
-                return False
+            # A saved turn records only its user, whose own level the tools then use.
+            _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
+            return False
         return await deliver_turn(
             app,
             factory_inputs,
@@ -2908,9 +2887,6 @@ def create_app(
             stable_id=stable_id,
             automatic=automatic,
         )
-
-    # How the outbox worker hands a session a turn, kept so tests can deliver one the same way.
-    app.state.deliver_factory_turn = deliver_factory_turn
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
         """A project owner's account scope, at their account's current generation."""
@@ -3065,11 +3041,6 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
-            cap_session_owner=(
-                partial(capped_session_owner_id, permission_store)
-                if permission_store is not None
-                else None
-            ),
             project_store=project_store,
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
@@ -3088,14 +3059,6 @@ def create_app(
         if project_store is not None
         else None
     )
-
-    def session_run_refusal(session: "Conversation") -> str | None:
-        """Why *session* may not run now: a capped session while Factory is off."""
-        return capped_session_run_refusal(app.state.factory, session)
-
-    # Checked before a runner is launched for a session or handed one.
-    host_registry.run_refusal = session_run_refusal
-    runner_session_initializer.run_refusal = session_run_refusal
     # Saved inputs are delivered with the session access projects confer, as requests are.
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

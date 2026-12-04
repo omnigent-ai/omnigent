@@ -785,12 +785,6 @@ class ManagedStartupInputs:
                     f"launch_{attempt.runner_id}",
                     f"The agent could not start on the sandbox: {reason[:1000]}",
                 )
-                from omnigent.server.session_level_cap import SESSION_CANNOT_RUN_ERROR_CODE
-
-                if attempt.error_code == SESSION_CANNOT_RUN_ERROR_CODE:
-                    # Refused before binding; end this startup so the worker backs off.
-                    await self.record_launch_failure(session_id, reason)
-                    return False
             return True
         if state is not None and not items:
             # A runner is bound and nothing is left to deliver.

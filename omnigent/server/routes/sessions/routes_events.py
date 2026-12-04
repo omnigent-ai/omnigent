@@ -128,7 +128,6 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
-from omnigent.server.routes._agent_origin import resolve_agent_origin
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -191,12 +190,10 @@ from omnigent.server.routes._sessions.common import (
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
-    _RUNNER_SESSION_EVENT_TYPES,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
-    _TURN_LEVEL_CAP_LABEL,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -328,14 +325,6 @@ from omnigent.server.schemas import (
     SessionEventInput,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
-from omnigent.server.session_level_cap import (
-    has_level_cap,
-    hosted_by_requesting_runner,
-    level_caps_enabled_for,
-    refuse_capped_runner,
-    refuse_capped_source,
-    refuse_running_capped_session,
-)
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -427,26 +416,6 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 
 # Bounds the side-chat source walk; nested side chats rarely go past a few levels.
 _MAX_SIDE_CHAT_SOURCE_DEPTH = 16
-# Inputs that stop a session's work or close a side chat, and start no turn, so a
-# session that can't run still takes them.
-_STOPPING_EVENT_TYPES = frozenset(
-    {_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _EXTERNAL_BTW_DISMISS_TYPE}
-)
-
-
-# These controls only publish prompts; verdicts that resume work remain restricted.
-_HOSTED_PROMPT_EVENT_TYPES = frozenset({_MCP_ELICITATION_TYPE})
-
-
-_CHILD_REGISTRATION_EVENT_TYPES = frozenset(
-    {
-        _EXTERNAL_SUBAGENT_START_TYPE,
-        _EXTERNAL_CODEX_SUBAGENT_START_TYPE,
-        _EXTERNAL_ACP_SUBAGENT_START_TYPE,
-        _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
-        _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
-    }
-)
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -1162,32 +1131,6 @@ def register_events_routes(
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
 
-    async def _from_capped_parents_runner(
-        request: Request | _RunnerEventContext | StartupInputContext, conv: Any, body: Any
-    ) -> bool:
-        """Whether *body* is a message a runner sends a child for its parent, as
-        ``sys_session_send`` does, and the parent has a level cap.
-
-        A capped session can't create children, so this guards only a child that was
-        made some other way. It reads the parent's label, so it runs only while Factory,
-        the only creator of capped sessions, may be on.
-        """
-        factory = getattr(request.app.state, "factory", None)
-        if (
-            body.type != "message"
-            or conv.parent_conversation_id is None
-            or not isinstance(request, Request)
-            or ORCHESTRATION_SOURCE_HEADER in request.headers
-            or RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
-            or factory is None
-            or not factory.may_be_enabled()
-        ):
-            return False
-        parent_labels = await asyncio.to_thread(
-            conversation_store.get_labels, conv.parent_conversation_id, (_TURN_LEVEL_CAP_LABEL,)
-        )
-        return has_level_cap(parent_labels)
-
     def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
@@ -1275,31 +1218,6 @@ def register_events_routes(
         )
         return {"admitted": admitted}
 
-    async def _refuse_unrunnable_capped_session(
-        request: Request | _RunnerEventContext | StartupInputContext,
-        conv: Conversation,
-        checked_caps: set[str] | None = None,
-    ) -> None:
-        if not has_level_cap(conv.labels) or (
-            checked_caps is not None and conv.id in checked_caps
-        ):
-            return
-        try:
-            await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
-        except OmnigentError:
-            # A failed stop must not turn this refusal into a retryable runner error.
-            try:
-                await _stop_session_via_runner(conv.id, runner_router)
-            except Exception:
-                _logger.warning(
-                    "Couldn't stop the capped session",
-                    extra={"session_id": conv.id},
-                    exc_info=True,
-                )
-            raise
-        if checked_caps is not None:
-            checked_caps.add(conv.id)
-
     @event_router.post(
         "/sessions/{session_id}/events",
         # Internal event ingestion — hidden from the public API reference.
@@ -1325,16 +1243,11 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
-        from omnigent.server.routing_replay import REPLAY_HEADER
         from omnigent.tools.builtins.session_message import (
             INVALID_SESSION_MESSAGE_TARGET,
             SESSION_MESSAGE_ROUTER_ALIASES,
         )
 
-        if isinstance(body, list) and REPLAY_HEADER in request.headers:
-            raise OmnigentError(
-                "A routed replay must be a single message", code=ErrorCode.INVALID_INPUT
-            )
         manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
         if manager_alias:
             if isinstance(body, list) or body.type != "session_message":
@@ -1369,7 +1282,6 @@ def register_events_routes(
                 # per-append overhead outlasts that. Each run of batchable entries is
                 # authorized once and appended in one store call; every other entry
                 # keeps the per-entry path, in order.
-                checked_caps: set[str] = set()
                 acks: list[dict[str, bool | str]] = []
                 for batchable, run in itertools.groupby(body, key=_is_batchable_external_item):
                     if not batchable:
@@ -1383,14 +1295,10 @@ def register_events_routes(
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
                                     scope_checked=True,
-                                    checked_caps=checked_caps,
                                 )
                             )
                         continue
-                    _, conv = await _authorized_conversation(
-                        request, session_id, external_transcript=True
-                    )
-                    await _refuse_unrunnable_capped_session(request, conv, checked_caps)
+                    await _authorized_conversation(request, session_id, external_transcript=True)
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
                     item_ids = await _persist_external_conversation_items(
                         session_id, list(run), conversation_store
@@ -1420,7 +1328,6 @@ def register_events_routes(
         if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
-        checked_caps: set[str] = set()
         for index, payload in enumerate(batch.events):
             event_type = payload.get("type")
             if event_type not in _RUNNER_EVENT_TYPES:
@@ -1431,7 +1338,7 @@ def register_events_routes(
                     return EventAckFrame(batch.id, index, "source_id required for tunnel replay")
             try:
                 body = SessionEventInput.model_validate(payload)
-                await _post_event_impl(request, batch.session_id, body, checked_caps=checked_caps)
+                await _post_event_impl(request, batch.session_id, body)
             except _RunnerNotBoundError:
                 # The session moved to another runner, which mirrors its own
                 # transcript. Acknowledge this runner's late events as handled:
@@ -1586,7 +1493,6 @@ def register_events_routes(
         in_flight: contextlib.ExitStack | None = None,
         *,
         scope_checked: bool = False,
-        checked_caps: set[str] | None = None,
         manager_alias: bool = False,
     ) -> dict[str, bool | str]:
         """
@@ -1695,67 +1601,6 @@ def register_events_routes(
         )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if body.type not in _STOPPING_EVENT_TYPES:
-            await _refuse_unrunnable_capped_session(request, conv, checked_caps)
-        if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
-            refuse_capped_source(conv, "start other sessions")
-        routing_replay = None
-        if isinstance(request, Request):
-            from omnigent.server.routing_replay import REPLAY_HEADER, verified_replay
-
-            if REPLAY_HEADER in request.headers:
-                routing_replay = verified_replay(request, conv, body)
-                if routing_replay is None:
-                    raise OmnigentError("Invalid routed prompt replay", code=ErrorCode.FORBIDDEN)
-                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
-
-                # Claim before dispatch so another replica cannot post the same replay.
-                claimed = await asyncio.to_thread(
-                    conversation_store.replace_label_if,
-                    conv.id,
-                    TURN_ROUTING_REPLAY_LABEL,
-                    expected=routing_replay,
-                    value=None,
-                )
-                if not claimed:
-                    raise OmnigentError("Invalid routed prompt replay", code=ErrorCode.FORBIDDEN)
-        starts_turn = (
-            body.type not in _RUNNER_SESSION_EVENT_TYPES
-            and body.type not in _STOPPING_EVENT_TYPES
-            and not (
-                isinstance(request, Request)
-                and body.type in _HOSTED_PROMPT_EVENT_TYPES
-                and hosted_by_requesting_runner(request, conv)
-            )
-            and body.type != "compaction"
-        )
-        if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:
-            origin = (
-                getattr(request.state, "verified_agent_origin", None)
-                if isinstance(request, Request)
-                else None
-            )
-            if (
-                isinstance(request, Request)
-                and ORCHESTRATION_SOURCE_HEADER in request.headers
-                and (origin is not None or level_caps_enabled_for(request, user_id))
-            ):
-                if origin is None:
-                    origin = await asyncio.to_thread(
-                        resolve_agent_origin,
-                        request,
-                        owner=user_id,
-                        auth_provider=auth_provider,
-                        conversation_store=conversation_store,
-                        permission_store=permission_store,
-                    )
-                if origin.source is None:
-                    raise OmnigentError(
-                        "Session input requires a verified source session",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-                if origin.source.id != conv.id:
-                    refuse_capped_source(origin.source, "send messages to other sessions")
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -1832,41 +1677,12 @@ def register_events_routes(
                 orchestration_message,
             )
 
-            # The other session runs at its user's own level, so it would act on the
-            # capped session's words with more than the cap allows.
-            refuse_capped_source(source, "send messages to other sessions")
             context = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
             if context is not None:
                 forwarding_source_id = source.id
             body = orchestration_message(source.id, body.data.get("message"), context=context)
-        elif await _from_capped_parents_runner(request, conv, body):
-            raise OmnigentError(
-                "A session with a level cap can't send messages to other sessions",
-                code=ErrorCode.FORBIDDEN,
-            )
-        elif (
-            isinstance(request, Request)
-            and routing_replay is None
-            and (
-                (
-                    starts_turn
-                    and not (
-                        body.type == _CLEAR_TYPE
-                        and has_level_cap(conv.labels)
-                        and hosted_by_requesting_runner(request, conv)
-                    )
-                )
-                or body.type in _CHILD_REGISTRATION_EVENT_TYPES
-                or not hosted_by_requesting_runner(request, conv)
-            )
-        ):
-            # Hosting a destination permits reports, not input that would start
-            # an independent session with more authority.
-            await refuse_capped_runner(
-                request, conversation_store, "send messages to other sessions", owner_id=user_id
-            )
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -4521,15 +4337,6 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
-        if (
-            body.type == "message"
-            and has_level_cap(conv.labels)
-            and routing_replay is None
-            and _is_native_terminal_session(conv)
-        ):
-            from omnigent.server.routing_replay import save_prompt
-
-            await asyncio.to_thread(save_prompt, conversation_store, conv, body)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

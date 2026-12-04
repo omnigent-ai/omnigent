@@ -717,13 +717,7 @@ async def test_the_relay_records_and_replays_the_model_it_routed_to(
         lambda session_id, **kwargs: armed.append(kwargs),
     )
     client = _FakeServerClient(
-        verdict={
-            "action": "route",
-            "model": ROUTED_MODEL,
-            "rationale": "x",
-            "terminal": True,
-            "replay_id": "saved-replay",
-        }
+        verdict={"action": "route", "model": ROUTED_MODEL, "rationale": "x", "terminal": True}
     )
     await make_server_relay_resolver(client, bridge_dir=tmp_path)("c1", _request())
     assert armed[0]["model"] == ROUTED_MODEL
@@ -732,8 +726,6 @@ async def test_the_relay_records_and_replays_the_model_it_routed_to(
     pending = turn_routing.read_pending_replay(tmp_path)
     assert pending is not None
     assert pending.model == ROUTED_MODEL
-    assert pending.replay_id == "saved-replay"
-    assert armed[0]["replay_id"] == "saved-replay"
 
 
 async def test_replay_waits_for_the_blocked_turn_to_clear(
@@ -1985,36 +1977,3 @@ async def test_a_declined_create_route_keeps_the_turn_hook(tmp_path: Path, harne
         session_id=f"conv_declined_{harness}",
     )
     assert any("route-turn" in command for command in _prompt_submit_commands(settings))
-
-
-async def test_a_saved_replay_proof_reaches_the_events_request(tmp_path: Path) -> None:
-    import httpx
-
-    requests: list[httpx.Request] = []
-
-    def record(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(202, json={})
-
-    write_pending_replay(
-        tmp_path,
-        session_id="conv_1",
-        prompt="hello",
-        blocked_turn_id="t1",
-        model=ROUTED_MODEL,
-        replay_id="saved-replay",
-    )
-    pending = read_pending_replay(tmp_path)
-    assert pending is not None
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(record), base_url="http://test"
-    ) as client:
-        assert await turn_routing._deliver_prompt(
-            pending.session_id,
-            prompt=pending.prompt,
-            model=pending.model,
-            replay_id=pending.replay_id,
-            server_client=client,
-        )
-    assert requests[0].headers["X-Omnigent-Routing-Replay"] == "saved-replay"
-    assert json.loads(requests[0].content)["data"]["stable_id"] == "saved-replay"

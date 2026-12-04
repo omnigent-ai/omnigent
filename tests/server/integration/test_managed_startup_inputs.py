@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import json
 import logging
 import threading
@@ -1433,57 +1432,6 @@ async def test_refused_recovery_launch_is_reported_once(
     [error] = env.conv_store.list_items(session_id).data
     assert isinstance(error.data, ErrorData) and error.data.code == "startup_input_failed"
     assert "harness is not configured on this host" in error.data.message
-
-
-async def test_host_worker_stops_on_a_capped_session_that_cant_run(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With Factory off, a capped session waiting for its runner can't be launched, and
-    the refusal binds no runner. The host's worker reports it once and ends that
-    startup, so it backs off instead of trying again on every pass."""
-    from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
-    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
-
-    env = startup_env
-    # This app has no Factory at all, so Factory is off.
-    assert env.app.state.factory is None
-    session_id = await _create(env, initial_input=None)
-    # Written as the server's capped create writes it.
-    env.conv_store.set_labels(session_id, {_TURN_LEVEL_CAP_LABEL: "2"})
-    host_id = uuid4().hex
-    _connect_host(env, host_id)
-    env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
-    startup = env.app.state.startup_inputs
-    launches, passes = [0], [0]
-    launch, recover = sessions_module._launch_runner_on_host, startup._recover_session
-
-    async def count_launches(*args: Any, **kwargs: Any) -> Any:
-        launches[0] += 1
-        return await launch(*args, **kwargs)
-
-    async def count_passes(*args: Any) -> bool:
-        passes[0] += 1
-        return await recover(*args)
-
-    monkeypatch.setattr(sessions_module, "_launch_runner_on_host", count_launches)
-    monkeypatch.setattr(startup, "_recover_session", count_passes)
-    startup.host_changed(env.app, host_id)
-    [(_, worker, _)] = startup._workers.values()
-    try:
-        for passed in range(1, 5):
-            await poll_until_async(lambda passed=passed: passes[0] >= passed, timeout_s=10)
-            wake_startup_worker(host_id)
-    finally:
-        worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker
-    assert launches[0] == 1
-    conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None
-    assert conv.runner_id is None and conv.labels.get(STARTUP_LABEL) == "failed"
-    [error] = env.conv_store.list_items(session_id).data
-    assert isinstance(error.data, ErrorData) and FACTORY_OFF_REFUSAL in error.data.message
 
 
 async def test_finished_startup_skips_pending_input_reads(

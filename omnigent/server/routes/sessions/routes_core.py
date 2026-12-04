@@ -131,7 +131,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.routes._agent_origin import is_agent_connection, resolve_agent_origin
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
@@ -304,15 +304,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
-from omnigent.server.session_level_cap import (
-    continuation_level_cap,
-    has_level_cap,
-    hosted_by_requesting_runner,
-    level_caps_enabled_for,
-    refuse_capped_runner,
-    refuse_capped_source,
-    refuse_running_capped_session,
-)
+from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
     require_named_source_private,
@@ -1812,13 +1804,7 @@ def register_core_routes(
         user_id: str | None,
     ) -> SessionResponse | CreatedSessionResponse:
         """Create a session for *user_id*; see :func:`create_session`."""
-        # A runner's own create, such as a background tool's, can't say which of its
-        # sessions asked, so a runner that hosts a capped session starts none.
         content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
-        if content_type == "multipart/form-data":
-            await refuse_capped_runner(
-                request, conversation_store, "start other sessions", owner_id=user_id
-            )
         if (
             content_type == "multipart/form-data"
             and ORCHESTRATION_SOURCE_HEADER in request.headers
@@ -1905,8 +1891,6 @@ def register_core_routes(
                 conversation_store,
                 permission_store,
             )
-            # Before any placement check, so the refusal names the real reason.
-            refuse_capped_source(source, "start other sessions")
             if body.parent_session_id is not None:
                 raise OmnigentError(
                     "Orchestration creates independent sessions", code=ErrorCode.INVALID_INPUT
@@ -2015,8 +1999,6 @@ def register_core_routes(
                 host_id=body.host_id,
                 host_type=body.host_type,
             )
-            # A sibling joins a capped session's family at its user's own level.
-            refuse_capped_source(sibling_source, "start other sessions")
             if body.initial_items:
                 raise OmnigentError(
                     "Siblings start a fresh conversation", code=ErrorCode.INVALID_INPUT
@@ -2441,7 +2423,6 @@ def register_core_routes(
                 host_id=parsed_metadata.host_id,
                 host_type=parsed_metadata.host_type,
             )
-            refuse_capped_source(sibling_source, "start other sessions")
             if (
                 "project_id" in parsed_metadata.model_fields_set
                 and parsed_metadata.project_id != sibling_source.project_id
@@ -2498,8 +2479,6 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
-            # Refused before the bundle is stored.
-            refuse_capped_source(parent_conv, "start other sessions")
 
         sandbox_profile = await prepare_profile(
             request,
@@ -4759,10 +4738,6 @@ def register_core_routes(
             else:
                 from omnigent.server.routes import sessions as _sf
 
-                # A runner that binds the session would bring it back.
-                await refuse_running_capped_session(
-                    getattr(request.app.state, "factory", None), conv
-                )
                 if (
                     runner_router is not None
                     and conv.host_id is None
@@ -5668,47 +5643,7 @@ def register_core_routes(
                 "Source session has no agent binding — cannot fork.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        # A fork or side chat of a capped session would run at its user's own level. A
-        # continuation replaces the session, so it keeps the session's cap.
-        continuation_cap: int | None = None
-        if continue_source:
-            continuation_cap = continuation_level_cap(source)
-            await refuse_running_capped_session(
-                getattr(request.app.state, "factory", None), source
-            )
-        else:
-            refuse_capped_source(
-                source, "start side chats" if body.side_chat else "be forked into a new session"
-            )
-        origin = getattr(request.state, "verified_agent_origin", None)
-        if ORCHESTRATION_SOURCE_HEADER in request.headers and (
-            origin is not None or level_caps_enabled_for(request, user_id)
-        ):
-            if origin is None:
-                origin = await asyncio.to_thread(
-                    resolve_agent_origin,
-                    request,
-                    owner=user_id,
-                    auth_provider=auth_provider,
-                    conversation_store=conversation_store,
-                    permission_store=permission_store,
-                )
-            if origin.source is None:
-                raise OmnigentError(
-                    "Session creation requires a verified source session", code=ErrorCode.FORBIDDEN
-                )
-            if not (continue_source and origin.source.id == source.id):
-                refuse_capped_source(origin.source, "start other sessions")
-        # A continuation may bypass runner attribution only when its destination
-        # keeps a stored cap. An uncapped destination could run with more authority.
-        if not (
-            continue_source
-            and has_level_cap(source.labels)
-            and hosted_by_requesting_runner(request, source)
-        ):
-            await refuse_capped_runner(
-                request, conversation_store, "start other sessions", owner_id=user_id
-            )
+        continuation_cap = continuation_level_cap(source) if continue_source else None
 
         sandbox_profile = await prepare_profile(
             request, body, user_id=user_id, inherited_session_id=source_id

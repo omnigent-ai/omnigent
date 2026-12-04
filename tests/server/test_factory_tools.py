@@ -13,9 +13,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import REVIEWER_SETTING, SqlAlchemyProjectIdentityStore
-from omnigent.factory.notifications import TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
@@ -152,21 +150,11 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=factory_on)
-    flag_off = features != "factory"
-    if flag_off:
-        # Made while Factory was on, since no capped session is made while it's off.
-        agent = await _created_session(client, db_uri, project_id, cap)
-        client._transport.app.state.feature_flags = resolve_feature_flags(
-            {"OMNIGENT_FEATURES": features}
-        )
+    client._transport.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": features}
+    )
     with recorded_statements(db_uri) as statements:
-        if flag_off and cap is not None:
-            with pytest.raises(OmnigentError, match="can't run while Factory is off"):
-                await _created_session(client, db_uri, project_id, cap)
-        else:
-            # A session created with a level cap changes nothing while the gate is
-            # closed, and creating it reads no Factory table either.
-            agent = await _created_session(client, db_uri, project_id, cap)
+        agent = await _created_session(client, db_uri, project_id, cap)
         session_id, _token = _session_of(agent)
         contents = await client.get(
             f"/v1/sessions/{session_id}/agent/contents",
@@ -697,21 +685,6 @@ def _deliveries(
     return app, forwarded, runner
 
 
-async def _deliver(
-    app: Any, db_uri: str, session_id: str, text: str, stable_id: str, level_cap: int | None
-) -> bool | None:
-    """Hand the session a Factory turn the way the outbox worker does."""
-    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert session is not None
-    return await app.state.deliver_factory_turn(
-        session,
-        text,
-        actor=TurnActor(ALICE, level_cap=level_cap),
-        stable_id=stable_id,
-        automatic="ticket_update",
-    )
-
-
 @pytest.mark.parametrize("agent_id", [IDENTITY_AGENT_ID, NATIVE_AGENT_ID], ids=["sdk", "native"])
 async def test_a_sessions_cap_stays_through_every_input_and_a_restart(
     client_for: Any,  # noqa: F811
@@ -752,19 +725,18 @@ async def test_a_sessions_cap_stays_through_every_input_and_a_restart(
         assert not failed, output
 
     try:
-        # A turn capped at Editor, from someone outside the project.
-        assert await _deliver(app, db_uri, session_id, "Asked from outside", "a" * 32, LEVEL_EDIT)
+        accepted = await client.post(
+            f"{url}/events", json=_message("Asked from outside"), headers=HEADERS
+        )
+        assert accepted.status_code == 202, accepted.text
         await sent_on("Asked from outside")
         await still_capped(client)
-        # Then a person's message, an agent's message and an uncapped saved turn.
+        # Later input does not change the session's cap.
         for text, headers in (("My own turn", HEADERS), ("An agent's follow-up", agent)):
             posted = await client.post(f"{url}/events", json=_message(text), headers=headers)
             assert posted.status_code == 202, posted.text
             await sent_on(text)
             await still_capped(client)
-        assert await _deliver(app, db_uri, session_id, "The owner's turn", "b" * 32, None)
-        await sent_on("The owner's turn")
-        await still_capped(client)
     finally:
         await app.state.session_inputs.shutdown()
         await runner.aclose()
@@ -810,59 +782,3 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         )
         assert created.status_code == 201, created.text
         assert _cap_label(db_uri, created.json()["id"]) is None
-
-
-@pytest.mark.parametrize(
-    ("session_cap", "turn_cap", "delivered"),
-    [
-        (None, LEVEL_EDIT, False),
-        (LEVEL_READ, LEVEL_EDIT, True),
-        (None, None, True),
-        (LEVEL_EDIT, None, True),
-    ],
-    ids=[
-        "refused-uncapped-destination",
-        "allowed-lower-cap",
-        "uncapped-turn",
-        "uncapped-turn-to-capped",
-    ],
-)
-async def test_a_capped_turn_goes_only_to_a_session_capped_as_low(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    session_cap: int | str | None,
-    turn_cap: int | None,
-    delivered: bool,
-) -> None:
-    client = client_for("factory")
-    _with_tools(client, db_uri)
-    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
-    if isinstance(session_cap, str):
-        # A cap no session can be created with, as a damaged row would carry it.
-        agent = await _created_session(client, db_uri, project_id, None)
-        _damage_cap(db_uri, agent, session_cap)
-    else:
-        # Without a cap it's like the owner's Lead.
-        agent = await _created_session(client, db_uri, project_id, session_cap)
-    session_id, _token = _session_of(agent)
-    app, forwarded, runner = _deliveries(client, agent, monkeypatch)
-    text = "Asked from outside"
-    try:
-        with caplog.at_level("WARNING", logger="omnigent.server.app"):
-            accepted = await _deliver(app, db_uri, session_id, text, "c" * 32, turn_cap)
-        assert accepted is delivered
-        if delivered:
-            await poll_until_async(lambda: text in json.dumps(forwarded), timeout_s=5)
-        else:
-            assert "Not delivering a Factory turn capped" in caplog.text
-            assert app.state.session_inputs.conversations.list_pending_inputs(session_id) == []
-        await poll_until_async(lambda: not app.state.session_inputs._drains, timeout_s=5)
-    finally:
-        await app.state.session_inputs.shutdown()
-        await runner.aclose()
-    assert (text in json.dumps(forwarded)) is delivered
-    # Delivering never changes the session's cap.
-    written = None if session_cap is None else str(session_cap)
-    assert _cap_label(db_uri, session_id) == written

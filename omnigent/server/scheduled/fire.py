@@ -180,7 +180,6 @@ from omnigent.server.session_journal import (
     initialize_workflow_plan,
     load_workflow_for_run,
 )
-from omnigent.server.session_level_cap import refuse_running_capped_session
 from omnigent.server.session_mcp_selection import (
     SessionMcpSelection,
     mcp_selection_for,
@@ -1357,7 +1356,6 @@ async def _continue_session(
         )
         return
     assert conv is not None
-    await refuse_running_capped_session(getattr(deps.app_state, "factory", None), conv)
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
     if inherited is not None:
@@ -2942,7 +2940,6 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
             ensure_runner_connected,
         )
 
-        await refuse_running_capped_session(getattr(deps.app_state, "factory", None), conv)
         if task.kind == "timer":
             # Before any runner is woken, as for a message to the session.
             await _check_timer_wake(deps, task, conv)
@@ -2988,7 +2985,6 @@ async def _send_prompt(
         _ensure_runner_session_initialized,
     )
 
-    await refuse_running_capped_session(getattr(deps.app_state, "factory", None), conv)
     with fire_stage("runner_start", session_id=conv.id):
         await _ensure_runner_session_initialized(
             conv.id, conv, runner_client, deps.conversation_store

@@ -230,8 +230,6 @@ class FactoryRuntime:
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.
-    :param cap_session_owner: Bounded owner resolution for capped sessions. A missing
-        owner refuses the cap check; without this callback, use ``session_owner``.
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
     :param agent_store: Reads the agents identities run and keeps project agents;
@@ -261,7 +259,6 @@ class FactoryRuntime:
         may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
-        cap_session_owner: Callable[[Conversation], str | None] | None = None,
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
@@ -290,7 +287,6 @@ class FactoryRuntime:
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
-        self._cap_session_owner = cap_session_owner
         self._project_store = project_store
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
@@ -404,19 +400,6 @@ class FactoryRuntime:
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
         return self._may_be_enabled is None or self._may_be_enabled()
-
-    def enabled_for_session_owner(self, session: Conversation) -> bool:
-        """Whether the ``factory`` flag is on for the user who owns *session*.
-
-        Reads the session's owner only while Factory may be on, and runs no Factory query.
-        """
-        if not self.may_be_enabled():
-            return False
-        if self._cap_session_owner is not None:
-            owner = self._cap_session_owner(session)
-            return owner is not None and self._enabled_for(owner)
-        owner = self._session_owner(session) if self._session_owner is not None else None
-        return self._enabled_for(owner)
 
     def background_enabled(self) -> bool:
         """Whether deployment-wide Factory callbacks may register. Runs no query."""

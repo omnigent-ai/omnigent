@@ -1,23 +1,18 @@
-"""Cap ordering is independent of HTTP, stores and delivery queues."""
+"""The cap parser accepts only the server's supported access levels."""
 
 import pytest
 
-from omnigent.factory.notifications import session_takes_capped_turn
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.errors import OmnigentError
+from omnigent.factory.notifications import read_level_cap
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 
 
-@pytest.mark.parametrize(
-    ("session_cap", "turn_cap", "accepted"),
-    [
-        (None, LEVEL_EDIT, False),
-        (None, LEVEL_READ, False),
-        (str(LEVEL_MANAGE), LEVEL_EDIT, False),
-        (str(LEVEL_EDIT), LEVEL_READ, False),
-        (str(LEVEL_EDIT), LEVEL_EDIT, True),
-        (str(LEVEL_READ), LEVEL_EDIT, True),
-    ],
-)
-def test_a_capped_turn_requires_a_destination_capped_as_low(
-    session_cap: str | None, turn_cap: int, accepted: bool
-) -> None:
-    assert session_takes_capped_turn(session_cap, turn_cap) is accepted
+@pytest.mark.parametrize("cap", [LEVEL_READ, LEVEL_EDIT])
+def test_supported_caps_are_read(cap: int) -> None:
+    assert read_level_cap(str(cap)) == cap
+
+
+@pytest.mark.parametrize("written", ["", "editor", "0", str(LEVEL_MANAGE), str(LEVEL_OWNER)])
+def test_an_unreadable_cap_refuses(written: str) -> None:
+    with pytest.raises(OmnigentError, match="can't be read"):
+        read_level_cap(written)

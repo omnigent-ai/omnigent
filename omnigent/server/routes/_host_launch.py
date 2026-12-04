@@ -304,10 +304,6 @@ def resolve_host_launch(
         if not allowed:
             raise HTTPException(status_code=404, detail="session not found")
 
-    refusal = getattr(host_registry, "run_refusal", None)
-    if refusal is not None and (reason := refusal(conv)) is not None:
-        raise OmnigentError(reason, code=ErrorCode.CONFLICT)
-
     if sandbox_profiles is not None:
         sandbox_profiles.require_session_host(
             session_id,

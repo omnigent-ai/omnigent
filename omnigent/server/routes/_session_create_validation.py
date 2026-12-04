@@ -248,7 +248,6 @@ async def authorize_role_continuation(
     else:
         source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     from omnigent.server.session_level_cap import has_level_cap
-    from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
 
     if source is None or not (
         role_requires_approval(source.labels) or has_level_cap(source.labels)
@@ -285,7 +284,6 @@ async def authorize_role_continuation(
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
         _TURN_LEVEL_CAP_LABEL,
-        TURN_ROUTING_REPLAY_LABEL,
         *(PROFILE_LABEL_KEYS if has_level_cap(source.labels) else ()),
     ):
         if key in body.labels:

@@ -435,12 +435,9 @@ from omnigent.server.schemas import (
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_level_cap import (
-    FACTORY_OFF_REFUSAL,
     continuation_level_cap,
     has_level_cap,
     refuse_capped_identity_session,
-    refuse_capped_source,
-    refuse_running_capped_session,
 )
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -5542,16 +5539,6 @@ async def _run_managed_launch(
 
     saved_conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if saved_conversation is not None:
-        from omnigent.server.session_level_cap import capped_run_refusal
-
-        # Before a sandbox is provisioned for a session that couldn't run in it.
-        refusal = await capped_run_refusal(
-            getattr(host_registry, "run_refusal", None), saved_conversation
-        )
-        if refusal is not None:
-            tracker.fail(session_id, refusal)
-            _publish_sandbox_status(session_id, "failed", refusal)
-            return
         sandbox_config = deployment_with_inference_snapshot(
             sandbox_config,
             saved_conversation.inference_snapshot,
@@ -13359,8 +13346,8 @@ async def _create_session_from_existing_agent(
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
         403/404 if ``parent_session_id`` or session-scoped ``agent_id``
-        fails authorization; 403 when the parent or *created_by* has a level cap,
-        or a continued session's cap can't be read; 400 for a cap other than Viewer
+        fails authorization or a continued session's cap can't be read;
+        400 for a cap other than Viewer
         or Editor, or a cap on an identity's session.
     """
     from omnigent.server.routes._session_create_validation import (
@@ -13391,13 +13378,6 @@ async def _create_session_from_existing_agent(
                 "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
             )
         refuse_capped_identity_session(getattr(body, "project_identity_id", None))
-        # Factory applies the cap, so a capped session isn't made while it's off for
-        # the user the session will belong to.
-        factory = getattr(request.app.state, "factory", None)
-        if factory is None or not (factory.may_be_enabled() and factory.enabled_for(user_id)):
-            raise OmnigentError(FACTORY_OFF_REFUSAL, code=ErrorCode.CONFLICT)
-    # A capped session's workers would run at its user's own level.
-    refuse_capped_source(created_by, "start other sessions")
     if continuation is None:
         continuation = await authorize_role_continuation(
             request,
@@ -13406,20 +13386,7 @@ async def _create_session_from_existing_agent(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-    from omnigent.server.session_level_cap import hosted_by_requesting_runner, refuse_capped_runner
-
-    if not (
-        continuation is not None
-        and has_level_cap(continuation.labels)
-        and hosted_by_requesting_runner(request, continuation)
-    ):
-        await refuse_capped_runner(
-            request, conversation_store, "start other sessions", owner_id=user_id
-        )
     if continuation is not None:
-        await refuse_running_capped_session(
-            getattr(request.app.state, "factory", None), continuation
-        )
         # A continuation replaces its source, so it keeps the source's cap.
         level_cap = continuation_level_cap(continuation, level_cap)
         continuation_harness = await asyncio.to_thread(
@@ -13617,8 +13584,6 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
-    # A capped session's children and sub-agents would run at its user's own level.
-    refuse_capped_source(_parent_for_routing, "start other sessions")
     approval_required = project_identity_id is not None or any(
         session is not None and role_requires_approval(session.labels)
         for session in (_parent_for_routing, created_by, continuation)

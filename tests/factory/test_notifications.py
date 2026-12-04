@@ -59,7 +59,6 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
-from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -968,8 +967,8 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_capped_sessions_activity_goes_only_to_sessions_capped_as_low(
-    board: _Board, caplog: pytest.LogCaptureFixture
+async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
+    board: _Board,
 ) -> None:
     project = board.project()
     board.lead(project)
@@ -980,36 +979,19 @@ async def test_a_capped_sessions_activity_goes_only_to_sessions_capped_as_low(
     )
     project = factory.project(project.id)
     assert project is not None
-    reviewing = reviewer.active_session_id
-    assert reviewing is not None
     capped = board.session(project)
     ticket = board.ticket(project, capped)
     tickets.update_ticket(factory, board.person(project), ticket, stage_id="review")
     await board.worker.run_pass()
     board.sent.turns.clear()
     as_capped = FactoryCaller(OWNER, project, LEVEL_EDIT, capped, level_cap=LEVEL_EDIT)
-
-    # The comment records the cap, and its payload shows only what was written.
-    tickets.comment_on_ticket(factory, as_capped, ticket, text="Approve it.")
-    comment = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
-    assert (comment.actor.session_id, comment.actor.level_cap) == (capped, LEVEL_EDIT)
-    assert ACTOR_LEVEL_CAP_PAYLOAD_KEY not in comment.payload
-    # The reviewer runs without a cap, so it never gets it: the event is skipped once,
-    # with one warning, and no later pass retries it.
-    caplog.set_level(logging.WARNING)
-    assert not await board.worker.run_pass()
-    assert not await board.worker.run_pass()
-    assert board.sent.turns == []
-    assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
-    warned = [record for record in caplog.records if "level cap wrote it" in record.getMessage()]
-    assert len(warned) == 1, caplog.text
-
-    # A reviewer capped as low takes it, and its turn acts at the event's cap.
-    board.conversations.set_labels(reviewing, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
     tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready.")
+    comment = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
+    assert comment.actor.level_cap == LEVEL_EDIT
+    assert ACTOR_LEVEL_CAP_PAYLOAD_KEY not in comment.payload
     await board.worker.run_pass()
     [turn] = board.sent.turns
-    assert (turn.session_id, turn.level_cap) == (reviewing, LEVEL_EDIT)
+    assert (turn.session_id, turn.level_cap) == (reviewer.active_session_id, None)
     assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
 
     # Only the store writes the cap: a payload can't add one or drop the actor's.

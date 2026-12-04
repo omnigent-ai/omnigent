@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -14,13 +13,7 @@ import httpx
 
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
-from omnigent.errors import (
-    SESSION_AGENT_MISSING_MESSAGE,
-    ErrorCategory,
-    ErrorCode,
-    ErrorImpact,
-    OmnigentError,
-)
+from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.update_check import _read_build_info
@@ -121,9 +114,6 @@ class RunnerSessionInitializer:
             asyncio.Task[httpx.Response],
         ] = {}
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
-        #: Why a session may not run at all right now, or ``None``; the server sets it.
-        #: A refused session isn't handed to any runner.
-        self.run_refusal: Callable[[Conversation], str | None] | None = None
 
     def log_decision(
         self,
@@ -208,11 +198,6 @@ class RunnerSessionInitializer:
         agent_id = conversation.agent_id
         if runner_id is None or agent_id is None:
             raise ValueError("runner session initialization requires runner_id and agent_id")
-        from omnigent.server.session_level_cap import capped_run_refusal
-
-        # Every launch, resume and rebinding hands the session to its runner here.
-        if (reason := await capped_run_refusal(self.run_refusal, conversation)) is not None:
-            raise OmnigentError(reason, code=ErrorCode.CONFLICT)
         if generation is None:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)

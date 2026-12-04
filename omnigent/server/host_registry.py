@@ -682,9 +682,6 @@ class HostRegistry:
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
-        #: Why a session, given as its loaded row, may not run at all right now, or
-        #: ``None``. The server sets it; it's checked before any runner is launched.
-        self.run_refusal: Callable[[Any], str | None] | None = None
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""

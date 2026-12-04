@@ -501,10 +501,6 @@ class ConversationNotFoundError(Exception):
     """
 
 
-class IncompleteRunnerBindingsError(Exception):
-    """A selected runner binding has no conversation row to hydrate."""
-
-
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -2386,7 +2382,6 @@ class ConversationStore(ABC):
         limit: int | None = None,
         after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
-        require_complete: bool = False,
     ) -> list[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
@@ -2405,10 +2400,6 @@ class ConversationStore(ABC):
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
-        :param require_complete: Raise :class:`IncompleteRunnerBindingsError` if any
-            selected metadata id has no conversation row. When true, the returned
-            list must preserve the metadata page's cardinality. Implementations that
-            cannot guarantee this must raise ``NotImplementedError``.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """

@@ -2311,14 +2311,13 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
 
 
 @pytest.mark.parametrize("initial", [None, "1"])
-@pytest.mark.parametrize("replay", [False, True], ids=["cap", "routing-replay"])
 def test_direct_specs_cannot_seed_the_session_cap(
-    conversation_store: SqlAlchemyConversationStore, initial: str | None, replay: bool
+    conversation_store: SqlAlchemyConversationStore, initial: str | None
 ) -> None:
     from omnigent.errors import OmnigentError
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL, TURN_ROUTING_REPLAY_LABEL
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-    key = TURN_ROUTING_REPLAY_LABEL if replay else TURN_LEVEL_CAP_LABEL
+    key = TURN_LEVEL_CAP_LABEL
 
     session = conversation_store.create_conversation()
     spec = AgentSpec(
