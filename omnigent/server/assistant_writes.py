@@ -37,6 +37,7 @@ from omnigent.server.assistant_write_limits import (
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, AuthProvider
 from omnigent.server.needs_you import factory_running_ids
 from omnigent.server.permissions import check_session_access
+from omnigent.server.product_approval import KIND_LABEL
 from omnigent.server.project_main_session import create_initial_main_session
 from omnigent.server.routes._sessions.helpers import (
     _prune_session_read_state,
@@ -51,13 +52,16 @@ from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
     require_named_source_private,
 )
+from omnigent.server.ticket_review import is_approval_label
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import pinned_label_key
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import normalize_uuid
 
-# Sign-off labels and the needs-human ask: a person's own edits, which Otto never makes.
-PROTECTED_LABEL_KEYS = frozenset({"product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"})
+# Sign-offs, the needs-human ask, and the ticket kind: a person's or a named role's edits.
+PROTECTED_LABEL_KEYS = frozenset(
+    {"product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human", KIND_LABEL}
+)
 
 
 class AssistantProjectCreate(BaseModel):
@@ -188,11 +192,16 @@ def owned_project(
 
 
 def refuse_protected_labels(keys: list[str]) -> None:
-    """Refuse a label Otto may not set: a sign-off or the needs-human ask.
+    """Refuse a label Otto may not set: a sign-off, an approval, the kind, or the needs-human ask.
+
+    Approval labels (``approved``, ``approved-<repo>``) are the Reviewer's. The person's routes
+    check them with the Reviewer, which Otto's routes don't, so Otto can't set them at all.
 
     :raises OmnigentError: ``FORBIDDEN`` naming the protected keys.
     """
-    protected = sorted(set(keys) & PROTECTED_LABEL_KEYS)
+    protected = sorted(
+        {key for key in keys if key in PROTECTED_LABEL_KEYS or is_approval_label(key)}
+    )
     if protected:
         raise OmnigentError(
             f"Otto can't set {', '.join(f'`{key}`' for key in protected)}; "

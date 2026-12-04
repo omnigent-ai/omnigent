@@ -218,7 +218,7 @@ async def test_otto_files_a_ticket_on_a_feature_board_project(writes: Writes) ->
     response = await writes.client.post(
         AGENT_TICKETS_PATH,
         json=_ticket_body(
-            project, description="Page two", labels=[{"key": "kind", "value": "bug"}]
+            project, description="Page two", labels=[{"key": "area", "value": "export"}]
         ),
         headers=_as(ALICE, writes.otto),
     )
@@ -295,7 +295,17 @@ async def test_a_person_or_another_session_cannot_file_through_otto(
 
 
 @pytest.mark.parametrize(
-    "label_key", ["product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"]
+    "label_key",
+    [
+        "product-ok",
+        "risk-ok",
+        "owner-ok",
+        "push-ok",
+        "needs-human",
+        "kind",
+        "approved",
+        "approved-docs",
+    ],
 )
 async def test_otto_cannot_file_a_sign_off_or_a_needs_human_label(
     writes: Writes, label_key: str
