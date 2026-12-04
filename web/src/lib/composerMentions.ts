@@ -198,6 +198,18 @@ export function sessionMentionMarker(session: SessionMention): string {
   return `[Session: "${title}" id=${session.id} subagent=${session.isSubagent ? "yes" : "no"}]`;
 }
 
+const FIRST_MENTION_COUNTER = 2;
+
+function mentionTokenWithSuffix(base: string, suffix: string | number): string {
+  return `${base} (${suffix})`;
+}
+
+function mentionTokenSuffixes(mention: MentionItem | SessionMention): readonly string[] {
+  if ("path" in mention) return ["file"];
+  const { id } = mention;
+  return [id.slice(0, 6), id.slice(0, 12), id];
+}
+
 /**
  * ``base`` if no tagged item uses it yet, else ``base (suffix)`` with the first
  * free suffix, falling back to a counter. Keeps each token mapped to one target.
@@ -209,11 +221,11 @@ export function uniqueMentionToken(
 ): string {
   if (!taken.includes(base)) return base;
   for (const suffix of suffixes) {
-    const candidate = `${base} (${suffix})`;
+    const candidate = mentionTokenWithSuffix(base, suffix);
     if (!taken.includes(candidate)) return candidate;
   }
-  for (let n = 2; ; n++) {
-    const candidate = `${base} (${n})`;
+  for (let n = FIRST_MENTION_COUNTER; ; n++) {
+    const candidate = mentionTokenWithSuffix(base, n);
     if (!taken.includes(candidate)) return candidate;
   }
 }
@@ -225,7 +237,7 @@ export function fileMentionToken(item: MentionItem): string {
 
 /** A new file tag's token, suffixed ``(file)`` when a tagged session owns the plain one. */
 export function newFileMentionToken(item: MentionItem, taken: readonly string[]): string {
-  return uniqueMentionToken(`@${mentionItemPath(item)}`, taken, ["file"]);
+  return uniqueMentionToken(`@${mentionItemPath(item)}`, taken, mentionTokenSuffixes(item));
 }
 
 /**
@@ -234,8 +246,25 @@ export function newFileMentionToken(item: MentionItem, taken: readonly string[])
  */
 export function sessionMentionToken(session: SessionMention, taken: readonly string[]): string {
   const base = `@${cleanSessionTitle(session.title) || "Untitled session"}`;
-  const { id } = session;
-  return uniqueMentionToken(base, taken, [id.slice(0, 6), id.slice(0, 12), id]);
+  return uniqueMentionToken(base, taken, mentionTokenSuffixes(session));
+}
+
+/** Whether a token could have been allocated for this mention. */
+export function matchesMentionToken(mention: MentionItem | SessionMention, token: string): boolean {
+  const base =
+    "path" in mention ? newFileMentionToken(mention, []) : sessionMentionToken(mention, []);
+  if (
+    token === base ||
+    mentionTokenSuffixes(mention).some((suffix) => token === mentionTokenWithSuffix(base, suffix))
+  )
+    return true;
+  // Numeric fallbacks use the same ` (n)` suffix as allocation.
+  const counter = Number(token.slice(base.length + 2, -1));
+  return (
+    Number.isSafeInteger(counter) &&
+    counter >= FIRST_MENTION_COUNTER &&
+    token === mentionTokenWithSuffix(base, counter)
+  );
 }
 
 /** A token in composer text and the marker it becomes when the message is sent. */

@@ -2007,6 +2007,47 @@ describe("Composer pasted chips", () => {
     expect(screen.queryByText("pasted-text.txt")).toBeNull();
   });
 
+  it.each([
+    [
+      "file suffix",
+      "Tag session readme.md",
+      "Attach readme.md",
+      ["@readme.md", "@readme.md (file)"],
+      '[Session: "readme.md" id=s_readme subagent=no] [Attached: readme.md]',
+    ],
+    [
+      "session suffix",
+      "Attach readme.md",
+      "Tag session readme.md",
+      ["@readme.md", "@readme.md (s_read)"],
+      '[Attached: readme.md] [Session: "readme.md" id=s_readme subagent=no]',
+    ],
+  ])(
+    "keeps both identities through cut and paste with a %s",
+    async (_case, first, second, expectedTokens, sentText) => {
+      sessions.loaded = [sessionRow("s_readme", "readme.md")];
+      const onSend = await renderCodeMirrorComposer();
+      typeAt("@readme");
+      fireEvent.click(screen.getByTitle(first));
+      typeAt("@readme");
+      fireEvent.click(screen.getByTitle(second));
+      const copied = valueOf();
+      expect(tokens()).toEqual(expectedTokens);
+      act(() => composerTargetOf(composerInput())!.setSelectionRange(0, copied.length));
+      const setData = vi.fn();
+      fireEvent.cut(composerInput(), { clipboardData: { setData, clearData: vi.fn() } });
+      expect(setData).toHaveBeenLastCalledWith("text/plain", copied);
+      expect(valueOf()).toBe("");
+
+      paste({ text: copied });
+
+      expect(valueOf()).toBe(copied);
+      expect(tokens()).toEqual(expectedTokens);
+      fireEvent.submit(composerInput().closest("form")!);
+      expect(onSend.mock.calls[0]![0]).toBe(`${sentText}\n\n${SESSION_MENTION_HINT}`);
+    },
+  );
+
   it("pastes the copied pills back as chips that send with their markers", async () => {
     sessions.loaded = [sessionRow("s_fix", "Fix CI")];
     const onSend = await renderCodeMirrorComposer(vi.fn(), {}, sentMessageBubble());
