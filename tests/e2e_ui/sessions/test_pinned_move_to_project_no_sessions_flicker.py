@@ -326,6 +326,10 @@ def test_session_drag_to_new_project_never_shows_in_both_sections(
             _drag_row_onto_folder(page, session_id, link_in_sessions, folder_header)
         link_in_project = _section(page, project_name).locator(f'a[href="{href}"]')
         expect(link_in_project).to_be_visible()
+        if nested:
+            nested_link = f'a[href="/c/{nested_id}"]'
+            expect(_section(page, project_name).locator(nested_link)).to_be_visible()
+            expect(_section(page, "Sessions").locator(nested_link)).to_have_count(0)
         page.wait_for_timeout(3000)
         _release_flat_list_reads(page, held, handler)
 

@@ -2784,7 +2784,8 @@ export function useMoveToNest() {
  *
  * `onSuccess` still invalidates: membership pagination, project counts, and
  * ordering are server-owned, and those refetches start after the PATCH commits
- * so they confirm (not clobber) the overlay. `onError` restores the snapshot.
+ * so they confirm (not clobber) the overlay. `onError` restores the snapshot,
+ * unless a later move has replaced this one's tombstones; then it refetches.
  */
 export function useMoveToProject() {
   const queryClient = useQueryClient();
@@ -2930,8 +2931,17 @@ export function useMoveToProject() {
     },
     onError: (_err, _variables, previous) => {
       if (previous === undefined) return;
-      for (const memberId of previous.backfills.keys())
-        unmarkSessionMoving(memberId, previous.move);
+      const memberIds = [...previous.backfills.keys()];
+      // The snapshot predates a later move of this family; restoring it would undo that move.
+      const superseded = memberIds.some(
+        (memberId) => movingSessions.get(memberId) !== previous.move,
+      );
+      for (const memberId of memberIds) unmarkSessionMoving(memberId, previous.move);
+      if (superseded) {
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+        return;
+      }
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
         if (data !== undefined) queryClient.setQueryData(key, data);
       }
