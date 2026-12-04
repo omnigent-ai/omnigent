@@ -2314,6 +2314,48 @@ describe("Factory board groups", () => {
     );
   });
 
+  it("drops a grouped read that answers after the board leaves its grouping", async () => {
+    let answerLate = () => {};
+    let holdFirst = true;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket({ id: hexId(13), title: "Fresh ticket" })]] },
+      groups: () => ["owner"],
+      override: (_method, path, url) => {
+        const cell = url.searchParams.has("owner") && url.searchParams.get("stage_id") === "open";
+        if (!holdFirst || path !== `${PROJECT}/tickets` || !cell) return undefined;
+        holdFirst = false;
+        const late = ticket({ id: hexId(14), title: "Late ticket" });
+        return new Promise<Reply>((resolve) => {
+          answerLate = () => resolve([200, { object: "list", data: [late], next_cursor: null }]);
+        });
+      },
+    });
+    const client = renderHome(true);
+    const cellRequests = () =>
+      recorded.filter(({ path }) => path === cellPath("open", "owner", "pat@example.com"));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await waitFor(() => expect(cellRequests()).toHaveLength(1));
+    // Leave the grouping while its first cell read is out; it answers over the stage columns.
+    await chooseGroup("Group: Owner", "None");
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    await act(async () => {
+      answerLate();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByRole("link", { name: /Late ticket/ })).toBeNull();
+    expect(screen.queryAllByTestId("factory-group-lane")).toEqual([]);
+    // Its answer isn't kept for the grouping's return, which reads the cell again.
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const cell = await laneCell("pat@example.com");
+    expect(await within(cell).findByRole("link", { name: /Fresh ticket/ })).toBeInTheDocument();
+    expect(cellRequests()).toHaveLength(2);
+  });
+
   it("keeps loaded lanes when the next lanes page fails, and retries it", async () => {
     let lanesDown = true;
     const recorded = serveGroups({
