@@ -44,5 +44,14 @@ def test_column_and_index_and_a_single_head(tmp_path: Path) -> None:
         command.downgrade(config, _PREVIOUS)
         command.upgrade(config, _REVISION)
     assert "resolved_at" in {c["name"] for c in sa.inspect(engine).get_columns("assistant_mail")}
+    # A downgrade that stopped after dropping the index finishes on the next run.
+    with engine.begin() as conn:
+        conn.execute(sa.text("DROP INDEX ix_assistant_mail_open_kind"))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _PREVIOUS)
+    assert "resolved_at" not in {
+        c["name"] for c in sa.inspect(engine).get_columns("assistant_mail")
+    }
     engine.dispose()
     clear_engine_cache()

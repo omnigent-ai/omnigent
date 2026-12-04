@@ -41,6 +41,7 @@ from omnigent.entities.assistant_mail import (
     HeldSummary,
     LoopGuardError,
     MailSender,
+    ReminderLimitError,
     ReminderTimeError,
     UnknownThreadError,
 )
@@ -434,7 +435,10 @@ def create_assistant_mail_router(
             )
         except ReminderTimeError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from None
-        return {**_reminder_view(reminder, "upcoming"), "duplicate": existed}
+        except ReminderLimitError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from None
+        state = "due" if reminder.deliver_at <= store_clock() else "upcoming"
+        return {**_reminder_view(reminder, state), "duplicate": existed}
 
     @router.get("/assistant/reminders")
     async def list_reminders(

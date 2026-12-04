@@ -47,7 +47,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop the index and the column."""
-    op.drop_index(_INDEX, table_name=_TABLE)
-    with op.batch_alter_table(_TABLE) as batch:
-        batch.drop_column("resolved_at")
+    """Drop the index and the column, skipping what is already gone."""
+    inspector = sa.inspect(op.get_bind())
+    if inspector.has_index(_TABLE, _INDEX):
+        op.drop_index(_INDEX, table_name=_TABLE)
+    if "resolved_at" in {column["name"] for column in inspector.get_columns(_TABLE)}:
+        with op.batch_alter_table(_TABLE) as batch:
+            batch.drop_column("resolved_at")

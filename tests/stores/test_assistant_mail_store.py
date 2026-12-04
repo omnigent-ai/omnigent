@@ -455,6 +455,37 @@ def test_a_reminder_is_bounded_deduplicated_and_kept_in_utc(
     assert store.reminders(_OWNER, due=False) == []
 
 
+def test_asking_again_after_a_reminder_is_resolved_sets_a_new_one(
+    store: AssistantMailStore, clock: _Clock
+) -> None:
+    first, _ = store.add_reminder(_OWNER, text="Call back", deliver_at=clock.now + 600)
+    store.resolve_reminder(_OWNER, first.seq, "done")
+
+    second, existed = store.add_reminder(_OWNER, text="Call back", deliver_at=clock.now + 600)
+    again, repeated = store.add_reminder(_OWNER, text="Call back", deliver_at=clock.now + 600)
+
+    assert (existed, second.resolution, repeated, again.seq) == (False, None, True, second.seq)
+    assert second.seq != first.seq
+    assert [row.seq for row in store.reminders(_OWNER, due=False)] == [second.seq]
+
+
+def test_open_reminders_are_capped_per_person(store: AssistantMailStore, clock: _Clock) -> None:
+    from omnigent.entities.assistant_mail import REMINDER_OPEN_MAX, ReminderLimitError
+
+    seqs = [
+        store.add_reminder(_OWNER, text=f"r{index}", deliver_at=clock.now + 600 + index)[0].seq
+        for index in range(REMINDER_OPEN_MAX)
+    ]
+    with pytest.raises(ReminderLimitError):
+        store.add_reminder(_OWNER, text="one too many", deliver_at=clock.now + 900)
+    # Every open one still fits in a read, and resolving one makes room.
+    assert len(store.reminders(_OWNER, due=False)) == REMINDER_OPEN_MAX
+    store.resolve_reminder(_OWNER, seqs[0], "cancelled")
+    store.add_reminder(_OWNER, text="one too many", deliver_at=clock.now + 900)
+    # Another person's reminders don't count toward this one's.
+    store.add_reminder("bob@example.com", text="bob's", deliver_at=clock.now + 900)
+
+
 def test_a_cancelled_reminder_never_rings_or_reads(
     store: AssistantMailStore, clock: _Clock
 ) -> None:

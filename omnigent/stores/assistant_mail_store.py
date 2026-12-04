@@ -54,6 +54,7 @@ from omnigent.entities.assistant_mail import (
     READ_PAGE_MAX,
     REMINDER_MAX_SECONDS,
     REMINDER_MIN_SECONDS,
+    REMINDER_OPEN_MAX,
     SENDER_MESSAGES_PER_HOUR,
     THREAD_JOIN_SECONDS,
     TOLD_REASON_MAX_CHARS,
@@ -68,6 +69,7 @@ from omnigent.entities.assistant_mail import (
     MailRead,
     MailSender,
     OverdueReply,
+    ReminderLimitError,
     ReminderResolution,
     ReminderTimeError,
     ToldStatus,
@@ -501,13 +503,16 @@ class AssistantMailStore:
     ) -> tuple[AssistantMail, bool]:
         """Save a reminder that becomes due at *deliver_at*, an absolute UTC time.
 
-        The same text for the same time is one reminder, so a retried create returns
-        the first instead of adding a second.
+        The same text for the same time is one open reminder, so a retried create
+        returns the first instead of adding a second. Once that one is done or
+        cancelled, asking again sets a new one.
 
         :param timezone: The IANA zone the person thinks in, kept for display only.
         :returns: The reminder, and whether it already existed.
         :raises ReminderTimeError: *deliver_at* is under :data:`REMINDER_MIN_SECONDS`
             or over :data:`REMINDER_MAX_SECONDS` away.
+        :raises ReminderLimitError: The owner already has :data:`REMINDER_OPEN_MAX`
+            open reminders.
         """
         now = self._clock()
         if deliver_at < now + REMINDER_MIN_SECONDS:
@@ -524,8 +529,25 @@ class AssistantMailStore:
         def write(session: Session) -> tuple[AssistantMail, bool]:
             box = self._lock_mailbox(session, owner, now)
             existing = self._by_dedupe_key(session, owner, key)
-            if existing is not None:
+            if existing is not None and existing.resolved_at is None:
                 return _to_mail(existing), True
+            if existing is not None:
+                # A resolved reminder gives its key up to the new one.
+                existing.dedupe_key = None
+                session.flush()
+            open_count = session.scalar(
+                select(func.count()).where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.kind == _REMINDER,
+                    SqlAssistantMail.resolved_at.is_(None),
+                )
+            )
+            if (open_count or 0) >= REMINDER_OPEN_MAX:
+                raise ReminderLimitError(
+                    f"There are already {REMINDER_OPEN_MAX} open reminders; mark some done "
+                    "or cancel them first"
+                )
             row = self._insert(
                 session,
                 box,

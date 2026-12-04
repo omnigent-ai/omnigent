@@ -50,6 +50,8 @@ READ_PAGE_MAX = 50
 REMINDER_MIN_SECONDS = 60
 REMINDER_MAX_SECONDS = 90 * 24 * 3600
 REMINDER_TEXT_MAX_CHARS = 2_000
+# Open reminders one person may have, so every one fits in a Needs-you or list read.
+REMINDER_OPEN_MAX = 100
 # How a reminder leaves the person's Needs-you list.
 ReminderResolution = Literal["done", "cancelled"]
 
@@ -105,6 +107,10 @@ class UnknownThreadError(MailboxError):
 
 class ReminderTimeError(MailboxError):
     """A reminder's time is too soon or too far ahead."""
+
+
+class ReminderLimitError(MailboxError):
+    """The person already has :data:`REMINDER_OPEN_MAX` open reminders."""
 
 
 @dataclass(frozen=True)
