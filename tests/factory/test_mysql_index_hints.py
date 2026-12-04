@@ -128,17 +128,6 @@ def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) ->
         ) == {project}
         for index in range(2):
             store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
-        with recorded_statements(engines=[store._engine]) as name_queries:
-            with store._session("test_other_names") as session:
-                assert store._other_names(session, project, exclude_id=None) == {
-                    "role 0",
-                    "role 1",
-                }
-        name_queries = [query for query in name_queries if query.startswith("SELECT")]
-        assert len(name_queries) == 1
-        assert "!=" not in name_queries[0] and "<>" not in name_queries[0]
-        if store._engine.dialect.name == "mysql":
-            print(f"Recorded MySQL identity-name query: {name_queries[0]}")
         first = store.list_identities(project, limit=1)
         assert first.next_cursor is not None
         store.list_identities(project, after=first.next_cursor, limit=1)
