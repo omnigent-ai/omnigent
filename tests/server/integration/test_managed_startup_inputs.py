@@ -20,6 +20,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities.conversation import ErrorData
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
@@ -1393,10 +1394,11 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         await runner.aclose()
 
 
-async def test_an_unsent_automatic_input_is_reported_until_it_goes_out(
+async def test_an_automatic_input_waits_until_sent_or_its_unread_window_ends(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only an automatic input of the asked kind that hasn't been sent counts."""
+    """Only an automatic input of the asked kind counts: unsent, or sent and unread within the
+    window."""
     env = startup_env
     session_id = await _create(env)
     startup = env.app.state.startup_inputs
@@ -1418,19 +1420,28 @@ async def test_an_unsent_automatic_input_is_reported_until_it_goes_out(
         )
 
     await enqueue("Typed by owner")
-    assert not await startup.has_unsent_automatic(session_id, "ticket_update")
+    assert not await startup.has_waiting_automatic(session_id, "ticket_update")
     await enqueue("Digest", automatic="ticket_update")
-    assert await startup.has_unsent_automatic(session_id, "ticket_update")
-    assert not await startup.has_unsent_automatic(session_id, "scheduled_prompt")
+    assert await startup.has_waiting_automatic(session_id, "ticket_update")
+    assert not await startup.has_waiting_automatic(session_id, "scheduled_prompt")
     [digest] = [
         item
         for item in env.conv_store.list_pending_inputs(session_id)
         if item.data.content[-1]["text"] == "Digest"
     ]
+    assert not await startup.has_waiting_automatic(
+        session_id, "ticket_update", other_than=digest.id
+    )
     assert env.conv_store.transition_pending_input(
         session_id, digest.id, expected="in_progress", status="incomplete"
     )
-    assert not await startup.has_unsent_automatic(session_id, "ticket_update")
+    # Sent and unread: it still waits within the window, and no longer past it.
+    key = (current_workspace_id(), session_id, digest.id)
+    startup._sent_at[key] = time.time() - 10
+    assert await startup.has_waiting_automatic(session_id, "ticket_update", sent_within_s=60)
+    assert not await startup.has_waiting_automatic(session_id, "ticket_update")
+    startup._sent_at[key] = time.time() - 90
+    assert not await startup.has_waiting_automatic(session_id, "ticket_update", sent_within_s=60)
 
 
 async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(

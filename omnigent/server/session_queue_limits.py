@@ -18,6 +18,7 @@ from omnigent.entities.conversation import Conversation
 from omnigent.errors import QueueFullError
 from omnigent.runtime import pending_inputs
 from omnigent.server import session_queue_stats
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.schemas import PersonQueueStats, QueueClassStats, QueueStats
 
 _logger = logging.getLogger(__name__)
@@ -71,7 +72,7 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
                 waiting.automatic += 1
             waiting._note(input_class, float(item.created_at))
             continue
-        sender = item.created_by or ""
+        sender = item.created_by or RESERVED_USER_LOCAL
         waiting.person += 1
         waiting.person_by_sender[sender] = waiting.person_by_sender.get(sender, 0) + 1
         waiting._note("person", float(item.created_at))
@@ -82,7 +83,7 @@ def count_waiting(conv: Conversation, saved: list[Any] | None) -> Waiting:
             waiting.peer += 1
             waiting._note("peer", entry.created_at)
             continue
-        sender = entry.created_by or ""
+        sender = entry.created_by or RESERVED_USER_LOCAL
         waiting.person += 1
         waiting.person_by_sender[sender] = waiting.person_by_sender.get(sender, 0) + 1
         waiting._note("person", entry.created_at)
@@ -123,7 +124,7 @@ async def check_room(
     name = _agent_name(conv)
     refusal: tuple[str, dict[str, object]] | None = None
     if input_class == "person":
-        mine = waiting.person_by_sender.get(user_id or "", 0)
+        mine = waiting.person_by_sender.get(user_id or RESERVED_USER_LOCAL, 0)
         if mine >= PERSON_CAP_PER_PERSON:
             refusal = (
                 f"{name} has {mine} of your messages waiting. Wait, or stop its current turn.",
@@ -197,7 +198,7 @@ def queue_stats(conv: Conversation, saved: list[Any] | None) -> QueueStats:
         peer=QueueClassStats(**class_stats("peer", waiting.peer, PEER_CAP)),
         automatic=QueueClassStats(**class_stats("automatic", waiting.automatic, None)),
         timer=QueueClassStats(**class_stats("timer", waiting.timer, None)),
-        person_by_sender={sender: n for sender, n in waiting.person_by_sender.items() if sender},
+        person_by_sender=waiting.person_by_sender,
         arrived_15m=sum(counters["arrived_15m"] for counters in recent.values()),
         taken_15m=sum(counters["taken_15m"] for counters in recent.values()),
         busy_5m_s=busy.get("busy_5m_s"),

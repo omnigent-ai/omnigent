@@ -68,6 +68,8 @@ DEFAULT_GIVE_UP_SECONDS = 24 * 3600.0
 # How often the give-up sweep runs; it reads every overdue update in one query.
 GIVE_UP_SWEEP_SECONDS = 60.0
 
+# A sent update the router hasn't read holds the next batch back at most this long.
+FOLD_WHILE_UNREAD_SECONDS = 120.0
 DeliveryOutcome = Literal["delivered", "idle", "failed"]
 
 
@@ -533,11 +535,14 @@ class ProjectTicketNotifications:
             self._failed_router.pop(key, None)
             return "failed"
         stable_id = _batch_stable_id(remaining)
-        if await self.inputs.has_unsent_automatic(
-            router_session, "ticket_update", other_than=stable_id
+        if await self.inputs.has_waiting_automatic(
+            router_session,
+            "ticket_update",
+            other_than=stable_id,
+            sent_within_s=FOLD_WHILE_UNREAD_SECONDS,
         ):
-            # The router hasn't been sent its last update yet: these stay on the board
-            # and go out folded into one turn once that one has gone.
+            # The router hasn't read its last update yet: these stay on the board and
+            # go out folded into one turn once it has, or once it has waited a while.
             return "idle"
         # A stable input ID derived from the batch means a crash after enqueue but
         # before marking cannot duplicate an agent turn.

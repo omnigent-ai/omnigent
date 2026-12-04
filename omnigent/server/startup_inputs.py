@@ -536,25 +536,37 @@ class ManagedStartupInputs:
             (failed if item.status == "failed" else queued).append(entry)
         return queued, failed, saved
 
-    async def has_unsent_automatic(
-        self, session_id: str, kind: str, *, other_than: str | None = None
+    async def has_waiting_automatic(
+        self,
+        session_id: str,
+        kind: str,
+        *,
+        other_than: str | None = None,
+        sent_within_s: float = 0.0,
     ) -> bool:
         """
-        Whether an automatic input of ``kind`` is queued for the session and not sent yet.
+        Whether an automatic input of ``kind`` still waits for the session's agent.
 
-        A sender whose content the board already holds can wait for it to go out and
-        then send one combined turn, instead of queueing another behind it.
+        It waits while it is queued and not sent, or was sent within ``sent_within_s``
+        and its echo hasn't come back. A sender whose content the board already holds
+        can wait for it and then send one combined turn, instead of queueing another
+        behind it; the window keeps a lost echo from holding that sender for long.
 
         :param other_than: An input id to leave out, e.g. the one the caller is about
             to re-send after a crash, which dedupes instead of queueing again.
         """
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-        return any(
-            item.status == "in_progress"
-            and item.id != other_than
-            and automatic_kind(item, session_id) == kind
-            for item in items
-        )
+        now = time.time()
+        for item in items:
+            if item.id == other_than or automatic_kind(item, session_id) != kind:
+                continue
+            if item.status == "in_progress":
+                return True
+            if item.status == "incomplete" and sent_within_s > 0:
+                sent_at = self._sent_at.get((current_workspace_id(), session_id, item.id))
+                if sent_at is not None and now - sent_at < sent_within_s:
+                    return True
+        return False
 
     def host_changed(self, app: Any, host_id: str) -> None:
         key = (current_workspace_id(), host_id)
