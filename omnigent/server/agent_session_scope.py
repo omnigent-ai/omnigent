@@ -209,6 +209,12 @@ def _other_project_refusal() -> OmnigentError:
     )
 
 
+def _assistant_write_refusal() -> OmnigentError:
+    return OmnigentError(
+        "An agent can only change a project its owner owns", code=ErrorCode.FORBIDDEN
+    )
+
+
 def _unverified_project_refusal() -> OmnigentError:
     return OmnigentError(
         "An agent's session could not be verified for this project", code=ErrorCode.FORBIDDEN
@@ -372,16 +378,21 @@ class AgentSessionScope:
 
     def _refuse_factory_off_filing(
         self,
-        connection: HTTPConnection,
         source: tuple[frozenset[str], frozenset[str]],
         project_id: str | None,
     ) -> None:
         """Refuse filing a session into a project other than every filed origin's, Factory off."""
         if project_id is None or all(project == project_id for project in source[1]):
             return
-        if assistant_may_use_project(connection, project_id):
-            return
         raise _other_project_refusal()
+
+    def _refuse_assistant_filing(self, owner: str, project_ids: list[str | None]) -> None:
+        """Refuse Otto filing into, or moving out of, a project its owner doesn't own."""
+        for project_id in project_ids:
+            if project_id and project_owner(self._projects, project_id, self._auth_provider) != (
+                owner
+            ):
+                raise _assistant_write_refusal()
 
     def refuse_factory_off_create(
         self, connection: HTTPConnection, parent_id: str | None, project_id: str | None
@@ -389,9 +400,15 @@ class AgentSessionScope:
         """Refuse a filed agent's create in, or under a session of, another project, Factory off.
 
         A parent the agent can't see gets the same 404 as a missing one. Unfiled agents and
-        persons are left alone.
+        persons are left alone, except Otto, which files only into its owner's projects.
         """
         if not is_agent_connection(connection):
+            return
+        owner = assistant_source(connection)
+        if owner is not None:
+            parent = _conversation(self._conversations, parent_id) if parent_id else None
+            parent_project = _filed_project(self._conversations, parent) if parent else None
+            self._refuse_assistant_filing(owner, [parent_project, project_id])
             return
         source = agent_source(connection, self._conversations)
         if source is None:
@@ -402,11 +419,9 @@ class AgentSessionScope:
                 if hidden_from_agent(self._conversations, parent, source):
                     raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
                 self._refuse_factory_off_filing(
-                    connection, source, _filed_project(self._conversations, parent)
+                    source, _filed_project(self._conversations, parent)
                 )
-        self._refuse_factory_off_filing(
-            connection, source, normalize_uuid(project_id) if project_id else None
-        )
+        self._refuse_factory_off_filing(source, normalize_uuid(project_id) if project_id else None)
 
     def refuse_factory_off_move(
         self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
@@ -414,27 +429,44 @@ class AgentSessionScope:
         """Refuse a filed agent's PATCH that files a session outside its project, Factory off.
 
         ``project_id`` moves the session with its family, and ``nest_source_id`` takes the nest
-        source's project. Unfiled agents are left alone.
+        source's project. Unfiled agents are left alone, except Otto, which moves sessions only
+        within the projects its owner owns.
         """
-        source = agent_source(connection, self._conversations)
         target = _conversation(self._conversations, session_id)
+        owner = assistant_source(connection)
+        if owner is not None and target is not None:
+            self._refuse_assistant_move(owner, target, body)
+            return
+        source = agent_source(connection, self._conversations)
         if source is None or target is None:
             return
         if isinstance(body.get("project_id"), str):
             family = self._conversations.get_session_family(target.id) or [target]
-            self._refuse_move_into(
-                connection, source, family, normalize_uuid(body["project_id"]) or None
-            )
+            self._refuse_move_into(source, family, normalize_uuid(body["project_id"]) or None)
         nest_source_id = body.get("nest_source_id")
         if isinstance(nest_source_id, str):
             nest_source = _conversation(self._conversations, nest_source_id)
             if nest_source is None or hidden_from_agent(self._conversations, nest_source, source):
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-            self._refuse_move_into(connection, source, [target], nest_source.project_id)
+            self._refuse_move_into(source, [target], nest_source.project_id)
+
+    def _refuse_assistant_move(self, owner: str, target: Any, body: dict[str, Any]) -> None:
+        """Otto moves or nests sessions only within the projects its owner owns, Factory off."""
+        projects: list[str | None] = []
+        if isinstance(body.get("project_id"), str):
+            family = self._conversations.get_session_family(target.id) or [target]
+            projects.append(normalize_uuid(body["project_id"]) or None)
+            projects.extend(_filed_project(self._conversations, item) for item in family)
+        nest_source_id = body.get("nest_source_id")
+        if isinstance(nest_source_id, str):
+            nest_source = _conversation(self._conversations, nest_source_id)
+            if nest_source is None:
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+            projects.extend([nest_source.project_id, _filed_project(self._conversations, target)])
+        self._refuse_assistant_filing(owner, projects)
 
     def _refuse_move_into(
         self,
-        connection: HTTPConnection,
         source: tuple[frozenset[str], frozenset[str]],
         sessions: list[Any],
         project_id: str | None,
@@ -445,12 +477,10 @@ class AgentSessionScope:
         in another project can't be pulled into the agent's project either.
         """
         if project_id is not None:
-            self._refuse_factory_off_filing(connection, source, project_id)
+            self._refuse_factory_off_filing(source, project_id)
         for session in sessions:
             current = _filed_project(self._conversations, session)
-            if current is None or current in source[1]:
-                continue
-            if not assistant_may_use_project(connection, current):
+            if current is not None and current not in source[1]:
                 raise _other_project_refusal()
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:

@@ -1170,37 +1170,6 @@ async def test_a_filed_agent_cannot_pull_an_unfiled_session_of_another_project_i
     assert _filed_in(db_uri, unfiled) is None
 
 
-async def test_the_assistant_seam_admits_a_filed_agent_where_it_allows_the_project(
-    multi_user_app: FastAPI,
-    multi_user_client: httpx.AsyncClient,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The refusal path asks assistant_may_use_project; True lets a create and a move through."""
-    _set_factory(multi_user_app, False)
-    monkeypatch.setattr(
-        "omnigent.server.agent_session_scope.assistant_may_use_project",
-        lambda connection, project_id: True,
-    )
-    client = multi_user_client
-    agent_id = (await create_test_agent(client, user=ALICE))["id"]
-    own = await _project_id(client, "Own")
-    other = await _project_id(client, "Other")
-    filed = _agent_headers(db_uri, own, ALICE)
-    unfiled = _session(db_uri, agent_id)
-
-    _clears_scope(
-        await client.post(
-            "/v1/sessions", json={"agent_id": agent_id, "project_id": other}, headers=filed
-        )
-    )
-    moved = await client.patch(
-        f"/v1/sessions/{unfiled}", json={"project_id": other}, headers=filed
-    )
-    assert moved.status_code == 200, moved.text
-    assert _filed_in(db_uri, unfiled) == other
-
-
 def test_only_the_routes_agents_use_across_projects_on_purpose_skip_the_project_scope(
     multi_user_app: FastAPI,
 ) -> None:

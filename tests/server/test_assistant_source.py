@@ -340,6 +340,54 @@ async def test_project_routes_let_an_otto_into_its_owners_projects(
     assert factory.status_code == 200, factory.text
 
 
+@pytest.mark.parametrize("factory_on", [True, False])
+async def test_an_otto_files_sessions_only_into_its_owners_projects(
+    world: Any, factory_on: bool
+) -> None:
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+
+    async def create(project_id: str) -> httpx.Response:
+        return await world.client.post(
+            "/v1/sessions",
+            json={"agent_id": PROJECT_AGENT_ID, "project_id": project_id},
+            headers=otto,
+        )
+
+    allowed = await create(world.own)
+    # The scope lets it through; the route may still answer for other reasons, such as a host.
+    assert allowed.status_code not in (403, 404), allowed.text
+    refused = await create(world.theirs)
+    assert refused.status_code == 403, refused.text
+    assert "its owner owns" in refused.json()["error"]["message"]
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+
+
+async def test_an_otto_moves_sessions_only_within_its_owners_projects(world: Any) -> None:
+    otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+
+    async def move(session_id: str, project_id: str) -> httpx.Response:
+        return await world.client.patch(
+            f"/v1/sessions/{session_id}", json={"project_id": project_id}, headers=otto
+        )
+
+    # With Factory on no agent moves a session, Otto included.
+    refused_on = await move(_session(world.db_uri, ALICE), world.own)
+    assert refused_on.status_code == 403, refused_on.text
+    world.app.state.feature_flags = resolve_feature_flags({})
+    assert (await move(_session(world.db_uri, ALICE), world.own)).status_code == 200
+    in_theirs = _session(world.db_uri, ALICE, project_id=world.theirs)
+    for session_id, project_id in (
+        (_session(world.db_uri, ALICE), world.theirs),
+        (in_theirs, world.own),
+    ):
+        refused = await move(session_id, project_id)
+        assert refused.status_code == 403, refused.text
+        assert "its owner owns" in refused.json()["error"]["message"]
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+
+
 async def test_an_ordinary_unfiled_agent_keeps_its_scope(world: Any) -> None:
     plain = _session(world.db_uri, ALICE)
     connection = _connection(world.app, _runner_headers(world.db_uri, plain, ALICE))
