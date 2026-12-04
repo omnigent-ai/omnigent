@@ -518,7 +518,12 @@ class FactoryRuntime:
     ) -> str | None:
         """Check foreign board gates and target access before tool policies run."""
         from omnigent.factory.access import project_access
-        from omnigent.factory.board_reads import core_project, preflight
+        from omnigent.factory.board_reads import (
+            core_project,
+            preflight,
+            require_open,
+            require_reader,
+        )
 
         try:
             body = await request.json()
@@ -529,8 +534,7 @@ class FactoryRuntime:
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") != "project_board_read":
             return None
-        if not self.may_be_enabled() or not self.beta_ready():
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        require_open(self)
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
         if conversation is None:
@@ -547,8 +551,7 @@ class FactoryRuntime:
             own, project = await asyncio.to_thread(
                 preflight, self, conversation, target if isinstance(target, str) else ""
             )
-            if own.id not in (factory_settings(project.config).get("board_readers") or []):
-                return "Project not found"
+            require_reader(own, project)
             await asyncio.to_thread(
                 project_access, self, project.id, (actor or {}).get("run_as") or None
             )
