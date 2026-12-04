@@ -438,7 +438,7 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
 
 
 async def test_the_team_reads_every_roles_branches_in_one_batch(client, db_uri, memory_app):
-    """Each role with branches costs a fixed few statements, and its listing is unchanged."""
+    """Roles with branches add no statements to the listing, and it is unchanged."""
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
 
@@ -522,8 +522,8 @@ async def test_the_team_reads_every_roles_branches_in_one_batch(client, db_uri, 
             (two, 2, f"{role['name']} · branch", False),
         ]
     assert branches["orchestrator"] == []
-    # Per role: its access check and one memory read per live branch, nothing per side chat.
-    assert (with_six - with_two) / 4 <= 3, (with_two, with_six)
+    # More roles cost nothing more: their access checks and proposal reads are batched.
+    assert with_six == with_two, (with_two, with_six)
 
 
 @pytest.mark.parametrize(

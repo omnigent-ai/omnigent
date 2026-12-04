@@ -475,3 +475,64 @@ def test_delegated_credentials_reach_the_workflows_api():
     assert delegated_path_allowed("/v1/workflows")
     assert delegated_path_allowed("/v1/workflows/0123456789abcdef0123456789abcdef")
     assert not delegated_path_allowed("/v1/workflowsX")
+
+
+def test_batched_loaded_session_access_matches_the_one_session_check(db_uri: str) -> None:
+    """Owner, member, outsider, admin and nobody, against top-level and sub-agent sessions."""
+    import uuid
+
+    from omnigent.server.routes._auth_helpers import (
+        accessible_loaded_sessions,
+        can_access_loaded_session,
+    )
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    owner, member, outsider, admin = (
+        f"zz-{name}@example.com" for name in ("owner", "member", "outsider", "admin")
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    for user in (owner, member, outsider):
+        permissions.ensure_user(user)
+    permissions.ensure_user(admin, is_admin=True)
+    project = projects.create(uuid.uuid4().hex, "zz-access (throwaway)", owner)
+    projects.add_share(project.id, member, user_id=owner)
+
+    def session(grantee: str | None, **fields) -> str:
+        made = conversations.create_conversation(project_id=project.id, **fields)
+        if grantee is not None:
+            permissions.grant(grantee, made.id, LEVEL_OWNER)
+        return made.id
+
+    owned, members, outsiders, ungranted = (
+        session(owner),
+        session(member),
+        session(outsider),
+        session(None),
+    )
+    # A sub-agent is decided by its parent, so these follow their parents.
+    children = [
+        session(None, kind="sub_agent", parent_conversation_id=parent)
+        for parent in (owned, outsiders)
+    ]
+    loaded = list(
+        conversations.get_conversations([owned, members, outsiders, ungranted, *children]).values()
+    )
+    for actor in (owner, member, outsider, admin, None):
+        for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_OWNER):
+            expected = {
+                row.id
+                for row in loaded
+                if can_access_loaded_session(actor, row, level, permissions, conversations)
+            }
+            assert (
+                accessible_loaded_sessions(actor, loaded, level, permissions, conversations)
+                == expected
+            ), (actor, level)
+    assert accessible_loaded_sessions(admin, loaded, LEVEL_OWNER, permissions, conversations) == {
+        row.id for row in loaded
+    }
+    assert accessible_loaded_sessions(owner, loaded, LEVEL_READ, None, conversations) == {
+        row.id for row in loaded
+    }

@@ -10,7 +10,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.permissions import acts_as_admin
-from omnigent.server.routes._auth_helpers import can_access_loaded_session
+from omnigent.server.routes._auth_helpers import accessible_loaded_sessions
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
@@ -78,33 +78,25 @@ def _identity_session_states(
             if owner is not None and permissions is not None and rows
             else None
         )
+        in_project = [row for row in rows.values() if row.project_id == project.id]
+        # The owner's access to every role's session, with the grants read in one batch.
+        accessible = accessible_loaded_sessions(
+            owner, in_project, LEVEL_READ, permissions, conversations, user_is_admin=owner_is_admin
+        )
         return {
-            session_id: _session_state(
-                project, rows.get(session_id), conversations, permissions, owner_is_admin
-            )
+            session_id: _session_state(project, rows.get(session_id), accessible)
             for session_id in session_ids
         }
 
 
 def _session_state(
-    project: Project,
-    conversation: Conversation | None,
-    conversations: ConversationStore,
-    permissions: PermissionStore | None,
-    owner_is_admin: bool | None,
+    project: Project, conversation: Conversation | None, accessible: set[str]
 ) -> IdentitySessionState:
     if conversation is None:
         return "missing"
     if conversation.project_id != project.id:
         return "unavailable"
-    if not can_access_loaded_session(
-        project.user_id,
-        conversation,
-        LEVEL_READ,
-        permissions,
-        conversations,
-        user_is_admin=owner_is_admin,
-    ):
+    if conversation.id not in accessible:
         return "unavailable"
     if conversation.archived:
         return "archived"

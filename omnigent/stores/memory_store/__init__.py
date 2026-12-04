@@ -271,6 +271,17 @@ class MemoryStore(ABC):
         :returns: The entry, or ``None`` when absent.
         """
 
+    def existing_paths(self, actor: MemoryActor, paths: builtins.list[str]) -> set[str]:
+        """Which of *paths* hold an entry, without reading their content.
+
+        This default reads them one at a time; SQL stores check them all in one query.
+
+        :param actor: Owner of the memory.
+        :param paths: Absolute paths; duplicates are fine.
+        :returns: The paths that exist.
+        """
+        return {path for path in dict.fromkeys(paths) if self.get(actor, path) is not None}
+
     @abstractmethod
     def list(
         self,

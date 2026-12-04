@@ -975,6 +975,9 @@ async def test_finished_branches_are_asked_merged_and_retired_with_their_copy(
         def delete(self, actor: Any, path: str) -> bool:
             return entries.pop(path, None) is not None
 
+        def existing_paths(self, actor: Any, paths: list[str]) -> set[str]:
+            return {path for path in paths if path in entries}
+
     world.loop.app.state.memory_store = Memory()
     world.loop.app.state.memory_available = lambda: True
     await world.loop.check_project("p1", None, now=10.5 * hour)

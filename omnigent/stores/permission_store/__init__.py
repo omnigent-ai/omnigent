@@ -397,6 +397,28 @@ class PermissionStore(ABC):
         """
         ...
 
+    def accessible_sessions(
+        self,
+        user_id: str | None,
+        conversation_ids: Sequence[str],
+        required_level: int,
+    ) -> set[str]:
+        """The sessions among *conversation_ids* that :meth:`check_access` allows.
+
+        Same rules as :meth:`check_access`, for many sessions at once. This
+        default checks them one at a time; SQL stores batch the reads.
+
+        :param user_id: The authenticated user, or ``None`` if unauthenticated.
+        :param conversation_ids: Sessions to check; duplicates are fine.
+        :param required_level: Minimum numeric level needed.
+        :returns: The allowed session IDs.
+        """
+        return {
+            conversation_id
+            for conversation_id in dict.fromkeys(conversation_ids)
+            if self.check_access(user_id, conversation_id, required_level)
+        }
+
     @abstractmethod
     def get_permission_level(
         self,

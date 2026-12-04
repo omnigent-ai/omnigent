@@ -963,6 +963,50 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         return False
 
+    def accessible_sessions(
+        self,
+        user_id: str | None,
+        conversation_ids: Sequence[str],
+        required_level: int,
+    ) -> set[str]:
+        """:meth:`check_access` for many sessions: one grant read, then project levels."""
+        cls = SqlAlchemyPermissionStore
+        if (
+            type(self).check_access is not cls.check_access
+            or type(self).get is not cls.get
+            or type(self).project_levels is not cls.project_levels
+        ):
+            # A store that changes those rules keeps its own per-session check.
+            return super().accessible_sessions(user_id, conversation_ids, required_level)
+        if user_id is None:
+            return set()
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return set()
+        grant = SqlSessionPermission
+        with self._session("select_session_access_grants") as session:
+            rows = session.execute(
+                select(grant.conversation_id, grant.user_id, grant.level).where(
+                    grant.workspace_id == current_workspace_id(),
+                    grant.conversation_id.in_(unique_ids),
+                    grant.user_id.in_({user_id, RESERVED_USER_PUBLIC}),
+                )
+            ).all()
+            direct = {cid: level for cid, grantee, level in rows if grantee == user_id}
+            public = {
+                cid: level for cid, grantee, level in rows if grantee == RESERVED_USER_PUBLIC
+            }
+            allowed = {cid for cid in unique_ids if direct.get(cid, 0) >= required_level}
+            rest = [cid for cid in unique_ids if cid not in allowed]
+            project = self._project_levels(session, user_id, rest)
+        for conversation_id in rest:
+            public_level = effective_public_level(public.get(conversation_id))
+            if project.get(conversation_id, 0) >= required_level or (
+                public_level is not None and public_level >= required_level
+            ):
+                allowed.add(conversation_id)
+        return allowed
+
     def get_permission_level(
         self,
         user_id: str | None,

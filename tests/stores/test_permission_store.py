@@ -1960,3 +1960,81 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
     assert store.grant_if_absent("alice@example.com", "conv", LEVEL_READ) is True
     assert store.revoke_if_level("alice@example.com", "conv", LEVEL_READ) is False
     assert writes == [("grant", "alice@example.com", "conv")]
+
+
+def _access_cases(db_uri: str, store: SqlAlchemyPermissionStore) -> dict[str, str]:
+    """One project's session kinds, by name; every session is a role's kind of session."""
+    conversations, projects = SqlAlchemyConversationStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    for user in (_OWNER, _MEMBER, _OUTSIDER):
+        store.ensure_user(user)
+    project = projects.create(uuid.uuid4().hex, "zz-access (throwaway)", _OWNER)
+    projects.add_share(project.id, _MEMBER, user_id=_OWNER)
+
+    def session(*grants: tuple[str, int], in_project: bool = True) -> str:
+        made = conversations.create_conversation(project_id=project.id if in_project else None)
+        for user, level in grants:
+            store.grant(user, made.id, level)
+        return made.id
+
+    return {
+        "owner's": session((_OWNER, LEVEL_OWNER)),
+        "member's": session((_MEMBER, LEVEL_OWNER)),
+        "outsider's": session((_OUTSIDER, LEVEL_OWNER)),
+        "shared to read": session((_OWNER, LEVEL_OWNER), (_MEMBER, LEVEL_READ)),
+        "public": session((_OUTSIDER, LEVEL_OWNER), (RESERVED_USER_PUBLIC, LEVEL_READ)),
+        "ungranted": session(),
+        "outside the project": session((_OWNER, LEVEL_OWNER), in_project=False),
+        "missing": uuid.uuid4().hex,
+    }
+
+
+_OWNER, _MEMBER, _OUTSIDER = (
+    "zz-owner@example.com",
+    "zz-member@example.com",
+    "zz-outsider@example.com",
+)
+# Who may read which kind of session; the batched check must match it exactly.
+_READABLE = {
+    _OWNER: {"owner's", "member's", "shared to read", "public", "outside the project"},
+    _MEMBER: {"owner's", "member's", "shared to read", "public"},
+    _OUTSIDER: {"outsider's", "public"},
+    None: set(),
+}
+
+
+def test_batched_access_reads_as_the_one_session_check(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Each actor against each kind of session, at every level, in one grant read."""
+    cases = _access_cases(db_uri, store)
+    names = {session_id: name for name, session_id in cases.items()}
+    session_ids = [*cases.values(), cases["owner's"]]
+    for actor, readable in _READABLE.items():
+        one_at_a_time = {
+            names[s] for s in cases.values() if store.check_access(actor, s, LEVEL_READ)
+        }
+        assert one_at_a_time == readable, actor
+        for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER):
+            expected = {s for s in cases.values() if store.check_access(actor, s, level)}
+            assert store.accessible_sessions(actor, session_ids, level) == expected, (
+                actor,
+                level,
+            )
+    assert store.accessible_sessions(_OWNER, [], LEVEL_READ) == set()
+
+
+def test_a_store_with_its_own_access_rule_keeps_its_per_session_check(
+    db_uri: str,
+) -> None:
+    class _ReadOnlyOwners(SqlAlchemyPermissionStore):
+        def check_access(self, user_id, conversation_id, required_level):  # type: ignore[no-untyped-def]
+            return required_level == LEVEL_READ and super().check_access(
+                user_id, conversation_id, required_level
+            )
+
+    store = _ReadOnlyOwners(db_uri)
+    cases = _access_cases(db_uri, store)
+    assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_EDIT) == set()
+    assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_READ) == {
+        cases[name] for name in _READABLE[_OWNER]
+    }

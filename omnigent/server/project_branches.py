@@ -152,25 +152,45 @@ def team_branches_by_role(
             dict.fromkeys(i for ids in side_ids.values() for i in ids), _SIDE_CHAT_READ_CHUNK
         ):
             rows.update(conversations.get_conversations(list(chunk)))
-    actor = project_memory_actor(project_id)
-    listed: dict[str, list[dict[str, Any]]] = {}
-    # A separate scope: a remote memory store's reads must not pin the database connection.
-    with shared_read_scope():
-        for role_id, main_session_id in main_sessions.items():
-            branches = _branches(rows[i] for i in side_ids[main_session_id] if i in rows)
-            listed[role_id] = [
-                _team_entry(branch, memory, actor, role_id)
-                for branch in branches
-                if not branch.retired
-            ]
-    return listed
+    live = {
+        role_id: [
+            branch
+            for branch in _branches(rows[i] for i in side_ids[main_session_id] if i in rows)
+            if not branch.retired
+        ]
+        for role_id, main_session_id in main_sessions.items()
+    }
+    # A decided branch retires on the loop's next pass, so a proposal is all to check:
+    # one read for every branch whose labels don't already show it merging.
+    unsure = [
+        merge_proposal_path(role_id, branch.session_id)
+        for role_id, branches in live.items()
+        for branch in branches
+        if not _merging_by_labels(branch)
+    ]
+    proposed: set[str] = set()
+    if memory is not None and unsure:
+        # A separate scope: a remote memory store's reads must not pin the database connection.
+        with shared_read_scope():
+            proposed = memory.existing_paths(project_memory_actor(project_id), unsure)
+    return {
+        role_id: [
+            _team_entry(
+                branch,
+                merging=_merging_by_labels(branch)
+                or merge_proposal_path(role_id, branch.session_id) in proposed,
+            )
+            for branch in branches
+        ]
+        for role_id, branches in live.items()
+    }
 
 
-def _team_entry(branch: Branch, memory: Any | None, actor: Any, role_id: str) -> dict[str, Any]:
-    merging = branch.archived or branch.prompted_at is not None or branch.fallback_at is not None
-    if not merging and memory is not None:
-        # A decided branch retires on the loop's next pass, so a proposal is all to check.
-        merging = memory.get(actor, merge_proposal_path(role_id, branch.session_id)) is not None
+def _merging_by_labels(branch: Branch) -> bool:
+    return branch.archived or branch.prompted_at is not None or branch.fallback_at is not None
+
+
+def _team_entry(branch: Branch, *, merging: bool) -> dict[str, Any]:
     return {
         "session_id": branch.session_id,
         "number": branch.number,

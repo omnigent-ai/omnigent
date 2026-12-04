@@ -112,6 +112,28 @@ class SqlAlchemyMemoryStore(MemoryStore):
             row = session.get(SqlMemory, key)
             return None if row is None else _to_entity(row)
 
+    def existing_paths(self, actor: MemoryActor, paths: list[str]) -> set[str]:
+        if type(self).get is not SqlAlchemyMemoryStore.get:
+            # A store that reads entries its own way keeps its own check.
+            return super().existing_paths(actor, paths)
+        validate_actor(actor)
+        unique_paths = list(dict.fromkeys(paths))
+        for path in unique_paths:
+            validate_path(path)
+        if not unique_paths:
+            return set()
+        with self._session("check_memory_paths_exist") as session:
+            return set(
+                session.scalars(
+                    select(SqlMemory.path).where(
+                        SqlMemory.workspace_id == current_workspace_id(),
+                        SqlMemory.actor_type == encode_memory_actor_type(actor.type),
+                        SqlMemory.actor_id == actor.id,
+                        SqlMemory.path.in_(unique_paths),
+                    )
+                )
+            )
+
     def list(
         self,
         actor: MemoryActor,

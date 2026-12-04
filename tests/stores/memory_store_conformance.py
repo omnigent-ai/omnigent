@@ -75,6 +75,18 @@ class MemoryStoreConformance:
         assert store.delete(ALICE, "/a") is False
         assert store.get(ALICE, "/a") is None
 
+    def test_existing_paths_names_only_the_actors_entries_that_exist(
+        self, store: MemoryStore
+    ) -> None:
+        store.write(ALICE, "/a", "x")
+        store.write(ALICE, "/b/c", "y")
+        store.write(BOB, "/d", "z")
+
+        asked = ["/a", "/b/c", "/d", "/missing", "/a"]
+        assert store.existing_paths(ALICE, asked) == {"/a", "/b/c"}
+        assert store.existing_paths(BOB, asked) == {"/d"}
+        assert store.existing_paths(ALICE, []) == set()
+
     def test_actors_are_isolated(self, store: MemoryStore) -> None:
         store.write(ALICE, "/shared/path", "alice secret")
 
