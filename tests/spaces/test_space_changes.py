@@ -8,7 +8,7 @@ import omnigent.spaces.changes as changes_module
 from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.spaces.service import SpaceService, SpaceViewer
-from omnigent.stores.space_store import Conflict
+from omnigent.stores.space_store import Conflict, NotFound, SpaceFiles
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests.spaces.conftest import READ, Fixture, person
 from tests.spaces.test_space_viewer_scope import call, publish
@@ -17,6 +17,40 @@ CATALOG_PROGRESS = {
     "catalog": {"type": "object", "properties": {"title": {"type": "string"}}},
     "progress": {"type": "object", "properties": {"state": {"type": "string"}}},
 }
+
+
+@pytest.fixture
+def clock(monkeypatch) -> list[float]:
+    """The change log's wall clock: a one-element list whose value a test moves."""
+    now = [1_000_000.0]
+    monkeypatch.setattr(changes_module, "_wall_clock", lambda: now[0])
+    return now
+
+
+def settle(clock: list[float]) -> None:
+    """Moves the clock past the lag window, so an earlier write is no longer re-reported."""
+    clock[0] += 2 * changes_module.CHANGE_BUCKET_SECONDS
+
+
+class CountingFiles(SpaceFiles):
+    """Counts the reads a change log makes; everything else passes through."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.inner = inner
+        self.reads = 0
+
+    def read_json(self, path: str) -> dict:
+        self.reads += 1
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
 
 
 def changes(service: SpaceService, app: dict, since: str | None = None) -> dict:
@@ -40,7 +74,7 @@ def test_without_a_cursor_the_answer_is_a_resync_with_a_cursor(spaces: Fixture) 
 
     assert answer["resync"] is True
     assert answer["changed"] == []
-    assert answer["cursor"].startswith("c1.")
+    assert answer["cursor"].startswith("c2.")
 
 
 def _version(service: SpaceService, app: dict, record_id: str = "c1") -> str:
@@ -101,10 +135,11 @@ def test_a_delete_moves_its_collection(spaces: Fixture) -> None:
     assert advance(owner, app, start)["changed"] == ["catalog"]
 
 
-def test_reads_leave_nothing_to_read(spaces: Fixture) -> None:
+def test_reads_leave_nothing_to_read(spaces: Fixture, clock: list[float]) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    settle(clock)
     before = changes(owner, app)["cursor"]
 
     call(owner, app, "list", "catalog", limit=10)
@@ -113,7 +148,9 @@ def test_reads_leave_nothing_to_read(spaces: Fixture) -> None:
     assert advance(owner, app, before)["changed"] == []
 
 
-def test_a_refused_write_is_not_a_change_but_the_sequence_still_answers(spaces: Fixture) -> None:
+def test_a_refused_write_is_not_a_change_but_the_sequence_still_answers(
+    spaces: Fixture, clock: list[float]
+) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
@@ -128,6 +165,7 @@ def test_a_refused_write_is_not_a_change_but_the_sequence_still_answers(spaces: 
         if_version=stale,
         operation_id="o2",
     )
+    settle(clock)
     before = changes(owner, app)["cursor"]
 
     with pytest.raises(Conflict):
@@ -172,7 +210,9 @@ def test_a_guarded_write_moves_the_collection_it_writes(spaces: Fixture) -> None
     assert advance(owner, app, before)["changed"] == ["catalog"]
 
 
-def test_scopes_do_not_leak_between_shared_and_viewer_collections(spaces: Fixture) -> None:
+def test_scopes_do_not_leak_between_shared_and_viewer_collections(
+    spaces: Fixture, clock: list[float]
+) -> None:
     owner = spaces.service(1)
     app = publish(owner)  # progress is a viewer collection, catalog is shared
     spaces.access.share(app, 2, READ)
@@ -185,6 +225,7 @@ def test_scopes_do_not_leak_between_shared_and_viewer_collections(spaces: Fixtur
     assert advance(owner, app, owner_start)["changed"] == []
     assert advance(reader, app, reader_start)["changed"] == ["progress"]
 
+    settle(clock)
     owner_mid = changes(owner, app)["cursor"]
     reader_mid = changes(reader, app)["cursor"]
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
@@ -193,31 +234,26 @@ def test_scopes_do_not_leak_between_shared_and_viewer_collections(spaces: Fixtur
     assert advance(owner, app, owner_mid)["changed"] == ["catalog"]
 
 
-def test_a_reader_far_behind_is_told_to_resync(spaces: Fixture, monkeypatch) -> None:
-    monkeypatch.setattr(changes_module, "CHANGE_RETENTION", 3)
+def test_a_reader_far_behind_is_told_to_resync(spaces: Fixture, clock: list[float]) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     old = changes(owner, app)["cursor"]
-    for number in range(4):
-        call(
-            owner,
-            app,
-            "create",
-            "catalog",
-            id=f"c{number}",
-            value={"title": "A"},
-            operation_id=f"o{number}",
-        )
+    call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
+    clock[0] += (
+        changes_module.CHANGE_RETENTION_BUCKETS + 1
+    ) * changes_module.CHANGE_BUCKET_SECONDS
 
     answer = changes(owner, app, old)
 
     assert answer["resync"] is True
     assert answer["changed"] == []
-    # The resync cursor is the current end, so the next read is quiet.
+    # The resync cursor is the current bucket, so the next read is quiet.
     assert changes(owner, app, answer["cursor"])["changed"] == []
 
 
-def test_a_long_backlog_is_read_one_page_at_a_time(spaces: Fixture, monkeypatch) -> None:
+def test_a_backlog_larger_than_one_read_is_answered_with_resync(
+    spaces: Fixture, monkeypatch
+) -> None:
     monkeypatch.setattr(changes_module, "CHANGE_PAGE", 2)
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
@@ -226,12 +262,10 @@ def test_a_long_backlog_is_read_one_page_at_a_time(spaces: Fixture, monkeypatch)
     call(owner, app, "create", "progress", id="p1", value={"state": "a"}, operation_id="o2")
     call(owner, app, "create", "catalog", id="c2", value={"title": "B"}, operation_id="o3")
 
-    first = changes(owner, app, start)
-    assert first["more"] is True
-    assert first["changed"] == ["catalog", "progress"]
-    rest = advance(owner, app, first["cursor"])
-    assert rest["more"] is False
-    assert rest["changed"] == ["catalog"]
+    answer = changes(owner, app, start)
+
+    assert answer["resync"] is True
+    assert changes(owner, app, answer["cursor"])["changed"] == []
 
 
 def test_a_cursor_from_another_space_is_answered_with_resync(spaces: Fixture) -> None:
@@ -244,12 +278,15 @@ def test_a_cursor_from_another_space_is_answered_with_resync(spaces: Fixture) ->
     assert changes(owner, app, "not-a-cursor")["resync"] is True
 
 
-def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(spaces: Fixture) -> None:
+def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
+    spaces: Fixture, clock: list[float]
+) -> None:
     owner = spaces.service(1)
     app = publish(owner)  # progress is viewer-scoped, so both sequences are read
     call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
 
-    for cursor in (f"c1.{app['id']}.999999.0", f"c1.{app['id']}.0.999999"):
+    settle(clock)
+    for cursor in (f"c2.{app['id']}.999999.0", f"c2.{app['id']}.0.999999"):
         answer = changes(owner, app, cursor)
         assert answer["resync"] is True
         # The resync cursor is the current end, and writes after it are reported again.
@@ -290,12 +327,11 @@ def test_a_write_that_crashes_after_its_note_leaves_a_harmless_extra_change(
     assert call(owner, app, "get", "catalog", id="c1") is None
 
 
-def test_a_reader_that_consumes_a_note_before_its_commit_misses_the_change(
+def test_a_reader_that_consumes_a_note_before_its_commit_still_sees_the_change(
     spaces: Fixture,
 ) -> None:
-    """The known race: the feed can be read past a note before its write commits.
-
-    The write is still delivered by the 60 s safety read (a list), not by the change feed.
+    """The race that a note-before-commit allows: the reader reads past the note before the
+    write commits. The next read re-checks the bucket the note is in, so the write is reported.
     """
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
@@ -314,51 +350,79 @@ def test_a_reader_that_consumes_a_note_before_its_commit_misses_the_change(
         spaces.store.before_create = None
 
     assert seen_mid_write["answer"]["changed"] == ["catalog"]
-    # Advanced past the note: the feed does not report the write again.
-    assert advance(owner, app, seen_mid_write["cursor"])["changed"] == []
-    # The safety read is a full list, and it returns the committed record.
-    listed = call(owner, app, "list", "catalog", limit=10)["items"]
-    assert [item["id"] for item in listed] == ["c1"]
+    assert advance(owner, app, seen_mid_write["cursor"])["changed"] == ["catalog"]
 
 
-def test_notes_are_numbered_in_order_and_the_end_is_found(tmp_path) -> None:
+def test_notes_in_one_bucket_are_read_back(tmp_path, clock: list[float]) -> None:
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")
-    files = store.space_files(space.id)
-    log = ChangeLog(files, "data")
+    log = ChangeLog(store.space_files(space.id), "data")
 
     for collection in ("catalog", "progress", "catalog"):
         log.note(collection)
 
-    assert log.end() == 3
-    assert log.read(0).collections == frozenset({"catalog", "progress"})
-    assert log.read(3).collections == frozenset()
+    assert log.read(ChangeLog.current_bucket()).collections == frozenset({"catalog", "progress"})
 
 
-def test_a_note_retries_past_a_slot_another_writer_took_first(tmp_path) -> None:
+def test_a_write_stamped_a_bucket_late_is_still_reported(tmp_path, clock: list[float]) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = store.space_files(space.id)
+    reader_bucket = ChangeLog.current_bucket()
+    clock[0] -= changes_module.CHANGE_BUCKET_SECONDS  # the writer's clock is one bucket behind
+    ChangeLog(files, "data").note("catalog")
+    clock[0] += changes_module.CHANGE_BUCKET_SECONDS
+
+    assert ChangeLog(files, "data").read(reader_bucket).collections == frozenset({"catalog"})
+
+
+def test_probes_per_note_do_not_grow_with_the_history(tmp_path, clock: list[float]) -> None:
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    space = store.create("alice@example.com", "Board")
+    files = CountingFiles(store.space_files(space.id))
+    log = ChangeLog(files, "data")
+    log.note("catalog")
+    files.reads = 0
+    log.note("catalog")
+    early = files.reads
+    for _ in range(300):
+        log.note("catalog")
+    files.reads = 0
+    log.note("catalog")
+    late = files.reads
+
+    # A fixed bound: the bisection over one bucket, whatever the entries already there.
+    assert early <= 12
+    assert late <= 12
+
+
+def test_a_note_retries_past_a_slot_another_writer_took_first(
+    tmp_path, clock: list[float]
+) -> None:
     store = LocalSpaceStore(str(tmp_path / "spaces"))
     space = store.create("alice@example.com", "Board")
     files = store.space_files(space.id)
     writer = ChangeLog(files, "data")
-    writer.note("catalog")  # entry 1
+    writer.note("catalog")
 
-    # Another writer takes entry 2 after this writer found the end at 1.
+    # Another writer takes the next slot after this writer found the end.
     ChangeLog(files, "data").note("progress")
-    real_end = writer.end
+    real_end = writer._end
     stale_once = [True]
 
-    def first_probe_is_stale(known: int = 0) -> int:
+    def first_probe_is_stale(bucket: int) -> int:
         if stale_once[0]:
             stale_once[0] = False
             return 1
-        return real_end(known)
+        return real_end(bucket)
 
-    writer.end = first_probe_is_stale  # type: ignore[method-assign]
-    writer.note("catalog")  # must take entry 3 after losing entry 2
+    writer._end = first_probe_is_stale  # type: ignore[method-assign]
+    writer.note("catalog")
 
-    fresh = ChangeLog(files, "data")
-    assert fresh.end() == 3
-    assert fresh.read(0).collections == frozenset({"catalog", "progress"})
+    reader = ChangeLog(files, "data")
+    assert reader.read(ChangeLog.current_bucket()).collections == frozenset(
+        {"catalog", "progress"}
+    )
 
 
 def test_a_write_whose_change_note_loses_every_slot_is_refused_and_can_be_retried(
@@ -393,4 +457,5 @@ def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
 
     untracked.create("settings", "current", {"a": 1}, "o1", "alice@example.com")
 
-    assert ChangeLog(files, "state").end() == 0
+    with pytest.raises(NotFound):
+        files.list_paths("state/.changes")

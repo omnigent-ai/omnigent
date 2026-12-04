@@ -2659,8 +2659,8 @@ class SpaceService:
         viewer_log = ChangeLog(self._own(space), VIEWER_DATA_ROOT) if viewer_names else None
         positions = decode_cursor(params.get("since"), space.id)
         if positions is None:
-            shared_last = shared_log.end()
-            viewer_last = viewer_log.end() if viewer_log is not None else 0
+            shared_last = ChangeLog.current_bucket()
+            viewer_last = ChangeLog.current_bucket() if viewer_log is not None else 0
             return _changes_answer(
                 space.id, shared_last, viewer_last, set(), resync=True, more=False
             )

@@ -1,26 +1,26 @@
-"""A space's change sequence: which collections its data writes moved, in order.
+"""A space's change log: which collections its data writes moved, by wall-clock bucket.
 
-Each store root a data read or write goes through keeps one create-only sequence under
-``<root>/.changes/``. Entry ``N`` names the collection that the N-th write moved. Readers
-ask "what moved since my cursor?" and get the collection names back, so a client re-reads
-only what changed. The sequence lives in the store's files, not in process memory, so any
-replica answers for a write made on another one.
+Each store root a data read or write goes through keeps create-only entries under
+``<root>/.changes/<bucket>/``. A bucket is a 10 s wall-clock window and holds at most
+:data:`CHANGE_PER_BUCKET` entries, numbered from 1; an entry names the collection a write
+moved. A write notes its entry before the revision commits, so a crash in between leaves
+an extra read, never a commit no reader can learn of. A write finds the end of its own
+bucket with a fixed number of probes, so its cost does not grow with the history.
 
-Writes note their entry first, under the record's lock, and the revision commits after it.
-A crash in between leaves a change nobody made, which costs one extra read, and never a
-commit that no reader can learn of. Concurrent writers take the next free number, as the
-collection's order does (see :mod:`omnigent.spaces.documents`).
+A reader asks "what moved since my cursor?". It reads the buckets from its cursor (less
+:data:`CHANGE_LAG_BUCKETS`, so writes stamped with a slightly late clock, or committed after
+an earlier read, are seen again) up to the current bucket, and answers with the collection
+names. Each read examines a bounded number of entries; a cursor further behind than
+:data:`CHANGE_RETENTION_BUCKETS`, or a read that would examine more than :data:`CHANGE_PAGE`
+entries, gets ``resync``.
 
-Retention is a window on what a reader can be sent, not a deletion: a cursor further behind
-than :data:`CHANGE_RETENTION` entries gets ``resync``, and the reader re-reads everything.
-Entries are not removed, because a reader finds the end of the sequence by probing for
-entries that exist (numbering has no gaps), and a removed prefix would look like an empty
-sequence.
+Entries are not removed, so the log grows with writes, as revisions already do.
 """
 
 from __future__ import annotations
 
 import posixpath
+import time
 from dataclasses import dataclass
 from typing import Final
 
@@ -28,32 +28,40 @@ from omnigent.stores.space_store import Conflict, CorruptData, NotFound, SpaceFi
 
 __all__ = [
     "CHANGE_PAGE",
-    "CHANGE_RETENTION",
+    "CHANGE_PER_BUCKET",
+    "CHANGE_RETENTION_BUCKETS",
     "ChangeBatch",
     "ChangeLog",
     "decode_cursor",
     "encode_cursor",
 ]
 
-# Entries per directory of a sequence.
-CHANGE_PER_SEGMENT: Final = 1000
-# Entries one read returns; a reader with more behind it is told ``more``.
+CHANGE_BUCKET_SECONDS: Final = 10
+# Entries one bucket holds; a write that finds its bucket full takes the next bucket.
+CHANGE_PER_BUCKET: Final = 1024
+# Buckets before the cursor's that every read re-checks, for clock skew and late commits.
+CHANGE_LAG_BUCKETS: Final = 1
+# A cursor further behind than this many buckets gets resync.
+CHANGE_RETENTION_BUCKETS: Final = 60
+# Entries one read may examine; more gets resync.
 CHANGE_PAGE: Final = 500
-# A reader this many entries behind (or more) is told to resync rather than read them.
-CHANGE_RETENTION: Final = 2000
 _APPEND_ATTEMPTS: Final = 16
-_CURSOR_PREFIX: Final = "c1"
+_CURSOR_PREFIX: Final = "c2"
+
+
+def _wall_clock() -> float:
+    return time.time()
 
 
 @dataclass(frozen=True)
 class ChangeBatch:
-    """What a reader learned from one sequence.
+    """What a reader learned from one log.
 
-    :param collections: Names the writes after the reader's cursor moved, up to ``last``.
-    :param last: The sequence number the reader has now seen through.
-    :param more: Entries follow ``last``; read again from it.
-    :param resync: The reader is too far behind to be sent names. ``last`` is the current
-        end; the reader must re-read everything, which covers every write before it.
+    :param collections: Names the writes in the re-checked buckets moved.
+    :param last: The bucket the reader has now read through; its next cursor.
+    :param more: Always ``False``; kept so the answer's shape stays the same.
+    :param resync: The reader is too far behind, or examined too much. ``last`` is the current
+        bucket; the reader must re-read everything, which covers every write before it.
     """
 
     collections: frozenset[str]
@@ -63,98 +71,89 @@ class ChangeBatch:
 
 
 class ChangeLog:
-    """The create-only change sequence of one store root (see the module docstring)."""
+    """The bucketed change log of one store root (see the module docstring)."""
 
     def __init__(self, files: SpaceFiles, root: str) -> None:
         self._files = files
         self._root = root
 
-    def _path(self, number: int) -> str:
-        segment = (number - 1) // CHANGE_PER_SEGMENT + 1
-        return f"{self._root}/.changes/s{segment:08d}/{number:08d}.json"
+    @staticmethod
+    def current_bucket() -> int:
+        return int(_wall_clock() // CHANGE_BUCKET_SECONDS)
 
-    def _present(self, number: int) -> bool:
+    def _path(self, bucket: int, slot: int) -> str:
+        return f"{self._root}/.changes/{bucket:012d}/{slot:05d}.json"
+
+    def _present(self, bucket: int, slot: int) -> bool:
         try:
-            self._files.read_json(self._path(number))
+            self._files.read_json(self._path(bucket, slot))
         except NotFound:
             return False
         return True
 
-    def _collection_at(self, number: int) -> str | None:
-        try:
-            raw = self._files.read_json(self._path(number))
-        except NotFound:
-            return None
+    def _collection_at(self, bucket: int, slot: int) -> str:
+        raw = self._files.read_json(self._path(bucket, slot))
         collection = raw.get("collection")
         if not isinstance(collection, str) or not collection:
-            raise CorruptData(f"change {number} is damaged", collection=None)
+            raise CorruptData(f"change {bucket}/{slot} is damaged", collection=None)
         return collection
 
-    def end(self, known: int = 0) -> int:
-        """The last entry's number (0 when there are none), given that entries 1..*known*
-        exist. Probes 1, 2, 4, ... then bisects, so it costs about ``2 * log2(entries)`` reads."""
-        low = known
-        high = low + 1
-        while self._present(high):
-            low, high = high, high * 2
+    def _end(self, bucket: int) -> int:
+        """How many entries the bucket holds: a fixed ``log2(CHANGE_PER_BUCKET)`` probes."""
+        if not self._present(bucket, 1):
+            return 0
+        low, high = 1, CHANGE_PER_BUCKET + 1
         while high - low > 1:
             middle = (low + high) // 2
-            if self._present(middle):
+            if self._present(bucket, middle):
                 low = middle
             else:
                 high = middle
         return low
 
     def note(self, collection: str) -> None:
-        """Append an entry naming *collection*; a writer that loses a slot takes the next."""
-        end = self.end()
+        """Append an entry naming *collection* to the current bucket (or the next one, if full)."""
+        bucket = self.current_bucket()
         for _attempt in range(_APPEND_ATTEMPTS):
-            path = self._path(end + 1)
+            end = self._end(bucket)
+            if end >= CHANGE_PER_BUCKET:
+                bucket += 1
+                continue
+            path = self._path(bucket, end + 1)
             try:
                 self._files.mkdirs(posixpath.dirname(path))
                 self._files.create_json(path, {"collection": collection})
                 return
             except Conflict:
-                # The entry after *end* exists now, so the end is at least that far.
-                end = max(end + 1, self.end(known=end + 1))
-            except NotFound:
-                # The space this scope belongs to was deleted while it was written.
-                raise
+                # Another writer took the slot after the end was found; find the new end.
+                continue
         raise Conflict("change log is busy; retry shortly", reason="concurrent_write")
 
     def read(self, after: int) -> ChangeBatch:
-        """The collections moved by entries ``after + 1`` onwards, up to one page.
-
-        Costs one read when nothing has moved, which is the common case for a reader that
-        polls.
-        """
-        if not self._present(after + 1):
-            # Entries are never removed, so a position whose entry is missing lies past the end.
-            if after > 0 and not self._present(after):
-                return ChangeBatch(frozenset(), self.end(), more=False, resync=True)
-            return ChangeBatch(frozenset(), after, more=False, resync=False)
-        if self._present(after + CHANGE_RETENTION):
-            return ChangeBatch(
-                frozenset(), self.end(known=after + CHANGE_RETENTION), more=False, resync=True
-            )
+        """The collections moved since bucket *after*, re-checking the lag buckets before it."""
+        now = self.current_bucket()
+        if after > now + 1 or now - after > CHANGE_RETENTION_BUCKETS:
+            return ChangeBatch(frozenset(), now, more=False, resync=True)
         names: set[str] = set()
-        number = after
-        while number - after < CHANGE_PAGE:
-            collection = self._collection_at(number + 1)
-            if collection is None:
-                return ChangeBatch(frozenset(names), number, more=False, resync=False)
-            names.add(collection)
-            number += 1
-        return ChangeBatch(frozenset(names), number, more=self._present(number + 1), resync=False)
+        examined = 0
+        # Up to now + 1: a writer whose clock is ahead, or whose bucket filled, may write there.
+        for bucket in range(max(after - CHANGE_LAG_BUCKETS, 0), now + 2):
+            end = self._end(bucket)
+            examined += end
+            if examined > CHANGE_PAGE:
+                return ChangeBatch(frozenset(), now, more=False, resync=True)
+            for slot in range(1, end + 1):
+                names.add(self._collection_at(bucket, slot))
+        return ChangeBatch(frozenset(names), now, more=False, resync=False)
 
 
 def encode_cursor(space_id: str, shared: int, viewer: int) -> str:
-    """The opaque cursor a change read answers with: the positions of both scopes' sequences."""
+    """The opaque cursor a change read answers with: the buckets both scopes were read through."""
     return f"{_CURSOR_PREFIX}.{space_id}.{shared}.{viewer}"
 
 
 def decode_cursor(cursor: object, space_id: str) -> tuple[int, int] | None:
-    """The positions a cursor holds, or ``None`` when it is not one this space issued.
+    """The buckets a cursor holds, or ``None`` when it is not one this space issued.
 
     A cursor from another space, or a malformed one, is answered with ``resync``.
     """
@@ -163,10 +162,6 @@ def decode_cursor(cursor: object, space_id: str) -> tuple[int, int] | None:
     parts = cursor.split(".")
     if len(parts) != 4 or parts[0] != _CURSOR_PREFIX or parts[1] != space_id:
         return None
-    try:
-        shared, viewer = int(parts[2]), int(parts[3])
-    except ValueError:
+    if not (parts[2].isdigit() and parts[3].isdigit()):
         return None
-    if shared < 0 or viewer < 0 or not parts[2].isdigit() or not parts[3].isdigit():
-        return None
-    return shared, viewer
+    return int(parts[2]), int(parts[3])
