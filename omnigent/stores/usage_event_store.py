@@ -27,6 +27,8 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "role.created": frozenset(),
     "role.updated": frozenset({"fields"}),
     "role.deleted": frozenset(),
+    "role.retired": frozenset(),
+    "role.restored": frozenset(),
     "board.read": frozenset({"action"}),
     # One priced turn's cost in micro-dollars, so spend can be split by when it happened.
     "cost.recorded": frozenset({"micros"}),

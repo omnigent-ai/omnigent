@@ -157,6 +157,54 @@ async def test_recording_points_feed_telemetry(
     assert owner_row["messages_to_lead"] == 1
 
 
+async def test_every_role_change_records_its_event(
+    multi_user_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    multi_user_app: FastAPI,  # noqa: F811 - imported fixture
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Creating, editing, retiring, restoring and deleting a role each record one event."""
+    owner = _as_user(OWNER)
+    created = (
+        await multi_user_client.post("/v1/projects", json={"name": "Roles"}, headers=owner)
+    ).json()
+    roles = f"/v1/projects/{created['id']}/identities"
+    role = (
+        await multi_user_client.post(
+            roles, json={"name": "PM", "instructions": "x"}, headers=owner
+        )
+    ).json()
+    steps = [
+        ("PATCH", f"{roles}/{role['id']}", {"name": "Planner"}),
+        ("POST", f"{roles}/{role['id']}/retire", {"reason": "Done for now"}),
+        ("POST", f"{roles}/{role['id']}/restore", None),
+        ("DELETE", f"{roles}/{role['id']}", None),
+    ]
+    with caplog.at_level("WARNING", logger="omnigent.server.usage_events"):
+        for method, url, body in steps:
+            response = await multi_user_client.request(method, url, json=body, headers=owner)
+            assert response.status_code == 200, response.text
+    assert "Couldn't record usage event" not in caplog.text
+
+    store: UsageEventStore = multi_user_app.state.usage_events
+    names = ["role.created", "role.updated", "role.retired", "role.restored", "role.deleted"]
+    events = store.events(created["id"], since_epoch=None, names=names)
+    # Events in the same second have no set order.
+    recorded = sorted(
+        (
+            (names.index(event.name), event.subject_id, event.user_id, event.props)
+            for event in events
+        ),
+        key=lambda row: row[0],
+    )
+    assert recorded == [
+        (0, role["id"], OWNER, {}),
+        (1, role["id"], OWNER, {"fields": ["name"]}),
+        (2, role["id"], OWNER, {}),
+        (3, role["id"], OWNER, {}),
+        (4, role["id"], OWNER, {}),
+    ]
+
+
 async def test_session_started_records_project_sessions_only(
     multi_user_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
     multi_user_app: FastAPI,  # noqa: F811 - imported fixture
