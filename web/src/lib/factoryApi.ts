@@ -147,6 +147,44 @@ export interface FactoryKpiValues {
   skipped_by_source: Record<string, number>;
 }
 
+export interface FactoryMergedPr {
+  v: 1;
+  url: string;
+  merged_at: number | null;
+  session_id: string | null;
+  ticket_ids: string[];
+  ticket_count: number;
+}
+
+export interface FactoryPrRefresh {
+  complete: boolean;
+  generation?: string;
+  refreshed_at?: number;
+  count?: number;
+  skipped_invalid_urls?: number;
+}
+
+export interface FactoryMetricPage<T> {
+  items: T[];
+  next_cursor: string | null;
+  unreadable: number;
+}
+
+export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
+  refresh: FactoryPrRefresh | null;
+}
+
+/** Caller-reported commit counts, independent of the merged-PR index. */
+export interface FactoryCommitLineStats {
+  v: 1;
+  sha: string;
+  added: number;
+  removed: number;
+  raw_added: number;
+  raw_removed: number;
+  files: number;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -302,6 +340,8 @@ export const factoryKeys = {
     ["factory", projectId, "kpi-values", days] as const,
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
+  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
+  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
@@ -412,6 +452,30 @@ export function getFactoryKpiValues(
   signal?: AbortSignal,
 ): Promise<FactoryKpiValues> {
   return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+}
+
+export function listFactoryMergedPrs(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMergedPrPage> {
+  return request(projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: 50 })}`), {
+    signal,
+  });
+}
+
+export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrRefresh> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+}
+
+export function listFactoryLineStats(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
+  return request(projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: 50 })}`), {
+    signal,
+  });
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */

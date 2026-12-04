@@ -761,6 +761,7 @@ describe("Factory project spend", () => {
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     },
   );
 

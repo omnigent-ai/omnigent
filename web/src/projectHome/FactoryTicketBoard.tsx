@@ -48,6 +48,7 @@ import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectInsights } from "./FactoryProjectInsights";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
+import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
 import { FactoryNewTicketDialog, FactoryNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
@@ -322,6 +323,11 @@ function FactoryProjectHome({
                     <FactoryProjectSpend projectId={projectId} />
                     <FactoryProjectInsights projectId={projectId} />
                     <FactoryProjectKpiValues key={projectId} projectId={projectId} />
+                    <FactoryProjectPrMetrics
+                      key={projectId}
+                      projectId={projectId}
+                      permissionLevel={level}
+                    />
                   </>
                 ) : null
               }
