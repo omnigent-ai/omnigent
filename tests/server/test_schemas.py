@@ -1035,6 +1035,22 @@ def test_session_metadata_host_type_defaults_external() -> None:
     assert SessionCreateMetadata().host_type == "external"
 
 
+@pytest.mark.parametrize("flag", ["is_meta", "user_authored"])
+def test_session_metadata_refuses_server_only_flag_on_initial_input(flag: str) -> None:
+    """
+    Multipart create metadata is a public boundary, so its ``initial_input``
+    cannot set the server-only message flags, the same as the JSON create.
+    """
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    initial_input = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}], flag: True},
+    }
+    with pytest.raises(ValidationError, match=flag):
+        SessionCreateMetadata(host_type="managed", initial_input=initial_input)
+
+
 _MANAGED_HOST_ID = "0123456789abcdef0123456789abcdef"
 
 

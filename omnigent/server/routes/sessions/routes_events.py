@@ -1607,7 +1607,8 @@ def register_events_routes(
         # authorship flags on a message. A saved startup input was checked when it was saved.
         if body.type == "message" and not isinstance(request, StartupInputContext):
             server_only_flags = client_set_server_only_flags(body.data)
-            if server_only_flags and not _has_bound_runner_authority(request, conv):
+            # Runner authority: an allow-listed tunnel token, or one bound to this session.
+            if server_only_flags and not _has_runner_created_by_authority(request, conv):
                 raise OmnigentError(
                     server_only_flags_error(server_only_flags), code=ErrorCode.INVALID_INPUT
                 )
