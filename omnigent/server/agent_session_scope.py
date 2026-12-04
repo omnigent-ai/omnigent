@@ -190,7 +190,7 @@ class AgentSessionScope:
         """The owner of *project_id*, looked up once per request."""
         key = f"project_owner:{normalize_uuid(project_id)}"
         if key not in cache:
-            cache[key] = project_owner(self._projects, project_id)
+            cache[key] = project_owner(self._projects, project_id, self._auth_provider)
         return cache[key]
 
     def _owner(self, connection: HTTPConnection) -> str | None:

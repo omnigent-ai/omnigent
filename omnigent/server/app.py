@@ -3243,6 +3243,7 @@ def create_app(
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
+            auth_provider=auth_provider,
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),

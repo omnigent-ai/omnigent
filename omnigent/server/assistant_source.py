@@ -16,7 +16,7 @@ from starlette.requests import HTTPConnection
 
 from omnigent.entities import Project
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.assistant_sessions import assistant_sessions
+from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import resolve_agent_origin
 from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
@@ -59,28 +59,36 @@ def assistant_source(connection: HTTPConnection) -> str | None:
         return None
     (session_id,) = origin.session_ids
     owner = assistant_sessions(connection.app).owner_of(session_id)
-    return owner if owner is not None and owner == caller else None
+    # Otto's owner is canonical; compare it with the caller's canonical form.
+    if owner is None or owner != assistant_owner_id(auth_provider, caller):
+        return None
+    return owner
 
 
 def assistant_may_use_project(connection: HTTPConnection, project_id: str) -> bool:
     """Whether the verified Otto request may use *project_id*: only a project its owner owns."""
     owner = assistant_source(connection)
-    projects = getattr(connection.app.state, "project_store", None)
-    return owner is not None and project_owner(projects, project_id) == owner
+    state = connection.app.state
+    projects = getattr(state, "project_store", None)
+    auth_provider = getattr(state, "auth_provider", None)
+    return owner is not None and project_owner(projects, project_id, auth_provider) == owner
 
 
-def project_owner(projects: ProjectStore | None, project_id: str | None) -> str | None:
-    """The owner of *project_id*, whoever asks, or ``None`` when there is no such project."""
+def project_owner(
+    projects: ProjectStore | None, project_id: str | None, auth_provider: AuthProvider | None
+) -> str | None:
+    """The canonical owner of *project_id*, whoever asks, or ``None`` when there is none."""
     if projects is None or not project_id:
         return None
     key = normalize_uuid(project_id)
     project = projects.get_for_access([key]).get(key)
-    return None if project is None else owner_of_project(project)
+    return None if project is None else owner_of_project(project, auth_provider)
 
 
-def owner_of_project(project: Project) -> str:
-    """Who owns *project*. With sign-in off a project has no owner: the local person does."""
-    return project.user_id or RESERVED_USER_LOCAL
+def owner_of_project(project: Project, auth_provider: AuthProvider | None) -> str:
+    """Who owns *project*, in the canonical form Otto's owner uses. With sign-in off a
+    project has no owner: the local person does."""
+    return assistant_owner_id(auth_provider, project.user_id)
 
 
 def _caller(connection: HTTPConnection, auth_provider: AuthProvider | None) -> str | None:

@@ -270,10 +270,12 @@ class FactoryRuntime:
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
         assistant_sessions: Callable[[], AssistantSessions] | None = None,
+        auth_provider: AuthProvider | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self._assistant_sessions = assistant_sessions
+        self._auth_provider = auth_provider
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -865,7 +867,9 @@ class FactoryRuntime:
         source = self._sessions.get_conversation(source_session_id) if self._sessions else None
         if source is None or (
             source.project_id != project.id
-            and not self._assistant_of_project(source_session_id, owner_of_project(project))
+            and not self._assistant_of_project(
+                source_session_id, owner_of_project(project, self._auth_provider)
+            )
         ):
             raise OmnigentError(
                 "Only an agent working in this project can start its identities' sessions",
@@ -1122,7 +1126,7 @@ class FactoryRuntime:
         if conversation is None or (
             parse_id(conversation.project_id) != parse_id(project_id)
             and not self._assistant_of_project(
-                session_id, project_owner(self._project_store, project_id)
+                session_id, project_owner(self._project_store, project_id, self._auth_provider)
             )
         ):
             return None
