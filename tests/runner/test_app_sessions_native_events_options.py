@@ -5006,6 +5006,16 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
             if cancel_phase == "dispatch":
                 with pytest.raises(TimeoutError):
                     await asyncio.wait_for(asyncio.shield(cancel_task), timeout=0.05)
+                late = await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "sys_session_compact", "arguments": {}},
+                    },
+                )
+                assert json.loads(late.json()["result"]["output"])["error"] == (
+                    "Compaction is being cancelled."
+                )
             else:
                 await asyncio.wait_for(asyncio.shield(cancel_task), timeout=2)
 
@@ -5029,6 +5039,8 @@ async def test_cancelling_dispatched_native_compaction_keeps_ingest_gate(
             delivered = await asyncio.wait_for(message_task, timeout=2)
             assert delivered.status_code == 202, delivered.text
             await poll_until_async(lambda: session_id not in app.state.active_turns, timeout_s=3)
+            assert not app.state.session_compaction.has_pending
+            assert app.state.session_compaction.request(session_id)["status"] == "queued"
         finally:
             finish.set()
             if held_cond is not None:

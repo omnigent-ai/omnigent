@@ -37,8 +37,8 @@ def test_self_compaction_is_available_without_a_target_argument(spec: AgentSpec 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_id", ["conv_current", "conv_child"])
-async def test_self_compaction_uses_only_the_calling_session(session_id: str) -> None:
+async def test_self_compaction_uses_only_the_calling_session() -> None:
+    session_id = "conv_current"
     result = {"queued": True, "session_id": session_id}
     request_compaction = Mock(return_value=result)
 

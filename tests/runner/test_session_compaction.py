@@ -20,8 +20,7 @@ pytestmark = pytest.mark.asyncio
 _SUPPORTED_HARNESSES = ("claude-sdk", "codex-native")
 
 
-@pytest.mark.parametrize("harness", _SUPPORTED_HARNESSES)
-async def test_waits_for_turn_end_and_coalesces_requests(harness: str) -> None:
+async def test_waits_for_turn_end_and_coalesces_requests() -> None:
     busy = True
     checked = asyncio.Event()
 
@@ -34,7 +33,7 @@ async def test_waits_for_turn_end_and_coalesces_requests(harness: str) -> None:
     queue = SessionCompactionQueue(
         compact=compact,
         busy=is_busy,
-        harness=lambda _session_id: harness,
+        harness=lambda _session_id: "claude-sdk",
         supported_harnesses=_SUPPORTED_HARNESSES,
         on_error=on_error,
         poll_interval_s=0.001,

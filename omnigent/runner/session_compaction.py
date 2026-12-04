@@ -68,7 +68,10 @@ class SessionCompactionQueue:
                 "session_id": session_id,
                 "error": "Compaction is unavailable for this harness.",
             }
-        already_queued = session_id in self._tasks
+        pending = self._tasks.get(session_id)
+        if pending is not None and pending.cancelling():
+            return {"session_id": session_id, "error": "Compaction is being cancelled."}
+        already_queued = pending is not None
         if not already_queued:
             self._tasks[session_id] = asyncio.create_task(
                 self._run(session_id), name=f"session-compact-{session_id}"
@@ -116,15 +119,19 @@ class SessionCompactionQueue:
 
     async def cancel(self, session_id: str) -> None:
         """Cancel and await a session's queued or dispatching compaction."""
-        task = self._tasks.pop(session_id, None)
+        task = self._tasks.get(session_id)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if self._tasks.get(session_id) is task:
+                self._tasks.pop(session_id, None)
 
     async def cancel_all(self) -> None:
         """Cancel and await every retained compaction task during shutdown."""
-        tasks = list(self._tasks.values())
-        self._tasks.clear()
-        for task in tasks:
+        tasks = dict(self._tasks)
+        for task in tasks.values():
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        for session_id, task in tasks.items():
+            if self._tasks.get(session_id) is task:
+                self._tasks.pop(session_id, None)
