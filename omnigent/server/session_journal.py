@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -99,10 +99,20 @@ _stores: dict[str, SessionJournalStore] = {}
 _stores_lock = threading.Lock()
 
 
-def clear_store_cache(database_uri: str) -> None:
-    """Forget the cached store for a database being closed."""
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
     with _stores_lock:
-        _stores.pop(database_uri, None)
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
 
 
 class WorkflowNotFoundError(OmnigentError):

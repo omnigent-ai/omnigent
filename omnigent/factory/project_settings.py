@@ -357,7 +357,9 @@ class SqlAlchemyFactorySettingsStore:
         with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(
-                    select(SqlProjectIdentity.project_id).where(
+                    select(SqlProjectIdentity.project_id)
+                    .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
                         SqlProjectIdentity.workspace_id == current_workspace_id(),
                         SqlProjectIdentity.project_id.in_(candidates),
                         SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
