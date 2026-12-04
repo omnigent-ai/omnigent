@@ -76,6 +76,11 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 # monkeypatch.delenv-ing this var.
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
+# Keep no poll responses between requests: many tests change state outside HTTP
+# (stores, in-memory registries) and read it back at once. The cache's own tests
+# pass a time limit explicitly.
+os.environ.setdefault("OMNIGENT_POLL_CACHE_TTL_S", "0")
+
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
 from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402
 from tests import _model_pools  # noqa: E402

@@ -162,3 +162,234 @@ def test_the_setting_turns_it_off(monkeypatch: pytest.MonkeyPatch, value: str) -
     assert not single_flight_enabled()
     monkeypatch.delenv(SINGLE_FLIGHT_ENV)
     assert single_flight_enabled()
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _cached_app(
+    calls: list[str], clock: _Clock, ttl_s: float = 3.0, gate: asyncio.Event | None = None
+) -> Starlette:
+    async def read(request: Request) -> Response:
+        calls.append(f"{request.headers.get('x-forwarded-email', '')} {request.url.path}")
+        if gate is not None:
+            await gate.wait()
+        return JSONResponse({"n": len(calls), "viewer": request.headers.get("x-forwarded-email")})
+
+    async def write(request: Request) -> Response:
+        return JSONResponse({"ok": True})
+
+    app = Starlette(
+        routes=[
+            Route("/v1/projects/{project}/identities", read),
+            Route("/v1/projects/{project}/tickets", write, methods=["POST"]),
+            Route("/v1/sessions/{session}/events", write, methods=["POST"]),
+        ]
+    )
+    app.add_middleware(PollSingleFlightMiddleware, ttl_s=ttl_s, clock=clock)
+    return app
+
+
+def _client(app: Starlette) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+ALICE = {"X-Forwarded-Email": "alice@example.com"}
+BOB = {"X-Forwarded-Email": "bob@example.com"}
+
+
+def test_a_repeat_read_within_the_ttl_is_served_kept_then_recomputed() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> list[int]:
+        async with _client(_cached_app(calls, clock)) as client:
+            first = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            clock.now += 2
+            second = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            clock.now += 2
+            third = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            return [first.json()["n"], second.json()["n"], third.json()["n"]]
+
+    assert asyncio.run(run()) == [1, 1, 2]
+
+
+def test_writes_from_the_same_caller_or_project_make_kept_reads_stale() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> list[int]:
+        async with _client(_cached_app(calls, clock)) as client:
+            seen = []
+            read = lambda who: client.get("/v1/projects/p1/identities", headers=who)  # noqa: E731
+            seen.append((await read(ALICE)).json()["n"])  # computed
+            # Alice writes somewhere else entirely: her own reads are stale.
+            await client.post("/v1/sessions/s9/events", headers=ALICE)
+            seen.append((await read(ALICE)).json()["n"])  # recomputed
+            # Bob writes to an unrelated project: Alice's kept read still holds.
+            await client.post("/v1/projects/p2/tickets", headers=BOB)
+            seen.append((await read(ALICE)).json()["n"])  # kept
+            # Bob writes to the same project: Alice's kept read is stale.
+            await client.post("/v1/projects/p1/tickets", headers=BOB)
+            seen.append((await read(ALICE)).json()["n"])  # recomputed
+            return seen
+
+    assert asyncio.run(run()) == [1, 2, 2, 3]
+
+
+def test_kept_reads_never_cross_viewers() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> tuple[str, str]:
+        async with _client(_cached_app(calls, clock)) as client:
+            await client.get("/v1/projects/p1/identities", headers=ALICE)
+            bob = await client.get("/v1/projects/p1/identities", headers=BOB)
+            alice = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            return bob.json()["viewer"], alice.json()["viewer"]
+
+    assert asyncio.run(run()) == ("bob@example.com", "alice@example.com")
+    assert calls == [
+        "alice@example.com /v1/projects/p1/identities",
+        "bob@example.com /v1/projects/p1/identities",
+    ]
+
+
+def test_a_matching_etag_gets_a_304_without_a_body() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> tuple[int, bytes, str, int]:
+        async with _client(_cached_app(calls, clock)) as client:
+            first = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            etag = first.headers["etag"]
+            again = await client.get(
+                "/v1/projects/p1/identities", headers={**ALICE, "If-None-Match": etag}
+            )
+            return (
+                again.status_code,
+                again.content,
+                again.headers.get("etag", ""),
+                first.status_code,
+            )
+
+    status, body, etag, first_status = asyncio.run(run())
+    assert (first_status, status, body) == (200, 304, b"")
+    assert etag.startswith('W/"')
+
+
+def test_a_ttl_of_zero_keeps_nothing() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> None:
+        async with _client(_cached_app(calls, clock, ttl_s=0)) as client:
+            await client.get("/v1/projects/p1/identities", headers=ALICE)
+            await client.get("/v1/projects/p1/identities", headers=ALICE)
+
+    asyncio.run(run())
+    assert len(calls) == 2
+
+
+def test_a_read_that_overlaps_a_write_is_not_kept_as_current() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+    gate = asyncio.Event()
+
+    async def run() -> int:
+        async with _client(_cached_app(calls, clock, gate=gate)) as client:
+            slow_read = asyncio.ensure_future(
+                client.get("/v1/projects/p1/identities", headers=BOB)
+            )
+            await asyncio.sleep(0.05)
+            # A write lands while the read is still building its answer.
+            await client.post("/v1/projects/p1/tickets", headers=ALICE)
+            gate.set()
+            await slow_read
+            after = await client.get("/v1/projects/p1/identities", headers=BOB)
+            return after.json()["n"]
+
+    assert asyncio.run(run()) == 2
+
+
+def _middleware(calls: list[str], clock: _Clock) -> PollSingleFlightMiddleware:
+    async def read(request: Request) -> Response:
+        calls.append(f"{request.headers.get('x-forwarded-email', '')} {request.url.path}")
+        return JSONResponse({"n": len(calls)})
+
+    async def write(request: Request) -> Response:
+        return JSONResponse({"ok": True})
+
+    inner = Starlette(
+        routes=[
+            Route("/v1/projects/{project}/identities", read),
+            Route("/v1/sessions", read),
+            Route("/v1/projects/{project}/shares", write, methods=["POST"]),
+            Route("/v1/sessions/{session}/events", write, methods=["POST"]),
+        ]
+    )
+    return PollSingleFlightMiddleware(inner, ttl_s=3.0, clock=clock)
+
+
+def test_the_version_table_stays_bounded() -> None:
+    """Old write marks are dropped once nothing kept could depend on them."""
+    clock = _Clock()
+    middleware = _middleware([], clock)
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=middleware)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for index in range(200):
+                await client.post(
+                    f"/v1/sessions/s{index}/events",
+                    headers={"X-Forwarded-Email": f"agent{index}@example.com"},
+                )
+            clock.now += 10
+            await client.post("/v1/sessions/last/events", headers=ALICE)
+
+    asyncio.run(run())
+    assert len(middleware._bumped) <= 3
+
+
+def test_per_launch_headers_on_a_write_still_bump_the_caller() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+    middleware = _middleware(calls, clock)
+
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=middleware)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            launch = {**ALICE, "X-Omnigent-Launch-Id": "launch-123"}
+            await client.post("/v1/sessions/s1/events", headers=launch)
+            second = await client.get("/v1/projects/p1/identities", headers=ALICE)
+            return [first.json()["n"], second.json()["n"]]
+
+    assert asyncio.run(run()) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "access_write",
+    ["/v1/projects/p1/shares", "/v1/projects/p1/transfer/t1/accept", "/v1/sharing"],
+)
+def test_a_sharing_change_makes_every_kept_read_stale(access_write: str) -> None:
+    calls: list[str] = []
+    clock = _Clock()
+    middleware = _middleware(calls, clock)
+
+    async def run() -> list[int]:
+        transport = httpx.ASGITransport(app=middleware)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first = await client.get("/v1/sessions", headers=BOB)
+            kept = await client.get("/v1/sessions", headers=BOB)
+            # Alice changes who may read what: Bob's kept session list must not outlive it.
+            await client.post(access_write, headers=ALICE)
+            after = await client.get("/v1/sessions", headers=BOB)
+            return [first.json()["n"], kept.json()["n"], after.json()["n"]]
+
+    assert asyncio.run(run()) == [1, 1, 2]

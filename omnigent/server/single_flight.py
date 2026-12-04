@@ -11,15 +11,25 @@ these reads also repair state.
 Only complete, successful responses of a bounded size are shared; anything else
 makes the waiting requests run on their own. Set ``OMNIGENT_POLL_SINGLE_FLIGHT=0``
 to turn it off.
+
+A shared response is also kept for a few seconds (``OMNIGENT_POLL_CACHE_TTL_S``,
+``0`` turns it off) and carries a weak ETag; a matching ``If-None-Match`` gets a 304.
+A kept response is served only while nothing it depends on has been written since
+its read started: any non-GET request from the same credentials, one under the same
+project or session path, or one that changes sharing or permissions. Writes that
+don't come through those paths show up once the entry expires.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -43,11 +53,14 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/sessions/[^/]+/labels$",
     )
 )
-# Headers that differ per request without changing the answer.
+# Headers that differ per request without changing the answer. Conditional
+# headers are checked per caller when a shared response is replayed.
 _VOLATILE_HEADERS = frozenset(
     {
         b"baggage",
         b"connection",
+        b"if-modified-since",
+        b"if-none-match",
         b"priority",
         b"referer",
         b"sentry-trace",
@@ -68,6 +81,102 @@ def single_flight_enabled() -> bool:
         "no",
         "off",
     }
+
+
+POLL_CACHE_TTL_ENV = "OMNIGENT_POLL_CACHE_TTL_S"
+DEFAULT_POLL_CACHE_TTL_S = 3.0
+_MAX_CACHE_ENTRIES = 2000
+_MAX_CACHE_BYTES = 256 * 1024 * 1024
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Headers that say who is calling: a write from them makes their kept reads stale.
+# Per-launch agent headers (launch or terminal IDs) are left out on purpose.
+_IDENTITY_HEADERS = frozenset(
+    {
+        b"authorization",
+        b"cookie",
+        b"x-forwarded-access-token",
+        b"x-forwarded-email",
+        b"x-forwarded-preferred-username",
+        b"x-forwarded-user",
+        b"x-omnigent-orchestration-source",
+        b"x-omnigent-runner-tunnel-token",
+    }
+)
+# Writes that can change who may read what; every kept read depends on them.
+_ACCESS_WRITE = re.compile(r"/(shares|sharing|permissions|owner|transfer)(/|$)")
+_PROJECT_PATH = re.compile(r"^/v1/projects/([^/]+)")
+_SESSION_PATH = re.compile(r"^/v1/sessions/([^/]+)")
+
+
+def poll_cache_ttl_s() -> float:
+    """How long a shared poll response is kept; ``0`` keeps none."""
+    raw = os.environ.get(POLL_CACHE_TTL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_POLL_CACHE_TTL_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        _logger.warning("Ignoring %s=%r: not a number", POLL_CACHE_TTL_ENV, raw)
+        return DEFAULT_POLL_CACHE_TTL_S
+
+
+def _viewer(scope: Scope) -> tuple[tuple[bytes, bytes], ...]:
+    return tuple(
+        sorted(
+            (name.lower(), value)
+            for name, value in scope.get("headers", ())
+            if name.lower() in _IDENTITY_HEADERS
+        )
+    )
+
+
+def _scopes(path: str) -> tuple[tuple[str, ...], ...]:
+    """The data a path reads or writes: its project, its session, the session list."""
+    if path == "/v1/sessions" or path.startswith("/v1/sessions/"):
+        session = _SESSION_PATH.match(path)
+        return (("sessions",), ("session", session.group(1))) if session else (("sessions",),)
+    project = _PROJECT_PATH.match(path)
+    return (("project", project.group(1)),) if project else ()
+
+
+def _etag(messages: Iterable[Message]) -> bytes:
+    digest = hashlib.blake2b(digest_size=16)
+    for message in messages:
+        if message["type"] == "http.response.body":
+            digest.update(message.get("body", b""))
+    return b'W/"' + digest.hexdigest().encode() + b'"'
+
+
+def _with_header(message: Message, name: bytes, value: bytes) -> Message:
+    headers = [(n, v) for n, v in message.get("headers", []) if n.lower() != name]
+    return {**message, "headers": [*headers, (name, value)]}
+
+
+def _not_modified(start: Message) -> list[Message]:
+    keep = {b"etag", b"cache-control", b"vary", b"x-request-id"}
+    headers = [(n, v) for n, v in start.get("headers", []) if n.lower() in keep]
+    return [
+        {"type": "http.response.start", "status": 304, "headers": headers},
+        {"type": "http.response.body", "body": b"", "more_body": False},
+    ]
+
+
+def _matches_etag(scope: Scope, etag: bytes) -> bool:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"if-none-match":
+            wanted = {tag.strip().removeprefix(b"W/") for tag in value.split(b",")}
+            return b"*" in wanted or etag.removeprefix(b"W/") in wanted
+    return False
+
+
+@dataclass
+class _Kept:
+    """A shared response kept for a short while, and when its read started."""
+
+    expires_at: float
+    built_tick: int
+    messages: list[Message]
+    size: int
 
 
 @dataclass
@@ -114,7 +223,7 @@ def _with_fresh_request_id(message: Message) -> Message:
 
 
 class PollSingleFlightMiddleware:
-    """ASGI middleware: identical in-flight GETs on hot poll routes share one run."""
+    """ASGI middleware: identical GETs on hot poll routes share one run and its result."""
 
     def __init__(
         self,
@@ -122,11 +231,22 @@ class PollSingleFlightMiddleware:
         *,
         routes: tuple[re.Pattern[str], ...] = HOT_POLL_ROUTES,
         max_body_bytes: int = _MAX_SHARED_BODY_BYTES,
+        ttl_s: float | None = None,
+        clock: Any = time.monotonic,
     ) -> None:
         self.app = app
         self._routes = routes
         self._max_body_bytes = max_body_bytes
+        self._ttl_s = poll_cache_ttl_s() if ttl_s is None else ttl_s
+        self._clock = clock
         self._flights: dict[tuple[Any, ...], _Flight] = {}
+        self._kept: OrderedDict[tuple[Any, ...], _Kept] = OrderedDict()
+        self._kept_bytes = 0
+        # Each write records (tick, time) on the keys it touches. A kept response is
+        # stale once any key it reads was bumped at or after its read started.
+        self._tick = 0
+        self._bumped: dict[Any, tuple[int, float]] = {}
+        self._last_prune = 0.0
 
     def _applies(self, scope: Scope) -> bool:
         if scope["type"] != "http" or scope.get("method") != "GET":
@@ -134,16 +254,86 @@ class PollSingleFlightMiddleware:
         path = scope.get("path", "")
         return any(route.match(path) for route in self._routes)
 
+    def _read_keys(self, scope: Scope) -> tuple[Any, ...]:
+        return (("viewer", _viewer(scope)), ("access",), *_scopes(scope.get("path", "")))
+
+    def _fresh(self, kept: _Kept, scope: Scope) -> bool:
+        return kept.expires_at > self._clock() and all(
+            self._bumped.get(key, (0, 0.0))[0] < kept.built_tick for key in self._read_keys(scope)
+        )
+
+    def _bump(self, scope: Scope) -> None:
+        if not self._ttl_s:
+            return
+        path = scope.get("path", "")
+        keys: list[Any] = [("viewer", _viewer(scope)), *_scopes(path)]
+        if _ACCESS_WRITE.search(path):
+            keys.append(("access",))
+        now = self._clock()
+        self._tick += 1
+        for key in keys:
+            self._bumped[key] = (self._tick, now)
+        if now - self._last_prune >= self._ttl_s:
+            # A key bumped over a time limit ago can't make any live entry stale:
+            # every entry built before that bump has expired.
+            cutoff = now - self._ttl_s
+            self._bumped = {key: mark for key, mark in self._bumped.items() if mark[1] >= cutoff}
+            self._last_prune = now
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("method") not in _READ_METHODS:
+            # Bumped before and after, so a read that overlaps the write isn't kept as current.
+            self._bump(scope)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                self._bump(scope)
+            return
         if not self._applies(scope):
             await self.app(scope, receive, send)
             return
         key = _flight_key(scope)
+        kept = self._kept.get(key)
+        if kept is not None:
+            if self._fresh(kept, scope):
+                self._kept.move_to_end(key)
+                await self._replay(kept.messages, scope, send)
+                return
+            self._forget(key)
         flight = self._flights.get(key)
         if flight is not None:
             await self._follow(flight, scope, receive, send)
             return
         await self._lead(key, scope, receive, send)
+
+    def _forget(self, key: tuple[Any, ...]) -> None:
+        kept = self._kept.pop(key, None)
+        if kept is not None:
+            self._kept_bytes -= kept.size
+
+    def _keep(
+        self, key: tuple[Any, ...], built_tick: int, started_at: float, messages: list[Message]
+    ) -> None:
+        if not self._ttl_s:
+            return
+        size = sum(len(m.get("body", b"")) for m in messages)
+        self._forget(key)
+        # Expires a time limit after its read started, which keeps pruning safe.
+        self._kept[key] = _Kept(started_at + self._ttl_s, built_tick, messages, size)
+        self._kept_bytes += size
+        while self._kept and (
+            len(self._kept) > _MAX_CACHE_ENTRIES or self._kept_bytes > _MAX_CACHE_BYTES
+        ):
+            oldest = next(iter(self._kept))
+            self._forget(oldest)
+
+    async def _replay(self, messages: list[Message], scope: Scope, send: Send) -> None:
+        start = messages[0]
+        etag = next((v for n, v in start.get("headers", []) if n.lower() == b"etag"), None)
+        if etag is not None and _matches_etag(scope, etag):
+            messages = _not_modified(start)
+        for message in messages:
+            await send(_with_fresh_request_id(message))
 
     async def _follow(self, flight: _Flight, scope: Scope, receive: Receive, send: Send) -> None:
         flight.waiters += 1
@@ -155,39 +345,51 @@ class PollSingleFlightMiddleware:
         if messages is None:
             await self.app(scope, receive, send)
             return
-        for message in messages:
-            await send(_with_fresh_request_id(message))
+        await self._replay(messages, scope, send)
 
     async def _lead(
         self, key: tuple[Any, ...], scope: Scope, receive: Receive, send: Send
     ) -> None:
+        self._tick += 1
+        built_tick, started_at = self._tick, self._clock()
         loop = asyncio.get_running_loop()
         flight = _Flight(result=loop.create_future())
         self._flights[key] = flight
-        captured: list[Message] = []
+        held: list[Message] = []
         body_bytes = 0
-        keep = True
+        streaming = False
 
-        async def capture(message: Message) -> None:
-            nonlocal body_bytes, keep
-            if keep:
-                body_bytes += len(message.get("body", b""))
-                if body_bytes > self._max_body_bytes:
-                    keep = False
-                    captured.clear()
-                else:
-                    captured.append(dict(message))
-            await send(message)
+        async def hold(message: Message) -> None:
+            # Held until complete so the response can carry its ETag; one too big to
+            # share is passed straight through instead.
+            nonlocal body_bytes, streaming
+            if streaming:
+                await send(message)
+                return
+            body_bytes += len(message.get("body", b""))
+            held.append(dict(message))
+            if body_bytes > self._max_body_bytes:
+                streaming = True
+                for message_held in held:
+                    await send(message_held)
+                held.clear()
 
-        completed = False
+        shared: list[Message] | None = None
         try:
             # Runs to the end even if its caller leaves: some of these reads also
             # repair state (the team list heals role sessions) and must not stop halfway.
-            await self.app(scope, receive, capture)
-            completed = True
+            await self.app(scope, receive, hold)
+            if not streaming and _shareable(held):
+                etag = _etag(held)
+                shared = [_with_header(held[0], b"etag", etag), *held[1:]]
         finally:
             if self._flights.get(key) is flight:
                 del self._flights[key]
             if not flight.result.done():
-                shared = completed and keep and _shareable(captured)
-                flight.result.set_result(captured if shared else None)
+                flight.result.set_result(shared)
+        if shared is not None:
+            self._keep(key, built_tick, started_at, shared)
+            await self._replay(shared, scope, send)
+        elif not streaming:
+            for message in held:
+                await send(message)
