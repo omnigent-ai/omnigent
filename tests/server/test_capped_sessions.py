@@ -7,13 +7,8 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
 from starlette.requests import Request
 
-from omnigent.db.db_models import (
-    SqlConversation,
-    current_workspace_id,
-)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory import access
@@ -21,6 +16,7 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import all_session_ids
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -37,18 +33,6 @@ from tests.server.test_factory_tools import (
 )
 
 pytestmark = pytest.mark.asyncio
-
-
-def _all_session_ids(db_uri: str) -> set[str]:
-    """Every stored session, side chats and children included."""
-    with get_or_create_engine(db_uri).connect() as connection:
-        return set(
-            connection.execute(
-                select(SqlConversation.id).where(
-                    SqlConversation.workspace_id == current_workspace_id()
-                )
-            ).scalars()
-        )
 
 
 async def test_factory_routes_act_at_a_capped_sessions_level(
@@ -178,11 +162,11 @@ async def test_an_identity_session_cant_be_capped(
         title="Intake",
         project_identity_id=identity_id,
     )
-    before = _all_session_ids(db_uri)
+    before = all_session_ids(db_uri)
     with pytest.raises(OmnigentError) as refused:
         await app.state.session_create(request, ALICE, body, level_cap=LEVEL_EDIT)
     assert "An identity's session can't have a level cap" in str(refused.value)
-    assert _all_session_ids(db_uri) == before
+    assert all_session_ids(db_uri) == before
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
 

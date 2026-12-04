@@ -21,11 +21,9 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from sqlalchemy import select
 from starlette.datastructures import Headers
 
-from omnigent.db.db_models import SqlConversation, current_workspace_id
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import CAP_MCP_REGISTRY, HostHelloFrame
@@ -54,7 +52,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
-from tests.server.helpers import register_test_runner
+from tests.server.helpers import all_session_ids, register_test_runner
 from tests.server.integration._session_continuation import (
     _COMPACT_INPUT,
     _HOST_ID,
@@ -865,18 +863,6 @@ async def test_continuation_keeps_the_original_sharing(
     )
 
 
-def _all_session_ids(db_uri: str) -> set[str]:
-    """Every stored session, side chats and children included."""
-    with get_or_create_engine(db_uri).connect() as connection:
-        return set(
-            connection.execute(
-                select(SqlConversation.id).where(
-                    SqlConversation.workspace_id == current_workspace_id()
-                )
-            ).scalars()
-        )
-
-
 @pytest.mark.parametrize("factory_app", [True], indirect=True)
 @pytest.mark.parametrize("command", COMMANDS)
 async def test_a_capped_session_continues_with_its_cap(
@@ -917,14 +903,14 @@ async def test_a_session_whose_cap_cant_be_read_doesnt_continue(
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
     store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: "editor"})
-    before = _all_session_ids(db_uri)
+    before = all_session_ids(db_uri)
     posts_before = len(live_runner.posts)
 
     refused = await continue_session(client, store, source_id, command)
 
     assert refused.status_code == 403, refused.text
     assert "level cap can't be read" in refused.text
-    assert _all_session_ids(db_uri) == before
+    assert all_session_ids(db_uri) == before
     assert live_runner.superseded == []
     sent = live_runner.posts[posts_before:]
     assert [body for _path, body in sent if body.get("type") == "clear"] == []
@@ -967,11 +953,13 @@ async def factory_app(
 
 
 @pytest.mark.parametrize("command", COMMANDS)
-async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools(
+@pytest.mark.parametrize("cap", [None, LEVEL_EDIT], ids=["uncapped", "editor"])
+async def test_a_runner_continuation_keeps_its_cap_configuration_and_tools(
     factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
+    cap: int | None,
 ) -> None:
     """A continuation replaces its session, so it keeps the session's cap and what the
     session runs with: its agent and harness, its model settings and launch arguments,
@@ -981,28 +969,32 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools(
     store = SqlAlchemyConversationStore(db_uri)
     token = f"runner-{uuid.uuid4().hex}"
     runner_id = token_bound_runner_id(token)
-    # A runner that can run the MCP services the session's labels choose.
-    register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY])
+    register_test_runner(app, runner_id, capabilities=[CAP_MCP_REGISTRY] if cap else [])
     try:
         source_id = await create_placed_session(client, store, runner_id=runner_id)
-        store.update_conversation(source_id, harness_override="claude-sdk")
-        tool_labels = {
-            FACTORY_MCP_SELECTION: "1",
-            f"{MCP_SELECTION_PREFIX}github": "1",
-            BROWSER_AGENT_TOOLS_LABEL: "on",
-        }
-        # Written as the server's capped create writes them.
-        store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        tool_labels = {}
+        if cap is not None:
+            store.update_conversation(source_id, harness_override="claude-sdk")
+            tool_labels = {
+                FACTORY_MCP_SELECTION: "1",
+                f"{MCP_SELECTION_PREFIX}github": "1",
+                BROWSER_AGENT_TOOLS_LABEL: "on",
+            }
+            # Written as the server's capped create writes them.
+            store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(cap)})
         source = store.get_conversation(source_id)
         assert source is not None
         runner = {RUNNER_TUNNEL_TOKEN_HEADER: token}
         continued = await continue_session(client, store, source_id, command, headers=runner)
 
-        assert continued.is_success, continued.text
+        assert continued.status_code == (202 if command == "clear" else 200), continued.text
         new = store.get_conversation(continued.json()["session_id"])
         assert new is not None
         assert live_runner.superseded == [(source_id, new.id, command)]
-        assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == source.labels[_TURN_LEVEL_CAP_LABEL]
+        if cap is None:
+            assert _TURN_LEVEL_CAP_LABEL not in new.labels
+        else:
+            assert new.labels.get(_TURN_LEVEL_CAP_LABEL) == source.labels[_TURN_LEVEL_CAP_LABEL]
         assert {key: new.labels.get(key) for key in tool_labels} == tool_labels
         assert (
             new.agent_id,
@@ -1018,32 +1010,6 @@ async def test_a_capped_sessions_runner_continues_it_with_its_cap_and_tools(
             source.terminal_launch_args,
         )
         assert new.runner_id == runner_id
-    finally:
-        app.state.tunnel_registry.deregister(runner_id)
-
-
-@pytest.mark.parametrize("command", COMMANDS)
-async def test_an_uncapped_runner_continues_its_uncapped_session(
-    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    command: str,
-) -> None:
-    app, client, live_runner = factory_app
-    resolve_harness_as(monkeypatch, "claude-sdk")
-    store = SqlAlchemyConversationStore(db_uri)
-    token = f"runner-{uuid.uuid4().hex}"
-    runner_id = token_bound_runner_id(token)
-    register_test_runner(app, runner_id)
-    try:
-        source_id = await create_placed_session(client, store, runner_id=runner_id)
-        continued = await continue_session(
-            client, store, source_id, command, headers={RUNNER_TUNNEL_TOKEN_HEADER: token}
-        )
-        assert continued.status_code == (202 if command == "clear" else 200), continued.text
-        new = store.get_conversation(continued.json()["session_id"])
-        assert new is not None and _TURN_LEVEL_CAP_LABEL not in new.labels
-        assert live_runner.superseded == [(source_id, new.id, command)]
     finally:
         app.state.tunnel_registry.deregister(runner_id)
 
@@ -1103,7 +1069,7 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
     )
     headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if with_token else {}
     old_id = new_id
-    before_native = _all_session_ids(db_uri)
+    before_native = all_session_ids(db_uri)
     wrong_runner = await client.post(
         "/v1/sessions",
         json=replacement,
@@ -1116,7 +1082,7 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
         headers=headers,
     )
     assert forged.status_code == 400, forged.text
-    assert _all_session_ids(db_uri) == before_native
+    assert all_session_ids(db_uri) == before_native
     from omnigent.harnesses.claude_native import forwarder
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
@@ -1160,7 +1126,7 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_retries_o
             is None
         )
     assert read_active_session_id(bridge_dir) == new_id
-    assert _all_session_ids(db_uri) == before_native | {new_id}
+    assert all_session_ids(db_uri) == before_native | {new_id}
     if with_token:
         # Main also refuses the runner's detach PATCH. The bridge still moves.
         assert failures == [

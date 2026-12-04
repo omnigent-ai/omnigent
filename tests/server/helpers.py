@@ -33,6 +33,24 @@ from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 
+
+def all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
+
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
 # sleep-and-hope. Never validated at the SSE wire (the collector
