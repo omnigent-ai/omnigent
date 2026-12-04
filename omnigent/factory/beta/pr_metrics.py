@@ -8,10 +8,17 @@ stage count; their PR output events are dated by the latest recorded move into
 that stage. URLs are canonicalized and deduplicated.
 
 A refresh uses bounded source reads and reconciles documents through the beta
-store's normal caps and rate limits. A refused refresh leaves its marker incomplete
-and can be requested again: unchanged documents need no further write. Reads expose
-the marker so an incomplete rebuild never looks like a completed snapshot. There
-is no timer, status cache, forge client or server-side Git operation here.
+store's normal caps and rate limits: an initial burst of 20 changed PR rows, then
+two per second. A rate refusal retains persisted progress. The caller waits for
+Retry-After and requests the rebuild again; unchanged rows need no further write.
+The marker stays incomplete until a rebuild succeeds. This is a bounded, on-demand
+Editor beta feature, with no automatic retry loop or increased write budget.
+
+Readers validate cached URL identities against the current provider configuration.
+Adding a provider can hide old mixed-case rows until an Editor refresh rebuilds
+their canonical identities. Reads expose the marker so an incomplete rebuild never
+looks like a completed snapshot. There is no timer, status cache, forge client or
+server-side Git operation here.
 """
 
 import asyncio
