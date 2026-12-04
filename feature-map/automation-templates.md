@@ -14,11 +14,11 @@ to customize.
 - `preview`: empty and populated lists show suggested automations in the All
   filter with no search; searches and Active/Paused filters hide the preview.
 - `create`: New automation opens with Trigger type set to Schedule. Choose
-  Jira, Slack, GitHub, Linear, or PagerDuty in the same form to configure matching
+  Jira, Slack, GitHub, Linear, PagerDuty, or Google Calendar in the same form to configure matching
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
-- `scope`: **equals** matches one project, channel, repository, team, or service.
+- `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
   whose name contains one piece of text; it rejects lists the same way. Slack can watch a channel, direct messages from listed
@@ -33,13 +33,18 @@ to customize.
   help text, and hide the Assignee condition; review requests start with link-back off.
   Pull request opened gains an optional Reviewer filter with a hint that it only sees
   reviewers requested before the first check after opening.
+- `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
+  operator and the first condition row opening "where". **Meeting ended** fires once per
+  occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name
+  or ID. Conditions: Title, Organizer, Attendees, External attendees (no value) and Event
+  is about. Link-back starts off. The logo is in Google Calendar's brand colors.
 - `jira-custom-field`: Jira's **Add condition → Custom field** row shows a field-name
   input (a Jira field name or a `cf[10010]` ID) before the operator, which is equals,
   doesn't equal, is empty, or is set. Create stays disabled and the incomplete-condition
   hint shows until the row has a name, even for is empty and is set.
 - `link-posting`: a checkbox below the trigger controls posting the session link
-  back to Jira, Slack, GitHub, Linear, or PagerDuty (as an incident note). Sessions
-  start whether it is checked or not.
+  back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
+  Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it, which
   posts in the thread only when a reply needs it; no reply starts a session. The form
@@ -102,6 +107,14 @@ to customize.
 - `default-project`: new automations select Omnigent Automation. Saving reuses or
   creates that project; canceling creates nothing. The project picker can choose
   another project or remove the default. Editing preserves the saved project.
+- `notifications`: Advanced settings has a Notifications switch, on by default and
+  hidden from older servers. When off, the session each run starts, and each session
+  a run launches on its own (such as a Slack trigger's per-match session), starts muted
+  for the owner; child sessions shown inside their parent don't notify separately.
+  Viewers it is shared with keep their own choice. A run that continues a session
+  leaves that session's mute as it is. Saving a changed switch in the dialog also
+  mutes or unmutes the session the automation continues, such as a trigger's polling
+  session, as that session's menu does; other existing sessions keep their own mute.
 - `workspace`: connected-host setup disables workspace browsing while the
   selected host is offline and asks the user to connect it. Reconnecting enables
   browsing again; saved paths and sandbox setup are preserved. When the default
@@ -169,7 +182,7 @@ to customize.
   such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
   saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
   unsupported in the form.
-- `capabilities`: Jira, Slack, GitHub, Linear, and PagerDuty templates require session continuity
+- `capabilities`: Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
   except on an Arclet sandbox, which already has them. Neither the template form
@@ -185,15 +198,18 @@ to customize.
   and timezone are separate controls in the same row. Type a 12-hour or 24-hour time directly; the timezone
   opens its searchable dropdown. Custom schedules use the same typed time input.
   Advanced starts collapsed and contains Workspace or
-  Repository, Project, model/effort/permission settings, and Ends. Name remains
+  Repository, Project, model/effort/permission settings, Ends and, for a
+  schedule on a server that supports them, Retries and Overlapping runs. Name remains
   required and editable without opening Advanced; changing instructions preserves
   it. Configured overrides are summarized beside Advanced, and invalid
   settings reveal their controls. Escape closes the active selector or folder browser
   without discarding the automation draft. The footer stays visible while the form scrolls.
   Gallery cards use two columns on desktop and one on narrow screens.
 - `prefilled-link`: `/tasks?new=1&name=…&prompt=…&schedule=<RRULE>` opens New
-  automation filled in for review (a gadget's **Make it an automation** uses it);
-  nothing is saved until the user saves, and New afterwards starts empty.
+  automation filled in for review; nothing is saved until the user saves, and New
+  afterwards starts empty. Spaces don't use it: their **Make it an automation**
+  (`navigation.newAutomation`) and the space menu's **Create automation** open the
+  same form over the space.
 
 ## How to get to it (user POV)
 
@@ -209,6 +225,49 @@ to customize.
   **Start a new session for each match**. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
+- **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs
+  `automations_v2` and the `automation_retries` release feature, Advanced has a
+  Retries row for a schedule: Off, or 1 to 5 retries, starting at 2 for a new
+  automation. It starts a run again, right away, when its startup failed before
+  the prompt reached the agent. A trigger has no Retries row, since it polls
+  again within minutes, and is created with none. The detail page's
+  Configuration lists Retries when they are on, and run history labels each
+  retry **Retry N**.
+- **Overlapping runs:** when `/v1/info` lists more than `allow` in
+  `scheduled_task_overlap_modes`, which needs `automations_v2` and the
+  `automation_overlap_mode` release feature, Advanced has an Overlapping runs
+  row for a schedule. It sets what a scheduled run does while the previous run
+  is still going (its session busy or waiting on an approval): **Start it
+  anyway**, the default, **Skip it**, or **Queue it**, which starts the run once
+  the previous one finishes and keeps at most one waiting. **Queue it** is
+  offered only when the list includes `queue`, which also needs the
+  `automation_overlap_queue` release feature. A skipped run appears
+  in run history with "The previous run was still going.", and one that came due
+  while another was queued with "Another run was already queued behind the
+  previous run." Run now always starts. A trigger has no such row. The detail
+  page's Configuration lists the setting when it isn't the default.
+- **Run history chart:** with the `automation_run_history_chart` release
+  feature, the detail page of an automation that has run shows a chart above
+  its Runs list: one column per day stacked by outcome (Succeeded, Failed,
+  Skipped, In progress), over "N runs · X% success rate" for the range, or
+  the count alone until a run in it has succeeded or failed. The
+  range menu offers Last 7 days, Last 4 weeks (the default) and Last 3 months;
+  while another range loads, the last counts that loaded stay, dimmed, unless
+  they were of a range without runs. Days are the
+  browser's calendar days. Hovering a day, or focusing the chart and moving
+  through its days with the arrow keys, lists its counts, and a range
+  without runs says "No runs in the last 4 weeks." in place of the chart. A
+  range with more than 10,000 runs charts the most recent 10,000 under "Only
+  the most recent 10,000 runs in this range are counted." The
+  chart follows the Runs list, so a run that starts or finishes while the page
+  is open updates it, and a page left open into the browser's next day keeps
+  asking for the counts until they end on that day. Someone the automation is
+  shared with sees it too. On a
+  server that doesn't serve the counts, such as an older one, the page shows
+  the Runs list alone, even if counts were on screen. Any other failure says
+  "Couldn’t load the run chart.", or keeps the counts already on screen,
+  dimmed, under "Couldn’t refresh the run chart. These counts may be out of
+  date."
 - **MCP services:** when the server's MCP registry is on and `/v1/info` reports
   `scheduled_task_mcp_services`, Advanced has an MCP services row that opens
   the new-chat service list and its sign-in. A new automation starts with none,
@@ -278,6 +337,12 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   Prompt coverage includes reopening a trigger from its header, saving edited
   conditions and worker settings into it, and preserving an older trigger's hidden
   template text on instruction-only edits.
+- `web/src/components/scheduled/RunHistoryChart.test.tsx` covers the run history
+  chart: its summary, the stacked columns, a day's counts on hover and with the
+  arrow keys (`moves through the days' counts with the arrow keys`), and the note
+  on a range with more than 10,000 runs. `web/src/pages/TaskDetailPage.test.tsx`
+  (`run history chart`) covers when the page shows it, including a server that
+  doesn't serve the counts.
 - `tests/browser_ui/test_automation_sandbox_repository.py::test_automation_sandbox_repository`
   uses its own built-SPA browser contract, with a synthetic provider catalog,
   to cover repository creation, replacement, clearing, and reopening on desktop
@@ -288,6 +353,10 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   with **Start each run in a new session** on and check that the sessions have distinct
   worktree paths. Disable the option and run again: the new session uses the selected
   directory. With **Start each run in a new session** off, later runs reuse its worktree.
+- Create an automation with Notifications off and click Run now: the run's session is
+  dimmed in the sidebar, shows Unmute in its menu, and raises no notification or unread
+  dot when it finishes. Turn Notifications back on: a continued session (such as a
+  trigger's polling session) is unmuted, and the next new session notifies.
 - In any integration template, fill in the scope, a condition and session instructions,
   save, then choose Edit: the trigger form reopens with the same values and no
   rendered prompt. Toggle the link checkbox below the trigger, save, and check through

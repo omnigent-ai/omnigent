@@ -1,9 +1,25 @@
 import "@testing-library/jest-dom/vitest";
-import { configure } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
 import { afterEach, vi } from "vitest";
 
+import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
+import type * as GitHubPollIdleModule from "@/lib/githubPollIdle";
 import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedXhr";
+
+// The actual modules, so a file that mocks one keeps its mock and the real one still resets.
+// Loaded once here, so the reset below never waits between tests.
+const pollFocus = await vi.importActual<typeof GitHubPollFocusModule>("@/lib/githubPollFocus");
+const pollIdle = await vi.importActual<typeof GitHubPollIdleModule>("@/lib/githubPollIdle");
+
+// Each test starts with a fresh window-focus pause and idle clock; both count from first use,
+// and jsdom's window is never focused. Unmount first, so a component's pending frame can't
+// fire against what a test tore down, and wait for nothing, so no other timer fires either.
+afterEach(() => {
+  cleanup();
+  pollFocus.resetGitHubPollFocusForTests();
+  pollIdle.resetGitHubPollIdleForTests();
+});
 
 // Tooltip surfaces intentionally wait 1s; leave enough margin for async queries
 // to observe them without racing Testing Library's matching default timeout.
@@ -40,23 +56,28 @@ vi.mock("@/components/icons/AntigravityIcon", () => ({
 // scroll APIs that jsdom doesn't implement. Stub them so component tests
 // that open a Radix menu don't throw. No-ops are sufficient — the tests
 // assert on the resulting DOM, not on capture/scroll side effects.
-if (!Element.prototype.hasPointerCapture) {
-  Element.prototype.hasPointerCapture = () => false;
-}
-if (!Element.prototype.setPointerCapture) {
-  Element.prototype.setPointerCapture = () => {};
-}
-if (!Element.prototype.releasePointerCapture) {
-  Element.prototype.releasePointerCapture = () => {};
-}
-if (!Element.prototype.scrollIntoView) {
-  Element.prototype.scrollIntoView = () => {};
+// Files that run in the node environment have no DOM to patch.
+if (typeof Element !== "undefined") {
+  if (!Element.prototype.hasPointerCapture) {
+    Element.prototype.hasPointerCapture = () => false;
+  }
+  if (!Element.prototype.setPointerCapture) {
+    Element.prototype.setPointerCapture = () => {};
+  }
+  if (!Element.prototype.releasePointerCapture) {
+    Element.prototype.releasePointerCapture = () => {};
+  }
+  if (!Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = () => {};
+  }
 }
 
 // jsdom has no layout. CodeMirror measures its text through Range.getClientRects, so an
 // empty list lets it measure without a rect. Tests that need a rect stub it themselves.
-if (typeof Range.prototype.getClientRects !== "function") {
-  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+if (typeof Range !== "undefined") {
+  if (typeof Range.prototype.getClientRects !== "function") {
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  }
 }
 
 // jsdom doesn't implement IntersectionObserver (used by the sidebar's
@@ -132,19 +153,21 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => ({
   ),
 }));
 
-Object.defineProperty(window, "matchMedia", {
-  writable: true,
-  value: (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: () => {},
-    removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: () => false,
-  }),
-});
+if (typeof window !== "undefined") {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    value: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }),
+  });
+}
 
 // Uploads report progress through XMLHttpRequest; route them through the test's fetch mock.
 globalThis.XMLHttpRequest = FetchBackedXhr as unknown as typeof XMLHttpRequest;

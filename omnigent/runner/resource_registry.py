@@ -1911,8 +1911,22 @@ class SessionResourceRegistry:
         # means "never emitted", so the first changed tick always fires.
         last_activity_emit: dict[str, float | None] = {"value": None}
 
+        def _status_observation(replay: bool = False) -> tuple[object, ...] | None:
+            with contextlib.suppress(Exception):
+                report = getattr(status_poller, "_last", None)
+                if report is not None:
+                    return ("osc", replay, report.state, None, None)
+                fallback = getattr(status_poller, "_fallback", status_poller)
+                s = getattr(fallback, "_last_status", None)
+                if s is not None:
+                    return ("status_file", replay, s.raw_status, s.status_updated_at, s.updated_at)
+            return None
+
         def _publish_status_if_current(
-            status: str, blocked_on: str | None, failure_detail: str | None = None
+            status: str,
+            blocked_on: str | None,
+            failure_detail: str | None = None,
+            observation: tuple[object, ...] | None = None,
         ) -> None:
             if not _owns_terminal():
                 return
@@ -1920,6 +1934,16 @@ class SessionResourceRegistry:
                 failure_publisher(session_id, failure_detail)
             elif status_publisher is not None:
                 status_publisher(session_id, status, blocked_on)
+            if observation is not None:
+                with contextlib.suppress(Exception):
+                    _logger.info(
+                        "Claude native status published: session=%s status=%s source=%s "
+                        "replay=%s raw=%s statusUpdatedAt=%s updatedAt=%s",
+                        session_id,
+                        status,
+                        *observation,
+                        extra={"session_id": session_id},
+                    )
 
         def _publish_status(
             status: str,
@@ -1929,9 +1953,12 @@ class SessionResourceRegistry:
             failure_activity_epoch: int | None = None,
             failure_detail: str | None = None,
             replay_activity_epoch: int | None = None,
+            observation: tuple[object, ...] | None = None,
         ) -> None:
             if status_publisher is None:
                 return
+            if record_activity and observation is None:
+                observation = _status_observation()
             if status == "failed":
                 if failure_activity_epoch is None:
                     epoch = self.session_activity_epoch(session_id)
@@ -1942,6 +1969,7 @@ class SessionResourceRegistry:
                             record_activity=record_activity,
                             failure_activity_epoch=epoch,
                             failure_detail=failure_detail,
+                            observation=observation,
                         )
                     )
                     return
@@ -1975,14 +2003,17 @@ class SessionResourceRegistry:
                     else "pane_activity",
                 )
             if status == "failed" or replay_activity_epoch is not None:
-                _publish_status_if_current(status, blocked_on, failure_detail)
+                _publish_status_if_current(status, blocked_on, failure_detail, observation)
             else:
-                loop.call_soon_threadsafe(_publish_status_if_current, status, blocked_on, None)
+                loop.call_soon_threadsafe(
+                    _publish_status_if_current, status, blocked_on, None, observation
+                )
 
         def _publish_replayed_status(status: str, blocked_on: str | None) -> None:
             if status_poller is None:
                 return
             observation_version = status_poller.observation_version
+            observation = _status_observation(True)
             epoch = self.session_activity_epoch(session_id)
 
             def publish() -> None:
@@ -1990,7 +2021,11 @@ class SessionResourceRegistry:
                 if status_poller.observation_version != observation_version:
                     return
                 _publish_status(
-                    status, blocked_on, record_activity=True, replay_activity_epoch=epoch
+                    status,
+                    blocked_on,
+                    record_activity=True,
+                    replay_activity_epoch=epoch,
+                    observation=observation,
                 )
 
             loop.call_soon_threadsafe(publish)

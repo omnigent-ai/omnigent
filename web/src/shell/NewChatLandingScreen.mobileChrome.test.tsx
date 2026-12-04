@@ -17,9 +17,10 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
 }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => ({ data: undefined, isLoading: false }),
   useOptionalLoadedConversations: () => undefined,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => undefined),
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -209,6 +210,8 @@ describe("NewChatLandingScreen keyboard behaviour", () => {
     expect(within(hostMenu).getByTestId("new-chat-landing-host-host_1")).toHaveTextContent(
       "laptop",
     );
+    // From the header's trailing edge the menu opens inward, clear of a corner status cluster.
+    expect(hostMenu).toHaveAttribute("data-align", "end");
     fireEvent.keyDown(hostMenu, { key: "Escape" });
     await waitFor(() => expect(host).toHaveAttribute("aria-expanded", "false"));
 

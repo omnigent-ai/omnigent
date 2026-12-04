@@ -22,11 +22,14 @@ CLI needed).
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 import httpx
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.sessions._sidebar_helpers import delete_forked_sessions
 
 # Two distinct code words with no shared substring, so the kept/dropped
 # assertions can't satisfy each other. Only the KEPT word is part of the
@@ -37,6 +40,11 @@ _DROPPED_MARKER = "quasar-castoff"
 
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
 _USER = '[data-testid="message-bubble"][data-role="user"]'
+
+
+@pytest.fixture(autouse=True)
+def _delete_forks(pytestconfig: pytest.Config, page: Page, live_server: str) -> Iterator[None]:
+    yield from delete_forked_sessions(pytestconfig, page, live_server)
 
 
 def test_fork_from_middle_truncates_history(
