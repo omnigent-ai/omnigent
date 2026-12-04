@@ -38,6 +38,7 @@ import {
 } from "./factoryTicketEvents";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
+import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 
 interface ProgrammaticScroll {
@@ -307,6 +308,7 @@ function ActivityEntry({
           · <SessionUpdatedLabel updatedAt={event.created_at} />
         </span>
       </span>
+      {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
       {body !== null && (
         <div className="rounded-md bg-muted/40 p-2">
           <FoldedTicketMarkdown sessionId={fileSessionId}>{body}</FoldedTicketMarkdown>

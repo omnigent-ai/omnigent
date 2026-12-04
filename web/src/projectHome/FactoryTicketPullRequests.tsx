@@ -8,22 +8,19 @@ import {
   useInfiniteQuery,
   useQuery,
 } from "@tanstack/react-query";
-import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
   getTicketPullRequestStatuses,
   listTicketPullRequests,
   type Page,
-  type TicketPullRequestStatus,
 } from "@/lib/factoryApi";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ApiError } from "@/lib/sessionsApi";
-import { TicketPullRequestPills } from "./TicketPullRequestPills";
+import { TicketPullRequestLink } from "./TicketPullRequestLink";
 
 // A glance, not a feed: nothing polls it, and reopening within a minute reuses the last read.
 const PULL_REQUEST_STATUS_STALE_MS = 60_000;
-const PULL_REQUEST_PATH = /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
 const NO_LINKS: Page<{ url: string }> = { data: [], next_cursor: null };
 
 type Listing = InfiniteData<Page<{ url: string }>>;
@@ -174,43 +171,7 @@ function PullRequestRows({
   const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
   return links.map(({ url, parsed }) => (
     <li key={url}>
-      <PullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
+      <TicketPullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
     </li>
   ));
-}
-
-function PullRequestLink({
-  url,
-  parsed,
-  status,
-}: {
-  url: string;
-  parsed: URL;
-  status?: TicketPullRequestStatus;
-}) {
-  const path = PULL_REQUEST_PATH.exec(parsed.pathname);
-  const label = path ? `${path[1]} #${path[2]}` : `${parsed.host}${parsed.pathname}`;
-  return (
-    <a
-      href={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      title={url}
-      className="flex min-w-0 items-center gap-3 p-3 text-foreground transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
-    >
-      <GitPullRequestIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">{label}</span>
-        {status ? (
-          <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <TicketPullRequestPills status={status} />
-          </span>
-        ) : (
-          // Loading, or GitHub won't show it: no state is claimed.
-          <span className="block text-sm text-muted-foreground">Pull request on {parsed.host}</span>
-        )}
-      </span>
-      <ExternalLinkIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-    </a>
-  );
 }
