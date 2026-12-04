@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,12 +16,14 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent import debug_logging as dl
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import spaces as spaces_routes
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -34,6 +38,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.telemetry.anon import anon_user_id
+from omnigent.telemetry.installation_id import get_installation_id
+from omnigent.util.uuid import normalize_uuid
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -1240,3 +1247,385 @@ async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it
     )
     assert too_long.status_code == 400
     assert (await client.get("/v1/info")).json()["space_drafts"] is True
+
+
+# -- audit attributes and anonymous events -----------------------------------------------
+
+_CONTENT_MARKERS = (
+    "SECRETTITLE",
+    "SECRETDESCRIPTION",
+    "SECRETHTML",
+    "SECRETGUIDE",
+    "SECRETRECORD",
+    "SECRETCOMMENT",
+    "secretaction",
+    "SECRETPARAM",
+)
+
+
+@dataclass
+class _AuditRows:
+    rows: list[dict]
+    sink: Any
+
+    def collected(self) -> list[dict]:
+        """The rows written so far, once the sink has written its queue."""
+        self.sink.flush()
+        return list(self.rows)
+
+    async def settled(self, operation: str, ends: int = 1) -> list[dict]:
+        """The rows once *operation* has *ends* end rows.
+
+        The middleware writes an end row after the response is sent, so a read straight
+        after the request can miss it.
+        """
+        rows = self.collected()
+        for _ in range(300):
+            if len(_ends(rows, operation)) >= ends:
+                break
+            await asyncio.sleep(0.01)
+            rows = self.collected()
+        return rows
+
+
+@pytest.fixture()
+def audit(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Route the request audit rows into a list, as the debug-log sink does in production."""
+    monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
+    monkeypatch.setattr(dl, "_active_sink", None)
+    rows: list[dict] = []
+    dl.attach_debug_log_sink([], source="server", level=logging.INFO, send=rows.extend)
+    sink = dl._active_sink
+    assert sink is not None
+    try:
+        yield _AuditRows(rows, sink)
+    finally:
+        dl.audit_event_logger().removeHandler(sink)
+        dl.sse_event_logger().removeHandler(sink)
+        sink.close()
+
+
+def _ends(rows: list[dict], operation: str) -> list[dict]:
+    return [
+        row
+        for row in rows
+        if row["event_name"] == operation and row["attributes"].get("phase") in ("ok", "error")
+    ]
+
+
+def _starts(rows: list[dict], operation: str) -> list[dict]:
+    return [
+        row
+        for row in rows
+        if row["event_name"] == operation and row["attributes"].get("phase") == "start"
+    ]
+
+
+@pytest.fixture()
+def events(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """The anonymous events the routes emit, in order."""
+    captured: list[object] = []
+    monkeypatch.setattr(spaces_routes, "_tel_emit", captured.append)
+    return captured
+
+
+async def test_space_routes_put_their_facts_on_the_end_row(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Board", "description": "A board"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+    revision = await client.post(
+        f"/v1/spaces/{space_id}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": _CARDS,
+            "actions": [_ACTION],
+            "guide": "Guide text",
+        },
+        headers=_as(ALICE),
+    )
+    assert revision.status_code == 201, revision.text
+    published = await client.post(
+        f"/v1/spaces/{space_id}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+
+    rows = await audit.settled("publish")
+    [create_end] = _ends(rows, "create_space")
+    assert create_end["attributes"]["status"] == "201"
+    assert create_end["attributes"]["space_id"] == space_id
+    assert create_end["attributes"]["space_draft"] == "true"
+    assert create_end["attributes"]["space_caller"] == "viewer"
+    # Every route keeps its start row, so the request is seen as it begins.
+    assert len(_starts(rows, "create_space")) == 1
+
+    [revision_end] = _ends(rows, "create_revision")
+    assert revision_end["attributes"]["space_has_guide"] == "true"
+    assert revision_end["attributes"]["space_derived"] == "false"
+    assert revision_end["attributes"]["space_capability_count"] == "1"
+    assert revision_end["attributes"]["space_collection_count"] == "1"
+    assert revision_end["attributes"]["space_action_count"] == "1"
+    assert revision_end["attributes"]["space_constraint_count"] == "0"
+    assert revision_end["attributes"]["space_html_size"] == "under_16_kb"
+
+    [publish_end] = _ends(rows, "publish")
+    assert publish_end["attributes"]["space_publish_kind"] == "first"
+    assert publish_end["attributes"]["space_id"] == space_id
+
+
+async def test_no_request_content_reaches_any_audit_attribute(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "SECRETTITLE", "description": "SECRETDESCRIPTION"},
+        headers=_as(ALICE),
+    )
+    space_id = created.json()["id"]
+    revision = await client.post(
+        f"/v1/spaces/{space_id}/revisions",
+        json={
+            "html": "<main>SECRETHTML</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": _CARDS,
+            "guide": "SECRETGUIDE",
+            "actions": [{**_ACTION, "name": "secretaction"}],
+        },
+        headers=_as(ALICE),
+    )
+    await client.post(
+        f"/v1/spaces/{space_id}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    await client.post(
+        f"/v1/spaces/{space_id}/rpc",
+        json=_rpc(
+            {"published_revision": revision.json()["id"]},
+            "create",
+            id="card-1",
+            value={"title": "SECRETRECORD"},
+        ),
+        headers=_as(ALICE),
+    )
+    await client.post(
+        f"/v1/spaces/{space_id}/comments",
+        json={
+            "body": "SECRETCOMMENT",
+            "anchor": {"text": "SECRETCOMMENT"},
+            "operation_id": "comment-1",
+        },
+        headers=_as(ALICE),
+    )
+    await client.post(
+        f"/v1/spaces/{space_id}/actions",
+        json={
+            "action": "secretaction",
+            "params": {"cardId": "SECRETPARAM"},
+            "operation_id": "action-1",
+        },
+        headers=_as(ALICE),
+    )
+
+    rows = await audit.settled("request_action")
+    assert {row["event_name"] for row in rows} >= {"create_space", "rpc", "request_action"}
+    serialized = json.dumps(
+        [row["attributes"] for row in rows] + [row["session_id"] for row in rows]
+    )
+    for marker in _CONTENT_MARKERS:
+        assert marker not in serialized, marker
+
+
+async def test_space_errors_record_their_code_and_still_log(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    missing = await client.get("/v1/spaces/no-such-space", headers=_as(ALICE))
+    assert missing.status_code == 404
+
+    space = await _published(client)
+    second = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Again</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    again = await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": second.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert again.status_code == 409, again.text
+
+    rows = await audit.settled("publish", ends=2)
+    [not_found] = _ends(rows, "get_space")
+    assert not_found["attributes"]["status"] == "404"
+    assert not_found["attributes"]["phase"] == "ok"
+    assert not_found["attributes"]["space_error_code"] == "NOT_FOUND"
+    [conflict] = [row for row in _ends(rows, "publish") if row["attributes"]["status"] == "409"]
+    assert conflict["attributes"]["space_error_code"] == "CONFLICT"
+    assert conflict["attributes"]["space_error_reason"] == "already_exists"
+
+
+async def test_an_agent_call_is_marked_and_bound_to_its_source_session(
+    client: httpx.AsyncClient, stores: SimpleNamespace, audit: _AuditRows
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    created = await client.post("/v1/spaces", json={"name": "From agent"}, headers=agent)
+    assert created.status_code == 201, created.text
+    [row] = _ends(await audit.settled("create_space"), "create_space")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["session_id"] == normalize_uuid(session.id)
+
+
+async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
+    client: httpx.AsyncClient,
+    audit: _AuditRows,
+    events: list[object],
+) -> None:
+    space = await _published(client, actions=[_ACTION])
+    body = {"action": "run_card", "params": {"cardId": "card-1"}, "operation_id": "action-1"}
+    requested = await client.post(
+        f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE)
+    )
+    assert requested.status_code == 201, requested.text
+    action = requested.json()
+    # A retry of the same request is not a new action.
+    retried = await client.post(f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE))
+    assert retried.status_code == 201, retried.text
+    updated = await client.patch(
+        f"/v1/spaces/{space['id']}/actions/{action['id']}",
+        json={"if_version": action["version"], "operation_id": "update-1", "state": "running"},
+        headers=_as(ALICE),
+    )
+    assert updated.status_code == 200, updated.text
+
+    rows = await audit.settled("update_action")
+    first, second = _ends(rows, "request_action")
+    assert first["attributes"]["space_action_created"] == "true"
+    assert first["attributes"]["space_action_id"] == action["id"]
+    assert first["attributes"]["space_merged"] == "false"
+    assert "space_action_created" not in second["attributes"]
+    [update] = _ends(rows, "update_action")
+    assert update["attributes"]["space_action_prior_state"] == "queued"
+    assert update["attributes"]["space_action_state"] == "running"
+    assert update["attributes"]["space_caller"] == "viewer"
+
+    requested_events = [e for e in events if type(e).__name__ == "SpaceActionRequestedEvent"]
+    assert [event.caller for event in requested_events] == ["viewer"]
+
+
+async def test_rpc_and_action_progress_polls_log_only_their_failures(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    changes = await client.post(f"{base}/rpc", json=_rpc(space, "changes"), headers=_as(ALICE))
+    assert changes.status_code == 200, changes.text
+    listed = await client.post(f"{base}/rpc", json=_rpc(space, "list"), headers=_as(ALICE))
+    assert listed.status_code == 200, listed.text
+    undeclared = await client.post(
+        f"{base}/rpc",
+        json={**_rpc(space, "list"), "params": {"collection": "nope"}},
+        headers=_as(ALICE),
+    )
+    assert undeclared.status_code == 400, undeclared.text
+    progress = await client.get(f"{base}/actions/progress", headers=_as(ALICE))
+    assert progress.status_code == 200, progress.text
+    too_many = await client.get(
+        f"{base}/actions/progress",
+        params={"ids": ",".join(f"act-{number}" for number in range(21))},
+        headers=_as(ALICE),
+    )
+    assert too_many.status_code == 400, too_many.text
+
+    rows = await audit.settled("action_progress")
+    # No start rows for the two polled routes, and a successful change poll adds no row.
+    assert _starts(rows, "rpc") == []
+    assert _starts(rows, "action_progress") == []
+    rpc_ends = _ends(rows, "rpc")
+    assert [row["attributes"]["status"] for row in rpc_ends] == ["200", "400"]
+    assert rpc_ends[0]["attributes"]["space_rpc_method"] == "data.v1.list"
+    assert rpc_ends[0]["attributes"]["space_rpc_scope"] == "shared"
+    assert rpc_ends[0]["attributes"]["space_rpc_result"] == "ok"
+    assert rpc_ends[1]["attributes"]["space_rpc_result"] == "error"
+    assert rpc_ends[1]["attributes"]["space_error_code"] == "INVALID_ARGUMENT"
+    assert [row["attributes"]["status"] for row in _ends(rows, "action_progress")] == ["400"]
+
+
+async def test_space_events_are_anonymous_and_use_enum_values(
+    client: httpx.AsyncClient, events: list[object]
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Board", "description": "A board"},
+        headers=_as(ALICE),
+    )
+    space = created.json()
+    revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Board</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    await client.post(f"/v1/spaces/{space['id']}/copy", json={"name": "Copy"}, headers=_as(ALICE))
+
+    expected_user = anon_user_id(ALICE, get_installation_id())
+    assert [type(event).__name__ for event in events] == [
+        "SpaceCreatedEvent",
+        "SpaceRevisionPublishedEvent",
+        "SpaceCreatedEvent",
+    ]
+    draft_created, first_publish, copied = events
+    assert draft_created.source == "draft"
+    assert draft_created.anon_user_id == expected_user
+    assert first_publish.kind == "first"
+    assert first_publish.anon_user_id == expected_user
+    assert copied.source == "copy"
+
+
+async def test_sharing_and_comment_routes_record_their_space(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    comment = await client.post(
+        f"{base}/comments",
+        json={"body": "A note", "anchor": {"text": "Board"}, "operation_id": "note-1"},
+        headers=_as(ALICE),
+    )
+    assert comment.status_code == 201, comment.text
+    edited = await client.patch(
+        f"{base}/comments/{comment.json()['id']}",
+        json={"status": "addressed"},
+        headers=_as(ALICE),
+    )
+    assert edited.status_code == 200, edited.text
+
+    rows = await audit.settled("update_comment")
+    [grant] = _ends(rows, "grant_space_permission")
+    assert grant["attributes"]["space_id"] == space["id"]
+    [created] = _ends(rows, "create_comment")
+    assert created["attributes"]["space_id"] == space["id"]
+    [updated] = _ends(rows, "update_comment")
+    assert updated["attributes"]["space_comment_status"] == "addressed"
