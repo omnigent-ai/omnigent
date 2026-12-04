@@ -330,6 +330,11 @@ async def test_the_spend_route_needs_read_access_and_returns_integer_micros(
     app.state.factory_beta_ready = lambda: False
     assert (await client.get(settings_url, headers=bob)).json()["beta_available"] is False
     assert (await client.get(url, headers=bob)).status_code == 404
+    app.state.factory_beta_ready = lambda: True
+    disabled = await client.put(settings_url, json={"enabled": False})
+    assert disabled.status_code == 200 and disabled.json()["beta_available"] is False
+    assert (await client.get(settings_url, headers=bob)).status_code == 404
+    assert (await client.get(url, headers=bob)).status_code == 404
 
 
 # ── Tools ──────────────────────────────────────────────────────────────────
