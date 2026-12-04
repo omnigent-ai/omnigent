@@ -1484,7 +1484,7 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
 @pytest.mark.parametrize(
     "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
 )
-def test_kind_labels_preserved_and_only_listed_ids_projected(
+def test_kind_labels_preserved_without_a_filter_projection(
     factory: FactoryRuntime, project: Project, kind: str
 ) -> None:
     caller = _as(project)
@@ -1502,5 +1502,4 @@ def test_kind_labels_preserved_and_only_listed_ids_projected(
                 SqlProjectTicket.project_id == project.id
             )
         )
-        expected = "bug" if kind == "bug" else None
-        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}
+        assert dict(rows.all()) == {created["id"]: None, ticket: None}
