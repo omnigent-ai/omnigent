@@ -28,7 +28,8 @@ import omnigent
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import hooks, kinds, routes, tools, workers
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import hooks, kinds, kpis, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.memory import (
@@ -917,6 +918,8 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
     listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
     assert {tool["name"] for tool in listed} == {
+        "kpis_get",
+        "kpis_set",
         "mandate_propose",
         "project_telemetry",
         "memory_read",
@@ -925,7 +928,11 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         "memory_list",
         "memory_search",
     }
-    assert {tool.min_level for tool in tools.TOOLS.values()} == {LEVEL_READ, LEVEL_EDIT}
+    assert {tool.min_level for tool in tools.TOOLS.values()} == {
+        LEVEL_READ,
+        LEVEL_EDIT,
+        LEVEL_MANAGE,
+    }
 
     async def call(operation: str, **arguments: Any) -> dict[str, Any]:
         result = await _rpc(
@@ -1087,6 +1094,176 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
     # The old session can still read the role's notes by their relative path.
     read = await call(old, "read", path="notes")
     assert not read["isError"] and "from the new session" in read["result"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = f"/v1/projects/{project}/kpis"
+    assert (await client.get(path)).json() == {"revision": 0, "kpis": []}
+    for revision in range(1, 4):
+        response = await client.put(path, json={"kpis": [], "base_revision": revision - 1})
+        assert response.status_code == 200, response.text
+        assert response.json()["revision"] == revision
+        if revision == 1:
+            # Storage tests force the first-save race; keep its stale-base HTTP response here.
+            conflict = await client.put(path, json={"kpis": [], "base_revision": 0})
+            assert conflict.status_code == 409, conflict.text
+            assert "KPIs changed" in conflict.json()["error"]["message"]
+            assert (await client.get(path)).json() == response.json()
+    assert (await client.put(path, json={"kpis": [], "base_revision": 1})).status_code == 409
+    page = (await client.get(path + "/revisions", params={"limit": 2})).json()
+    assert [row["revision"] for row in page["items"]] == [3, 2]
+    last = (await client.get(path + "/revisions", params={"before": page["next_before"]})).json()
+    assert [row["revision"] for row in last["items"]] == [1]
+    assert last["next_before"] is None
+    role = app.state.factory.identities.create_identity(
+        project, actor_user_id=None, name="Builder"
+    )
+    response = await client.put(path, params={"identity_id": role.id}, json={"kpis": []})
+    assert response.status_code == 200 and response.json()["revision"] == 1
+    assert (await client.get(path, params={"identity_id": role.id})).json()["revision"] == 1
+    role_page = (await client.get(path + "/revisions", params={"identity_id": role.id})).json()
+    assert [row["revision"] for row in role_page["items"]] == [1]
+    assert (await client.get(path)).json()["revision"] == 3
+    assert (await client.put(path, json={"kpis": [{"name": "bad"}]})).status_code == 422
+    assert (await client.get(path + "/revisions", params={"limit": 101})).status_code == 422
+    app.state.factory.beta.put_doc(project, "kpi_rev", "3", {"v": 2, "revision": 3})
+    assert (await client.get(path)).json() == {"revision": 3, "kpis": [], "readable": False}
+    refused = await client.put(path, json={"kpis": [], "base_revision": 3})
+    assert refused.status_code == 409
+    assert "replace_unreadable" in refused.json()["error"]["message"]
+    replaced = await client.put(
+        path, json={"kpis": [], "base_revision": 3, "replace_unreadable": True}
+    )
+    assert replaced.status_code == 200 and replaced.json()["revision"] == 4
+
+
+@pytest.mark.asyncio
+async def test_kpi_size_refusal_is_clear_and_keeps_the_current_revision(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta.store import BetaValueTooLargeError
+
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = f"/v1/projects/{project}/kpis"
+    saved = (await client.put(path, json={"kpis": []})).json()
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise BetaValueTooLargeError("envelope exceeds the stored byte limit")
+
+    monkeypatch.setattr(app.state.factory.beta, "append_kpi_revision", refuse)
+    response = await client.put(path, json={"kpis": [], "base_revision": 1})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.INVALID_INPUT
+    assert "KPI stored payload" in response.json()["error"]["message"]
+    assert (await client.get(path)).json() == saved
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, session.id)
+    entity = app.state.factory.project(project)
+    assert entity is not None
+    with pytest.raises(OmnigentError) as error:
+        kpis.set_tool(BetaToolCall(app.state.factory, session, entity, {"kpis": []}, None))
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert error.value.http_status == 400
+    result = await BetaToolProvider(app.state.factory).call(
+        session, "kpis_set", {"kpis": []}, None
+    )
+    assert result["isError"] and "KPI stored payload" in result["result"]["output"]
+    assert (await client.get(path)).json() == saved
+
+
+@pytest.mark.asyncio
+async def test_kpi_writes_require_the_owner_in_person(make: Any, db_uri: str) -> None:
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    shares = SqlProjectShareProvider(db_uri)
+    path = f"/v1/projects/{project}/kpis"
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        shares.grant(entity, BOB, level, actor=ALICE)
+        headers = {"X-Forwarded-Email": BOB}
+        assert (await client.get(path, headers=headers)).status_code == 200
+        assert (await client.get(path + "/revisions", headers=headers)).status_code == 200
+        assert (await client.put(path, headers=headers, json={"kpis": []})).status_code == 404
+        assert (
+            await client.put(
+                path,
+                headers=headers,
+                json={"kpis": [], "base_revision": 0, "replace_unreadable": True},
+            )
+        ).status_code == 404
+    assert (
+        await client.put(path, headers={RUNNER_TUNNEL_TOKEN_HEADER: TOKEN}, json={"kpis": []})
+    ).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_kpi_tools_require_read_or_manager_and_only_the_current_lead_can_save(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_ID, LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    app, _, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(project_id=project)
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    runtime.identities.set_active_session(project, LEAD_IDENTITY_UUID, session.id)
+    provider = BetaToolProvider(runtime)
+    assert tools.TOOLS["kpis_get"].min_level == LEVEL_READ
+    assert tools.TOOLS["kpis_set"].min_level == LEVEL_MANAGE
+    assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": ALICE}))[
+        "isError"
+    ] is False
+    role = runtime.identities.create_identity(project, actor_user_id=ALICE, name="Builder")
+    assert (
+        await provider.call(
+            session, "kpis_set", {"kpis": [], "identity_id": role.id}, {"run_as": ALICE}
+        )
+    )["isError"] is False
+    for identity_id in (
+        LEAD_IDENTITY_ID,
+        LEAD_IDENTITY_UUID,
+        "00000000-0000-0000-0000-000000000001",
+    ):
+        result = await provider.call(
+            session, "kpis_set", {"kpis": [], "identity_id": identity_id}, {"run_as": ALICE}
+        )
+        assert result["isError"]
+        assert "own KPIs" in result["result"]["output"]
+    assert runtime.beta.get_doc(project, "kpi_head", LEAD_IDENTITY_UUID) is None
+    assert (
+        await provider.call(
+            session, "kpis_set", {"kpis": [], "base_revision": 0}, {"run_as": ALICE}
+        )
+    )["isError"]
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    shares = SqlProjectShareProvider(db_uri)
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        shares.grant(entity, BOB, level, actor=ALICE)
+        assert (await provider.call(session, "kpis_get", {}, {"run_as": BOB}))["isError"] is False
+        assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": BOB}))["isError"]
+        assert (
+            await provider.call(
+                session,
+                "kpis_set",
+                {"kpis": [], "base_revision": 1, "replace_unreadable": True},
+                {"run_as": BOB},
+            )
+        )["isError"]
+    # The role's real active session cannot replace either its own or the project's set.
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    runtime.identities.set_active_session(project, role.id, session.id)
+    for arguments in ({"kpis": []}, {"kpis": [], "identity_id": role.id}):
+        assert (await provider.call(session, "kpis_set", arguments, {"run_as": ALICE}))["isError"]
+    conversations.set_labels(session.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    runtime.identities.set_active_session(project, LEAD_IDENTITY_UUID, None)
+    assert (await provider.call(session, "kpis_set", {"kpis": []}, {"run_as": ALICE}))["isError"]
 
 
 @pytest.mark.asyncio

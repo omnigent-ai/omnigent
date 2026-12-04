@@ -20,6 +20,9 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
+from omnigent.errors import OmnigentError
+from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
     MemoryList,
@@ -35,7 +38,7 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -81,6 +84,29 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "kpis_get": BetaTool(
+        "Read this project's KPI definitions, or a role's with identity_id.",
+        {
+            "type": "object",
+            "properties": {"identity_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        get_tool,
+    ),
+    "kpis_set": BetaTool(
+        "Replace KPI definitions with a new revision. Only the current Lead acting for "
+        "the owner may call, when the owner asked. Read first and pass base_revision. "
+        "Needs Manager access. A role cannot set its own KPIs.",
+        {
+            **SetProjectKpis.model_json_schema(),
+            "properties": {
+                **SetProjectKpis.model_json_schema()["properties"],
+                "identity_id": {"type": "string"},
+            },
+        },
+        set_tool,
+        min_level=LEVEL_MANAGE,
+    ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
         "Needs Editor access.",
@@ -164,6 +190,8 @@ class BetaToolProvider:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+        except OmnigentError as exc:
+            return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:
             return _result(f"Refused: {exc}", error=True)
         except BetaCapError as exc:
