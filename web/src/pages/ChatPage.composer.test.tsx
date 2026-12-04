@@ -2473,9 +2473,14 @@ describe("Composer slash-command menu", () => {
     expect(textarea()).toHaveValue("/loop stop");
   });
 
-  it.each([false, true])(
-    "/loop keeps newer input when a failure lands (remount: %s)",
-    async (remount) => {
+  it.each([
+    ["typed text", false],
+    ["typed text", true],
+    ["a review comment", false],
+    ["a review comment", true],
+  ] as const)(
+    "/loop keeps newer %s input when a failure lands (remount: %s)",
+    async (newer, remount) => {
       const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
       const pending = deferred<never>();
       setTimer.mockImplementationOnce(() => pending.promise);
@@ -2485,29 +2490,25 @@ describe("Composer slash-command menu", () => {
         cleanup();
         renderSessionComposer("claude-sdk", savesTimers);
       }
-      fireEvent.change(textarea(), { target: { value: "something else" } });
+      // A comment-only draft is newer input too: the failed command is neither
+      // restored into the editor nor written into the saved draft.
+      const commentOnly = newer === "a review comment";
+      if (commentOnly) {
+        const comment = localReviewComment({ id: "loop-review", conversation_id: "conv_test" });
+        onTestFinished(() => clearLocalReviewContexts("conv_test"));
+        act(() => requestLocalReviewContext(comment));
+        fireEvent.change(textarea(), { target: { value: "" } });
+      } else {
+        fireEvent.change(textarea(), { target: { value: "something else" } });
+      }
       pending.reject(new Error("This session is archived, so it can't take timers"));
       expect(await screen.findByText(/archived/)).toBeVisible();
-      expect(textarea()).toHaveValue("something else");
-      expect(getSessionDraft("conv_test")?.text).toBe("something else");
-      // A comment-only draft is newer input too: the failed command is neither
-      // restored into the editor nor written into the saved draft, and the
-      // hint still shows.
-      const secondPending = deferred<never>();
-      setTimer.mockImplementationOnce(() => secondPending.promise);
-      submitLoop("/loop 5m check CI");
-      await waitFor(() => expect(setTimer).toHaveBeenCalledTimes(2));
-      const comment = localReviewComment({ id: "loop-review", conversation_id: "conv_test" });
-      onTestFinished(() => clearLocalReviewContexts("conv_test"));
-      act(() => requestLocalReviewContext(comment));
-      fireEvent.change(textarea(), { target: { value: "" } });
-      secondPending.reject(new Error("This session is archived, so it can't take timers"));
-      expect(await screen.findByText(/archived/)).toBeVisible();
-      expect(textarea()).toHaveValue("");
-      expect(getSessionDraft("conv_test")?.text).toBe("");
+      expect(textarea()).toHaveValue(commentOnly ? "" : "something else");
+      expect(getSessionDraft("conv_test")?.text).toBe(commentOnly ? "" : "something else");
       expect(
-        getSessionDraft("conv_test")?.reviewComments?.some((entry) => entry.id === "loop-review"),
-      ).toBe(true);
+        getSessionDraft("conv_test")?.reviewComments?.some((entry) => entry.id === "loop-review") ??
+          false,
+      ).toBe(commentOnly);
     },
   );
 
@@ -3309,6 +3310,16 @@ describe("Composer slash-command submit routing", () => {
     expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
     expect(ta.value).toBe("/model opus");
     await act(async () => flight.resolve());
+    // The store's pending flag gates on its own: a change can still be
+    // applying with no flight of this composer's own.
+    onTestFinished(() => useChatStore.setState({ pendingModelChange: null }));
+    act(() => useChatStore.setState({ pendingModelChange: "fable" }));
+    fireEvent.change(ta, { target: { value: "/model haiku" } });
+    fireEvent.keyDown(ta, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledOnce();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
+    expect(ta.value).toBe("/model haiku");
   });
 
   it("shows one merged tooltip on the pill, carrying the model connection", async () => {
@@ -11628,6 +11639,17 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(targetOf(editor).value).toBe("/model tw");
       await settle();
+      // The store's pending flag gates the retyped argument on its own, with
+      // no flight of this composer's own to hold it.
+      setComposerState({ pendingModelChange: "two" });
+      const target = targetOf(editor);
+      act(() => insertComposerText(target, "/model tw", 0, target.value.length));
+      fireEvent.keyDown(editor, { key: "Enter" });
+      submitComposerForm(editor);
+      expect(setModel).toHaveBeenCalledOnce();
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
+      expect(target.value).toBe("/model tw");
     });
     it("sends a /model message with an attachment while a change is in flight", async () => {
       const { setModel, settle } = pendingSetModel();
@@ -11696,7 +11718,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(setModel).toHaveBeenCalledTimes(3);
-      // The second flight settles and unlocks.
       await act(async () => flights[2].resolve());
       await waitFor(() =>
         expect(
@@ -11724,7 +11745,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       // The permission cycle needs a switchable current mode.
       setComposerState({ setModel, claudePermissionMode: "default" });
       const { editor } = await modelComposer({ showClaudePermissionMode: true });
-      // A deferred permission change makes session A busy.
       fireEvent.keyDown(editor, { key: "Tab", shiftKey: true });
       // A builtin "/model <name>" send waits for it, with the notice.
       type(editor, "/model tw");
@@ -11738,6 +11758,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       await waitFor(() =>
         expect(setModel).toHaveBeenCalledWith("tw", { expectConfirmation: true }),
       );
+      // Settle B's first send before the pick: the mock doesn't reproduce the
+      // store's pending guard, which would refuse a pick mid-change.
+      await act(async () => flights[0].resolve());
       type(editor, "/model one");
       fireEvent.keyDown(editor, { key: "Enter" });
       await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
@@ -11747,7 +11770,6 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "Enter" });
       expect(screen.getByText(SESSION_CHANGE_PENDING_NOTICE)).toBeVisible();
       expect(setModel).toHaveBeenCalledTimes(2);
-      // Settling B's model flight unlocks it.
       await act(async () => flights[1].resolve());
       await waitFor(() =>
         expect(
@@ -12132,9 +12154,14 @@ describe("Composer with the CodeMirror release flag on", () => {
       { readOnlyReason: "Read-only access" },
       { sendDisabledReason: "Starting the session…" },
       { unreachable: true },
+      { showModels: false },
+      { disabled: true },
     ])("keeps the list closed when the composer cannot send (%o)", async (gate) => {
-      const { editor } = await modelComposer(gate);
-      type(editor, "/model ");
+      // Seeded, not typed: a locked input refuses edits, and the restored draft
+      // is what each gate must keep from opening the list.
+      onTestFinished(() => clearSessionDrafts());
+      setSessionDraft("model-session", { text: "/model ", files: [] });
+      await modelComposer(gate);
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
     });
     it("does not offer model choices while an elicitation is pending", async () => {

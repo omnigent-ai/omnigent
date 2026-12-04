@@ -4308,9 +4308,7 @@ function ComposerImpl(
       : null;
   const longerModelSkill =
     matchingModelSkill !== null && matchingModelSkill.command !== fullText.trim().split(/\s+/)[0];
-  // One gate for both opening the inline list and intercepting bare "/model":
-  // the CodeMirror editor must be the rendered engine and the draft a plain,
-  // sendable composer state; focus gates only the opening, below.
+  // Shared gate for the inline list and bare "/model" interception; focus gates only opening.
   const canOfferModelChoices =
     composerSessionId !== null &&
     showModels &&
