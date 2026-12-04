@@ -216,7 +216,19 @@ def test_bad_head_and_existing_next_revision_are_never_overwritten(
 
 
 @pytest.mark.parametrize("role", [False, True])
-@pytest.mark.parametrize("damage", ["head_version", "revision_version", "unreadable_revision"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "head_version",
+        "revision_version",
+        "unreadable_revision",
+        "missing_revision",
+        "invalid_schema",
+        "invalid_definition",
+        "mismatched_revision",
+        "missing_metadata",
+    ],
+)
 def test_readers_skip_unsupported_or_unreadable_current_payloads(
     runtime: FactoryRuntime, project: str, db_uri: str, role: bool, damage: str
 ) -> None:
@@ -226,7 +238,7 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
         else None
     )
     older = kpis.save(runtime, project, _body(0), identity_id=identity_id)
-    kpis.save(runtime, project, _body(1), identity_id=identity_id)
+    latest = kpis.save(runtime, project, _body(1), identity_id=identity_id)
     head = identity_id or "project"
     kind = "role_kpi_rev" if role else "kpi_rev"
     key = f"{head}:2" if role else "2"
@@ -234,7 +246,9 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
         runtime.beta.put_doc(project, "kpi_head", head, {"v": 2, "revision": 2})
     elif damage == "revision_version":
         runtime.beta.put_doc(project, kind, key, {"v": 2, "revision": 2, "kpis": []})
-    else:
+    elif damage == "missing_revision":
+        runtime.beta.delete_doc(project, kind, key)
+    elif damage == "unreadable_revision":
         with get_or_create_engine(db_uri).begin() as connection:
             connection.execute(
                 sa.update(SqlBetaFactoryDoc)
@@ -247,10 +261,23 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
                 .values(payload={"kpis": []})
             )
         assert runtime.beta.get_doc(project, kind, key) is None
-    assert kpis.current(runtime, project, identity_id=identity_id) == {"revision": 0, "kpis": []}
+    else:
+        if damage == "invalid_schema":
+            latest["kpis"] = "not a list"
+        elif damage == "invalid_definition":
+            latest["kpis"] = [{**DEFINITION, "metric": "unknown"}]
+        elif damage == "mismatched_revision":
+            latest["revision"] = 1
+        else:
+            del latest["created_at"]
+        runtime.beta.put_doc(project, kind, key, latest)
     page = kpis.revisions(runtime, project, identity_id=identity_id, limit=1)
     assert page["items"] == []
     if damage == "head_version":
+        assert kpis.current(runtime, project, identity_id=identity_id) == {
+            "revision": 0,
+            "kpis": [],
+        }
         assert page["next_before"] is None
         with pytest.raises(BetaStoreError, match="The KPI head cannot be read safely"):
             kpis.save(runtime, project, _body(), identity_id=identity_id)
@@ -259,6 +286,39 @@ def test_readers_skip_unsupported_or_unreadable_current_payloads(
         assert kpis.revisions(
             runtime, project, identity_id=identity_id, before=page["next_before"], limit=1
         ) == {"items": [older], "next_before": None}
+        assert kpis.current(runtime, project, identity_id=identity_id) == {
+            "revision": 2,
+            "kpis": [],
+            "readable": False,
+        }
+        for base in (None, 2):
+            with pytest.raises(BetaStoreError, match=r"cannot be read.*replace_unreadable"):
+                kpis.save(runtime, project, _body(base), identity_id=identity_id)
+        for base in (None, 0):
+            with pytest.raises(BetaStoreError):
+                runtime.beta.append_kpi_revision(
+                    project,
+                    head,
+                    {"v": 1, "kpis": []},
+                    base_revision=base,
+                    replace_unreadable=True,
+                )
+        assert runtime.beta.get_doc(project, "kpi_head", head).payload["revision"] == 2
+        assert runtime.beta.get_doc(project, kind, f"{head}:3" if role else "3") is None
+        replacement = kpis.save(
+            runtime,
+            project,
+            SetProjectKpis.model_validate(
+                {"kpis": [DEFINITION], "base_revision": 2, "replace_unreadable": True}
+            ),
+            identity_id=identity_id,
+        )
+        assert replacement["revision"] == 3
+        assert kpis.current(runtime, project, identity_id=identity_id) == replacement
+        assert kpis.revisions(runtime, project, identity_id=identity_id)["items"] == [
+            replacement,
+            older,
+        ]
 
 
 def test_rebuild_pages_stage_events_and_replays_without_writes(
@@ -336,6 +396,7 @@ def test_closed_gate_runs_no_beta_statements_or_rebuild_event_reads(
         {"kpis": [{**DEFINITION, "metric": "unknown"}]},
         {"kpis": [{**DEFINITION, "metric": "none"}]},
         {"kpis": [], "base_revision": -1},
+        {"kpis": [], "replace_unreadable": True},
     ],
 )
 def test_invalid_definitions_are_refused(change: dict[str, Any]) -> None:

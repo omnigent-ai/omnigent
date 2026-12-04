@@ -8,15 +8,21 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
-from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.kpi_models import SetProjectKpis, parse_revision
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError
+from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, BetaValueTooLargeError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.server.auth import LEVEL_MANAGE
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
+
+
+class KpiSizeError(BetaStoreError):
+    """KPI definitions exceed the stored payload limit."""
 
 
 def _head_key(runtime: "FactoryRuntime", project: str, identity_id: str | None) -> str:
@@ -44,7 +50,7 @@ def _head_revision(runtime: "FactoryRuntime", project: str, head: str) -> int:
 def current(
     runtime: "FactoryRuntime", project: str, *, identity_id: str | None = None
 ) -> dict[str, Any]:
-    """Read the current definitions; revision zero means none are readable."""
+    """Read current definitions, marking unreadable content at its real revision."""
     head = _head_key(runtime, project, identity_id)
     revision = _head_revision(runtime, project, head)
     if revision == 0:
@@ -53,9 +59,10 @@ def current(
         ("kpi_rev", str(revision)) if head == "project" else ("role_kpi_rev", f"{head}:{revision}")
     )
     saved = runtime.beta.get_doc(project, kind, key)
-    if saved is None or saved.payload.get("v") != 1:
-        return {"revision": 0, "kpis": []}
-    return saved.payload
+    parsed = parse_revision(saved.payload if saved is not None else None, revision)
+    if parsed is None:
+        return {"revision": revision, "kpis": [], "readable": False}
+    return parsed
 
 
 def save(
@@ -69,17 +76,24 @@ def save(
 ) -> dict[str, Any]:
     """Save validated definitions after the route or tool checked write permission."""
     head = _head_key(runtime, project, identity_id)
-    saved = runtime.beta.append_kpi_revision(
-        project,
-        head,
-        {
-            "v": 1,
-            "kpis": [kpi.model_dump() for kpi in body.kpis],
-            "created_by_user_id": user_id,
-            "created_by_session_id": session_id,
-        },
-        base_revision=body.base_revision,
-    )
+    try:
+        saved = runtime.beta.append_kpi_revision(
+            project,
+            head,
+            {
+                "v": 1,
+                "kpis": [kpi.model_dump() for kpi in body.kpis],
+                "created_by_user_id": user_id,
+                "created_by_session_id": session_id,
+            },
+            base_revision=body.base_revision,
+            replace_unreadable=body.replace_unreadable,
+        )
+    except BetaValueTooLargeError as exc:
+        raise KpiSizeError(
+            f"KPI stored payload is at most {BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES:,} bytes; "
+            "shorten the definitions before saving"
+        ) from exc
     if saved is None:
         raise BetaStoreError("Factory is off for this project")
     return saved
@@ -109,8 +123,9 @@ def revisions(
     for revision in range(start, end, -1):
         key = str(revision) if head == "project" else f"{head}:{revision}"
         doc = runtime.beta.get_doc(project, kind, key)
-        if doc is not None and doc.payload.get("v") == 1:
-            items.append(doc.payload)
+        parsed = parse_revision(doc.payload if doc is not None else None, revision)
+        if parsed is not None:
+            items.append(parsed)
     return {"items": items, "next_before": end + 1 if end else None}
 
 
@@ -217,14 +232,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         ],
         identity_id: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            save,
-            request.app.state.factory,
-            caller.project.id,
-            body,
-            identity_id=identity_id,
-            user_id=caller.user_id,
-        )
+        try:
+            return await asyncio.to_thread(
+                save,
+                request.app.state.factory,
+                caller.project.id,
+                body,
+                identity_id=identity_id,
+                user_id=caller.user_id,
+            )
+        except KpiSizeError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
     @router.get(path + "/revisions")
     async def history(

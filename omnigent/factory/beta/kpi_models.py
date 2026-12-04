@@ -7,9 +7,16 @@ current Lead acting for the owner may write a revision.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 KpiMetricId = Literal[
     "merged_prs",
@@ -116,20 +123,46 @@ class SetProjectKpis(BaseModel):
             "isn't overwritten."
         ),
     )
+    replace_unreadable: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Explicitly replace definitions this server cannot read. Requires base_revision "
+            "to match the current head; ordinary saves refuse an unreadable current revision."
+        ),
+    )
 
     @model_validator(mode="after")
     def _unique_names(self) -> SetProjectKpis:
         names = [kpi.name.casefold() for kpi in self.kpis]
         if len(names) != len(set(names)):
             raise ValueError("KPI names must be unique")
+        if self.replace_unreadable and self.base_revision is None:
+            raise ValueError("Replacing unreadable KPIs requires base_revision")
         return self
 
 
 class ProjectKpiRevision(BaseModel):
     """A stored revision of the KPI set: the set itself and who wrote it, when."""
 
-    revision: int
+    model_config = ConfigDict(strict=True)
+
+    revision: int = Field(ge=1, lt=10**18)
     kpis: list[ProjectKpi]
     created_by_user_id: str | None
     created_by_session_id: str | None
     created_at: int
+
+
+def parse_revision(payload: dict[str, Any] | None, revision: int) -> dict[str, Any] | None:
+    """Read supported revisions whose definitions and metadata match their storage key."""
+    if payload is None or type(payload.get("v")) is not int or payload["v"] != 1:
+        return None
+    try:
+        parsed = ProjectKpiRevision.model_validate(payload)
+        SetProjectKpis(kpis=parsed.kpis)
+    except ValidationError:
+        return None
+    if parsed.revision != revision:
+        return None
+    return {"v": 1, **parsed.model_dump()}

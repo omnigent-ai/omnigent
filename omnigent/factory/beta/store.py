@@ -109,6 +109,7 @@ from omnigent.factory.beta.kinds import (
     WorkQueue,
     key_format,
 )
+from omnigent.factory.beta.kpi_models import parse_revision
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -694,6 +695,7 @@ class SqlAlchemyBetaFactoryStore:
         payload: dict[str, Any],
         *,
         base_revision: int | None = None,
+        replace_unreadable: bool = False,
     ) -> dict[str, Any] | None:
         """Append a KPI revision and advance its head in one transaction.
 
@@ -709,6 +711,8 @@ class SqlAlchemyBetaFactoryStore:
         _require_version(payload)
         if base_revision is not None and (type(base_revision) is not int or base_revision < 0):
             raise BetaStoreError("base_revision must be a non-negative integer")
+        if type(replace_unreadable) is not bool or (replace_unreadable and base_revision is None):
+            raise BetaStoreError("Replacing unreadable KPIs requires an explicit base_revision")
         if not self._gate(project):
             return None
         workspace, now = current_workspace_id(), int(self._clock())
@@ -740,6 +744,23 @@ class SqlAlchemyBetaFactoryStore:
                 revision = doc.payload["revision"]
             if base_revision is not None and base_revision != revision:
                 raise BetaRevisionConflictError("The KPIs changed; read them before saving again")
+            if revision:
+                current_key = str(revision) if kind == "kpi_rev" else f"{head_key}:{revision}"
+                current_row = session.execute(
+                    select(*_DOC_COLUMNS).where(
+                        *_doc_pk(workspace, project, spec.code, _key(spec, current_key))
+                    )
+                ).first()
+                current_doc = (
+                    self._doc(project, kind, current_row) if current_row is not None else None
+                )
+                if parse_revision(
+                    current_doc.payload if current_doc is not None else None, revision
+                ) is None and not (replace_unreadable and base_revision == revision):
+                    raise BetaRevisionConflictError(
+                        "The current KPI definitions cannot be read; set replace_unreadable=true "
+                        "with base_revision equal to the current revision to replace them"
+                    )
             revision += 1
             key = str(revision) if kind == "kpi_rev" else f"{head_key}:{revision}"
             raw = _key(spec, key)
