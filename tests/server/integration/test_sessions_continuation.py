@@ -1127,7 +1127,7 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     assert read_active_session_id(bridge_dir) == new_id
     assert all_session_ids(db_uri) == before_native | {new_id}
     if with_token:
-        # Main also refuses the runner's detach PATCH. The bridge still moves.
+        # The runner cannot detach its binding; the bridge still follows the replacement.
         assert failures == [
             (
                 403,
