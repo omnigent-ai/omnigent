@@ -642,6 +642,11 @@ the header menu), and each place is a separate entry point.
   last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
   A history-too-large notice means the project's lifetime history exceeds the
   calculation limit; selecting a shorter window cannot resolve it.
+  Choose **PR metrics · Beta** when available to read recorded merged PRs and
+  separate commit reports. Use **Load more PRs** or **Load more commit reports**
+  for later pages; retry the affected list after a service error. Editors can
+  choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
+  to restart; revoked access hides the view and its entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

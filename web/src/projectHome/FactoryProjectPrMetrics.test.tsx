@@ -119,6 +119,54 @@ it("loads lazily for a Viewer, keeps an empty page's cursor, and separates commi
   expect(requested.filter(({ path }) => path.startsWith(STATS))).toHaveLength(1);
 });
 
+it("paginates commit reports and retries a failed continuation independently of the PR list", async () => {
+  let failContinuation = true;
+  const { requested } = setup((url) => {
+    if (url.pathname === PR) return [200, page([FIRST])];
+    const later = url.searchParams.has("after");
+    if (later && failContinuation) return [503, { error: { message: "Retry later" } }];
+    return [
+      200,
+      {
+        items: [
+          {
+            v: 1,
+            sha: later ? "b".repeat(40) : SHA,
+            added: 3,
+            removed: 2,
+            raw_added: 13,
+            raw_removed: 12,
+            files: 4,
+          },
+        ],
+        next_cursor: later ? null : "stats+next",
+        unreadable: 0,
+      },
+    ];
+  });
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await screen.findByRole("link", { name: /example\/repo #7/ });
+  await screen.findByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ });
+  fireEvent.click(screen.getByRole("button", { name: "Load more commit reports" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not update commit reports");
+  expect(screen.getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
+  failContinuation = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry commit reports" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Load more commit reports" }));
+  expect(await screen.findByRole("row", { name: /bbbbbbbbbbbb 3 2 13 12 4/ })).toBeInTheDocument();
+  expect(screen.getByRole("row", { name: /aaaaaaaaaaaa 3 2 13 12 4/ })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load more commit reports" })).toBeNull();
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  expect(requested.filter(({ path }) => path.startsWith(STATS)).map(({ path }) => path)).toEqual([
+    `${STATS}?limit=50`,
+    `${STATS}?after=stats%2Bnext&limit=50`,
+    `${STATS}?limit=50`,
+    `${STATS}?after=stats%2Bnext&limit=50`,
+  ]);
+  expect(requested.filter(({ path }) => path.startsWith(PR))).toHaveLength(1);
+});
+
 it("discards both generations and the old cursor, then explicitly restarts at page one", async () => {
   let restarted = false;
   const { requested } = setup((url) => {
