@@ -1489,6 +1489,9 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          // Body text in the sidebar, including rows that ask for text-foreground, is the
+          // palette's sidebar text, which Solarized brightens above its muted text.
+          "text-foreground [--foreground:var(--sidebar-foreground)]",
           "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",

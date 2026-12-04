@@ -253,16 +253,16 @@ describe("themePalette", () => {
   });
 
   // A muted session's sidebar title differs from other titles only in this colour
-  // while a status badge hides its bell, so muted text must stay visibly dimmer.
-  it.each(PALETTES)("keeps $label muted text visibly dimmer than body text", (palette) => {
+  // while a status badge hides its bell, so it must stay visibly dimmer.
+  it.each(PALETTES)("keeps $label muted sidebar titles visibly dimmer", (palette) => {
     for (const mode of ["light", "dark"] as const) {
-      const { background, sidebar, foreground, mutedForeground } = palette.tokens[mode];
+      const { background, sidebar, sidebarForeground, mutedForeground } = palette.tokens[mode];
       const label = `${palette.label} ${mode}`;
       const surface = composite(parseColor(sidebar), parseColor(background).rgb);
-      const body = composite(parseColor(foreground), surface);
+      const title = composite(parseColor(sidebarForeground), surface);
       const muted = composite(parseColor(mutedForeground), surface);
-      expect(contrast(muted, surface), label).toBeLessThan(contrast(body, surface));
-      expect(contrast(body, muted), label).toBeGreaterThanOrEqual(1.5);
+      expect(contrast(muted, surface), label).toBeLessThan(contrast(title, surface));
+      expect(contrast(title, muted), label).toBeGreaterThanOrEqual(1.5);
     }
   });
 

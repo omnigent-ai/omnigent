@@ -547,23 +547,23 @@ export const PALETTES: readonly PaletteMeta[] = [
       card: "#eee8d5",
       accent: "#268bd2",
       border: "#c1c5bb",
-      text: "#073642",
+      text: "#657b83",
     },
     dark: {
       bg: "#002b36",
       card: "#073642",
       accent: "#268bd2",
       border: "#304f5c",
-      text: "#eee8d5",
+      text: "#839496",
     },
     tokens: {
       light: paletteTokens({
         background: "#fdf6e3",
         selectionBackground: "rgba(38, 139, 210, 0.15)",
         codeSelection: "rgba(38, 139, 210, 0.16)",
-        // base02 rather than base00, which is too light to read on base2 and to
-        // stand above the base01 muted text.
-        foreground: "#073642",
+        // base02: the body text (base00) is too light over the wash.
+        selectionForeground: "#073642",
+        foreground: "#657b83",
         card: "#eee8d5",
         cardSolid: "#eee8d5",
         primary: "#268bd2",
@@ -581,6 +581,9 @@ export const PALETTES: readonly PaletteMeta[] = [
         ring: "#268bd2",
         brandAccent: "#6c71c4",
         sidebar: "#eee8d5",
+        // base02 rather than the body text's base00, so muted session titles in
+        // base01 read dimmer than the rest.
+        sidebarForeground: "#073642",
         shellBackground: "#fdf6e3",
       }),
       dark: paletteTokens({
@@ -588,7 +591,8 @@ export const PALETTES: readonly PaletteMeta[] = [
         selectionBackground: "rgba(38, 139, 210, 0.42)",
         codeSelection: "rgba(38, 139, 210, 0.26)",
         // base2, for the same reason as light mode.
-        foreground: "#eee8d5",
+        selectionForeground: "#eee8d5",
+        foreground: "#839496",
         card: "#073642",
         cardSolid: "#073642",
         popover: "#073642",
@@ -607,6 +611,8 @@ export const PALETTES: readonly PaletteMeta[] = [
         ring: "#268bd2",
         brandAccent: "#6c71c4",
         sidebar: "#073642",
+        // base2 rather than base0, for the same reason as light mode.
+        sidebarForeground: "#eee8d5",
         sidebarPrimaryForeground: "#fdf6e3",
         shellBackground: "var(--background)",
       }),
