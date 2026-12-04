@@ -71,6 +71,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
+        "sys_session_message_status",
+        # Runner-replacing session lifecycle tools; the server checks who may call them.
+        "sys_session_reload_tools",
+        "sys_project_orchestrator_rollover",
         "ui_open_file",
         # Read-only agent discovery tools are likewise always available
         # (global, permission-bounded reads of any accessible session's
@@ -83,6 +87,42 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_link_pr",
         "sys_session_update",
         "sys_project_update",
+        "sys_ticket_list",
+        "sys_ticket_get",
+        "sys_ticket_create",
+        "sys_ticket_update",
+        "sys_ticket_stages_update",
+        "sys_ticket_comment",
+        "sys_ticket_land",
+        "sys_ticket_push_prefix",
+        "sys_project_deploy_status",
+        "sys_project_line_stats_record",
+        "sys_ticket_revert_draft",
+        "sys_ticket_import_pr",
+        "sys_session_link_ticket",
+        "sys_ticket_link",
+        "sys_project_mandate_propose",
+        "sys_project_identity_list",
+        "sys_project_identity_create",
+        "sys_project_identity_update",
+        "sys_project_identity_propose",
+        "sys_project_identity_retire",
+        "sys_project_identity_session",
+        "sys_project_identity_branch",
+        "sys_project_working_state_propose",
+        "sys_project_working_state_resolve",
+        "sys_project_artifact_save",
+        "sys_project_link_save",
+        "sys_project_artifact_list",
+        "sys_project_file_view",
+        "sys_project_file_comments",
+        "sys_project_kpis_get",
+        "sys_project_kpis_set",
+        "sys_project_ticket_file",
+        "sys_project_telemetry_get",
+        "sys_project_lead_message",
+        "sys_project_board_read",
+        "sys_slack_reply",
         # Policy tools are always auto-registered so agents can
         # browse the registry and add policies at runtime.
         "sys_add_policy",
@@ -111,6 +151,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_workflow_save",
         "sys_workflow_load",
         "sys_workflow_list",
+        "sys_workflow_update",
+        "sys_workflow_delete",
         # The owner-Inbox tools register on every agent too; the runner drops
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
@@ -1845,7 +1887,32 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     "policies": frozenset({"sys_add_policy", "sys_policy_registry"}),
     "agent_discovery": frozenset({"sys_agent_get", "sys_agent_download", "sys_agent_list"}),
     "projects": frozenset(
-        {"sys_project_list", "sys_session_update", "sys_project_update", "sys_session_link_pr"}
+        {
+            "sys_project_list",
+            "sys_session_update",
+            "sys_project_update",
+            "sys_session_link_pr",
+            "sys_ticket_list",
+            "sys_ticket_get",
+            "sys_ticket_create",
+            "sys_ticket_update",
+            "sys_ticket_stages_update",
+            "sys_ticket_comment",
+            "sys_ticket_land",
+            "sys_ticket_push_prefix",
+            "sys_ticket_revert_draft",
+            "sys_ticket_import_pr",
+            "sys_session_link_ticket",
+            "sys_ticket_link",
+            "sys_project_mandate_propose",
+            "sys_project_identity_list",
+            "sys_project_identity_create",
+            "sys_project_identity_update",
+            "sys_project_identity_session",
+            "sys_project_identity_branch",
+            "sys_project_working_state_propose",
+            "sys_project_working_state_resolve",
+        }
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
     "spaces": SPACE_TOOL_NAMES,
@@ -1885,13 +1952,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 57 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 57
     assert not (gated & names)
     assert {
         "sys_session_list",
@@ -1900,3 +1967,15 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
         "sys_session_rename",
         "sys_cancel_task",
     } <= names
+
+
+def test_a_project_with_memory_off_gets_no_branch_or_merge_tools() -> None:
+    from dataclasses import replace
+
+    from omnigent.memory_availability import PROJECT_MEMORY_TOOL_NAMES
+
+    spec = _grouped_spec()
+    assert _tool_names(spec) >= PROJECT_MEMORY_TOOL_NAMES
+    remaining = _tool_names(replace(spec, project_memory_tools=False))
+    assert not PROJECT_MEMORY_TOOL_NAMES & remaining
+    assert "sys_project_identity_session" in remaining

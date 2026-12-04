@@ -273,6 +273,27 @@ class SysScheduledTaskCreateTool(Tool):
                                 "into. Do not set project_name with it."
                             ),
                         },
+                        "run_as_role": {
+                            "type": "string",
+                            "description": (
+                                "Optional role of that project, by name or id, that runs "
+                                "it: each run takes the role's persona in a fresh side chat "
+                                "of the role's session, so two of its automations never "
+                                "collide. Sets the agent and session for you."
+                            ),
+                        },
+                        "catch_up_window_seconds": {
+                            "type": "integer",
+                            "minimum": 3600,
+                            "maximum": 604800,
+                            "description": (
+                                "Optional, for a connected host: when its host was offline "
+                                "at a firing and comes back within this many seconds of it, "
+                                "run once to catch up, e.g. 43200 for 12 hours. Several "
+                                "missed firings catch up as one run. Omit to leave missed "
+                                "firings missed."
+                            ),
+                        },
                     },
                     "required": [
                         "name",
@@ -487,6 +508,47 @@ class SysScheduledTaskUpdateTool(Tool):
                             "description": (
                                 "File future fired sessions into this existing project id. "
                                 "Null stops filing them into a project."
+                            ),
+                        },
+                        "run_as_role": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Run future firings as this role of the task's project, by "
+                                "name or id. Null stops running it as a role."
+                            ),
+                        },
+                        "catch_up_window_seconds": {
+                            "type": ["integer", "null"],
+                            "minimum": 3600,
+                            "maximum": 604800,
+                            "description": (
+                                "Catch up a firing missed while the connected host was "
+                                "offline, once, if the host is back within this many seconds "
+                                "of it. Null turns catch-up off."
+                            ),
+                        },
+                        "clear": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "permission_mode",
+                                    "max_cost_usd",
+                                    "model_override",
+                                    "reasoning_effort",
+                                    "session_id",
+                                    "workspace",
+                                    "project_id",
+                                    "run_as_role",
+                                    "catch_up_window_seconds",
+                                ],
+                            },
+                            "description": (
+                                "Fields to reset, the same as sending JSON null for each: "
+                                "e.g. ['max_cost_usd'] removes the cost cap and "
+                                "['permission_mode'] uses the agent's default. Use it when "
+                                "you can't send null; it wins over a value you also pass. "
+                                "The change still needs approval."
                             ),
                         },
                     },

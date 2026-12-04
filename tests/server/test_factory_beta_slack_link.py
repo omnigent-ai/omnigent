@@ -40,7 +40,7 @@ def test_link_lookup_budget_covers_the_binding_quota() -> None:
 
 
 def _links(project: str) -> str:
-    return f"/v1/projects/{project}/slack/links"
+    return f"/v1/projects/{project}/factory/slack/links"
 
 
 async def _project(client: httpx.AsyncClient, db_uri: str) -> str:
@@ -184,7 +184,7 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
         ("GET", links),
         ("POST", links),
         ("DELETE", f"{links}/{uuid.uuid4().hex}"),
-        ("GET", f"/v1/projects/{project}/slack/audit"),
+        ("GET", f"/v1/projects/{project}/factory/slack/audit"),
     ):
         body = {"channel_id": CHANNEL} if method == "POST" else None
         response = await client.request(method, path, json=body, headers=BOB_HEADERS)
@@ -264,7 +264,7 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first
     taken = await linked(second)
-    audit = (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+    audit = (await client.get(f"/v1/projects/{second}/factory/slack/audit")).json()["data"]
     assert [(event["action"], event["took_over"]) for event in audit] == [
         ("linked", False),
         ("unlinked", False),
@@ -344,7 +344,7 @@ async def test_audit_cipher_outage_preserves_committed_success(
         assert (await client.delete(f"{_links(project)}/{binding}")).status_code == 200
     assert _claim(app) is None
     assert (await client.get(_links(project))).json()["data"] == []
-    assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
+    assert (await client.get(f"/v1/projects/{project}/factory/slack/audit")).json()["data"] == []
     assert sum("Couldn't record a Slack link change" in r.message for r in caplog.records) == 2
     assert private_marker not in caplog.text
     assert all(
@@ -371,7 +371,7 @@ async def test_link_and_audit_lists_skip_unsupported_payload_versions(make: Any)
     store.append_events(project, slack_link.AUDIT_STREAM, [{"v": 1, "action": "linked"}])
     for path, field, expected in (
         (_links(project), "channel_id", "C0VERSION2"),
-        (f"/v1/projects/{project}/slack/audit", "action", "linked"),
+        (f"/v1/projects/{project}/factory/slack/audit", "action", "linked"),
     ):
         page = (await client.get(path, params={"limit": 1})).json()
         assert page["data"] == [] and page["next_cursor"] is not None
@@ -385,7 +385,7 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     _, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()["id"]
     await client.delete(f"{_links(project)}/{binding}")
-    url = f"/v1/projects/{project}/slack/audit"
+    url = f"/v1/projects/{project}/factory/slack/audit"
     pages = [(await client.get(url, params={"limit": 1})).json()]
     pages.append((await client.get(url, params={"after": pages[0]["next_cursor"]})).json())
     events = [event for page in pages for event in page["data"]]
@@ -417,7 +417,7 @@ async def test_gated_off_link_routes_run_no_beta_statement(
             await _link(client, project),
             await client.get(_links(project)),
             await client.delete(f"{_links(project)}/{uuid.uuid4().hex}"),
-            await client.get(f"/v1/projects/{project}/slack/audit"),
+            await client.get(f"/v1/projects/{project}/factory/slack/audit"),
         ]
     assert [response.status_code for response in responses] == [404] * 4
     assert not any("beta_factory_" in statement for statement in statements)

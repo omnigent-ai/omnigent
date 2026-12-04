@@ -41,6 +41,9 @@ export type ScheduledTaskSessionMode = "new" | "continue";
 /** The caller's role on a task: its owner, or someone it is shared with, who may only read it. */
 export type ScheduledTaskViewerRole = "owner" | "viewer";
 
+/** `catch_up` runs once for firings missed while the host was offline. */
+export type ScheduledTaskRunTrigger = "schedule" | "manual" | "catch_up";
+
 /** Terminal + in-flight statuses a single run can hold. */
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
@@ -99,6 +102,11 @@ export interface ScheduledTask {
   /** Project every fired session is filed into, or `null` to leave them unfiled. */
   projectId: string | null;
   /**
+   * How long after a firing its offline host missed the automation still runs once,
+   * when the host is back; `null` leaves missed firings missed.
+   */
+  catchUpWindowSeconds?: number | null;
+  /**
    * The session every run copies: a session the server copied when
    * the automation was created from a session. Each run starts a new session
    * with this session's history. `null`/absent for ordinary automations.
@@ -121,6 +129,8 @@ export interface ScheduledTask {
    * completion badge without a per-row `/runs` fetch.
    */
   lastRunStatus: ScheduledTaskRunStatus | null;
+  /** Why the latest run failed or was skipped, e.g. `"host_offline"`; `null` otherwise. */
+  lastRunErrorCode?: string | null;
   lastRunConversationId: string | null;
   /**
    * ISO-8601 timestamp of the next scheduled fire, computed by the SERVER's
@@ -162,6 +172,10 @@ export interface ScheduledTaskRun {
    * steps, capped server-side; `null` when the run recorded none.
    */
   errorDetail: string | null;
+  /** What started the run; `null` for older runs and servers. */
+  trigger?: ScheduledTaskRunTrigger | null;
+  /** For a catch-up run, when the firing it stands in for was due. */
+  caughtUpScheduledAt?: number | null;
   /** Epoch seconds of the conversation's last update; `null` for runs without a conversation. */
   conversationUpdatedAt: number | null;
   /**
@@ -246,6 +260,8 @@ export interface CreateScheduledTaskInput {
   executionTarget?: ScheduledTaskExecutionTarget;
   /** File every fired session into this existing project. */
   projectId?: string | null;
+  /** Catch up a firing missed while the host was offline, within this many seconds. */
+  catchUpWindowSeconds?: number | null;
   /**
    * Create the automation from this session: the server copies it into the
    * automation's project, and every run starts a new
@@ -303,6 +319,8 @@ export interface UpdateScheduledTaskInput {
   workflowDetails?: string | null;
   /** File future fired sessions into this existing project; `null` unfiles them. */
   projectId?: string | null;
+  /** Omit to keep the catch-up window; `null` turns catch-up off. */
+  catchUpWindowSeconds?: number | null;
 }
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
@@ -334,6 +352,8 @@ interface ScheduledTaskWire {
   execution_target: ScheduledTaskExecutionTarget;
   // Absent on servers that predate task projects.
   project_id?: string | null;
+  // Absent on servers that predate catching up missed runs.
+  catch_up_window_seconds?: number | null;
   source_session_id?: string | null;
   // Absent on servers that don't store the saved workflow a task runs.
   workflow_id?: string | null;
@@ -341,6 +361,8 @@ interface ScheduledTaskWire {
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
+  // Absent on servers that predate it.
+  last_run_error_code?: string | null;
   last_run_conversation_id: string | null;
   next_run_at: string | null;
   // Absent on servers that predate sharing automations.
@@ -365,6 +387,8 @@ interface ScheduledTaskRunWire {
   // Absent on servers that predate retries.
   retry_attempt?: number;
   error_detail?: string | null;
+  trigger?: ScheduledTaskRunTrigger | null;
+  caught_up_scheduled_at?: number | null;
   conversation_updated_at: number | null;
   conversation_status: string | null;
   viewer_last_seen: number | null;
@@ -437,12 +461,14 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     hostId: wire.host_id,
     executionTarget: wire.execution_target,
     projectId: wire.project_id ?? null,
+    catchUpWindowSeconds: wire.catch_up_window_seconds ?? null,
     sourceSessionId: wire.source_session_id ?? null,
     workflowId: wire.workflow_id ?? null,
     workflowDetails: wire.workflow_details ?? null,
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
+    lastRunErrorCode: wire.last_run_error_code ?? null,
     lastRunConversationId: wire.last_run_conversation_id,
     nextRunAt: wire.next_run_at,
     viewerRole: wire.viewer_role ?? "owner",
@@ -465,6 +491,8 @@ function runFromWire(wire: ScheduledTaskRunWire): ScheduledTaskRun {
     errorCode: wire.error_code,
     retryAttempt: wire.retry_attempt ?? 0,
     errorDetail: wire.error_detail ?? null,
+    trigger: wire.trigger ?? null,
+    caughtUpScheduledAt: wire.caught_up_scheduled_at ?? null,
     conversationUpdatedAt: wire.conversation_updated_at ?? null,
     conversationStatus: wire.conversation_status ?? null,
     viewerLastSeen: wire.viewer_last_seen ?? null,
@@ -744,6 +772,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.hostId != null) body.host_id = input.hostId;
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.projectId != null) body.project_id = input.projectId;
+  if (input.catchUpWindowSeconds != null) body.catch_up_window_seconds = input.catchUpWindowSeconds;
   if (input.sourceSessionId != null) body.source_session_id = input.sourceSessionId;
   const templateId = input.templateId ?? "custom";
   const interaction = startTimedInteraction("create_scheduled_task", undefined, templateId);
@@ -820,6 +849,9 @@ export async function updateScheduledTask(
   if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
   if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
+  if (input.catchUpWindowSeconds !== undefined) {
+    body.catch_up_window_seconds = input.catchUpWindowSeconds;
+  }
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -936,4 +968,97 @@ export async function listAutomationFailures(after: string | null): Promise<Auto
     next_cursor: string | null;
   }>(response);
   return { data: page.data.map(failureFromWire), nextCursor: page.next_cursor };
+}
+
+/** The newest project artifact one of an automation's runs saved. */
+export interface ProjectAutomationOutput {
+  id: string;
+  title: string;
+  createdAt: number;
+  url: string;
+}
+
+/** One of a project's automations, with its health; no prompt or machine details. */
+export interface ProjectAutomation {
+  id: string;
+  name: string;
+  rrule: string;
+  timezone: string;
+  state: ScheduledTaskState | "completed";
+  sessionMode: string;
+  /** The project role that runs it, e.g. "Monitor", or `null`. */
+  role: string | null;
+  /** Each run is a fresh side chat of the role, rather than its own chat. */
+  runsAsRole: boolean;
+  ownerUserId: string | null;
+  ownerDisplayName: string | null;
+  /** Whether the caller owns it, so may pause, run or edit it. */
+  canManage: boolean;
+  lastRunAt: number | null;
+  lastRunStatus: ScheduledTaskRunStatus | null;
+  lastRunErrorCode: string | null;
+  /** Failed runs in a row since the last success. */
+  failureStreak: number;
+  /** Active, but no success for twice the schedule's longest gap. */
+  overdue: boolean;
+  nextRunAt: string | null;
+  spend7dUsd: number;
+  latestOutput: ProjectAutomationOutput | null;
+}
+
+interface ProjectAutomationWire {
+  id: string;
+  name: string;
+  rrule: string;
+  timezone: string;
+  state: ScheduledTaskState | "completed";
+  session_mode: string;
+  role: string | null;
+  runs_as_role?: boolean;
+  owner_user_id: string | null;
+  owner_display_name: string | null;
+  can_manage: boolean;
+  last_run_at: number | null;
+  last_run_status: ScheduledTaskRunStatus | null;
+  last_run_error_code: string | null;
+  failure_streak: number;
+  overdue: boolean;
+  next_run_at: string | null;
+  spend_7d_usd: number;
+  latest_output: { id: string; title: string; created_at: number; url: string } | null;
+}
+
+/** A project's automations, whoever owns them; anyone who can open the project may read it. */
+export async function listProjectAutomations(projectId: string): Promise<ProjectAutomation[]> {
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(projectId)}/automations`);
+  if (!res.ok) throw await errorFromResponse(res);
+  const body = (await res.json()) as { data?: ProjectAutomationWire[] };
+  return (body.data ?? []).map((row) => ({
+    id: row.id,
+    name: row.name,
+    rrule: row.rrule,
+    timezone: row.timezone,
+    state: row.state,
+    sessionMode: row.session_mode,
+    role: row.role,
+    runsAsRole: row.runs_as_role === true,
+    ownerUserId: row.owner_user_id,
+    ownerDisplayName: row.owner_display_name,
+    canManage: row.can_manage,
+    lastRunAt: row.last_run_at,
+    lastRunStatus: row.last_run_status,
+    lastRunErrorCode: row.last_run_error_code,
+    failureStreak: row.failure_streak,
+    overdue: row.overdue,
+    nextRunAt: row.next_run_at,
+    spend7dUsd: row.spend_7d_usd,
+    latestOutput: row.latest_output
+      ? {
+          id: row.latest_output.id,
+          title: row.latest_output.title,
+          createdAt: row.latest_output.created_at,
+          url: row.latest_output.url,
+        }
+      : null,
+  }));
 }

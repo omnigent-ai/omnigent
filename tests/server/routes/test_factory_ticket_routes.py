@@ -49,7 +49,7 @@ async def board(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterato
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         project_id = await _project(client, db_uri)
-        yield client, project_id, f"/v1/projects/{project_id}/tickets"
+        yield client, project_id, f"/v1/projects/{project_id}/factory/tickets"
     app.state.factory.close()
 
 
@@ -92,7 +92,9 @@ async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> No
     client, project_id, board = board
     builder = _ok(
         await client.post(
-            f"/v1/projects/{project_id}/identities", json={"name": "Builder"}, headers=AS_ALICE
+            f"/v1/projects/{project_id}/factory/identities",
+            json={"name": "Builder"},
+            headers=AS_ALICE,
         )
     )
     created = _ok(
@@ -195,7 +197,7 @@ async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> No
 
     # Renaming the role through its route carries its tickets with it.
     renamed = await client.patch(
-        f"/v1/projects/{project_id}/identities/{builder['id']}",
+        f"/v1/projects/{project_id}/factory/identities/{builder['id']}",
         json={"name": "Code Builder"},
         headers=AS_ALICE,
     )

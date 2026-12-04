@@ -77,6 +77,7 @@ import { useInertRef } from "@/hooks/useInertRef";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
+import { useBranchTabLabels } from "@/hooks/useBranchTabLabels";
 import { useSideChats } from "@/hooks/useSideChats";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
@@ -1615,11 +1616,17 @@ function WorkspacePanelImpl({
     terminalShown,
   ]);
   const subagentTabLabels = useSubagentTabLabels(sideChats.tabs);
-  // Number only side chats so their labels stay put as sub-agent tabs open and close.
+  const branchTabLabels = useBranchTabLabels(
+    sideChats.tabs.filter(
+      (tabId) => subagentSessionIdFromTab(tabId) === null && !tabId.startsWith("pending:"),
+    ),
+  );
+  // Number only plain side chats so their labels stay put as other tabs open and close.
   const chatTabLabels: Record<string, string> = {};
   let sideChatNumber = 0;
   for (const tabId of sideChats.tabs) {
-    chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
+    chatTabLabels[tabId] =
+      subagentTabLabels[tabId] ?? branchTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
   const maskPlaceholderRef = useMaskFocusPark(masked, railRef);

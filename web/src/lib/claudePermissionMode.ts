@@ -24,6 +24,8 @@ export interface ClaudePermissionModeOption {
 }
 
 export const CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE = "default";
+// The mode a new session starts in when the person hasn't picked one.
+export const CLAUDE_NATIVE_INITIAL_PERMISSION_MODE = "auto";
 
 // Claude Code's `claude --permission-mode` choices (v2.1). Keep in sync
 // with `claude --help`. The prompting mode is spelled `default` on the

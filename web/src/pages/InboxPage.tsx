@@ -42,19 +42,23 @@
  * what clears an approval.
  */
 
+import { getCurrentUserId } from "@/lib/identity";
+import { personFirstName, personLabel } from "@/projectHome/TicketActor";
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { attentionSupported, isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   ArrowUpIcon,
+  AtSignIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  FolderIcon,
   HandIcon,
   InboxIcon,
   LightbulbIcon,
@@ -69,10 +73,16 @@ import {
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
+import { useWhatsNewStore } from "@/components/WhatsNew";
+import { TidePoolScene } from "@/components/TidePool";
+import { usePlayfulTouches } from "@/lib/playfulTouchesPreferences";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useProactiveInbox } from "@/hooks/useProactiveInbox";
@@ -89,15 +99,28 @@ import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
+import { useSessionTickets } from "@/hooks/useTicketRequests";
+import type { SessionTicket, TicketRequest } from "@/lib/ticketRequestsApi";
+import { markTicketSeen } from "@/lib/projectTicketsApi";
+import { answerReceiptLine } from "@/projectHome/answerReceipt";
+import {
+  RETURN_ON_TICKET_CLOSE_STATE,
+  TICKET_ASK_PARAM,
+  projectHomePath,
+  ticketPanelSearch,
+} from "@/projectHome/projectHomeNavigation";
 import {
   clearUnreadOverride,
   isConversationUnseen,
+  isExplicitlyUnread,
   markConversationRead,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import {
   collectUnreadInboxItems,
-  groupInboxEntries,
+  groupInboxEntriesByApproval,
+  isTicketApprovalRequest,
+  isTicketQuestion,
   type CommentInboxItem,
   type InboxItem,
   type UnreadInboxItem,
@@ -109,6 +132,13 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
+import {
+  INBOX_PROJECT_PARAM,
+  inboxProjectOptions,
+  readInboxProject,
+  writeInboxProject,
+  type InboxProjectOption,
+} from "@/lib/inboxProjectFilter";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -134,13 +164,13 @@ import {
   type SuggestionUpdate,
 } from "@/lib/proactiveInbox";
 import { relativeTime } from "@/lib/relativeTime";
-import { Link, useNavigate } from "@/lib/routing";
+import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import type { Conversation } from "@/hooks/useConversations";
+import { useProjects, type Conversation } from "@/hooks/useConversations";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
@@ -172,19 +202,19 @@ const INBOX_TABS: { value: InboxFilter; label: string }[] = [
 const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   all: {
     title: "Nothing waiting on you",
-    body: "When an agent replies or needs your input, or someone comments on a file, it will show up here.",
+    body: "Replies, decisions and file comments will appear here.",
   },
   unread: {
     title: "You’re all caught up",
-    body: "New agent replies and unseen file comments will show up here.",
+    body: "New replies and unseen file comments will appear here.",
   },
   awaiting: {
     title: "No approvals waiting",
-    body: "When an agent needs your input, it will show up here.",
+    body: "Questions and approvals for you will appear here.",
   },
   advisor: {
     title: `No suggestions from ${PROACTIVE_AGENT_DISPLAY_NAME}`,
-    body: "Follow-ups, related information, and reminders about your recent work will show up here.",
+    body: "Follow-ups and reminders about your recent work will appear here.",
   },
 };
 
@@ -205,6 +235,7 @@ export type InboxEntry =
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
   | { kind: "automation"; key: string; at: number; item: AutomationFailure }
+  | { kind: "ticket"; key: string; at: number; item: TicketRequest }
   | { kind: "suggestion"; key: string; at: number; item: Suggestion };
 
 const TILE_TONES = {
@@ -221,6 +252,7 @@ const PRIMARY_ACTION =
 
 export function InboxPage() {
   const queryClient = useQueryClient();
+  const playful = usePlayfulTouches();
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: ["automation-inbox"] });
@@ -232,12 +264,36 @@ export function InboxPage() {
     serverInboxRows: allRows,
     comments: commentInbox,
     automationInbox,
+    ticketRequests,
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
+  // The project pick lives in the URL; a bare /inbox restores this device's last pick.
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  const projectFilter = searchParams.get(INBOX_PROJECT_PARAM) || null;
+  const restoredProject = useRef(false);
+  useEffect(() => {
+    if (restoredProject.current) return;
+    restoredProject.current = true;
+    const stored = readInboxProject();
+    if (projectFilter || !stored) return;
+    const next = new URLSearchParams(searchParams);
+    next.set(INBOX_PROJECT_PARAM, stored);
+    replaceSearchParams(next);
+  }, [projectFilter, searchParams, replaceSearchParams]);
+  const chooseProject = (projectId: string | null) => {
+    trackClick(projectId ? "inbox.project_filter.select" : "inbox.project_filter.clear", "button");
+    writeInboxProject(projectId);
+    const next = new URLSearchParams(searchParams);
+    if (projectId) next.set(INBOX_PROJECT_PARAM, projectId);
+    else next.delete(INBOX_PROJECT_PARAM);
+    replaceSearchParams(next);
+  };
+  const projectsQuery = useProjects();
   const {
     available: advisorAvailable,
     settings: advisorSettings,
@@ -299,7 +355,12 @@ export function InboxPage() {
   // sidebar) drops the row immediately instead of on the next list poll.
   useUnseenTick();
   useMutedProjects();
-  const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
+  const unreadItems = collectUnreadInboxItems(
+    allRows,
+    isConversationUnseen,
+    isExplicitlyUnread,
+    attentionSupported(serverInfo),
+  );
   const showApprovals = filter === "all" || filter === "awaiting";
   // Unread sessions, file comments, and automation results.
   const showUnread = filter === "all" || filter === "unread";
@@ -355,6 +416,13 @@ export function InboxPage() {
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleUnread = showUnread ? unreadItems : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
+  // The viewer's own recent answers are receipts: listed only under All.
+  const openTicketRequests = ticketRequests.items.filter((item) => item.reason !== "answered");
+  const visibleTicketRequests = showApprovals
+    ? filter === "all"
+      ? ticketRequests.items
+      : openTicketRequests
+    : [];
   const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
   // Only the Unread list drops a suggestion once it is read; elsewhere a
   // dismissal or action hides the card at once.
@@ -369,19 +437,26 @@ export function InboxPage() {
         ? listedSuggestions.filter(isAdvisorItem)
         : listedSuggestions
       : [];
-  const visibleCount =
-    visibleApprovals.length +
-    visibleComments.length +
-    visibleUnread.length +
-    visibleAutomations.length +
-    visibleSuggestions.length;
   const totalCount =
+    openTicketRequests.length +
     items.length +
     commentInbox.items.length +
     unreadItems.length +
     automationInbox.items.length +
     proactiveInbox.items.length;
+  const ticketCcs = ticketRequests.items.filter((item) => item.reason === "cc");
+  const ticketTriage = ticketRequests.items.filter((item) => item.reason === "triage");
+  const ticketAsks = openTicketRequests.filter(
+    (item) => item.reason !== "cc" && item.reason !== "triage",
+  );
   const summary = [
+    ticketAsks.length > 0 &&
+      (ticketAsks.length === 1
+        ? "1 ticket needs your response"
+        : `${ticketAsks.length} tickets need your response`),
+    ticketTriage.length > 0 &&
+      (ticketTriage.length === 1 ? "1 needs triage" : `${ticketTriage.length} need triage`),
+    ticketCcs.length > 0 && (ticketCcs.length === 1 ? "1 cc" : `${ticketCcs.length} cc's`),
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
@@ -493,7 +568,18 @@ export function InboxPage() {
     }
   };
 
-  const groups = groupInboxEntries<InboxEntry>([
+  const sessionTickets = useSessionTickets([
+    ...visibleApprovals.map((item) => item.row.id),
+    ...visibleUnread.map((item) => item.row.id),
+  ]);
+  const rowsById = new Map(allRows.map((row) => [row.id, row]));
+  const tabEntries: InboxEntry[] = [
+    ...visibleTicketRequests.map((item) => ({
+      kind: "ticket" as const,
+      key: `ticket:${item.reason === "cc" || item.reason === "answered" || item.reason === "triage" ? `${item.reason}:` : ""}${item.project_id}:${item.ticket_id}`,
+      at: item.raised_at,
+      item,
+    })),
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
@@ -524,8 +610,48 @@ export function InboxPage() {
       at: item.row.updated_at,
       item,
     })),
-  ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  ];
+  const projectOf = (entry: InboxEntry): string | null => {
+    switch (entry.kind) {
+      case "ticket":
+        return entry.item.project_id;
+      case "suggestion":
+        return rowsById.get(entry.item.sourceSessionId)?.project_id ?? null;
+      case "automation":
+        return null;
+      default:
+        return entry.item.row.project_id ?? null;
+    }
+  };
+  // Ticket rows carry their project's name, so a project missing from the
+  // folder list (e.g. one shared with the viewer) still gets a label.
+  const ticketProjectNames = new Map(
+    ticketRequests.items.map((item) => [item.project_id, item.project_name]),
+  );
+  const describeProject = (projectId: string) => {
+    const project = projectsQuery.data?.find((candidate) => candidate.id === projectId);
+    return {
+      name: project?.name ?? ticketProjectNames.get(projectId) ?? "Unknown project",
+      icon: project?.icon ?? null,
+    };
+  };
+  const projectOptions = inboxProjectOptions(tabEntries, projectOf, describeProject, projectFilter);
+  const selectedProject = projectFilter
+    ? projectOptions.find((option) => option.id === projectFilter)
+    : undefined;
+  const visibleEntries = projectFilter
+    ? tabEntries.filter((entry) => projectOf(entry) === projectFilter)
+    : tabEntries;
+  const visibleCount = visibleEntries.length;
+  const groups = groupInboxEntriesByApproval<InboxEntry>(
+    visibleEntries,
+    (entry) =>
+      entry.kind === "approval" || (entry.kind === "ticket" && isTicketApprovalRequest(entry.item)),
+    undefined,
+    (entry) => entry.kind === "ticket" && isTicketQuestion(entry.item),
+    (entry) => entry.kind === "ticket" && entry.item.reason === "answered",
+  );
+  const defaultExpandedKey = visibleEntries.find((entry) => entry.kind === "approval")?.key;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
@@ -568,7 +694,6 @@ export function InboxPage() {
     setReplyFocus((prev) => ({ sessionId: entry.item.row.id, request: (prev?.request ?? 0) + 1 }));
   };
 
-  const rowsById = new Map(allRows.map((row) => [row.id, row]));
   /** A sent reply whose answer hasn't arrived yet, which the card shows instead of its field. */
   const replyAwaitsAnswer = (sessionId: string) =>
     replyStatuses[sessionId]?.state === "sent" && !settledReplyIds.includes(sessionId);
@@ -687,6 +812,190 @@ export function InboxPage() {
         </InboxCard>
       );
     }
+    if (entry.kind === "ticket" && entry.item.reason === "cc") {
+      const { item } = entry;
+      const author = item.raised_by_user_id ? personFirstName(item.raised_by_user_id) : "Someone";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-ticket-cc"
+          dataKind="ticket"
+          tile={<KindTile icon={AtSignIcon} tone="gray" />}
+          kindLabel="You were cc'd"
+          title={item.title}
+          preview={item.question ?? item.project_name}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{item.title}</p>
+          <p className="text-sm text-muted-foreground">
+            {item.project_name} · {item.stage.name}
+          </p>
+          <p className="text-sm text-muted-foreground">{author} cc'd you:</p>
+          {item.question && (
+            <p className="text-ui whitespace-pre-wrap text-muted-foreground">{item.question}</p>
+          )}
+          <InboxActions>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              onClick={() => {
+                if (item.ask_position === null) return;
+                void markTicketSeen(item.project_id, item.ticket_id, item.ask_position).then(() =>
+                  queryClient.invalidateQueries({ queryKey: ["inbox-ticket-requests"] }),
+                );
+              }}
+              componentId="inbox.ticket_cc.mark_read"
+            >
+              <CheckIcon className="size-3.5" /> Mark read
+            </Button>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket_cc.open"
+              >
+                Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "ticket" && entry.item.reason === "triage") {
+      const { item } = entry;
+      const filer = item.raised_by_user_id
+        ? personLabel(item.raised_by_user_id, getCurrentUserId())
+        : "someone";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-ticket-triage"
+          dataKind="ticket"
+          tile={<KindTile icon={InboxIcon} tone="yellow" />}
+          kindLabel="Needs triage"
+          title={item.title}
+          preview={`${item.project_name} · no assignee yet`}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{item.title}</p>
+          <p className="text-sm text-muted-foreground">
+            {item.project_name} · {item.stage.name}
+          </p>
+          {item.question && (
+            <p className="line-clamp-3 text-ui whitespace-pre-wrap text-muted-foreground">
+              {item.question}
+            </p>
+          )}
+          <p className="text-sm text-muted-foreground">
+            Filed by {filer}. Nobody has picked it up: it's still in {item.stage.name} with no
+            assignee. This clears once it has one or moves on.
+          </p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link
+                to={ticketLocation(item)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket_triage.open"
+              >
+                Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "ticket" && entry.item.reason === "answered" && entry.item.answer) {
+      const { item } = entry;
+      const receipt = item.answer!;
+      // The Inbox spans projects, so it names no role; the ticket's receipt does.
+      const asker = "the agent";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-ticket-answered"
+          dataKind="answered"
+          tile={<KindTile icon={CheckIcon} tone="gray" />}
+          kindLabel="You answered"
+          title={item.title}
+          preview={answerReceiptLine(receipt, asker, Date.now())}
+          at={entry.at}
+          unread={false}
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{item.title}</p>
+          <p className="text-ui whitespace-pre-wrap text-muted-foreground">{receipt.text}</p>
+          <p className="text-sm text-muted-foreground" data-testid="inbox-answer-receipt">
+            {answerReceiptLine(receipt, asker, Date.now())}
+          </p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.answered.open"
+              >
+                Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "ticket") {
+      const { item } = entry;
+      const others = item.responders.length - 1;
+      const otherApprovers =
+        others > 0 ? ` or ${others === 1 ? "1 other approver" : `${others} other approvers`}` : "";
+      const waitingOn =
+        item.reason === "product-ok"
+          ? `Waiting on a product OK from you${otherApprovers}.`
+          : item.reason === "risk-ok"
+            ? `Waiting on a risk sign-off from you${otherApprovers}.`
+            : "Waiting on your answer.";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-ticket-request"
+          dataKind="ticket"
+          tile={<KindTile icon={HandIcon} tone="yellow" />}
+          kindLabel={isTicketQuestion(item) ? "Question for you" : "Needs your response"}
+          title={item.title}
+          preview={item.question ?? item.project_name}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{item.title}</p>
+          <p className="text-sm text-muted-foreground">
+            {item.project_name} · {item.stage.name}
+          </p>
+          {item.question && (
+            <p className="text-ui whitespace-pre-wrap text-muted-foreground">{item.question}</p>
+          )}
+          <p className="text-sm text-muted-foreground">{waitingOn}</p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link
+                to={ticketLocation(item, item.ask_position)}
+                state={RETURN_ON_TICKET_CLOSE_STATE}
+                componentId="inbox.ticket.open"
+              >
+                Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
     if (entry.kind === "automation") {
       const { item } = entry;
       const failure = describeRunFailure(item.errorCode, "failed");
@@ -762,6 +1071,12 @@ export function InboxPage() {
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>
+            {sessionTickets[item.row.id] && (
+              <OpenTicketButton
+                ticket={sessionTickets[item.row.id]}
+                componentId="inbox.approval.open_ticket"
+              />
+            )}
             <Button asChild variant="outline" size="xs" className={OUTLINE_ACTION}>
               <Link to={`/c/${item.row.id}`} componentId="inbox.approval.open_session">
                 Open session
@@ -854,6 +1169,9 @@ export function InboxPage() {
     const previewReady = previewQuery?.isSuccess === true;
     const showReplyField = showsReplyField(sessionId, item.row.permission_level);
     const sendIsPrimary = showReplyField && replyDraft.trim() !== "";
+    // A worker's session opens its ticket first; the chat stays one click away.
+    const linkedTicket = sessionTickets[sessionId];
+    const openSessionIsPrimary = !sendIsPrimary && !linkedTicket;
     const sendReply = () => {
       if (!replyDraft.trim() || replySending || !previewReady) return;
       // One telemetry point for both the button and the keyboard shortcut.
@@ -984,13 +1302,22 @@ export function InboxPage() {
             <CheckIcon className="size-3.5" />
             Mark as read
           </Button>
-          {/* One live primary action: Send once there's a draft, else Open session. */}
+          {/* One live primary action: Send once there's a draft, else Open ticket or session. */}
+          {linkedTicket && (
+            <OpenTicketButton
+              ticket={linkedTicket}
+              primary={!sendIsPrimary}
+              disabled={replySending}
+              onOpen={markRead}
+              componentId="inbox.unread.open_ticket"
+            />
+          )}
           <Button
             asChild
-            variant={sendIsPrimary ? "outline" : "default"}
+            variant={openSessionIsPrimary ? "default" : "outline"}
             size="xs"
             className={cn(
-              sendIsPrimary ? OUTLINE_ACTION : PRIMARY_ACTION,
+              openSessionIsPrimary ? PRIMARY_ACTION : OUTLINE_ACTION,
               "aria-disabled:pointer-events-none aria-disabled:opacity-50",
             )}
           >
@@ -1033,6 +1360,15 @@ export function InboxPage() {
     );
   };
 
+  // On phones the release notice floats at the Inbox's foot; keep room under the last card.
+  const releaseNoticeShowing = useWhatsNewStore((state) => state.mounted && state.noticeVisible);
+  const moreToLoad =
+    (!advisorOnly && hasNextPage) ||
+    (showUnread && automationInbox.hasNextPage) ||
+    (showSuggestions && proactiveInbox.hasNextPage);
+  // Otto's Inbox zero: only when nothing anywhere in this view is waiting or still unloaded.
+  const caughtUp = playful && !moreToLoad && !(selectedProject && tabEntries.length > 0);
+
   return (
     <PageScroll maxWidthClassName="max-w-[960px]" contentClassName="px-4 md:px-10">
       <div className="mb-4 flex items-center gap-3">
@@ -1061,32 +1397,42 @@ export function InboxPage() {
         )}
       </div>
 
-      <Tabs
-        value={filter}
-        onValueChange={(value) => {
-          if (isInboxFilter(value)) chooseFilter(value);
-        }}
-        componentId="inbox.filter"
-        className="mb-4"
-      >
-        <TabsList
-          variant="pill"
-          aria-label="Inbox filter"
-          className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+      <div className="mb-4 flex flex-wrap items-center gap-2 border-b pb-3">
+        <Tabs
+          value={filter}
+          onValueChange={(value) => {
+            if (isInboxFilter(value)) chooseFilter(value);
+          }}
+          componentId="inbox.filter"
+          className="min-w-0"
         >
-          {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
-            ({ value, label }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3"
-              >
-                {label}
-              </TabsTrigger>
-            ),
-          )}
-        </TabsList>
-      </Tabs>
+          <TabsList
+            variant="pill"
+            aria-label="Inbox filter"
+            className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+          >
+            {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
+              ({ value, label }) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3"
+                >
+                  {label}
+                </TabsTrigger>
+              ),
+            )}
+          </TabsList>
+        </Tabs>
+        {(projectOptions.length > 0 || projectFilter) && (
+          <InboxProjectPicker
+            options={projectOptions}
+            selected={selectedProject ?? null}
+            allCount={tabEntries.length}
+            onChoose={chooseProject}
+          />
+        )}
+      </div>
 
       {failedSessionCount > 0 && (
         <div
@@ -1168,26 +1514,88 @@ export function InboxPage() {
         !(advisorOnly && advisorSettingsFailed) &&
         !(showSuggestions && proactiveInbox.isError) &&
         visibleCount === 0 && (
-          <div className="flex flex-col items-center gap-2 py-16 text-center">
-            <InboxIcon className="size-8 text-muted-foreground/50" />
-            <p className="text-ui font-medium">
-              {(!advisorOnly && hasNextPage) ||
-              (showUnread && automationInbox.hasNextPage) ||
-              (showSuggestions && proactiveInbox.hasNextPage)
-                ? "Nothing waiting in the loaded items"
-                : emptyState.title}
+          <div
+            data-testid="inbox-empty"
+            className="flex flex-col items-center gap-2 px-4 pt-16 pb-20 text-center"
+          >
+            {caughtUp ? (
+              // Otto at Inbox zero, only when nothing is waiting anywhere in this view.
+              <TidePoolScene className="mb-1 w-44" ottoClassName="otto-working" />
+            ) : (
+              /* A quiet tile: a check only when nothing is waiting anywhere in this view. */
+              <div
+                aria-hidden
+                className="mb-2 flex size-12 items-center justify-center rounded-xl border bg-muted text-muted-foreground"
+              >
+                {(selectedProject && tabEntries.length > 0) || moreToLoad ? (
+                  <InboxIcon className="size-5" />
+                ) : (
+                  <CheckIcon className="size-5" />
+                )}
+              </div>
+            )}
+            <h2 className="text-lg font-semibold tracking-tight text-balance">
+              {caughtUp
+                ? filter === "all" && !selectedProject
+                  ? "All caught up"
+                  : "Caught up here"
+                : selectedProject
+                  ? `Nothing here from ${selectedProject.name}`
+                  : moreToLoad
+                    ? "Nothing waiting in the loaded items"
+                    : emptyState.title}
+            </h2>
+            <p className="max-w-xs text-sm leading-relaxed text-pretty text-muted-foreground">
+              {caughtUp
+                ? selectedProject
+                  ? `Nothing from ${selectedProject.name} needs you right now.`
+                  : "Nothing in this view needs you right now."
+                : selectedProject
+                  ? tabEntries.length > 0
+                    ? "Other projects have items waiting."
+                    : emptyState.body
+                  : emptyState.body}
             </p>
-            <p className="text-sm text-muted-foreground">{emptyState.body}</p>
+            {selectedProject && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                onClick={() => chooseProject(null)}
+                componentId="inbox.project_filter.show_all"
+              >
+                Show all projects
+              </Button>
+            )}
           </div>
         )}
 
       <div className="flex flex-col gap-4">
-        {groups.map((group) => (
-          <section key={group.label} aria-label={group.label} className="flex flex-col gap-2">
-            <h2 className="px-3 py-1.5 text-sm font-normal text-muted-foreground">{group.label}</h2>
-            {group.entries.map(renderEntry)}
-          </section>
-        ))}
+        {groups.map((group) =>
+          group.approval ? (
+            <section
+              key={group.label}
+              aria-label={group.label}
+              data-testid="inbox-approval-group"
+              className="flex flex-col gap-2 rounded-xl border border-primary-cta/40 bg-primary-cta/5 p-2"
+            >
+              <h2 className="flex items-center gap-2 px-1 py-1 text-sm font-semibold text-foreground">
+                {group.label}
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary-cta px-1 text-xs text-primary-cta-foreground tabular-nums">
+                  {group.entries.length}
+                </span>
+              </h2>
+              {group.entries.map(renderEntry)}
+            </section>
+          ) : (
+            <section key={group.label} aria-label={group.label} className="flex flex-col gap-2">
+              <h2 className="px-3 py-1.5 text-sm font-normal text-muted-foreground">
+                {group.label}
+              </h2>
+              {group.entries.map(renderEntry)}
+            </section>
+          ),
+        )}
         {assembling && visibleCount > 0 && (
           <div className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
             <Loader2Icon className="size-3.5 animate-spin" />
@@ -1244,6 +1652,9 @@ export function InboxPage() {
             replyTo,
           }}
         />
+      )}
+      {releaseNoticeShowing && (
+        <div aria-hidden data-testid="inbox-notice-clearance" className="h-12 md:hidden" />
       )}
     </PageScroll>
   );
@@ -1422,6 +1833,63 @@ function SuggestionLinks({ item }: { item: Suggestion }) {
   );
 }
 
+/**
+ * Board route with the ticket's panel open, scrolled to activity *askPosition* when given.
+ * Links to it carry `RETURN_ON_TICKET_CLOSE_STATE`, so closing the ticket returns here.
+ */
+function ticketLocation(
+  ticket: Pick<SessionTicket, "project_id" | "ticket_id">,
+  askPosition?: number | null,
+): string {
+  const search = new URLSearchParams(ticketPanelSearch(ticket.ticket_id).slice(1));
+  if (askPosition != null) search.set(TICKET_ASK_PARAM, String(askPosition));
+  return `${projectHomePath(ticket.project_id)}?${search}`;
+}
+
+function OpenTicketButton({
+  ticket,
+  primary = true,
+  disabled = false,
+  onOpen,
+  componentId,
+}: {
+  ticket: SessionTicket;
+  primary?: boolean;
+  disabled?: boolean;
+  onOpen?: () => void;
+  componentId: string;
+}) {
+  return (
+    <Button
+      asChild
+      variant={primary ? "default" : "outline"}
+      size="xs"
+      className={cn(
+        primary ? PRIMARY_ACTION : OUTLINE_ACTION,
+        "aria-disabled:pointer-events-none aria-disabled:opacity-50",
+      )}
+    >
+      <Link
+        to={ticketLocation(ticket)}
+        state={RETURN_ON_TICKET_CLOSE_STATE}
+        aria-disabled={disabled}
+        title={ticket.title}
+        onClick={(event) => {
+          if (disabled) {
+            event.preventDefault();
+            return;
+          }
+          onOpen?.();
+        }}
+        componentId={componentId}
+      >
+        Open ticket
+        <ArrowRightIcon className="size-3.5" />
+      </Link>
+    </Button>
+  );
+}
+
 function InboxActions({ children }: { children: ReactNode }) {
   return (
     <div className="flex items-center justify-end gap-1 pt-0.5 mobile-app:flex-col mobile-app:items-stretch">
@@ -1557,5 +2025,77 @@ function InboxReplyField({
         </p>
       )}
     </div>
+  );
+}
+
+/** Glyph for a project in the picker: its emoji when set, else the folder icon. */
+function ProjectGlyph({ icon }: { icon?: string | null }) {
+  return icon ? (
+    <span aria-hidden className="w-4 text-center leading-none">
+      {icon}
+    </span>
+  ) : (
+    <FolderIcon aria-hidden className="size-3.5 text-muted-foreground" />
+  );
+}
+
+/**
+ * Narrows the Inbox to one project. Lists only the projects with items in the
+ * current tab, each with its count; "All projects" clears the pick.
+ */
+function InboxProjectPicker({
+  options,
+  selected,
+  allCount,
+  onChoose,
+}: {
+  options: InboxProjectOption[];
+  selected: InboxProjectOption | null;
+  allCount: number;
+  onChoose: (projectId: string | null) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label={
+            selected ? `Project filter: ${selected.name}` : "Project filter: all projects"
+          }
+          data-testid="inbox-project-filter"
+          componentId="inbox.project_filter"
+          className={cn(
+            "h-7 mobile-touch-target mobile-app:h-auto max-w-full gap-1.5 rounded-full px-3 text-ui",
+            selected
+              ? "border-foreground/30 bg-accent text-foreground"
+              : "border-button-border text-muted-foreground",
+          )}
+        >
+          {selected ? <ProjectGlyph icon={selected.icon} /> : <FolderIcon className="size-3.5" />}
+          <span className="truncate">{selected ? selected.name : "All projects"}</span>
+          <ChevronDownIcon className="size-3.5 shrink-0" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-80 min-w-56 max-w-[min(20rem,90vw)]">
+        <DropdownMenuRadioGroup
+          value={selected?.id ?? ""}
+          onValueChange={(value) => onChoose(value || null)}
+        >
+          <DropdownMenuRadioItem value="" className="gap-2">
+            <span className="flex-1">All projects</span>
+            <span className="text-xs text-muted-foreground tabular-nums">{allCount}</span>
+          </DropdownMenuRadioItem>
+          {options.length > 0 && <DropdownMenuSeparator />}
+          {options.map((option) => (
+            <DropdownMenuRadioItem key={option.id} value={option.id} className="gap-2">
+              <ProjectGlyph icon={option.icon} />
+              <span className="flex-1 truncate">{option.name}</span>
+              <span className="text-xs text-muted-foreground tabular-nums">{option.count}</span>
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

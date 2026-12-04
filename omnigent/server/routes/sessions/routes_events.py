@@ -93,7 +93,12 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence
+from omnigent.server import (
+    presence,
+    session_live_state,
+    session_queue_limits,
+    session_queue_stats,
+)
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -113,6 +118,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
 )
@@ -128,6 +134,8 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.role_session_modes import is_role_session
+from omnigent.server.role_side_chat import refuse_role_side_chat, refuse_role_side_chat_message
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -189,7 +197,9 @@ from omnigent.server.routes._sessions.common import (
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
+    _RELOAD_TOOLS_TYPE,
     _RETRY_SESSION_TYPE,
+    _ROLLOVER_ORCHESTRATOR_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -332,11 +342,17 @@ from omnigent.server.session_live_state import (
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import require_orchestration_source
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
+from omnigent.server.startup_inputs import (
+    STARTUP_LABEL,
+    StartupDispatch,
+    StartupInputContext,
+    session_inputs,
+)
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
 )
+from omnigent.server.usage_events import record_usage_event
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     MAX_SESSION_EVENT_REQUEST_BYTES,
@@ -355,6 +371,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.session_pull_request_store import UnreadablePullRequestsError
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
@@ -1114,10 +1131,12 @@ def register_events_routes(
     register_runner_ingest: Callable[[Callable[..., Awaitable[EventAckFrame]]], None]
     | None = None,
     register_startup_dispatch: Callable[[StartupDispatch], None] | None = None,
+    register_project_session_delete: Callable[..., None] | None = None,
     clear_session_into_fresh_session: Callable[
         [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
     ]
     | None = None,
+    project_store: ProjectStore | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
 
@@ -1284,13 +1303,31 @@ def register_events_routes(
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            return await _post_event_impl(
+            redirected_from = None
+            if body.type == "session_message":
+                from omnigent.server.project_orchestrator_rollover import (
+                    resolve_message_target,
+                )
+
+                session_id, redirected_from = await resolve_message_target(
+                    request, session_id, _get_user_id(request, auth_provider)
+                )
+            ack = await _post_event_impl(
                 request,
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
             )
+            source_id = getattr(getattr(request, "state", None), "peer_message_source", None)
+            pending_id = ack.get("pending_id")
+            if body.type == "session_message" and source_id and isinstance(pending_id, str):
+                pending_inputs.note_sender(
+                    session_id, pending_id, source_id, _get_user_id(request, auth_provider)
+                )
+            if redirected_from is not None:
+                ack = {**ack, "session_id": session_id, "redirected_from": redirected_from}
+            return ack
 
     router.include_router(event_router)
 
@@ -1581,6 +1618,59 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.type == _RELOAD_TOOLS_TYPE:
+            from omnigent.server.routes._sessions import tool_reload
+
+            await asyncio.to_thread(
+                tool_reload.authorize_tool_reload,
+                request,
+                user_id,
+                conv,
+                conversation_store,
+                permission_store,
+            )
+            await tool_reload.require_reloadable(conv, conversation_store)
+            tool_reload.schedule_tool_reload(
+                request,
+                session_id,
+                user_id=user_id,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                permission_store=permission_store,
+            )
+            return {"queued": True, "reload": "scheduled"}
+        if body.type == _ROLLOVER_ORCHESTRATOR_TYPE:
+            from omnigent.server import project_orchestrator_rollover as rollover
+
+            await asyncio.to_thread(
+                refuse_role_side_chat,
+                cast(Request, request),
+                action="Rolling over the Lead",
+                user_id=user_id,
+                conversations=conversation_store,
+                projects=project_store,
+            )
+            await rollover.authorize_rollover(request, user_id, conv, permission_store)
+            if rollover.compaction_blocks_rollover(session_id):
+                raise OmnigentError(
+                    "The Lead is compacting its history right now. "
+                    "Roll it over once that finishes.",
+                    code=ErrorCode.CONFLICT,
+                )
+            notes = body.data.get("notes") if isinstance(body.data, dict) else None
+            reason = (
+                "requested by the orchestrator"
+                if request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+                else "requested by the owner"
+            )
+            scheduled = rollover.schedule_rollover(
+                request,
+                session_id,
+                user_id=user_id,
+                notes=notes if isinstance(notes, str) else None,
+                reason=reason,
+            )
+            return {"queued": True, "rollover": "scheduled" if scheduled else "already_pending"}
         native_harness = (
             await asyncio.to_thread(
                 _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
@@ -1648,9 +1738,60 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+            # The verified sender, so a message that never arrives can be reported back.
+            request.state.peer_message_source = source.id
+            await asyncio.to_thread(
+                refuse_role_side_chat_message,
+                request,
+                conv.id,
+                user_id=user_id,
+                conversations=conversation_store,
+                projects=project_store,
+            )
             from omnigent.server.session_orchestration import orchestration_message
+            from omnigent.server.slack_responder import (
+                calling_responder_lineage,
+                responder_channel_is_open,
+            )
 
-            body = orchestration_message(source.id, body.data.get("message"))
+            responder = await asyncio.to_thread(
+                calling_responder_lineage, cast(Request, request), conversation_store
+            )
+            open_channel = responder is not None and await asyncio.to_thread(
+                responder_channel_is_open, cast(Request, request), responder, project_store
+            )
+            body = orchestration_message(
+                source.id,
+                body.data.get("message"),
+                slack_thread=responder.thread_ts if responder is not None else None,
+                open_channel=open_channel,
+            )
+        if peer_message or (human_input and body.type == "message"):
+            # Over its cap, the send is refused while the sender still holds the text.
+            await session_queue_limits.check_room(
+                cast(Request, request).app,
+                conv,
+                input_class="peer" if peer_message else "person",
+                user_id=user_id,
+            )
+        if human_input and conv.project_id:
+            await record_usage_event(
+                request.app,
+                "message.sent",
+                project_id=conv.project_id,
+                user_id=user_id or RESERVED_USER_LOCAL,
+                session_id=session_id,
+            )
+        if human_input and await asyncio.to_thread(
+            _is_session_owner,
+            user_id,
+            conv,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            # Only the owner's Inbox lists the session, so another person's
+            # question must not surface its answer there as an FYI.
+            session_live_state.mark_attention_pending(session_id)
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -1771,6 +1912,8 @@ def register_events_routes(
             _SLASH_COMMAND_TYPE,
             _STOP_SESSION_TYPE,
             _RETRY_SESSION_TYPE,
+            _RELOAD_TOOLS_TYPE,
+            _ROLLOVER_ORCHESTRATOR_TYPE,
             _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             _EXTERNAL_CONVERSATION_ITEM_TYPE,
             _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
@@ -1940,14 +2083,13 @@ def register_events_routes(
             )
         )
 
-        async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
-            """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
-            if not may_wait_for_startup or startup is None:
-                return None
-            if not await startup.accepts(current, request.app):
-                return None
+        async def queue_for_startup() -> dict[str, Any]:
+            """Save an authorized input for background delivery, not runner readiness."""
+            assert startup is not None
+            from_session = None
             if peer_message:
-                await asyncio.to_thread(
+                assert isinstance(request, Request)
+                source = await asyncio.to_thread(
                     require_orchestration_source,
                     request,
                     user_id,
@@ -1955,16 +2097,30 @@ def register_events_routes(
                     permission_store,
                     target_id=session_id,
                 )
+                from_session = source.id
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
-                session_id, body, user_id=user_id, headers=request.headers, first=False
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                from_session=from_session,
             )
-            await startup.deliver_pending(request.app, session_id, current)
+            await startup.deliver_pending(request.app, session_id)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+
+        async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
+            """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
+            if not may_wait_for_startup or startup is None:
+                return None
+            if not await startup.accepts(current, request.app):
+                return None
+            return await queue_for_startup()
 
         if (held := await wait_for_startup(conv)) is not None:
             return held
@@ -2596,6 +2752,12 @@ def register_events_routes(
             )
             return {"queued": False, "elicitation_id": elicit_id}
         if body.type == _COMPACT_TYPE:
+            # Optional focus text for the summary (``data.instructions``); only
+            # harnesses whose compaction takes text, such as Claude Code, use it.
+            compact_event: dict[str, Any] = {"type": _COMPACT_TYPE}
+            compact_instructions = body.data.get("instructions")
+            if isinstance(compact_instructions, str) and compact_instructions.strip():
+                compact_event["instructions"] = compact_instructions
             # Unified control dispatch (designs/CLAUDE_NATIVE.md
             # "Control events dispatch on the runner"): forward /compact
             # to the bound runner first, regardless of harness. The
@@ -2610,7 +2772,7 @@ def register_events_routes(
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_event,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             if runner_result is not None and runner_result.status_code == 200:
@@ -2640,7 +2802,7 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_event,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
                     if runner_result is not None and runner_result.status_code == 200:
@@ -3053,14 +3215,18 @@ def register_events_routes(
             if recoverer is not None and (
                 status in {"running", "failed", "waiting"} or recovery_terminal
             ):
+                turn_finished = (
+                    status in {"failed", "waiting"} or recovery_terminal or bool(blocked_on)
+                )
                 await asyncio.to_thread(
                     recoverer.record_turn,
                     session_id,
                     conv.runner_id,
                     response_id,
-                    finished=status in {"failed", "waiting"}
-                    or recovery_terminal
-                    or bool(blocked_on),
+                    finished=turn_finished,
+                    # A native hook names the harness's own turn id, so its
+                    # completion must end the episode whatever id it carries.
+                    native_terminal=turn_finished and _is_native_terminal_session(conv),
                 )
             recovered_from_failure = (
                 turn_completed and _session_status_cache.get(session_id) == "failed"
@@ -3342,6 +3508,9 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
+                role_session=await is_role_session(
+                    conv, project_store, conversation_store, user_id=user_id
+                ),
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_TITLE_TYPE:
@@ -3377,6 +3546,9 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
+                role_session=await is_role_session(
+                    conv, project_store, conversation_store, user_id=user_id
+                ),
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_TODOS_TYPE:
@@ -3536,6 +3708,21 @@ def register_events_routes(
         # re-addresses rather than healing against this replica's registry.
         if runner_client is None:
             await _raise_if_runner_on_another_replica(conv, request.app.state, conversation_store)
+            startup_host = (
+                startup.hosts.get(conv.host_id)
+                if startup is not None and conv.host_id is not None
+                else None
+            )
+            if (
+                peer_message
+                and startup is not None
+                and startup_host is not None
+                and STARTUP_LABEL not in conv.labels
+                and (startup.include_external_hosts or startup_host.registered_with_managed_token)
+            ):
+                # A cold worker must not hold its caller through runner/harness startup.
+                # Authorization and input policy ran above; delivery rechecks the saved input.
+                return await queue_for_startup()
         if runner_client is None and conv.kind == "sub_agent":
             # A sub-agent copies its parent's runner_id at creation and is
             # never repointed when the parent's runner is relaunched.  If the
@@ -4647,6 +4834,7 @@ def register_events_routes(
         _cancel_runner_relays([session_id, *descendant_ids])
         for deleted_id in (session_id, *descendant_ids):
             forget_live_status(deleted_id)
+            session_queue_stats.forget(deleted_id)
         # The session is gone, so is its launch-progress state. Failed
         # launches are retained in the cache for reload visibility while
         # the session exists; without this eviction every deleted
@@ -4711,3 +4899,6 @@ def register_events_routes(
         except Exception:
             pass
         return ConversationDeleted(id=session_id)
+
+    if register_project_session_delete is not None:
+        register_project_session_delete(delete_session)

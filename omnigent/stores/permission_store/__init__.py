@@ -14,7 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from omnigent.entities import (
     Account,
@@ -88,6 +88,18 @@ def space_sharing_unsupported() -> OmnigentError:
         "Sharing spaces is not supported by this server.",
         code=ErrorCode.FORBIDDEN,
     )
+
+
+class FoundAccount(NamedTuple):
+    """An existing account a typed ID resolved to.
+
+    :param id: The account's stored ID, e.g. ``"ann@example.com"``.
+    :param in_use: Whether anyone has used it: it owns a session or project, has
+        signed in, or is an admin. ``False`` for a placeholder an earlier share left.
+    """
+
+    id: str
+    in_use: bool
 
 
 class PermissionStore(ABC):
@@ -349,6 +361,21 @@ class PermissionStore(ABC):
         """
         return {}
 
+    def find_account(self, user_id: str) -> FoundAccount | None:
+        """Return the existing account *user_id* names, ignoring letter case.
+
+        Accounts someone has used (they own a session or project, signed in, or
+        are an admin) rank above unused ones, such as a placeholder an earlier
+        share left under a mistyped spelling. An exact match wins within a rank.
+        Several used accounts differing only in case resolve to the exact one if
+        it exists, or else to none.
+
+        :param user_id: The ID as typed, e.g. ``"Ann@Example.com"``.
+        :returns: The account and whether it has been used, or ``None`` when
+            nothing matches or the match is ambiguous.
+        """
+        return FoundAccount(user_id, in_use=True) if self.user_exists(user_id) else None
+
     @abstractmethod
     def user_exists(self, user_id: str) -> bool:
         """Check whether a user row exists, without creating it.
@@ -436,6 +463,28 @@ class PermissionStore(ABC):
         """
         ...
 
+    def accessible_sessions(
+        self,
+        user_id: str | None,
+        conversation_ids: Sequence[str],
+        required_level: int,
+    ) -> set[str]:
+        """The sessions among *conversation_ids* that :meth:`check_access` allows.
+
+        Same rules as :meth:`check_access`, for many sessions at once. This
+        default checks them one at a time; SQL stores batch the reads.
+
+        :param user_id: The authenticated user, or ``None`` if unauthenticated.
+        :param conversation_ids: Sessions to check; duplicates are fine.
+        :param required_level: Minimum numeric level needed.
+        :returns: The allowed session IDs.
+        """
+        return {
+            conversation_id
+            for conversation_id in dict.fromkeys(conversation_ids)
+            if self.check_access(user_id, conversation_id, required_level)
+        }
+
     @abstractmethod
     def get_permission_level(
         self,
@@ -478,6 +527,25 @@ class PermissionStore(ABC):
             every field is falsy (``is_admin=False``, both levels ``None``).
         """
         ...
+
+    def project_levels(
+        self,
+        user_id: str | None,  # noqa: ARG002 — default store has no projects
+        conversation_ids: Sequence[str],  # noqa: ARG002
+    ) -> dict[str, int]:
+        """Levels *user_id* holds on sessions through project membership.
+
+        A project's members get edit on every session filed in it; its owner gets
+        manage on sessions members start. Stores without projects return ``{}``.
+
+        :param user_id: The caller, or ``None``.
+        :param conversation_ids: Sessions to resolve.
+        :returns: Level per session that the caller reaches through a project.
+        """
+        return {}
+
+    def invalidate_access_cache(self) -> None:  # noqa: B027 — optional hook
+        """Drop any cached access decisions; called when a project share changes."""
 
     @abstractmethod
     def has_any_grants(self, conversation_id: str) -> bool:

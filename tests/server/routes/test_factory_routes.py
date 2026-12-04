@@ -30,6 +30,7 @@ from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import seed_native_agents
 from tests.server.test_factory_access import _app, _RecordingShares
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
@@ -38,7 +39,7 @@ AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
 OPT_IN = ("PUT", "/v1/projects/{project_id}/factory")
 # Cleanup stays available with flags off; lifecycle tests cover its separate gate.
-CLEANUP = ("POST", "/v1/projects/{project_id}/tickets:delete-all")
+CLEANUP = ("POST", "/v1/projects/{project_id}/factory/tickets:delete-all")
 # Every other table a Factory route could touch while gated off.
 GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen", "files")
 
@@ -51,6 +52,7 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
         features: str | FeatureFlags,
     ) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
         app, provider = _app(db_uri, tmp_path, features)
+        seed_native_agents(db_uri, tmp_path)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         return client, provider, app
@@ -369,7 +371,7 @@ async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_k
     assert refused.status_code == 400
     assert "end stages must come after every active stage" in refused.text
     # A ticket moved into an end stage reads with when it finished, and lists by it.
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
     ticket_id = filed.json()["id"]
     assert filed.json()["completed_at"] is None
@@ -589,7 +591,7 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
         await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
     ).status_code == 200
     project_url = f"/v1/projects/{project_id}"
-    ticket_url = f"{project_url}/tickets"
+    ticket_url = f"{project_url}/factory/tickets"
     created = await client.post(ticket_url, json={"title": "Shared work"}, headers=AS_BOB)
     assert created.status_code == 200, created.text
     ticket_id = created.json()["id"]

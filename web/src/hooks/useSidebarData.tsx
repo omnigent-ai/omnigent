@@ -46,8 +46,9 @@ import {
   viewerFromOwnedRows,
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
-import { sumPendingApprovals } from "@/lib/inbox";
+import { isTicketApprovalRequest, sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
+import { useTicketRequests } from "./useTicketRequests";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
 import {
@@ -95,7 +96,16 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const serverInfo = useServerInfo();
   const [storedView, setView] = useState(readSidebarViewPreferences);
   const groupingUi = isFeatureEnabled(serverInfo, "sidebar_grouping_ui");
-  const view = groupingUi ? storedView : DEFAULT_SIDEBAR_VIEW;
+  // The ticket-worker toggle is offered with or without the grouping release flag.
+  const view = useMemo(
+    () =>
+      groupingUi
+        ? storedView
+        : storedView.ticketWorkers
+          ? { ...DEFAULT_SIDEBAR_VIEW, ticketWorkers: true }
+          : DEFAULT_SIDEBAR_VIEW,
+    [groupingUi, storedView],
+  );
   const sortBy: SessionSortBy = sidebarSortBy(sidebarBaseOrdering(view));
   const customOrder = useMemo(
     () => (view.ordering === "custom" && view.custom ? customSortOrder(view.custom) : null),
@@ -120,6 +130,9 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         }
         void client.resetQueries({ queryKey: PINNED_CONVERSATIONS_KEY });
       }
+      // Folder fetches read the toggle but don't key on it, so reload them.
+      if (Boolean(next.ticketWorkers) !== Boolean(storedView.ticketWorkers))
+        void client.resetQueries({ queryKey: ["project-sessions"] });
       setView(next);
     },
     [storedView, client],
@@ -250,8 +263,14 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
+  const ticketRequests = useTicketRequests(identityReady);
+  // What needs the viewer's decision: the only number the Inbox nav badge shows.
+  const inboxApprovalCount =
+    sumPendingApprovals(inboxRows) + ticketRequests.items.filter(isTicketApprovalRequest).length;
   const inboxCount =
     sumPendingApprovals(inboxRows) +
+    // The viewer's recent answers are receipts, not things waiting on them.
+    ticketRequests.items.filter((item) => item.reason !== "answered").length +
     comments.items.length +
     automationInbox.items.length +
     proactiveInbox.unreadCount;
@@ -364,10 +383,12 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
+    inboxApprovalCount,
     inboxCountIncomplete: automationInbox.hasNextPage,
     inboxCountCapped,
     comments,
     automationInbox,
+    ticketRequests,
     proactiveInbox,
     watchedIds,
     registerFolder,

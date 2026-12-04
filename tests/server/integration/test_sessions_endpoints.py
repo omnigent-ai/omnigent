@@ -188,6 +188,7 @@ async def _create_session(
     title: str | None = None,
     labels: dict[str, str] | None = None,
     terminal_launch_args: list[str] | None = None,
+    harness_override: str | None = None,
 ) -> dict[str, Any]:
     """
     Create a session and return the response JSON.
@@ -201,6 +202,7 @@ async def _create_session(
     :param terminal_launch_args: Optional native-terminal
         pass-through CLI args, e.g.
         ``["--dangerously-skip-permissions"]``.
+    :param harness_override: Optional resolved harness for a custom agent.
     :returns: The ``POST /v1/sessions`` response body.
     """
     payload: dict[str, Any] = {"agent_id": agent_id}
@@ -220,6 +222,8 @@ async def _create_session(
         payload["labels"] = labels
     if terminal_launch_args is not None:
         payload["terminal_launch_args"] = terminal_launch_args
+    if harness_override is not None:
+        payload["harness_override"] = harness_override
     resp = await client.post("/v1/sessions", json=payload)
     assert resp.status_code == 201, f"session create failed: {resp.status_code} {resp.text}"
     return resp.json()
@@ -7749,6 +7753,110 @@ async def test_external_session_usage_broadcasts_parent_subtree_cost_not_own(
     assert parent_usage[-1]["total_cost_usd"] == 3.5
 
 
+async def test_a_context_only_usage_post_keeps_the_cost_badge_without_reading_the_tree(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A usage post with no cost moves no total, so the badge keeps the subtree total.
+
+    The web client applies only the fields an event carries. Folding the parent's
+    published events that way must match the GET snapshot after every post, while
+    a context-only post skips the spawn-tree read behind the total.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    tree_reads: list[str] = []
+    load_tree = orchestration.load_session_usage_and_tree
+
+    def counting_load_tree(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        tree_reads.append(session_id)
+        return load_tree(session_id, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "load_session_usage_and_tree", counting_load_tree)
+    agent = await create_test_agent(client)
+    parent = await _create_session(client, agent["id"], title="parent")
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker",
+        parent_conversation_id=parent["id"],
+        agent_id=agent["id"],
+    )
+    conv_store.set_session_usage(child.id, {"total_cost_usd": 2.5})
+
+    def badge() -> float | None:
+        cost = None
+        for _, event in published:
+            if event.get("conversation_id") == parent["id"] and "total_cost_usd" in event:
+                cost = event["total_cost_usd"]
+        return cost
+
+    async def post(data: dict[str, Any]) -> tuple[int, float]:
+        """Post one usage update; return the tree reads it made and the snapshot's cost."""
+        before = len(tree_reads)
+        resp = await client.post(
+            f"/v1/sessions/{parent['id']}/events",
+            json={"type": "external_session_usage", "data": data},
+        )
+        assert resp.status_code == 202, resp.text
+        reads = len(tree_reads) - before
+        snapshot = (await client.get(f"/v1/sessions/{parent['id']}")).json()
+        return reads, snapshot["total_cost_usd"]
+
+    assert await post({"cumulative_cost_usd": 1.0}) == (1, 3.5)
+    assert badge() == 3.5
+    for context_only in (
+        {"context_tokens": 44568, "input_tokens": 6, "output_tokens": 554},
+        {"context_window": 200000},
+    ):
+        assert await post(context_only) == (0, 3.5)
+        assert badge() == 3.5
+    latest = [event for _, event in published if event.get("conversation_id") == parent["id"]]
+    assert latest[-1] == {
+        "type": "session.usage",
+        "conversation_id": parent["id"],
+        "context_window": 200000,
+    }
+    # A later cost post still reads the tree and moves the badge.
+    assert await post({"cumulative_cost_usd": 1.5}) == (1, 4.0)
+    assert badge() == 4.0
+
+
+async def test_a_repeated_context_value_is_not_written_again(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The access check's row already holds the context labels, so a repeat needs no write."""
+    from omnigent.server.routes._sessions.orchestration import _LAST_CONTEXT_TOKENS_LABEL_KEY
+
+    context_writes: list[str] = []
+    set_labels = SqlAlchemyConversationStore.set_labels
+
+    def counting_set_labels(
+        self: SqlAlchemyConversationStore, session_id: str, labels: dict[str, str]
+    ) -> Any:
+        if _LAST_CONTEXT_TOKENS_LABEL_KEY in labels:
+            context_writes.append(labels[_LAST_CONTEXT_TOKENS_LABEL_KEY])
+        return set_labels(self, session_id, labels)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", counting_set_labels)
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    for tokens in (100, 100, 200):
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={"type": "external_session_usage", "data": {"context_tokens": tokens}},
+        )
+        assert resp.status_code == 202, resp.text
+    assert context_writes == ["100", "200"]
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    assert snapshot["last_total_tokens"] == 200
+
+
 async def test_post_external_session_usage_dynamic_context_window_overrides_snapshot(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -12576,9 +12684,11 @@ async def test_patch_collaboration_mode_rejects_non_codex_session(
     assert "collaboration_mode is only supported" in resp.text
 
 
+@pytest.mark.parametrize("binding", ["wrapper", "custom", "override"])
 async def test_patch_approval_mode_forwards_and_persists_label(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    binding: str,
 ) -> None:
     """
     PATCH ``approval_mode`` drives the Codex ``/permissions`` popup and records it.
@@ -12605,14 +12715,22 @@ async def test_patch_approval_mode_forwards_and_persists_label(
         return httpx.Response(200, json={"approval_mode": "full-access"})
 
     async with _runtime_runner(_handler):
-        agent = await create_test_agent(client)
+        agent = await create_test_agent(
+            client,
+            executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+            if binding == "custom"
+            else None,
+        )
         session = await _create_session(
             client,
             agent["id"],
             labels={
                 "omnigent.ui": "terminal",
                 "omnigent.wrapper": "codex-native-ui",
-            },
+            }
+            if binding == "wrapper"
+            else {},
+            harness_override="codex-native" if binding == "override" else None,
             terminal_launch_args=["--model", "gpt-5-codex"],
         )
         captured.clear()
@@ -12867,10 +12985,12 @@ async def test_post_external_codex_approval_mode_change_requires_a_field(
     ("requested_mode", "confirmed_mode"),
     [("auto", "auto"), ("default", "default"), ("auto", "acceptEdits")],
 )
+@pytest.mark.parametrize("binding", ["wrapper", "custom", "override"])
 async def test_patch_permission_mode_persists_label_and_forwards_event(
     client: httpx.AsyncClient,
     requested_mode: str,
     confirmed_mode: str,
+    binding: str,
 ) -> None:
     """
     PATCH ``permission_mode`` forwards the switch and persists what landed.
@@ -12895,14 +13015,22 @@ async def test_patch_permission_mode_persists_label_and_forwards_event(
         return httpx.Response(200, json={"permission_mode": confirmed_mode})
 
     async with _runtime_runner(_handler):
-        agent = await create_test_agent(client)
+        agent = await create_test_agent(
+            client,
+            executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+            if binding == "custom"
+            else None,
+        )
         session = await _create_session(
             client,
             agent["id"],
             labels={
                 "omnigent.ui": "terminal",
                 "omnigent.wrapper": "claude-code-native-ui",
-            },
+            }
+            if binding == "wrapper"
+            else {},
+            harness_override="claude-native" if binding == "override" else None,
         )
         captured.clear()
 

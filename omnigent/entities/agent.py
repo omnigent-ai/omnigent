@@ -32,8 +32,8 @@ class Agent:
         admin-only to mutate.
     :param kind: ``"server"`` for agents the operator registered (built-ins,
         ``--agent``), ``"user"`` for agents users upload or install.
-    :param project_id: The project a project agent belongs to; ``None`` for a
-        personal or server agent.
+    :param project_id: The project a project or role agent belongs to; ``None``
+        for a personal or server agent.
     """
 
     id: str

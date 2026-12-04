@@ -1,6 +1,7 @@
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { RolledOverLeadNotice } from "@/components/chat/RolledOverLeadNotice";
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
@@ -87,7 +88,7 @@ import {
 import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "@/lib/nativeBridge";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
 import { useFileMentionHarnesses } from "@/lib/agentLabels";
-import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
+import { useCanStartSideChat, useSessionOwner } from "@/hooks/usePermissions";
 import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
@@ -101,7 +102,6 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
-  isSessionSharedWithOthers,
 } from "@/lib/permissionsApi";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { toast } from "sonner";
@@ -194,8 +194,7 @@ export type { MentionItem, MentionState };
 // Bubble rendering, scroll helpers, and the working-indicator cluster moved to
 // chatBubbleParts to break the ChatPage ↔ Transcript cycle. Re-exported so
 // existing importers (tests + components) that reach them via "./ChatPage"
-// keep working. SessionSharedContext and computeIsWorking are also imported
-// back below for ChatPage's own use.
+// keep working. computeIsWorking is also imported back below for ChatPage's own use.
 export {
   BubbleView,
   ConversationScrollRefBridge,
@@ -205,7 +204,6 @@ export {
   KeepBottomOnResize,
   LatestTurnSpacer,
   ScrollToBottomOnSend,
-  SessionSharedContext,
   WORKING_MESSAGES,
   WorkingIndicator,
   bubbleKey,
@@ -229,7 +227,7 @@ export {
 export type { ConversationScroller } from "@/components/chat/chatBubbleParts";
 import {
   type ConversationScroller,
-  SessionSharedContext,
+  SessionOwnerContext,
   computeIsTurnActive,
   computeIsWorking,
 } from "@/components/chat/chatBubbleParts";
@@ -300,6 +298,7 @@ import {
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { TicketReferencesContext } from "@/lib/ticketReferences";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
@@ -336,6 +335,7 @@ import {
   retrySpaceComposerQuotes,
   useSpaceComposerQuotes,
 } from "@/lib/spaceComposerQuotes";
+import { ROLLED_OVER_REASON, useCurrentLead } from "@/lib/leadSuccessor";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -346,8 +346,10 @@ import {
   nextCycledPermissionMode,
   nextPermissionModePress,
   permissionChip,
+  permissionChipKind,
   type PermissionChipKind,
 } from "@/lib/permissionModeCycle";
+import { isProjectRoleSession } from "@/lib/roleSessionModes";
 import { getCliServerUrl } from "@/lib/host";
 import { useOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { GoalDialog, CommandGoalDialog, GoalStatusPill, useGoalState } from "@/components/goal";
@@ -381,6 +383,8 @@ import {
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
+import { useAgentChatPresentation } from "@/components/chat/useAgentChatPresentation";
+import { useSessionPersona } from "@/hooks/useSessionPersona";
 
 /**
  * Whether the deployment has smart routing at all. `"loading"` (the `/v1/info`
@@ -710,6 +714,8 @@ export function ChatPage() {
     loading: loadingConversation,
     loadError: conversationLoadError,
   });
+  // A rolled-over Lead stays readable here, but its turns no longer reach anyone.
+  const currentLeadId = useCurrentLead(activeSession);
 
   // Orchestrator-only: polly's children inherit its agentName, so the gate
   // needs the session predicate (parent linkage), not a bare name check. An
@@ -817,20 +823,13 @@ export function ChatPage() {
     sandboxLaunching,
   });
 
-  // Author labels show only once a session is shared. A non-owner viewer
-  // already implies a share; the owner needs the grant list (manage-only,
-  // which the owner can read) to know they granted access to anyone else.
-  // Hooks stay above the early-return guards (rules-of-hooks).
+  // The owner tells agent-sent messages apart from people's. Hooks stay above the
+  // early-return guards (rules-of-hooks).
   const viewerId = getCurrentAuthorId();
   const { data: directSessionOwner } = useSessionOwner(
     viewerId !== null && activeConv?.owner == null ? (sessionConvId ?? null) : null,
   );
   const sessionOwner = activeConv?.owner ?? directSessionOwner ?? null;
-  const viewerOwnsSession = sessionOwner !== null && sessionOwner === viewerId;
-  const { data: ownerGrants } = usePermissions(
-    viewerOwnsSession && sessionConvId ? { kind: "session", id: sessionConvId } : null,
-  );
-  const isSessionShared = isSessionSharedWithOthers(sessionOwner, viewerId, ownerGrants);
 
   // The open session's derived liveness — the single signal the chat
   // surface switches on to pick the right affordance (normal chat, a
@@ -983,7 +982,7 @@ export function ChatPage() {
     dialogOpen,
     setDialogOpen,
     localReconnect,
-    arcaReconnect,
+    hostReconnect,
   } = useSessionReconnect({
     sessionId: effectiveConvId ?? null,
     hostId: reconnectHostId,
@@ -1120,7 +1119,10 @@ export function ChatPage() {
   // composer editable so the user can draft the next message during creation,
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
-  const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  const readOnlyReason =
+    currentLeadId !== null
+      ? ROLLED_OVER_REASON
+      : readOnlyReasonForSessionLabels(activeSession, activeConv);
   // Opening an asleep sandbox's session presses Reconnect host for the user. The
   // snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
@@ -1275,6 +1277,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      currentLeadId={currentLeadId}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1319,13 +1322,16 @@ export function ChatPage() {
   const reconnectIsOwner = isOwnerLevel(permissionLevel);
 
   return (
-    <SessionSharedContext.Provider value={isSessionShared}>
-      <SessionLayout mainAgent={mainAgent} />
+    <SessionOwnerContext.Provider value={sessionOwner}>
+      {/* A project session's messages link ticket numbers; other chats leave them as text. */}
+      <TicketReferencesContext.Provider value={!!newSessionProjectId}>
+        <SessionLayout mainAgent={mainAgent} />
+      </TicketReferencesContext.Provider>
       <ReconnectSessionDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         localReconnect={localReconnect}
-        arcaReconnect={arcaReconnect}
+        hostReconnect={hostReconnect}
         conversationId={effectiveConvId}
         serverUrl={getCliServerUrl()}
         wrapper={activeConv?.labels?.["omnigent.wrapper"]}
@@ -1358,7 +1364,7 @@ export function ChatPage() {
           harness={activeSession?.harness}
         />
       )}
-    </SessionSharedContext.Provider>
+    </SessionOwnerContext.Provider>
   );
 }
 
@@ -1445,6 +1451,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** The Lead that replaced this one in a rollover, or `null`; shows a notice linking to it. */
+  currentLeadId: string | null;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1620,6 +1628,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  currentLeadId,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1642,6 +1651,11 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   wrapperLabel,
 }: MainAgentSurfaceProps) {
   const terminalFirst = useTerminalFirst();
+  const { persona } = useSessionPersona(conversationId ?? null, null);
+  const presentation = useAgentChatPresentation(
+    agents?.find((agent) => agent.id === selectedAgentId),
+    persona,
+  );
   // Streaming-hot subscriptions and the bubble pipeline live in <Transcript>.
   // The turn rail is a hover minimap with no mobile affordance (CSS-hidden
   // under `md`). Gate its MOUNT — not just its visibility — on the viewport so
@@ -1954,6 +1968,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           alone — this surface's composer and chrome below bail out. */}
           <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
             <Transcript
+              presentation={presentation}
               setConversationEl={setConversationEl}
               containerEl={containerEl}
               scroller={scroller}
@@ -1984,6 +1999,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             />
           )}
 
+          {currentLeadId !== null && conversationId !== null && (
+            <RolledOverLeadNotice sessionId={conversationId} currentLeadId={currentLeadId} />
+          )}
           <Composer
             key={sessionUiKey}
             ref={composerRef}
@@ -2944,7 +2962,12 @@ function ComposerImpl(
     () => composerContextFromLabels(composerSession?.labels),
     [composerSession?.labels],
   );
-  const sessionWorkspace = composerSession?.workspace;
+  // A side chat (a role's branch, say) runs on its parent's runner, in its workspace.
+  const ownWorkspace = composerSession?.workspace?.trim() ? composerSession.workspace : null;
+  const { session: sideChatParent } = useSession(
+    ownWorkspace === null ? (composerSession?.sideChatParentId ?? null) : null,
+  );
+  const sessionWorkspace = ownWorkspace ?? sideChatParent?.workspace;
   const composerWorkspace = sessionWorkspace?.trim()
     ? sessionWorkspace
     : hydratedComposerContext.workingDirectory.kind === "selected"
@@ -2954,7 +2977,7 @@ function ComposerImpl(
   // the branch comes from the host's `git worktree list`, never a PR head.
   const composerGitArgs = {
     sessionId: composerSessionId,
-    hostId: composerSession?.hostId ?? null,
+    hostId: composerSession?.hostId ?? sideChatParent?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
   };
@@ -2987,7 +3010,13 @@ function ComposerImpl(
     options: permissionOptions,
     label: permissionLabel,
     value: selectedPermissionMode,
-  } = permissionChip(permissionKind, claudePermissionMode, codexApprovalMode);
+  } = permissionChip(
+    permissionKind,
+    claudePermissionMode,
+    codexApprovalMode,
+    // A Lead or role session's chip offers no mode that skips approvals.
+    isProjectRoleSession(composerSession),
+  );
   const permissionControlInteractive =
     (showClaudePermissionMode || showCodexApprovalMode) &&
     !isReadOnly &&
@@ -5917,22 +5946,12 @@ export function shouldShowCodexPlanModeControl(
   return isCodexNativeSession(conv);
 }
 
-/**
- * True when the claude-native permission-mode picker should be visible.
- *
- * Claude-native sessions only: the switch drives Claude Code's own
- * shift+tab cycle, which no other harness has.
- *
- * :param conv: Session-like object carrying `labels`; a missing session
- *     or missing labels fails closed.
- * :returns: True only for sessions running the claude-native wrapper.
- */
+/** Native permission controls follow the resolved harness, including custom agents. */
 export function shouldShowPermissionModeControl(
-  conv: { labels?: Record<string, string | null> | null } | null | undefined,
+  conv: Parameters<typeof permissionChipKind>[0],
 ): boolean {
-  // Devin cycles its own rungs with Shift+Tab, which the runner drives, so it
-  // gets the same control — with its own vocabulary (see `permissionOptions`).
-  return isClaudeNativeSession(conv) || modelPickerKindForConv(conv) === "devin";
+  const kind = permissionChipKind(conv);
+  return kind === "claude" || kind === "devin";
 }
 
 /**
@@ -5941,14 +5960,13 @@ export function shouldShowPermissionModeControl(
  * Codex-native sessions only: the switch drives Codex's own approval/sandbox
  * presets (the ``/permissions`` popup), which no other harness has.
  *
- * :param conv: Session-like object carrying `labels`; a missing session or
- *     missing labels fails closed.
- * :returns: True only for sessions running the codex-native wrapper.
+ * :param conv: Session-like object carrying labels and the resolved harness.
+ * :returns: True for a top-level Codex-native session, including custom agents.
  */
 export function shouldShowCodexApprovalModeControl(
-  conv: { labels?: Record<string, string | null> | null } | null | undefined,
+  conv: Parameters<typeof permissionChipKind>[0],
 ): boolean {
-  return isCodexNativeSession(conv);
+  return permissionChipKind(conv) === "codex";
 }
 
 /**

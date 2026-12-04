@@ -7,7 +7,9 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  groupInboxEntriesByApproval,
   inboxTimeGroup,
+  isTicketApprovalRequest,
   sumPendingApprovals,
 } from "./inbox";
 
@@ -301,6 +303,65 @@ describe("collectUnreadInboxItems", () => {
     ]);
   });
 
+  it("lists only sessions whose attention is unseen, unless marked unread", () => {
+    // Automatic turns move updated_at without attention_at; they stay out.
+    const rows = [
+      makeRow({ id: "asked", status: "idle", updated_at: 3_000, attention_at: 2_500 }),
+      makeRow({ id: "automatic", status: "idle", updated_at: 3_000, attention_at: 900 }),
+      makeRow({ id: "never", status: "idle", updated_at: 3_000, attention_at: null }),
+      makeRow({ id: "flagged", status: "idle", updated_at: 3_000, attention_at: null }),
+      makeRow({ id: "unstamped", status: "idle", updated_at: 3_000, attention_at: 0 }),
+      makeRow({ id: "client-built", status: "idle", updated_at: 3_000 }),
+    ];
+    const marked = (id: string) => id === "flagged";
+    const items = collectUnreadInboxItems(rows, unseenAfter(1_000), marked, true);
+    expect(items.map((i) => i.row.id).sort()).toEqual(["asked", "flagged"]);
+    // A server without the capability lists every unseen session.
+    expect(collectUnreadInboxItems(rows, unseenAfter(1_000), marked, false)).toHaveLength(6);
+  });
+
+  it("lists another person's finished session only for its owner", () => {
+    // A project member's session reaches the viewer at manage/edit level, not as owner.
+    const rows = [
+      makeRow({
+        id: "mine",
+        status: "idle",
+        updated_at: 3_000,
+        attention_at: 2_500,
+        permission_level: 4,
+      }),
+      makeRow({
+        id: "member",
+        status: "idle",
+        updated_at: 3_000,
+        attention_at: 2_500,
+        permission_level: 2,
+      }),
+      makeRow({
+        id: "managed",
+        status: "idle",
+        updated_at: 3_000,
+        attention_at: 2_500,
+        permission_level: 3,
+      }),
+    ];
+    const marked = (id: string) => id === "managed";
+    const items = collectUnreadInboxItems(rows, unseenAfter(1_000), marked, true);
+    expect(items.map((i) => i.row.id).sort()).toEqual(["managed", "mine"]);
+  });
+
+  it("skips archived rows and rows already listed as approvals", () => {
+    // A session with a pending prompt shows as its approval card; listing it
+    // again as unread would put one session in the inbox twice.
+    const rows = [
+      makeRow({ id: "archived", status: "idle", updated_at: 2_000, archived: true }),
+      makeRow({ id: "awaiting", status: "idle", updated_at: 2_000, pending_elicitations_count: 1 }),
+      makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
+    ];
+    const items = collectUnreadInboxItems(rows, unseenAfter(1_000));
+    expect(items.map((i) => i.row.id)).toEqual(["unread"]);
+  });
+
   it("skips muted and archived rows and rows already listed as approvals", () => {
     // A session with a pending prompt shows as its approval card; listing it
     // again as unread would put one session in the inbox twice.
@@ -364,5 +425,65 @@ describe("groupInboxEntries", () => {
       ["Earlier today", ["noon", "morning"]],
       ["Yesterday", ["yesterday"]],
     ]);
+  });
+});
+
+describe("groupInboxEntriesByApproval", () => {
+  it("lists questions for the viewer apart from sign-offs, both first", () => {
+    const now = new Date("2026-01-10T12:00:00Z");
+    const at = now.getTime() / 1000;
+    const entries = [
+      { id: "question", at: at - 10, ask_kind: "question" },
+      { id: "sign-off", at: at - 5, ask_kind: "sign-off" },
+      { id: "reply", at: at - 1 },
+    ];
+    const groups = groupInboxEntriesByApproval(
+      entries,
+      (entry) => entry.ask_kind !== undefined,
+      now,
+      (entry) => entry.ask_kind === "question",
+    );
+    expect(groups.map((group) => [group.label, group.entries.map((entry) => entry.id)])).toEqual([
+      ["Questions for you", ["question"]],
+      ["Needs your approval", ["sign-off"]],
+      ["Just now", ["reply"]],
+    ]);
+    const withAnswer = groupInboxEntriesByApproval(
+      [...entries, { id: "answer", at: at - 2, ask_kind: undefined }],
+      (entry) => entry.ask_kind !== undefined,
+      now,
+      (entry) => entry.ask_kind === "question",
+      (entry) => entry.id === "answer",
+    );
+    expect(withAnswer.at(-1)).toMatchObject({ label: "Recently answered", approval: false });
+    expect(withAnswer.at(-1)?.entries.map((entry) => entry.id)).toEqual(["answer"]);
+  });
+
+  it("puts what needs approval first, newest first, and keeps the rest in time groups", () => {
+    const now = new Date("2026-01-10T12:00:00Z");
+    const at = (hoursAgo: number) => now.getTime() / 1000 - hoursAgo * 3600;
+    const entries = [
+      { id: "fyi-new", at: at(0), approval: false },
+      { id: "ask-old", at: at(72), approval: true },
+      { id: "ask-new", at: at(1), approval: true },
+      { id: "fyi-old", at: at(30), approval: false },
+    ];
+    const groups = groupInboxEntriesByApproval(entries, (entry) => entry.approval, now);
+    expect(groups.map((group) => [group.label, group.entries.map((entry) => entry.id)])).toEqual([
+      ["Needs your approval", ["ask-new", "ask-old"]],
+      ["Just now", ["fyi-new"]],
+      ["Yesterday", ["fyi-old"]],
+    ]);
+    expect(groupInboxEntriesByApproval(entries.slice(0, 1), () => false, now)[0].approval).toBe(
+      false,
+    );
+  });
+
+  it("counts only open asks, not a cc or an unknown reason, as needing approval", () => {
+    expect(
+      ["owner", "product-ok", "risk-ok", "cc", "mention"].map((reason) =>
+        isTicketApprovalRequest({ reason }),
+      ),
+    ).toEqual([true, true, true, false, false]);
   });
 });

@@ -256,6 +256,8 @@ class AgentConfigPatch(BaseModel):
     instructions: str | None = None
     model: str | None = Field(default=None, min_length=1)
     harness: str | None = Field(default=None, min_length=1)
+    # Default native permission mode for new sessions; null restores the harness default.
+    permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
     mcp_servers: (
         dict[Annotated[str, Field(pattern=_MCP_SERVER_NAME_RE)], MCPServerPatch | None] | None
     ) = None
@@ -293,6 +295,7 @@ class AgentConfigObject(BaseModel):
     description: str | None = None
     harness: str | None = None
     model: str | None = None
+    permission_mode: str | None = None
     instructions: str | None = None
     mcp_servers: dict[str, AgentMCPConfig] = Field(default_factory=dict)
 
@@ -457,6 +460,10 @@ class AgentObject(BaseModel):
     skills: list[SkillSummary] = Field(default_factory=list)
     terminals: list[str] = Field(default_factory=list)
     builtin: bool = False
+    project_id: str | None = Field(
+        default=None,
+        description="The project a role's agent belongs to; null for every other agent.",
+    )
 
 
 class AgentDetailObject(AgentObject):
@@ -1491,7 +1498,9 @@ class SessionEventInput(BaseModel):
         for ``"message"`` this looks like
         ``{"role": "user", "content": [{"type": "input_text",
         "text": "Hello"}]}``. For ``"interrupt"`` this is
-        typically ``{}``.
+        typically ``{}``. For ``"compact"`` it may carry
+        ``{"instructions": "Keep every open ticket"}``, focus text for
+        harnesses whose compaction takes it, such as Claude Code.
     :param tools: Optional OpenAI function-tool dicts registered
         when this event creates a new task. Mirrors
         :attr:`CreateResponseRequest.tools`, e.g. ``[{"type":
@@ -1744,8 +1753,9 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         session's harness, e.g. ``"approve-for-me"`` for Codex, which the
         server turns into launch args. Set by ``sys_session_create``. Modes
         that skip approval are refused, and it can't be combined with
-        ``terminal_launch_args`` or ``sub_agent_name``. ``None`` keeps the
-        agent's default.
+        ``terminal_launch_args`` or ``sub_agent_name``. With ``None``, a
+        session an agent starts takes its creator's mode, else the agent's
+        own, else the harness's auto mode.
     :param model_override: Optional per-session LLM model override to
         persist at create time, e.g. ``"databricks-claude-sonnet-4-6"``.
         Set by ``sys_session_send``'s per-dispatch ``model`` arg so the
@@ -1834,6 +1844,21 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+    project_main_session: bool = False
+    expected_main_session_id: str | None = None
+
+    @model_validator(mode="after")
+    def _check_project_main_session(self) -> Self:
+        if self.project_main_session:
+            if not self.project_id or self.parent_session_id or self.sibling_source_id:
+                raise ValueError("A main session must be a top-level project session")
+            if "expected_main_session_id" not in self.model_fields_set:
+                raise ValueError("expected_main_session_id is required for a main session")
+            if self.initial_items:
+                raise ValueError("Send main-session messages after session creation")
+        elif "expected_main_session_id" in self.model_fields_set and self.expected_main_session_id:
+            raise ValueError("expected_main_session_id requires project_main_session")
+        return self
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2068,6 +2093,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
 
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     project_id: str | None = None
+    project_main_session: bool = False
+    expected_main_session_id: str | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     reasoning_effort: str | None = None
     model_override: str | None = None
@@ -2086,6 +2113,17 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
+
+    @model_validator(mode="after")
+    def _check_project_main_session(self) -> Self:
+        if self.project_main_session:
+            if not self.project_id or self.parent_session_id or self.sibling_source_id:
+                raise ValueError("A main session must be a top-level project session")
+            if "expected_main_session_id" not in self.model_fields_set:
+                raise ValueError("expected_main_session_id is required for a main session")
+        elif self.expected_main_session_id is not None:
+            raise ValueError("expected_main_session_id requires project_main_session")
+        return self
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2355,6 +2393,60 @@ class SessionFamily(BaseModel):
     representative_title: str | None = None
     pinned: bool = False
     pinned_at: str | None = None
+
+
+class QueueClassStats(BaseModel):
+    """
+    Messages of one kind waiting for a session, and what became of them lately.
+
+    :param queued: How many wait now.
+    :param cap: The most that may wait, or ``None`` when merging and expiry bound it.
+    :param oldest_queued_at: Unix time the oldest waiting one arrived, if any.
+    :param merged_15m: Folded into a later message in the last 15 minutes.
+    :param dropped_15m: Expired unread in the last 15 minutes.
+    :param refused_15m: Refused at the cap in the last 15 minutes.
+    """
+
+    queued: int = 0
+    cap: int | None = None
+    oldest_queued_at: float | None = None
+    merged_15m: int = 0
+    dropped_15m: int = 0
+    refused_15m: int = 0
+
+
+class PersonQueueStats(QueueClassStats):
+    """:param cap_per_person: The most one person may have waiting."""
+
+    cap_per_person: int
+
+
+class QueueStats(BaseModel):
+    """
+    How far a session is behind its incoming messages, from this server's memory.
+
+    Counts reset when the server restarts. The 5-minute fields are ``None`` on a
+    server that holds no record of the session's turns.
+
+    :param person_by_sender: Waiting messages per person, by user id.
+    :param arrived_15m: Messages that arrived in the last 15 minutes.
+    :param taken_15m: Messages the agent took in the last 15 minutes.
+    :param busy_5m_s: Seconds spent in a turn over the last 5 minutes.
+    :param queued_while_busy_5m_s: Seconds of that with messages waiting.
+    :param utilization_state: ``idle``, ``ok`` (busy under 75%), ``busy`` (75% or
+        more) or ``over`` (messages waited 30 s or more while it worked).
+    """
+
+    person: PersonQueueStats
+    peer: QueueClassStats
+    automatic: QueueClassStats
+    timer: QueueClassStats
+    person_by_sender: dict[str, int] = Field(default_factory=dict)
+    arrived_15m: int = 0
+    taken_15m: int = 0
+    busy_5m_s: float | None = None
+    queued_while_busy_5m_s: float | None = None
+    utilization_state: Literal["idle", "ok", "busy", "over"] | None = None
 
 
 class SessionResponse(BaseModel):
@@ -2688,6 +2780,8 @@ class SessionResponse(BaseModel):
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # How far the session is behind its incoming messages.
+    queue_stats: QueueStats | None = None
     workspace: str | None = None
     git_branch: str | None = None
     archived: bool = False
@@ -2716,6 +2810,27 @@ class SessionResponse(BaseModel):
     # Whether the viewer may start side chats here: only the owner of the
     # session's root can. ``None`` where the response doesn't compute it.
     side_chat_allowed: bool | None = None
+    # Computed from the project's designated session, not inherited by workers.
+    project_main_session: bool = False
+    # Deprecated response alias; remove in 0.25.0.
+    project_orchestrator: bool = False
+    # The project's mandate, only when requested with ``include_project_mandate``.
+    project_mandate: str | None = None
+    # The owner's charter for the Lead, on the Lead's own session and only when
+    # requested with ``include_project_mandate``.
+    project_lead_charter: str | None = None
+    # The identity this session works for, when it is that identity's active
+    # session: ``{"id", "name"}``, plus ``instructions`` for runner requests.
+    project_identity: dict[str, str] | None = None
+    # Whether this session is the project's router (the Lead by default), which
+    # receives routed ticket events and coordinates the board.
+    project_router: bool = False
+    # When this side chat was forked from the project's Lead or an identity's
+    # active session: that role's ``{"id", "name"}``, plus ``instructions``
+    # (the charter or persona) for runner requests, and ``lead_session_id``. The fork
+    # never holds the role, except that ``scheduled_run`` marks an in-progress run of
+    # the role's own automation, which acts as the role.
+    project_side_chat_role: dict[str, str] | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -2872,6 +2987,37 @@ class AutomaticSessionRenameResponse(BaseModel):
     renamed: bool
     title: str | None = None
     reason: Literal["not_top_level", "no_seed", "title_changed", "generation_failed"] | None = None
+
+
+class FailedInputActionResponse(BaseModel):
+    """
+    Result of sending again or dismissing one undelivered message.
+
+    :param changed: ``False`` when the message was no longer undelivered,
+        e.g. another client already acted on it; clients re-read the session.
+    """
+
+    changed: bool
+
+
+class PendingInputStatusResponse(BaseModel):
+    """
+    What became of one queued message, as far as the answering server process knows.
+
+    :param pending_id: The id the send returned, e.g. ``"pending_a1b2c3"``.
+    :param status: ``queued`` while it waits for the agent, ``delivered`` once the
+        agent recorded it, ``not_delivered`` when it can no longer arrive, or
+        ``unknown`` when this process has no record of it (too old, or a restart since).
+    :param stage: How far a queued message got, e.g. ``"forward_accepted"``.
+    :param reason: Short cause code for a message that was not delivered.
+    :param settled_seconds_ago: Seconds since it was delivered or given up on.
+    """
+
+    pending_id: str
+    status: Literal["queued", "delivered", "not_delivered", "unknown"]
+    stage: str | None = None
+    reason: str | None = None
+    settled_seconds_ago: int | None = None
 
 
 class ResetSessionModelOverrideRequest(BaseModel):
@@ -3953,6 +4099,8 @@ class SessionListItem(BaseModel):
     runner_id: str | None = None
     host_id: str | None = None
     runner_online: bool | None = None
+    # This server's view of how far the session is behind; None when it holds no record.
+    utilization_state: Literal["idle", "ok", "busy", "over"] | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None
@@ -3973,6 +4121,9 @@ class SessionListItem(BaseModel):
     comments_updated_at: int | None = None
     viewer_last_seen: int | None = None
     viewer_unread: bool = False
+    # Epoch seconds the session last needed its owner's eyes (a person-started
+    # turn ended, or it asked for human input); 0 = never. Always sent.
+    attention_at: int = 0
     search_snippet: str | None = None
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
@@ -4361,11 +4512,15 @@ class PermissionObject(BaseModel):
         ``"conv_abc123"``.
     :param level: Numeric permission level (1=read, 2=edit,
         3=manage).
+    :param new_account: Set on a new share when nobody uses the server under
+        ``user_id`` yet (no session or project owned, no sign-in recorded):
+        someone new, or a mistyped address.
     """
 
     user_id: str
     conversation_id: str
     level: int
+    new_account: bool = False
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -4843,6 +4998,25 @@ class SessionTerminalPendingEvent(_SSEEventBase):
     type: Literal["session.terminal_pending"]
     conversation_id: str
     pending: bool
+
+
+class SessionInputsFailedEvent(_SSEEventBase):
+    """
+    The server gave up on one or more of the session's queued inputs.
+
+    Emitted when a saved input fails without a session status change, e.g.
+    a native submission whose transcript receipt never came. Clients re-read
+    the snapshot's ``failed_inputs`` so the bubble shows as not delivered.
+
+    :param type: Always ``"session.inputs.failed"``.
+    :param conversation_id: Session identifier, e.g. ``"conv_abc123"``.
+
+    Category: **transient** (SSE-only). On reconnect, clients read
+    ``failed_inputs`` from the session snapshot.
+    """
+
+    type: Literal["session.inputs.failed"]
+    conversation_id: str
 
 
 class SessionSandboxStatusEvent(_SSEEventBase):
@@ -6209,6 +6383,7 @@ ServerStreamEvent = Annotated[
     | SessionAgentChangedEvent
     | SessionTodosEvent
     | SessionTerminalPendingEvent
+    | SessionInputsFailedEvent
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
@@ -6471,6 +6646,120 @@ class ProjectOrderResponse(BaseModel):
     ordered_project_ids: list[str] | None
 
 
+class MandateProposalObject(BaseModel):
+    """
+    A proposed change to a project's mandate, awaiting the owner.
+
+    :param id: Proposal id (bare 32-char hex).
+    :param text: The proposed addition, section replacement (blank deletes the
+        section) or full new mandate.
+    :param created_at: Unix epoch seconds when it was proposed.
+    :param session_id: The proposing session, or ``None`` when the owner proposed it.
+    :param mode: ``append``, ``replace_section`` or ``replace_all``.
+    :param section: The heading title a ``replace_section`` proposal targets.
+    :param current_text: The mandate text accepting it would remove, for a
+        removed/added diff: empty for an append, ``None`` when its section is gone.
+    :param stale: Whether that text changed since the proposal was written;
+        a stale proposal can't be accepted.
+    """
+
+    id: str
+    text: str
+    created_at: int
+    session_id: str | None = None
+    mode: Literal["append", "replace_section", "replace_all"] = "append"
+    section: str | None = None
+    current_text: str | None = ""
+    stale: bool = False
+
+
+class ProposeMandateRequest(BaseModel):
+    """
+    Request body for ``POST /v1/projects/{project_id}/mandate/proposals``.
+
+    :param text: Trimmed. For ``append``, the addition (1 to 2,000 UTF-8 bytes).
+        For ``replace_section``, the section's new text including its heading line,
+        or blank to delete it. For ``replace_all``, the full new mandate. It reaches
+        no session's instructions until the owner accepts it.
+    :param mode: ``append`` (default), ``replace_section`` or ``replace_all``.
+    :param section: The existing heading title ``replace_section`` targets, e.g. ``"Stages"``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    mode: Literal["append", "replace_section", "replace_all"] = "append"
+    section: str | None = None
+
+
+class IdentityProposalObject(BaseModel):
+    """
+    New persona text for a role, or a new Lead charter, awaiting the project owner.
+
+    :param id: Proposal id (bare 32-char hex).
+    :param identity_id: The role's id, or ``"orchestrator"`` for the Lead's charter.
+    :param identity_name: The role's current name, ``"Lead"`` for the charter, or
+        ``None`` once the role is gone.
+    :param instructions: The proposed full text.
+    :param current_instructions: The live text accepting it would replace, for a
+        removed/added diff, or ``None`` once the role is gone.
+    :param reason: Why, in plain language.
+    :param stale: Whether the live text changed since it was proposed, or its role
+        is gone; a stale proposal can only be dismissed.
+    :param created_at: Unix epoch seconds when it was proposed.
+    :param created_by: The person it was proposed as, if signed in.
+    :param session_id: The proposing agent session, or ``None`` for a person.
+    :param proposed_by: Who proposed it, for display: a role's name, ``"Lead"``,
+        ``"an agent"``, or the person's sign-in.
+    :param ticket_id: The ticket that asked for it, if any.
+    """
+
+    id: str
+    identity_id: str
+    identity_name: str | None = None
+    instructions: str
+    current_instructions: str | None = None
+    reason: str
+    stale: bool = False
+    created_at: int
+    created_by: str | None = None
+    session_id: str | None = None
+    proposed_by: str | None = None
+    ticket_id: str | None = None
+
+
+class IdentityProposalListResponse(BaseModel):
+    """Pending identity proposals, oldest first."""
+
+    object: Literal["list"] = "list"
+    data: list[IdentityProposalObject]
+
+
+class ProposeIdentityChangeRequest(BaseModel):
+    """
+    Request body for ``POST /v1/projects/{project_id}/identities/{identity_id}/proposals``.
+
+    :param instructions: The full new persona (or Lead charter), at most 8,000 UTF-8
+        bytes. It replaces the current text only when the project owner accepts it.
+    :param reason: Why, in plain language, for the owner (1 to 1,000 characters).
+    :param ticket_id: The ticket that asked for it. Accepting or dismissing it then
+        posts the owner's comment there.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    instructions: str
+    reason: str
+    ticket_id: str | None = None
+
+
+class ProjectRouterObject(BaseModel):
+    """The persona that receives a project's ticket events, digests and escalations."""
+
+    identity_id: str
+    name: str
+
+
 class ProjectObject(BaseModel):
     """
     A first-class project (see ``designs/PROJECTS_PRD.md``).
@@ -6485,6 +6774,13 @@ class ProjectObject(BaseModel):
         when the project stores no defaults. The key vocabulary is owned by the
         client; the server persists and returns it whole. Values are hints the
         new-chat dialog pre-fills, not enforced requirements.
+    :param mandate: Owner-written guidance (markdown) loaded into every agent
+        session in the project to set its bounds, or ``None`` when unset.
+    :param mandate_proposals: Proposed additions awaiting the owner, oldest first.
+    :param description: The project's charter for people reading it (mission,
+        scope, out of scope, how we'll know it's working, starting roster), or
+        ``None`` when unset. Only the owner or the Lead edits it; it never
+        reaches agent instructions.
     """
 
     id: str
@@ -6493,12 +6789,116 @@ class ProjectObject(BaseModel):
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+    mandate: str | None = None
+    mandate_proposals: list[MandateProposalObject] = Field(default_factory=list)
+    description: str | None = None
+    main_session_id: str | None = None
+    main_session_state: Literal["absent", "missing", "archived", "active", "unavailable"] = (
+        "absent"
+    )
+    # The owning user; ``None`` in single-user mode.
+    owner_user_id: str | None = None
+    # True when the project is shared with the caller rather than owned by them.
+    shared: bool = False
+    # Deprecated response alias; remove in 0.25.0.
+    orchestrator_session_id: str | None = None
+    # The owner's chosen router persona (``"orchestrator"`` is the Lead), or None.
+    router_identity_id: str | None = None
+    # Whether the owner removed the built-in Lead persona.
+    lead_removed: bool = False
+    # Who receives routed events now, after fallbacks: ``{"identity_id", "name"}``.
+    router: ProjectRouterObject | None = None
+
+
+class ProjectRoutingRequest(BaseModel):
+    """Owner-only routing settings, ``PUT /v1/projects/{project_id}/routing``.
+
+    :param router_identity_id: Persona id to route to, ``"orchestrator"`` for the
+        Lead, or ``None`` for the default (the Lead, else the first persona).
+    :param lead_removed: Remove (``True``) or restore (``False``) the built-in Lead.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    router_identity_id: str | None = None
+    lead_removed: bool = False
+
+
+class ProjectShareObject(BaseModel):
+    """A user a project is shared with; members read and write everything in it.
+
+    :param user_id: The member, e.g. ``"alice@example.com"``.
+    :param created_at: Unix epoch seconds when the share was added.
+    :param created_by: The owner or Manager who added it.
+    :param role: ``"member"``, or ``"manager"`` for one who may also invite and
+        remove ordinary members.
+    """
+
+    object: Literal["project.share"] = "project.share"
+    user_id: str
+    created_at: int
+    created_by: str | None = None
+    role: Literal["member", "manager"] = "member"
+
+
+class ProjectShareList(BaseModel):
+    """Response for ``GET /v1/projects/{project_id}/shares``."""
+
+    object: Literal["list"] = "list"
+    owner_user_id: str | None = None
+    viewer_role: Literal["owner", "manager", "member"] | None = None
+    data: list[ProjectShareObject]
+
+
+class ShareProjectRequest(BaseModel):
+    """Body for ``POST /v1/projects/{project_id}/shares``.
+
+    :param user_id: The user to share with, as the server identifies them
+        (e.g. the email the sign-in proxy asserts).
+    :param role: ``"member"`` (default), or ``"manager"``, which only the owner may grant.
+    """
+
+    user_id: str = Field(min_length=1, max_length=128)
+    role: Literal["member", "manager"] = "member"
+
+
+class UpdateProjectShareRequest(BaseModel):
+    """Body for ``PATCH /v1/projects/{project_id}/shares/{member_id}``; owner-only.
+
+    :param role: The member's new role: ``"member"`` or ``"manager"``.
+    """
+
+    role: Literal["member", "manager"]
+
+
+class OfferProjectTransferRequest(BaseModel):
+    """Body for ``POST /v1/projects/{project_id}/transfer``; the owner, in person, only.
+
+    :param user_id: The member to hand the project to, as listed in its shares.
+    :param old_owner_role: What the owner becomes on acceptance: ``"manager"``
+        (default) or ``"leave"`` to drop out of the project.
+    :param keep_old_owner_approver: Keep the owner on the product-approver list.
+    """
+
+    user_id: str = Field(min_length=1, max_length=128)
+    old_owner_role: Literal["manager", "leave"] = "manager"
+    keep_old_owner_approver: bool = False
+
+
+class AcceptProjectTransferRequest(BaseModel):
+    """Body for ``POST /v1/projects/{project_id}/transfer/{transfer_id}/accept``.
+
+    :param new_name: The project's name in the new owner's projects. Needed only
+        when they already own a project with its current name.
+    """
+
+    new_name: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class SharedProjectObject(ProjectObject):
     """A shared project with the caller's permission level."""
 
-    shared: Literal[True] = True
+    shared: bool = True
     permission_level: int
 
 
@@ -6518,23 +6918,31 @@ class ProjectList(BaseModel):
 class SessionProjectSummary(BaseModel):
     """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
+    Every first-class project the caller can open, plus legacy
+    ``omni_project`` label-projects whose name no first-class project has.
+    Names need not be unique: links and lookups go by ``id``.
 
     :param id: First-class project id when one exists, or ``None`` for a
         label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
+    :param name: Project name (the folder's display name).
     :param icon: The project's chosen emoji icon (a unicode grapheme), read
         from its ``config``; ``None`` when unset or for a label-only folder,
         so the sidebar falls back to the default folder glyph.
     :param muted: Whether the owner muted notifications for every session in
         the project, read from its ``config``; ``False`` for a label-only folder.
+    :param owner_user_id: The owner of a first-class project, which tells
+        same-named projects apart; ``None`` for a label-only folder or a
+        single-user server.
+    :param home_page: The ID of the HTML project file the project opens on in
+        place of its board, read from its ``config``; ``None`` when unset.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
     muted: bool = False
+    owner_user_id: str | None = None
+    home_page: str | None = None
 
 
 class CreateProjectRequest(BaseModel):
@@ -6545,12 +6953,19 @@ class CreateProjectRequest(BaseModel):
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
         Omitted / empty stores no defaults.
+    :param mandate: Optional guidance loaded into every agent session in the
+        project. Trimmed; at most 12,000 UTF-8 bytes; blank stores none.
+    :param description: Optional charter for people reading the project.
+        Trimmed; at most 8,000 UTF-8 bytes; blank stores none. People only;
+        an agent's create is refused.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    mandate: str | None = None
+    description: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -6579,12 +6994,35 @@ class UpdateProjectRequest(BaseModel):
         trimmed, non-empty, at most 100 characters.
     :param config: New config object to replace the stored one. ``None`` leaves
         it unchanged; an empty object ``{}`` clears the stored defaults.
+    :param mandate: New mandate text. ``None`` leaves it unchanged; blank text
+        clears it. Trimmed; at most 12,000 UTF-8 bytes.
+    :param description: New project description (charter for people). ``None``
+        leaves it unchanged; blank text clears it. Trimmed; at most 8,000 UTF-8
+        bytes. Only the owner, or an agent tool called from the Lead's session,
+        may change it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = None
     config: dict[str, Any] | None = None
+    mandate: str | None = None
+    description: str | None = None
+    main_session_id: str | None = None
+    expected_main_session_id: str | None = None
+
+    @model_validator(mode="after")
+    def _check_main_assignment(self) -> Self:
+        if "main_session_id" in self.model_fields_set:
+            if not self.main_session_id:
+                raise ValueError("main_session_id must name an existing session")
+            if "expected_main_session_id" not in self.model_fields_set:
+                raise ValueError(
+                    "expected_main_session_id is required for main-session assignment"
+                )
+        elif "expected_main_session_id" in self.model_fields_set:
+            raise ValueError("expected_main_session_id requires main_session_id")
+        return self
 
     @field_validator("name")
     @classmethod
@@ -6603,3 +7041,76 @@ class UpdateProjectRequest(BaseModel):
         if len(trimmed) > 100:
             raise ValueError("name must be at most 100 characters")
         return trimmed
+
+
+class ProjectRoleScope(BaseModel):
+    """A role's scope: what it owns and what it leaves to others.
+
+    :param owns: Areas the role is accountable for, e.g. ``"visual design"``.
+    :param excludes: Areas it doesn't own, e.g. ``"the roadmap"``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    owns: list[str] = Field(default_factory=list, max_length=12)
+    excludes: list[str] = Field(default_factory=list, max_length=12)
+
+
+class RetireIdentityRequest(BaseModel):
+    """Why a role is being retired; shown to the owner in their Inbox notice."""
+
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ProjectIdentityRequest(BaseModel):
+    """Create or edit a project identity (a named persistent role).
+
+    :param name: Display name, unique within the project, e.g. ``"PM"``.
+    :param instructions: Persona appended to the identity's sessions.
+    :param agent_id: Default agent for its sessions; empty clears it.
+    :param model: Default model override; empty clears it.
+    :param effort: Default reasoning effort; empty clears it.
+    :param scope: What the role owns and doesn't; empty lists clear it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    instructions: str | None = None
+    agent_id: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    scope: ProjectRoleScope | None = None
+
+
+class ProjectIdentityBranchRequest(BaseModel):
+    """Start a branch of a role: a second session for one thread of its work.
+
+    :param title: The branch session's title, e.g. ``"Lead · Kasey's export"``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=200)
+
+
+class ProjectIdentityBranchResponse(BaseModel):
+    """The branch session, the role's main session, and whether working state was copied."""
+
+    session_id: str
+    main_session_id: str
+    identity_id: str
+    working_state_copied: bool
+
+
+class ProjectIdentitySessionRequest(BaseModel):
+    """Open an identity's session, starting one when it has none.
+
+    :param expected_session_id: The active session the caller saw, so two
+        clicks cannot each start a session (single-tracked).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_session_id: str | None = None

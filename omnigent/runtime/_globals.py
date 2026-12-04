@@ -50,6 +50,11 @@ _caps_lock = Lock()
 _terminal_registry: TerminalRegistry | None = None
 _resource_registry: SessionResourceRegistry | None = None
 
+# Server-registered source of facts about a tool call that policies may need but
+# agents must not supply, e.g. the stored scheduled task an update would change.
+# Called as ``provider(conversation_id, tool_name, arguments)``.
+_policy_tool_facts: Any = None
+
 # AP-wide harness process manager. Initialized by the FastAPI
 # lifespan in ``omnigent/server/app.py``; accessed via
 # ``get_harness_process_manager()`` in ``omnigent.runtime``.

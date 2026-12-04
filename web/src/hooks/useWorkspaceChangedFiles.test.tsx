@@ -310,6 +310,22 @@ describe("useWorkspaceChangedFiles gating", () => {
     expect(result.current.data?.data[1].repository_root).toBeUndefined();
     // Runners that predate untracked line counts omit the field.
     expect(result.current.data?.data[1].untracked_lines).toBeNull();
+    expect(result.current.data?.skippedRepositories).toEqual([]);
+  });
+
+  it("passes on the repositories a multi-repository workspace skipped", async () => {
+    onlineMock.mockReturnValue(true);
+    const skipped = [{ name: "big", reason: "Took over 2 s to scan; skipped for a while" }];
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValueOnce(
+        jsonResponse({ object: "list", data: [], has_more: false, skipped_repositories: skipped }),
+      );
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_skipped"), {
+      wrapper: Wrap,
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.skippedRepositories).toEqual(skipped);
   });
 
   it("keeps the server's explanation of a 409 that isn't an unbound runner", async () => {

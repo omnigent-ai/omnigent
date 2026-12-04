@@ -34,6 +34,8 @@ const FIXED_PERIOD_SAFETY_MARGIN = 2;
 const MIN_MS = 60_000;
 const HOUR_MS = 60 * MIN_MS;
 const DAY_MS = 24 * HOUR_MS;
+const HOUR_SECONDS = 3600;
+const DAY_SECONDS = 24 * HOUR_SECONDS;
 
 /** Days-of-week bit set helpers. RRule weekday order is MO..SU (0..6). */
 const WEEKDAYS = [RRule.MO, RRule.TU, RRule.WE, RRule.TH, RRule.FR].map((d) => d.weekday);
@@ -220,6 +222,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Owner",
     reason: "The owner's authorization for this automation is no longer valid.",
   },
+  role_unavailable: {
+    stage: "Role",
+    reason: "The project role this runs as is retired or has no session. Restore or open it.",
+  },
   invalid_input: {
     stage: "Settings",
     reason: "The agent, model or workspace is invalid. Edit the automation to fix it.",
@@ -292,6 +298,30 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     reason: "Another run was already queued behind the previous run.",
   },
 };
+
+/** Catch-up windows the automation form offers, in seconds. */
+export const CATCH_UP_WINDOW_CHOICES: readonly number[] = [
+  HOUR_SECONDS,
+  6 * HOUR_SECONDS,
+  12 * HOUR_SECONDS,
+  24 * HOUR_SECONDS,
+  3 * DAY_SECONDS,
+  7 * DAY_SECONDS,
+];
+
+/** A catch-up window as `"12 hours"` or `"3 days"`. */
+export function formatCatchUpWindow(seconds: number): string {
+  if (seconds >= 2 * DAY_SECONDS && seconds % DAY_SECONDS === 0) {
+    return `${seconds / DAY_SECONDS} days`;
+  }
+  const hours = Math.round((seconds / HOUR_SECONDS) * 10) / 10;
+  return hours === 1 ? "1 hour" : `${hours} hours`;
+}
+
+/** What happens to a run missed while the host was offline. */
+export function describeCatchUp(seconds: number | null | undefined): string {
+  return seconds == null ? "Don't catch up" : `Catch up within ${formatCatchUpWindow(seconds)}`;
+}
 
 /**
  * Describe a run that did not succeed from its `errorCode`. An unknown or

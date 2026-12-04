@@ -1608,7 +1608,7 @@ describe("SessionUpdatesProvider projects_changed frames", () => {
     act(() => frameListener({ type: "projects_changed" }));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-order"] });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-config"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project"] });
   });
 
   it("refreshes both caches when a change arrives during the save's settlement refetch", async () => {

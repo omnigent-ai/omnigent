@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import sys
@@ -80,6 +81,13 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 # monkeypatch.delenv-ing this var.
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
+# Keep no poll responses between requests: many tests change state outside HTTP
+# (stores, in-memory registries) and read it back at once. The cache's own tests
+# pass a time limit explicitly.
+os.environ.setdefault("OMNIGENT_POLL_CACHE_TTL_S", "0")
+# Likewise for the reads behind /health's session liveness.
+os.environ.setdefault("OMNIGENT_HEALTH_LIVENESS_TTL_S", "0")
+
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
 from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402
 from tests import _model_pools  # noqa: E402
@@ -118,10 +126,44 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 _PROGRESS_LOG_PATH: str | None = None
 
 
+def _plain_tracebacks_in_structlog_handlers() -> None:
+    """Render tracebacks in structlog root handlers as plain text.
+
+    The visual-snapshot pytest plugin configures structlog-config when it's imported,
+    which puts a console handler on the root logger that renders each logged traceback
+    with rich, every frame's locals included. That takes about a second per traceback,
+    and several under load, so tests that log an error and then measure time fail. The
+    same processors are kept; only their exception formatter becomes the plain one.
+    """
+    try:
+        from structlog.dev import ConsoleRenderer, plain_traceback
+        from structlog.stdlib import ProcessorFormatter
+    except ImportError:
+        return
+    for handler in logging.getLogger().handlers:
+        formatter = handler.formatter
+        if not isinstance(formatter, ProcessorFormatter):
+            continue
+        processors = [
+            ConsoleRenderer(
+                colors="NO_COLOR" not in os.environ, exception_formatter=plain_traceback
+            )
+            if isinstance(processor, ConsoleRenderer)
+            else processor
+            for processor in formatter.processors
+        ]
+        handler.setFormatter(
+            ProcessorFormatter(
+                processors=processors, foreign_pre_chain=formatter.foreign_pre_chain
+            )
+        )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Resolve the per-worker progress log path and run guardrails."""
     global _PROGRESS_LOG_PATH
 
+    _plain_tracebacks_in_structlog_handlers()
     log_dir = os.environ.get("PYTEST_PROGRESS_LOG_DIR")
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)

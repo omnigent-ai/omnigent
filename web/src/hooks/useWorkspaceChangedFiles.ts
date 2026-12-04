@@ -140,9 +140,19 @@ export interface WorkspaceChangedFile {
   untracked_lines?: number | null;
 }
 
+/** A repository a multi-repository workspace left out of its changes because it was too slow. */
+export interface SkippedRepository {
+  /** The repository's folder name under the workspace. */
+  name: string;
+  /** Why it was left out, e.g. "Took over 2 s to scan; skipped for a while". */
+  reason: string;
+}
+
 export interface WorkspaceChangedFilesResult {
   available: boolean;
   data: WorkspaceChangedFile[];
+  /** Repositories whose changes aren't listed; absent or empty when every one was read. */
+  skippedRepositories?: SkippedRepository[];
 }
 
 /**
@@ -295,6 +305,7 @@ interface ChangedFilesResponse {
     untracked_lines?: number | null;
   }[];
   has_more: boolean;
+  skipped_repositories?: SkippedRepository[];
 }
 
 async function fetchWorkspaceChangedFiles(
@@ -338,7 +349,7 @@ async function fetchWorkspaceChangedFiles(
     lines_removed: e.lines_removed ?? null,
     untracked_lines: e.untracked_lines ?? null,
   }));
-  return { available: true, data };
+  return { available: true, data, skippedRepositories: json.skipped_repositories ?? [] };
 }
 
 /**

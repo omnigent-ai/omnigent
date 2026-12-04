@@ -134,6 +134,74 @@ class FileStore(ABC):
         """
         ...
 
+    def list_by_metadata(
+        self,
+        key: str,
+        value: str,
+        limit: int = 200,
+        *,
+        containing: builtins.list[str] | None = None,
+        excluding: builtins.list[str] | None = None,
+        after: str | None = None,
+    ) -> builtins.list[StoredFile]:
+        """
+        Return unscoped files whose ``source_metadata[key] == value``, newest first.
+
+        Project files carry no session; their project is recorded in
+        ``source_metadata`` (see ``omnigent.server.project_files``).
+
+        :param key: Metadata key, e.g. ``"ticket_project_id"``.
+        :param value: Exact string value to match.
+        :param limit: Maximum number of rows.
+        :param containing: JSON fragments every row's metadata text must contain, e.g.
+            ``['"library": true']``, so the limit applies after narrowing. Callers confirm
+            the exact meaning on the decoded metadata.
+        :param excluding: JSON fragments no row's metadata text may contain.
+        :param after: A file id; only files after it in this order, to read the next page.
+        :returns: Matching files.
+        """
+        raise NotImplementedError
+
+    def update_metadata(
+        self,
+        file_id: str,
+        *,
+        source_metadata: dict[str, Any],
+        filename: str | None = None,
+    ) -> StoredFile | None:
+        """
+        Replace a file row's metadata, and its filename when given, keeping its bytes.
+
+        :param file_id: The row to update.
+        :param source_metadata: Replacement metadata dict.
+        :param filename: New filename, or ``None`` to keep it.
+        :returns: The updated file, or ``None`` when no such row exists.
+        """
+        raise NotImplementedError
+
+    def replace_content(
+        self,
+        file_id: str,
+        *,
+        blob_key: str,
+        bytes: int,
+        content_type: str | None,
+        filename: str,
+        source_metadata: dict[str, Any] | None,
+    ) -> StoredFile | None:
+        """
+        Point an existing file row at new bytes, keeping its id.
+
+        :param file_id: The row to update.
+        :param blob_key: Artifact-store key already holding the new bytes.
+        :param bytes: New size in bytes.
+        :param content_type: New MIME type.
+        :param filename: New original filename.
+        :param source_metadata: Replacement metadata dict.
+        :returns: The updated file, or ``None`` when no such row exists.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def delete(
         self,

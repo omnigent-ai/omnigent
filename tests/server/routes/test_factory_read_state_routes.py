@@ -44,7 +44,7 @@ async def board(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterato
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         project_id = await _project(client, db_uri)
-        yield client, project_id, f"/v1/projects/{project_id}/tickets"
+        yield client, project_id, f"/v1/projects/{project_id}/factory/tickets"
     app.state.factory.close()
 
 
@@ -124,7 +124,11 @@ async def test_deleting_the_project_removes_everyones_read_state(
             return conn.execute(count).scalar_one()
 
     assert rows() == 3
-    _ok(await client.post(f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE))
+    _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/factory/tickets:delete-all", headers=AS_ALICE
+        )
+    )
     # Each full share batch commits its cleanup; the owner stays until final deletion.
     for remaining in (2, 1):
         partial = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)

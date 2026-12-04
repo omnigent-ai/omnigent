@@ -25,6 +25,8 @@ export interface PanelSizePreferences {
   changesReviewTreeShare?: number;
   /** The share of a pull request's Changes review that its file tree takes. */
   pullRequestReviewTreeShare?: number;
+  /** Width of the project tools panel and its vertical icon strip. */
+  projectToolsPanelWidthPx?: number;
 }
 
 const WIDTH_KEYS = [
@@ -33,6 +35,7 @@ const WIDTH_KEYS = [
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
+  "projectToolsPanelWidthPx",
   "pullRequestListWidthPx",
   "filesTreeWidthPx",
 ] as const satisfies readonly (keyof PanelSizePreferences)[];

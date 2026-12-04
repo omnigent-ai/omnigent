@@ -89,9 +89,23 @@ def _fake_runner_returning(compact_status: int) -> tuple[httpx.AsyncClient, list
     return runner, captured
 
 
+@pytest.mark.parametrize(
+    ("data", "forwarded"),
+    [
+        ({}, {"type": "compact"}),
+        (
+            {"instructions": "Keep the board."},
+            {"type": "compact", "instructions": "Keep the board."},
+        ),
+        ({"instructions": "   "}, {"type": "compact"}),
+    ],
+    ids=["plain", "focus-text", "blank-focus-text"],
+)
 async def test_compact_skips_omnigent_compaction_when_runner_handles_it(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, str],
+    forwarded: dict[str, str],
 ) -> None:
     """
     A 200 from the runner (claude-native injected ``/compact``) makes
@@ -122,7 +136,7 @@ async def test_compact_skips_omnigent_compaction_when_runner_handles_it(
         sid = await _create_session(client, agent["id"])
         resp = await client.post(
             f"/v1/sessions/{sid}/events",
-            json={"type": "compact", "data": {}},
+            json={"type": "compact", "data": data},
         )
     finally:
         await runner.aclose()
@@ -133,8 +147,8 @@ async def test_compact_skips_omnigent_compaction_when_runner_handles_it(
     # compaction.
     assert resp.status_code == 202, resp.text
     assert resp.json() == {"queued": False}, resp.text
-    # Exactly one compact control was forwarded to the runner.
-    assert captured == [{"type": "compact"}], (
+    # Exactly one compact control was forwarded to the runner, with any focus text.
+    assert captured == [forwarded], (
         f"AP server must forward exactly one compact control to the runner; got {captured!r}."
     )
 

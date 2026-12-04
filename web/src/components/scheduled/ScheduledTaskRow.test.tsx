@@ -359,3 +359,27 @@ describe("right-click context menu", () => {
     expect(screen.queryByTestId("task-run-now")).toBeNull();
   });
 });
+
+describe("why a task isn't running", () => {
+  it("says why the latest run failed next to the failed badge", () => {
+    renderRow(task({ lastRunStatus: "failed", lastRunErrorCode: "host_offline" }));
+    expect(screen.getByTestId("task-failure-reason")).toHaveTextContent("The host was offline.");
+    expect(screen.getByTestId("task-failed-warning")).toHaveAccessibleName(
+      "Last run failed: The host was offline.",
+    );
+  });
+
+  it("keeps the plain badge for a failure without a known reason", () => {
+    renderRow(task({ lastRunStatus: "failed", lastRunErrorCode: null }));
+    expect(screen.getByTestId("task-failed-warning")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-failure-reason")).toBeNull();
+  });
+
+  it("warns when the pinned host doesn't start at boot", () => {
+    renderRow(task(), { hostNoBootStart: true });
+    expect(screen.getByTestId("task-host-no-boot-start")).toHaveAttribute(
+      "title",
+      expect.stringContaining("omni host enable"),
+    );
+  });
+});

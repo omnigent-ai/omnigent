@@ -89,9 +89,9 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     assert (with_journal / "skills" / "workflow" / "SKILL.md").is_file() is workflows_enabled
     assert (with_journal / "skills" / "save-workflow" / "SKILL.md").is_file() is workflows_enabled
     assert sorted(p.name for p in (with_journal / "skills").iterdir()) == sorted(
-        [SKILL_NAME, *(["save-workflow", "workflow"] if workflows_enabled else [])]
+        [SKILL_NAME, "orchestrator", *(["save-workflow", "workflow"] if workflows_enabled else [])]
     )
-    assert [p.name for p in (without / "skills").iterdir()] == [SKILL_NAME]
+    assert {p.name for p in (without / "skills").iterdir()} == {SKILL_NAME, "orchestrator"}
 
     disabled_spec = (
         None
@@ -106,7 +106,8 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     _ensure_orchestrator_skills_in_bundle(
         with_journal, disabled_spec, workflows_enabled=disabled_by != "server"
     )
-    assert [p.name for p in (with_journal / "skills").iterdir()] == [SKILL_NAME]
+    expected = {SKILL_NAME} if disabled_spec is None else {SKILL_NAME, "orchestrator"}
+    assert {p.name for p in (with_journal / "skills").iterdir()} == expected
     user_skill = with_journal / "skills" / "workflow" / "SKILL.md"
     user_skill.parent.mkdir()
     user_skill.write_text("User-authored workflow instructions")
@@ -137,7 +138,9 @@ def test_native_space_skill_follows_the_space_tools(
         with_spaces, stripped, workflows_enabled=workflows_enabled
     )
     for bundle in (with_spaces, without):
-        assert [p.name for p in (bundle / "skills").iterdir()] == [SKILL_NAME]
+        assert sorted(p.name for p in (bundle / "skills").iterdir()) == sorted(
+            [SKILL_NAME, "orchestrator"]
+        )
 
 
 @pytest.mark.parametrize("workflows_enabled", [False, True])
@@ -153,3 +156,59 @@ def test_native_memory_skill_follows_only_the_memory_tool_group(
 
     assert (tmp_path / "skills" / "import-memory" / "SKILL.md").is_file() is memory_on
     assert not (tmp_path / "skills" / "workflow").exists()
+
+
+def test_orchestrator_skill_is_available_without_workflows_and_respects_project_tools(tmp_path):
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    _ensure_orchestrator_skills_in_bundle(tmp_path, AgentSpec(spec_version=1))
+    skill = (tmp_path / "skills" / "orchestrator" / "SKILL.md").read_text()
+    source = Path(omnigent.__file__).resolve().parent / "resources" / "skills" / "orchestrator"
+    assert skill == (source / "SKILL.md").read_text()
+    assert "explicitly assess **stage fit**" in skill
+    assert "Progress alone is not stage fit" in skill
+    assert "stage owner" not in skill.replace("-", " ")
+    assert "assigned ticket owner" not in skill
+    assert "A stage decision never grants approval or resolves `needs-human`" in skill
+    assert not (tmp_path / "skills" / "workflow").exists()
+    sources = codex_skill_sources(tmp_path, tmp_path / "fake-home").linked
+    assert "orchestrator" in select_codex_skill_dirs("all", sources)
+
+    _ensure_orchestrator_skills_in_bundle(
+        tmp_path, AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=False))
+    )
+    assert not (tmp_path / "skills" / "orchestrator").exists()
+
+
+def test_orchestrator_skill_staffs_workstreams_with_reused_specialist_identities():
+    source = Path(omnigent.__file__).resolve().parent / "resources" / "skills" / "orchestrator"
+    skill = (source / "SKILL.md").read_text()
+    start = skill.index("### Staff each workstream with a specialist")
+    section = skill[start : skill.index("\n## ", start)]
+    for required in (
+        "only when it earns a seat",
+        "three or more tickets",
+        "use a helper session instead",
+        "Keep the team lean",
+        "Only after the owner approves, retire it",
+        "`sys_project_identity_retire`",
+        "never create a persona or a ticket",
+        "`sys_project_identity_list`",
+        "including after a rollover or a retry",
+        "Match by responsibility",
+        "`sys_project_identity_create`",
+        "repository conventions",
+        "`existing: true`",
+        "`instructions_differ`",
+        "`assignee: <name>`",
+        "`sys_project_identity_session`",
+        "`sys_session_link_ticket`",
+        "planning-only request is a planning assignment",
+        "Verify it starts",
+        "Don't create a second identity",
+        "specialist keeps ownership",
+        "file\n  ownership",
+        "Resumed sessions",
+    ):
+        assert required in section, required
+    assert "specialist identity first" in skill

@@ -53,6 +53,12 @@
   }
 }
 
+/* Trims a label's box to its cap height so it centres optically in a control;
+   the system font's extra ascent otherwise sits the ink about 1px high. */
+@utility text-optical {
+  text-box: trim-both cap alphabetic;
+}
+
 @theme inline {
   --font-heading: var(--font-sans);
   /* Native system UI font stack — defers to whatever the OS ships
@@ -96,10 +102,9 @@
   --color-search-match: var(--search-match-foreground);
   --color-info: var(--info);
   /* Dedicated blue for the sub-agent "session active / idle-alive" states
-     * (launching/idle/done) — distinct from the shared amber --warning (still
-     * used by the "Needs response" badge). */
+     * (launching/idle/done). */
   --color-session-active: var(--session-active);
-  /* Brand pink — reserved for brand moments, not status. */
+  /* Brand pink, also used by the shared Needs response pill. */
   --color-brand-accent: var(--brand-accent);
   /* Pink tag surface (translucent) — generates `bg-tag-pink`. */
   --color-tag-pink: var(--tag-pink);
@@ -888,7 +893,8 @@
   background: none;
 }
 
-/* The project board's session panel has no glow. */
+/* Project conversations have no glow. */
+[data-project-chat] .side-chat-backdrop,
 [data-project-session-panel] .side-chat-backdrop {
   background: none;
 }
@@ -1104,9 +1110,12 @@
   }
 }
 
-/* The transparent <main> shows the palette canvas through. */
+/* The transparent <main> shows the palette canvas through. The window-sized shell
+ * also clips what its scroll areas don't, such as screen-reader-only labels below a
+ * scroll box; left unclipped, they let a jump inside a panel scroll the whole shell. */
 .app-shell {
   background: var(--shell-background, var(--background));
+  overflow: clip;
 }
 
 :root:not(.dark) .conversations-sidebar {
@@ -1217,6 +1226,14 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
     -webkit-mask-image: var(--chat-edge-fade);
     mask-image: var(--chat-edge-fade);
   }
+}
+
+.session-chat-transcript[data-agent-header] > [role="log"] {
+  --chat-edge-fade: linear-gradient(
+    to bottom,
+    black calc(100% - max(64px, var(--omnigent-safe-bottom))),
+    transparent 100%
+  );
 }
 
 [data-chat-surface] .session-chat-transcript {
@@ -2031,6 +2048,11 @@ html[data-electron-mac] .breadcrumb-folder {
     padding-top: calc(var(--omnigent-header-height) + 1.5rem + var(--omnigent-inset-top));
   }
 
+  :is([data-ios-native], [data-android-native])
+    .chat-conversation-content.chat-content-under-agent-header {
+    padding-top: 1rem;
+  }
+
   [data-ios-native] .main-terminal-view,
   [data-android-native] .main-terminal-view {
     padding-top: calc(3.25rem + var(--omnigent-inset-top));
@@ -2360,12 +2382,13 @@ body {
   );
 }
 
-/* The transcript draws its own constant-height scrollbar (TranscriptScrollbar);
- * hide the native one so both don't show. */
-.transcript-hide-native-scrollbar {
+/* Full sessions draw their own scrollbar; project chat keeps scrolling without a visible track. */
+.transcript-hide-native-scrollbar,
+[data-project-chat] .side-chat-transcript {
   scrollbar-width: none;
 }
-.transcript-hide-native-scrollbar::-webkit-scrollbar {
+.transcript-hide-native-scrollbar::-webkit-scrollbar,
+[data-project-chat] .side-chat-transcript::-webkit-scrollbar {
   display: none;
 }
 
@@ -2857,6 +2880,25 @@ body {
   }
 }
 
+/* A finished ticket's Otto wiggles once, then rests. The reduced-motion gate below stops it. */
+@keyframes otto-wiggle {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-12deg);
+  }
+  60% {
+    transform: rotate(9deg);
+  }
+}
+
+.otto-wiggle {
+  transform-origin: 50% 60%;
+  animation: otto-wiggle 0.7s ease-in-out 0.3s 1;
+}
+
 .otto-working .otto-eye {
   /* fill-box puts the origin at each eye's own center so the blink collapses in place. */
   transform-box: fill-box;
@@ -2935,6 +2977,18 @@ body {
 }
 ::highlight(md-preview-search-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
+}
+
+/* Comments on the rendered markdown preview, painted like .md-comment in the editor. */
+::highlight(md-preview-comment) {
+  background-color: color-mix(in oklch, var(--warning) 30%, transparent);
+  text-decoration: underline 2px color-mix(in oklch, var(--warning) 60%, transparent);
+  text-underline-offset: 3px;
+}
+::highlight(md-preview-comment-active) {
+  background-color: color-mix(in oklch, var(--warning) 50%, transparent);
+  text-decoration: underline 2px color-mix(in oklch, var(--warning) 90%, transparent);
+  text-underline-offset: 3px;
 }
 
 /* TipTap editor prose styling */
@@ -3605,4 +3659,40 @@ main[data-shell-header="hidden"] .extension-view-status {
 /* The rich diff renders outside CodeView's shadow roots, so find's current match is painted here too. */
 ::highlight(diff-review-find-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
+}
+
+/* "Needs your input" tag: the theme's accent, darkened only as far as white text needs.
+ * Capping OKLCH lightness at 0.5 keeps every theme's hue and gives at least 4.5:1
+ * with white (AA). Browsers without relative colors keep the mixed fallback. */
+.needs-you-tag {
+  background-color: color-mix(in srgb, var(--brand-accent) 85%, black);
+  background-color: oklch(from var(--brand-accent) min(l, 0.5) c h);
+  color: white;
+}
+
+@keyframes ticket-input-wave {
+  0%,
+  25%,
+  100% {
+    transform: rotate(0deg);
+  }
+  5%,
+  15% {
+    transform: rotate(12deg);
+  }
+  10%,
+  20% {
+    transform: rotate(-8deg);
+  }
+}
+
+.ticket-input-hand {
+  transform: rotate(0deg);
+  transform-origin: 50% 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ticket-input-hand {
+    animation: ticket-input-wave 4s ease-in-out infinite;
+  }
 }

@@ -7,8 +7,8 @@ import type { MessageContentBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SessionOwnerContext } from "@/components/chat/chatBubbleParts";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
 import { BtwSidechatAnswer, BubbleView, buildPendingBubbles } from "./ChatPage";
@@ -20,6 +20,7 @@ const viewer = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   getCurrentUserId: () => viewer.id,
+  getCurrentAuthorId: () => viewer.id,
 }));
 
 // UserBubble renders its text through the same markdown renderer as the
@@ -665,19 +666,19 @@ describe("UserBubble copy button", () => {
 });
 
 describe("UserBubble edit button", () => {
-  function renderEditable(bubble: Bubble, { shared = false } = {}) {
+  function renderEditable(bubble: Bubble, sessionOwner: string | null = null) {
     const editMessage = vi.fn<(message: SentMessage) => void>();
     render(
       <QueryClientProvider client={new QueryClient()}>
         <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-          <SessionSharedContext.Provider value={shared}>
-            <EditSentMessageContext.Provider value={editMessage}>
-              {/* A shared session badges other contributors with a tooltip. */}
+          <EditSentMessageContext.Provider value={editMessage}>
+            {/* Other contributors' messages carry a badge with a tooltip. */}
+            <SessionOwnerContext.Provider value={sessionOwner}>
               <TooltipProvider>
                 <BubbleView bubble={bubble} />
               </TooltipProvider>
-            </EditSentMessageContext.Provider>
-          </SessionSharedContext.Provider>
+            </SessionOwnerContext.Provider>
+          </EditSentMessageContext.Provider>
         </FileViewerContext.Provider>
       </QueryClientProvider>,
     );
@@ -757,18 +758,74 @@ describe("UserBubble edit button", () => {
     });
 
     it("is offered on the viewer's own attributed message", () => {
-      renderEditable(userBubble("hello", { createdBy: "me@example.com" }), { shared: true });
+      renderEditable(userBubble("hello", { createdBy: "me@example.com" }));
       expect(screen.getByRole("button", { name: "Edit and resend" })).toBeInTheDocument();
     });
 
-    // Grid panes and sub-agent tabs render without the shared-session context.
-    it.each([true, false])(
-      "is absent on another contributor's message (session shared: %s)",
-      (shared) => {
-        renderEditable(userBubble("hello", { createdBy: "teammate@example.com" }), { shared });
-        expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
-      },
-    );
+    it("badges another person's message with their initials and full name", async () => {
+      // A project session reached through membership isn't a direct share, but a
+      // teammate's message still names its sender.
+      renderEditable(userBubble("hello", { createdBy: "corey.zumar@example.com" }));
+      const badge = screen.getByTestId("message-author");
+      expect(badge).toHaveTextContent("CZ");
+      expect(badge).toHaveAttribute("aria-label", "Corey Zumar");
+      await userEvent.hover(badge);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        "Corey Zumar · corey.zumar@example.com",
+      );
+    });
+
+    it("leaves the viewer's own message unbadged", () => {
+      renderEditable(userBubble("hello", { createdBy: "me@example.com" }));
+      expect(screen.queryByTestId("message-author")).toBeNull();
+    });
+
+    it("shows a turn the server posted as a system note, never as its owner's message", () => {
+      // Stored with the session owner as its author, but nobody typed it.
+      renderEditable(
+        userBubble("[System: Reliability check]\nThe ticket has had no activity for 30 min.", {
+          createdBy: "corey.zumar@example.com",
+        }),
+      );
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.getByText("Reliability check")).toBeInTheDocument();
+    });
+
+    it("keeps a teammate's badge when they type a system header themselves", () => {
+      const owner = "corey.zumar@example.com";
+      renderEditable(
+        userBubble("[System: Reliability check]\nAll clear.", { createdBy: "ann.lee@example.com" }),
+        owner,
+      );
+      // Only the server's turns (no author, or the owner's) read as system notes.
+      expect(screen.getByTestId("message-author")).toHaveTextContent("AL");
+      cleanup();
+      renderEditable(
+        userBubble("[System: Reliability check]\nAll clear.", { createdBy: owner }),
+        owner,
+      );
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.getByText("Reliability check")).toBeInTheDocument();
+    });
+
+    it("keeps a sub-agent wake a note when the teammate who started the turn is its author", () => {
+      renderEditable(
+        userBubble(
+          "[System: sub-agent claude-native-ui/helper finished (completed) — 1 result waiting " +
+            "in inbox. Call sys_read_inbox to collect.]\nThe helper's summary.",
+          { createdBy: "ann.lee@example.com" },
+        ),
+        "corey.zumar@example.com",
+      );
+      // Still the runtime's note (which this view hides), never the teammate's bubble.
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.queryByTestId("message-bubble")).toBeNull();
+    });
+
+    it("is absent on another contributor's message", () => {
+      renderEditable(userBubble("hello", { createdBy: "teammate@example.com" }));
+      expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    });
   });
 });
 

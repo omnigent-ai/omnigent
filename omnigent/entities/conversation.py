@@ -335,6 +335,8 @@ class Conversation:
     next_position: int | None = None
     background_work_running: bool | None = None
     blocked_on: str | None = None
+    # Epoch seconds the session last needed its owner's eyes; None = never.
+    attention_at: int | None = None
     project_id: str | None = None
     side_chat_parent_id: str | None = None
     family_id: str | None = None
@@ -354,7 +356,10 @@ class StartupInputOptions(BaseModel):
     background_titles_enabled: bool = False
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
+    #: Such turns expire instead of showing as undelivered.
     automatic: str | None = None
+    # The session that sent a peer message, so it counts toward the peer cap, not a person's.
+    from_session: str | None = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.

@@ -976,8 +976,9 @@ class SysSessionCreateTool(Tool):
             "exploration, scoped reads) prefer your native subagent "
             "tool if you have one; use sys_session_create to launch "
             "another registered agent or a durable, independently "
-            "visible session. Two modes — provide "
-            "exactly one: agent_id launches an existing agent (any "
+            "visible session. Not for a project's roles: when asked for a new role, "
+            "persona, teammate or team member, use sys_project_identity_create. "
+            "Two modes — provide exactly one: agent_id launches an existing agent (any "
             "agent_id from sys_agent_list's builtins or session_agents, "
             "or from sys_agent_get); config_path uploads a new agent "
             "from a local agent config YAML, agent directory, or "
@@ -998,7 +999,11 @@ class SysSessionCreateTool(Tool):
             "and a sending session that is private or shared read-only, including its "
             "side-chat source chain. "
             "project_name files an independent session in your project with that name, "
-            "or in a new one; the project's agent, workspace and git defaults don't apply. "
+            "or in a new one. An independent session filed in a project (yours by default) "
+            "takes the project's default agent when you give neither agent_id nor "
+            "config_path, and its default model and reasoning effort when you pass none and "
+            "it runs the project's agent; explicit arguments win. Its workspace, git and "
+            "permission defaults don't apply: placement and permission_mode decide those. "
             "A project_name other than this session's project makes a standalone "
             "session there, not a nested agent. "
             "An independent worker's optional "
@@ -1007,7 +1012,9 @@ class SysSessionCreateTool(Tool):
             "read their status/history, and use sys_session_message for subsequent work. "
             "Returns {conversation_id, agent_id, title, status}, plus project_id "
             "and project_name for an independent session; the "
-            "session runs asynchronously — monitor it with "
+            "session runs asynchronously. A queued first message is accepted, not proof "
+            "the worker is ready or has completed it; startup/delivery can still fail. "
+            "Continue independent work and monitor it with "
             "sys_session_get_history / sys_session_get_info or drive it "
             "with sys_session_send for children or sys_session_message for independent sessions."
         )
@@ -1067,7 +1074,7 @@ class SysSessionCreateTool(Tool):
                             "description": (
                                 "Existing owned project ID for an independent session. "
                                 "Use project_id or project_name, not both. "
-                                "Project defaults do not apply."
+                                "Its default agent, model and effort apply as described above."
                             ),
                         },
                         "sandbox_provider": {
@@ -1094,7 +1101,9 @@ class SysSessionCreateTool(Tool):
                                 "sys_agent_list (both builtins and "
                                 "session_agents rows carry it) or "
                                 "sys_agent_get (a session's agent). "
-                                "Use instead of config_path."
+                                "Use instead of config_path; an independent "
+                                "session may omit both to use its project's "
+                                "default agent."
                             ),
                         },
                         "config_path": {
@@ -1144,7 +1153,8 @@ class SysSessionCreateTool(Tool):
                                 "the child session, e.g. 'provider/model-id' "
                                 "or 'provider-local-model-id'. Sets the harness "
                                 "model at session creation; omit to use the "
-                                "agent's default."
+                                "project's default for an independent session, "
+                                "else the agent's default."
                             ),
                         },
                         "reasoning_effort": {
@@ -1163,7 +1173,8 @@ class SysSessionCreateTool(Tool):
                                 "Optional reasoning level for the child "
                                 "session, e.g. 'high'. Only for harnesses "
                                 "with effort plumbing; omit to use the "
-                                "agent's default."
+                                "project's default for an independent session, "
+                                "else the agent's default."
                             ),
                         },
                         "permission_mode": {

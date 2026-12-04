@@ -16,7 +16,7 @@ from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import OmnigentError
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.app import create_app
+from omnigent.server.app import _ensure_default_native_agents, create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import (
@@ -59,12 +59,14 @@ def project_create_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastA
         BUILTIN_AGENT_NAME,
         f"{BUILTIN_AGENT_ID}/bundle",
     )
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_native_agents(agent_store, artifact_store, agent_cache)
     return create_app(
         agent_store=agent_store,
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
-        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        agent_cache=agent_cache,
         permission_store=SqlAlchemyPermissionStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
@@ -88,11 +90,17 @@ async def _project(
 ) -> str:
     response = await client.post(
         "/v1/projects",
-        json={"name": f"project-{user}", "config": config},
+        json={"name": f"project-{user}"},
         headers=_headers(user),
     )
     assert response.status_code == 200, response.text
-    return response.json()["id"]
+    project_id = response.json()["id"]
+    # Defaults remain editable as opaque config; session creation validates them.
+    updated = await client.patch(
+        f"/v1/projects/{project_id}", json={"config": config}, headers=_headers(user)
+    )
+    assert updated.status_code == 200, updated.text
+    return project_id
 
 
 async def test_omitted_values_are_filled_and_membership_is_immediate(
@@ -580,10 +588,10 @@ async def test_a_project_default_cannot_bind_the_proactive_agent(
     assert response.status_code == 400, response.text
     assert "built-in schedule" in response.text
     listed = await project_create_client.get("/v1/sessions", headers=_headers())
-    assert listed.json()["data"] == []
     # Uploads and imports resolve project defaults through the same chokepoint.
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
+    assert [session["id"] for session in listed.json()["data"]] == [project.main_session_id]
     with pytest.raises(OmnigentError, match="built-in schedule"):
         await resolve_project_session_create(
             body=ProjectSessionCreateRequest(project_id=project_id),

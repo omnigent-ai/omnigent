@@ -9,6 +9,8 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Outlet, useLocation, useNavigate, useParams } from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
+import { useProjects } from "@/hooks/useConversations";
+import { useRoutedProject } from "@/projectHome/projectRoute";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
@@ -90,6 +92,14 @@ const ProjectHomePage = withPageView(
 const TasksPage = withPaneLoading(
   lazy(() => import("@/pages/TasksPage").then((m) => ({ default: m.TasksPage }))),
 );
+const TicketLinkPage = withPageView(
+  "ticket_link",
+  lazy(() => import("@/pages/TicketLinkPage").then((m) => ({ default: m.TicketLinkPage }))),
+);
+const InsightsPage = withPageView(
+  "insights",
+  lazy(() => import("@/pages/InsightsPage").then((m) => ({ default: m.InsightsPage }))),
+);
 const UsagePage = withPageView(
   "usage",
   withPaneLoading(lazy(() => import("@/pages/UsagePage").then((m) => ({ default: m.UsagePage })))),
@@ -162,14 +172,19 @@ function FeatureGatedPage({
 }
 
 // With the board turned off in Settings, a project link opens that project's composer.
-function ProjectHomeRoute() {
+function ProjectHomeRoute({ orchestrator = false }: { orchestrator?: boolean }) {
   const boardEnabled = useProjectKanbanBoardPreference();
-  const { projectName = "" } = useParams<{ projectName: string }>();
+  const { projectName: projectRef = "" } = useParams<{ projectName: string }>();
+  // The composer filters by name; the path names the project by ID.
+  const routed = useRoutedProject();
+  const projectsLoaded = useProjects().data !== undefined;
+  const projectName = routed?.name ?? projectRef;
   const navigate = useNavigate();
   useEffect(() => {
-    if (!boardEnabled) navigate(`/?project=${encodeURIComponent(projectName)}`, { replace: true });
-  }, [boardEnabled, navigate, projectName]);
-  return boardEnabled ? <ProjectHomePage /> : null;
+    if (!boardEnabled && !orchestrator && projectsLoaded)
+      navigate(`/?project=${encodeURIComponent(projectName)}`, { replace: true });
+  }, [boardEnabled, navigate, projectName, orchestrator, projectsLoaded]);
+  return boardEnabled || orchestrator ? <ProjectHomePage orchestrator={orchestrator} /> : null;
 }
 
 function AppRedirect({ to }: { to: string }) {
@@ -305,6 +320,22 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route
+            path={`${prefix}/tickets/:ticketRef`}
+            element={
+              <FeatureGatedPage feature="project_kanban">
+                <TicketLinkPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/projects/:projectName/orchestrator`}
+            element={
+              <FeatureGatedPage feature="project_kanban">
+                <ProjectHomeRoute orchestrator />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
             path={`${prefix}/canvas`}
             element={
               <FeatureGatedPage feature="canvas">
@@ -390,6 +421,14 @@ function AppRoutes({ basename }: AppProps) {
             element={
               <FeatureGatedPage feature="spaces">
                 <SpaceOpenPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/insights`}
+            element={
+              <FeatureGatedPage feature="project_kanban">
+                <InsightsPage />
               </FeatureGatedPage>
             }
           />

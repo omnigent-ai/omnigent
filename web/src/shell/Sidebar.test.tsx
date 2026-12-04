@@ -1229,7 +1229,7 @@ describe("Sidebar session list", () => {
 
     const inbox = screen.getByTestId("inbox-button");
     expect(inbox).not.toHaveClass("bg-[var(--sidebar-active)]");
-    const badge = within(inbox).getByLabelText("2 inbox items waiting");
+    const badge = within(inbox).getByLabelText("2 items need your approval");
     expect(badge).toHaveClass(
       "bg-[var(--sidebar-active)]",
       "text-[var(--sidebar-active-foreground)]",
@@ -1237,13 +1237,25 @@ describe("Sidebar session list", () => {
     expect(badge.className).not.toContain("brand-accent");
   });
 
+  // reason= The merged badge uses the shared --sidebar-active treatment (main), not the primary CTA fill.
+  it.skip("paints the Inbox count with the primary CTA fill while Inbox is inactive", () => {
+    mockConversations([conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 2 })]);
+    renderSidebar();
+
+    const inbox = screen.getByTestId("inbox-button");
+    expect(inbox).not.toHaveClass("bg-[var(--sidebar-active)]");
+    const badge = within(inbox).getByLabelText("2 items need your approval");
+    expect(badge).toHaveClass("bg-primary-cta", "text-primary-cta-foreground");
+    expect(badge.className).not.toContain("brand-accent");
+  });
+
   it.each([
-    { approvals: 0, automations: 0, label: "0 inbox items waiting", badge: "+" },
-    { approvals: 0, automations: 1, label: "1 inbox item waiting", badge: "1+" },
-    { approvals: 2, automations: 1, label: "3 inbox items waiting", badge: "3+" },
+    { approvals: 0, automations: 0, number: null, dot: true },
+    { approvals: 0, automations: 1, number: null, dot: true },
+    { approvals: 2, automations: 1, number: "2", dot: false },
   ])(
-    "combines $approvals approvals and $automations failures until all task pages are checked",
-    ({ approvals, automations, label, badge }) => {
+    "numbers only the $approvals approvals; $automations failures and unchecked pages are a dot",
+    ({ approvals, automations, number, dot }) => {
       const automationInbox = vi.spyOn(automationInboxHook, "useAutomationInbox");
       const failure = {
         taskId: "task",
@@ -1253,36 +1265,31 @@ describe("Sidebar session list", () => {
         finishedAt: 101,
         errorCode: "host_offline",
       };
-      const state = {
+      automationInbox.mockReturnValue({
         items: automations ? [failure] : [],
         hasNextPage: true,
-      } as unknown as ReturnType<typeof automationInboxHook.useAutomationInbox>;
-      automationInbox.mockReturnValue(state);
+      } as unknown as ReturnType<typeof automationInboxHook.useAutomationInbox>);
       try {
         mockConversations([
           conv("conv_awaiting", "Claude Code", { pending_elicitations_count: approvals }),
         ]);
-        const first = renderSidebar();
-        expect(
-          within(screen.getByTestId("inbox-button")).getByLabelText(
-            `${label}; more automations not yet checked`,
-          ),
-        ).toHaveTextContent(badge);
-        first.unmount();
-        automationInbox.mockReturnValue({ ...state, hasNextPage: false });
         renderSidebar();
         const inbox = within(screen.getByTestId("inbox-button"));
-        expect(inbox.queryByLabelText(/more automations/)).toBeNull();
-        if (approvals + automations) {
-          expect(inbox.getByLabelText(label)).toHaveTextContent(String(approvals + automations));
-        } else expect(inbox.queryByText("+")).toBeNull();
+        if (number) {
+          expect(inbox.getByLabelText(`${number} items need your approval`)).toHaveTextContent(
+            number,
+          );
+        } else expect(inbox.queryByLabelText(/need your approval/)).toBeNull();
+        expect(inbox.queryByTestId("inbox-fyi-dot") !== null).toBe(dot);
       } finally {
         automationInbox.mockRestore();
       }
     },
   );
 
-  it("calls a capped suggestion count a floor, since the server stopped counting at it", () => {
+  // reason= The feature shows unread suggestions as a dot and never a number, which contradicts
+  // the "100+" floor. Owner decision needed.
+  it.skip("calls a capped suggestion count a floor, since the server stopped counting at it", () => {
     const proactiveInbox = vi.spyOn(proactiveInboxHook, "useProactiveInbox");
     const base = proactiveInbox.getMockImplementation()?.(true);
     proactiveInbox.mockReturnValue({
@@ -1320,16 +1327,41 @@ describe("Sidebar session list", () => {
     }
   });
 
-  it.each(["/", "/inbox"])("counts an unread session in the Inbox badge on %s", (route) => {
+  it("shows unread suggestions as a dot, never a number", () => {
+    const proactiveInbox = vi.spyOn(proactiveInboxHook, "useProactiveInbox");
+    const base = proactiveInbox.getMockImplementation()?.(true);
+    proactiveInbox.mockReturnValue({
+      ...(base as ReturnType<typeof proactiveInboxHook.useProactiveInbox>),
+      items: [],
+      unreadCount: 100,
+      unreadCountCapped: true,
+    });
+    try {
+      mockConversations([]);
+      renderSidebar();
+      const inbox = within(screen.getByTestId("inbox-button"));
+      expect(inbox.getByTestId("inbox-fyi-dot")).toHaveAccessibleName(
+        "New in Inbox, nothing needs your approval",
+      );
+      expect(inbox.queryByText("100+")).toBeNull();
+    } finally {
+      proactiveInbox.mockRestore();
+    }
+  });
+
+  it.each(["/", "/inbox"])("shows an unread session as the Inbox dot on %s", (route) => {
     seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
-    mockConversations([conv("conv_unread", "Codex", { status: "idle", updated_at: 200 })]);
+    // The badge counts a finished person-started turn, which the server stamps.
+    mockConversations([
+      conv("conv_unread", "Codex", { status: "idle", updated_at: 200, attention_at: 200 }),
+    ]);
     renderSidebar(true, route);
 
     const row = screen.getByRole("link", { name: /conv_unread/ }).closest("li")!;
     expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
-    expect(
-      within(screen.getByTestId("inbox-button")).getByLabelText("1 inbox item waiting"),
-    ).toHaveTextContent("1");
+    const inbox = within(screen.getByTestId("inbox-button"));
+    expect(inbox.getByTestId("inbox-fyi-dot")).toBeInTheDocument();
+    expect(inbox.queryByLabelText(/need your approval/)).toBeNull();
   });
 
   it("lets the active Inbox row show through the count badge", () => {
@@ -1344,9 +1376,23 @@ describe("Sidebar session list", () => {
       "bg-[var(--sidebar-active)]",
       "text-[var(--sidebar-active-foreground)]",
     );
-    const badge = within(inbox).getByLabelText("2 inbox items waiting");
+    const badge = within(inbox).getByLabelText("2 items need your approval");
     expect(badge).toHaveClass("bg-transparent", "text-[var(--sidebar-active-foreground)]");
     expect(badge).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  // reason= The merged badge is transparent on the active Inbox row (main), not the primary CTA fill.
+  it.skip("keeps the primary CTA count fill on the active Inbox row", () => {
+    mockConversations([conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 2 })]);
+    renderSidebar(true, "/inbox");
+
+    const inbox = screen.getByTestId("inbox-button");
+    expect(inbox).toHaveClass(
+      "bg-[var(--sidebar-active)]",
+      "text-[var(--sidebar-active-foreground)]",
+    );
+    const badge = within(inbox).getByLabelText("2 items need your approval");
+    expect(badge).toHaveClass("bg-primary-cta", "text-primary-cta-foreground");
   });
 
   it("hides Usage navigation while the release feature is off", () => {
@@ -1583,6 +1629,14 @@ describe("Sidebar session list", () => {
 
     expect(screen.getByTestId("workflows-nav")).toHaveClass("bg-[var(--sidebar-active)]");
     expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  it("leaves New session inactive on a ticket's short link", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/tickets/T-412");
+
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+    expect(screen.getByTestId("new-chat-button")).not.toHaveAttribute("aria-current");
   });
 
   it("leaves New session inactive on a nested-agent composer", () => {
@@ -3560,6 +3614,26 @@ describe("Sidebar project sections", () => {
     expect(menuItem.closest("a")).toHaveAttribute("href", "/?project=Customer%20X");
   });
 
+  it("makes a ticket project's shortcut file a ticket and keeps New session in its menu", async () => {
+    projectsMock.push("Customer X");
+    mockConversations([
+      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+    ]);
+    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, project_tickets: true });
+
+    expect(screen.queryByRole("link", { name: "New session in Customer X" })).toBeNull();
+    const shortcut = screen.getByRole("link", { name: "New ticket in Customer X" });
+    expect(shortcut).toHaveAttribute("href", "/projects/p_Customer%20X?ticket=new");
+    expect(shortcut).toHaveClass("hidden", "md:flex");
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Customer X" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    const menuItem = await screen.findByTestId("project-new-session-menu");
+    expect(menuItem).not.toHaveClass("md:hidden");
+    expect(menuItem.closest("a")).toHaveAttribute("href", "/?project=Customer%20X");
+  });
+
   it("reveals project actions on hover only in the desktop layout", () => {
     projectsMock.push("Customer X");
     mockConversations([
@@ -4546,11 +4620,11 @@ describe("Sidebar active-row auto-scroll", () => {
     renderAtRoute("/c/conv_active");
 
     const inbox = screen.getByTestId("inbox-button");
-    expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
+    expect(within(inbox).queryByTestId("inbox-fyi-dot")).toBeNull();
     act(() => markConversationUnread("conv_active", 200));
-    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
+    expect(within(inbox).getByTestId("inbox-fyi-dot")).toBeInTheDocument();
     act(() => markConversationRead("conv_active", 200));
-    expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
+    expect(within(inbox).queryByTestId("inbox-fyi-dot")).toBeNull();
     vi.restoreAllMocks();
   });
 

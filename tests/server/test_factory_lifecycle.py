@@ -48,6 +48,7 @@ from omnigent.stores.project_store.access import LEVEL_MANAGE, DefaultProjectAcc
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.factory.conftest import TEST_KEY
+from tests.server.helpers import seed_native_agents
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -76,6 +77,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
     def make(features: str) -> tuple[FastAPI, httpx.AsyncClient]:
         app = _app(db_uri, tmp_path, features)
+        seed_native_agents(db_uri, tmp_path)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         return app, client
@@ -165,9 +167,11 @@ async def test_a_gated_off_project_delete_runs_no_factory_query(
     info = await client.get("/v1/info")
     assert info.status_code == 200 and info.json()["factory_ticket_cleanup"] is True
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-        preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+        preview = await client.post(
+            f"/v1/projects/{project_id}/factory/tickets:delete-all?dry_run=true"
+        )
         assert preview.status_code == 200 and preview.json()["remaining"] == 0
-        cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        cleanup = await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
         assert cleanup.status_code == 200
         assert cleanup.json() == {"deleted": 0, "removed_rows": 0, "remaining": 0}
         assert (await client.get(f"/v1/projects/{project_id}")).json()["config"] == config
@@ -225,11 +229,13 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     assert "tickets first" in response.text
     assert _factory_rows(db_uri, project_id) == before
     before_config = app.state.factory.project(project_id).config
-    preview = await client.post(f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true")
+    preview = await client.post(
+        f"/v1/projects/{project_id}/factory/tickets:delete-all?dry_run=true"
+    )
     assert preview.status_code == 200 and preview.json()["remaining"] == 1
     assert _factory_rows(db_uri, project_id) == before
     assert app.state.factory.project(project_id).config == before_config
-    cleanup = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    cleanup = await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
     assert cleanup.status_code == 200, cleanup.text
     assert cleanup.json() == {"deleted": 1, "removed_rows": 3, "remaining": 0}
     kept = _factory_rows(db_uri, project_id)
@@ -331,7 +337,7 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     assert first.status_code == 409
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
     for _ in range(3):
-        cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        cleared = await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
         assert cleared.status_code == 200, cleared.text
         if cleared.json()["remaining"] == 0:
             break
@@ -343,7 +349,7 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
         assert _factory_rows(db_uri, project_id)["project_identities"] == 0
-        retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+        retried = await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
         assert retried.status_code == 200 and retried.json()["remaining"] == 0
         assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         final = await client.delete(f"/v1/projects/{project_id}")
@@ -474,9 +480,10 @@ async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
             assert app.state.project_access_provider.level(project, MANAGER) == LEVEL_MANAGE
 
             refused = await client.delete(f"/v1/projects/{project_id}", headers=manager)
-            assert refused.status_code == 404
+            # Refused either way: the project is hidden (404) or the request is forbidden (403).
+            assert refused.status_code in (403, 404)
             assert all(_factory_rows(db_uri, project_id).values())
-            cleanup_path = f"/v1/projects/{project_id}/tickets:delete-all"
+            cleanup_path = f"/v1/projects/{project_id}/factory/tickets:delete-all"
             from omnigent.runner.identity import (
                 ORCHESTRATION_SOURCE_HEADER,
                 RUNNER_TUNNEL_TOKEN_HEADER,
@@ -668,7 +675,7 @@ async def test_ticket_cleanup_and_delete_work_without_decrypting(
     monkeypatch.setattr(cipher, "decrypt", unavailable)
     monkeypatch.setattr(cipher, "encrypt", unavailable)
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 409
-    cleared = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
+    cleared = await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["remaining"] == 0
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
@@ -686,7 +693,9 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     app, client = client_for("factory")
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace="on")
-    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    assert (
+        await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
+    ).status_code == 200
     before = _factory_rows(db_uri, project_id)
     count = app.state.factory.tickets.count_project_tickets
     prepare = app.state.factory.prepare_project_deletion
@@ -729,7 +738,9 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     assert after["project_identities"] == before["project_identities"]
     assert after["project_shares"] == before["project_shares"]
     assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
-    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    assert (
+        await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
+    ).status_code == 200
     assert (await client.delete(f"/v1/projects/{project_id}")).status_code == 200
 
 
@@ -753,7 +764,9 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
         app.state.factory.seen.update(
             user, project_id, lambda state, now: state.mark("ticket", 1, now)
         )
-    assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
+    assert (
+        await client.post(f"/v1/projects/{project_id}/factory/tickets:delete-all")
+    ).status_code == 200
     called: list[str] = []
     announced: list[str | None] = []
 

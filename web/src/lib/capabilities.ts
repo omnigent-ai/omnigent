@@ -150,6 +150,27 @@ export interface ServerInfo {
   durable_initial_input?: boolean;
   /** The events API can page backwards with newest_first, including shared projects. */
   factory_ticket_events_newest_first?: boolean;
+  /** Project ticket APIs and ordinary project orchestrator sessions. */
+  project_tickets?: boolean;
+  /** Five ticket phases, plans, related tickets and lead-session assignment. */
+  project_ticket_lifecycle?: boolean;
+  /** Per-ticket descriptions of linked agents' contributions. */
+  project_ticket_agent_involvement?: boolean;
+  project_ticket_stages?: boolean;
+  /** Bounded project-wide counts of tickets needing a response. */
+  project_ticket_summary?: boolean;
+  /** Keyword search over a board's tickets. */
+  project_ticket_search?: boolean;
+  /** A ticket's activity can be read backwards from its newest page (`before`). */
+  project_ticket_events_before?: boolean;
+  /** Projects store a mandate loaded into every project session. */
+  project_mandate?: boolean;
+  /** Projects store a description (charter) for people, written by the owner or Lead. */
+  project_description?: boolean;
+  /** Agents propose role personas and Lead charters for the owner to approve on a card. */
+  project_identity_proposals?: boolean;
+  /** Owners can hand a project to a member, who accepts the offer in the app. */
+  project_transfers?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -451,6 +472,8 @@ export interface ServerInfo {
   scheduled_task_projects?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
+  /** Session rows carry `attention_at`; absent on older servers (off). */
+  session_attention?: boolean;
   /**
    * Owners can share automations (``/v1/scheduled-tasks/{id}/permissions``);
    * absent on older servers (off).
@@ -463,6 +486,11 @@ export interface ServerInfo {
    * repeated with the returned cursor until it is null; absent on older servers (off).
    */
   inbox_mark_all_read?: boolean;
+  /**
+   * Projects have agent memory unless one switches it off in Project settings; false
+   * when the deployment turned memory off (``-memory``) or is older.
+   */
+  project_memory?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -700,6 +728,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   return info.features?.[feature] === true;
 }
 
+/** Whether session rows carry `attention_at`; assumed while loading so the badge doesn't flash. */
+export function attentionSupported(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.session_attention === true;
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -808,6 +841,17 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           durable_initial_input: data.durable_initial_input === true,
           factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
           ticket_activity_push: data.ticket_activity_push === true,
+          project_tickets: data.project_tickets === true,
+          project_ticket_lifecycle: data.project_ticket_lifecycle === true,
+          project_ticket_agent_involvement: data.project_ticket_agent_involvement === true,
+          project_ticket_stages: data.project_ticket_stages === true,
+          project_ticket_summary: data.project_ticket_summary === true,
+          project_ticket_search: data.project_ticket_search === true,
+          project_ticket_events_before: data.project_ticket_events_before === true,
+          project_mandate: data.project_mandate === true,
+          project_description: data.project_description === true,
+          project_identity_proposals: data.project_identity_proposals === true,
+          project_transfers: data.project_transfers === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)
@@ -901,9 +945,11 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
           scheduled_task_projects: data.scheduled_task_projects === true,
           scheduled_task_inbox: data.scheduled_task_inbox === true,
+          session_attention: data.session_attention === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
           inbox_mark_all_read: data.inbox_mark_all_read === true,
+          project_memory: data.project_memory === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
           scheduled_task_clone: data.scheduled_task_clone === true,

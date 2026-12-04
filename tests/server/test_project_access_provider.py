@@ -39,6 +39,7 @@ from omnigent.stores.project_store.access import (
     session_level_via_project,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.helpers import seed_native_agents
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -238,6 +239,7 @@ async def test_factory_off_never_consults_the_provider_and_keeps_owner_only_acce
 ) -> None:
     provider = _RecordingProvider()
     app = _build_app(db_uri, tmp_path, provider, features)
+    seed_native_agents(db_uri, tmp_path)
     assert app.state.factory_enabled_for(ALICE) is False
 
     session_id = _seed_session(db_uri, ALICE)

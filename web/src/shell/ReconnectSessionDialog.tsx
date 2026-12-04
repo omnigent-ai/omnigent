@@ -159,7 +159,7 @@ export function ReconnectSessionDialog({
   sourceHostId,
   sourceGitBranch,
   localReconnect,
-  arcaReconnect,
+  hostReconnect,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -178,7 +178,7 @@ export function ReconnectSessionDialog({
     error: string | null;
     onReconnect: () => void;
   };
-  arcaReconnect?: {
+  hostReconnect?: {
     reconnecting: boolean;
     error: string | null;
     onReconnect: () => void;
@@ -203,7 +203,7 @@ export function ReconnectSessionDialog({
     switchHostDisabledReason === SESSION_ACTIONS_LOADING ? undefined : switchHostDisabledReason;
   const isHostReconnect = state === "host_offline";
   const canReconnectThisMachine = isHostReconnect && isOwner && localReconnect != null;
-  const canReconnectArca = isHostReconnect && isOwner && arcaReconnect != null;
+  const canReconnectHost = isHostReconnect && isOwner && hostReconnect != null;
 
   // A non-owner can't reach the host machine to reconnect it, so the
   // CLI command is useless to them. Owners of both states, and anyone
@@ -217,7 +217,7 @@ export function ReconnectSessionDialog({
   const title = isHostReconnect ? "Host is offline" : LOCAL_RECONNECT_TITLE;
   const description = isHostReconnect
     ? isOwner
-      ? canReconnectArca
+      ? canReconnectHost
         ? HOST_OWNER_ARCA_DESCRIPTION
         : canReconnectThisMachine
           ? HOST_OWNER_THIS_MACHINE_DESCRIPTION
@@ -292,24 +292,24 @@ export function ReconnectSessionDialog({
                   )}
                 </div>
               )}
-              {canReconnectArca && arcaReconnect && (
+              {canReconnectHost && hostReconnect && (
                 <div className="flex flex-col gap-2">
                   <Button
                     className="self-start"
                     data-testid="reconnect-session-arca"
-                    disabled={arcaReconnect.reconnecting}
-                    aria-busy={arcaReconnect.reconnecting}
-                    onClick={arcaReconnect.onReconnect}
+                    disabled={hostReconnect.reconnecting}
+                    aria-busy={hostReconnect.reconnecting}
+                    onClick={hostReconnect.onReconnect}
                   >
-                    {arcaReconnect.reconnecting ? "Reconnecting Arca…" : "Reconnect Arca"}
+                    {hostReconnect.reconnecting ? "Reconnecting host…" : "Reconnect host"}
                   </Button>
-                  {arcaReconnect.error && (
+                  {hostReconnect.error && (
                     <p
                       className="text-sm text-destructive select-text"
                       role="alert"
                       data-testid="reconnect-session-arca-error"
                     >
-                      {arcaReconnect.error}
+                      {hostReconnect.error}
                     </p>
                   )}
                 </div>

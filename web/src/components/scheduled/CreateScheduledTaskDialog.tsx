@@ -3,7 +3,7 @@ import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
 // host, and workspace pickers where the backend can persist those fields.
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
   BoxIcon,
   CalendarOffIcon,
@@ -11,6 +11,7 @@ import {
   ClockIcon,
   FolderIcon,
   FolderOpenIcon,
+  HistoryIcon,
   MonitorIcon,
   PlugIcon,
   RefreshCwIcon,
@@ -116,6 +117,7 @@ import {
   useProjects,
   useResolveOrCreateProjectId,
   useSetConversationMuted,
+  type ProjectSummary,
 } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
@@ -161,7 +163,7 @@ import {
   splitSandboxWorkspace,
 } from "@/lib/sandboxRepositories";
 import { localTimezone } from "@/lib/timezones";
-import { describeSchedule } from "@/lib/scheduleText";
+import { CATCH_UP_WINDOW_CHOICES, describeCatchUp, describeSchedule } from "@/lib/scheduleText";
 import { Link } from "@/lib/routing";
 import { inferHostSshTarget } from "@/lib/editorLinks";
 import { useSession } from "@/hooks/useSession";
@@ -173,6 +175,17 @@ import type { Session } from "@/lib/types";
 
 const PROVIDER_DEFAULT = "provider-default";
 const PERMISSION_SELECT_DEFAULT = "__agent_default__";
+const CATCH_UP_OFF = "off";
+const AUTOMATION_CATCH_UP_HELP =
+  "If the host is offline when a run is due and comes back within this time, the automation runs once when it's back. Several missed runs catch up as one. Runs missed for longer stay missed.";
+
+/** The offered windows, plus a saved one the form doesn't offer, in order. */
+function catchUpWindowChoices(saved: number | null): number[] {
+  if (saved === null || CATCH_UP_WINDOW_CHOICES.includes(saved)) {
+    return [...CATCH_UP_WINDOW_CHOICES];
+  }
+  return [...CATCH_UP_WINDOW_CHOICES, saved].sort((left, right) => left - right);
+}
 const AUTOMATION_COST_LIMIT_HELP =
   "Each run gets a fresh budget, including when continuing an existing session: its recorded spend at the start of the run plus this amount. Reaching that threshold blocks further model requests and tool calls, but an in-progress response can overshoot it. Leave blank for no automation cost limit. Changes apply to future runs.";
 const AUTOMATION_NOTIFICATIONS_HELP =
@@ -256,8 +269,10 @@ function SettingsGroupHeading({ children }: { children: ReactNode }) {
 export function CreateScheduledTaskDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   initialName,
   initialPrompt,
+  initialProject,
   initialTrigger = null,
   initialTemplateId,
   initialSchedule,
@@ -269,9 +284,14 @@ export function CreateScheduledTaskDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Restore focus for entry points whose picker unmounts when this dialog opens. */
+  onCloseAutoFocus?: ComponentProps<typeof DialogContent>["onCloseAutoFocus"];
   /** Seed values applied when opening from a template card. */
   initialName?: string;
+  /** Instructions for the schedule or matching-item sessions of a trigger. */
   initialPrompt?: string;
+  /** Project-page entry points keep their project; resolve label-only projects on save. */
+  initialProject?: Pick<ProjectSummary, "id" | "name">;
   /** Open on a Jira/Slack/GitHub/Linear trigger template instead of a plain prompt. */
   initialTrigger?: TriggerSource | null;
   initialTemplateId?: AutomationTemplateId;
@@ -397,6 +417,8 @@ export function CreateScheduledTaskDialog({
   const [schedule, setSchedule] = useState<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const [timezone, setTimezone] = useState(localTimezone);
   const [costLimit, setCostLimit] = useState("");
+  // Seconds after a firing its offline host missed that the run still happens once.
+  const [catchUpWindow, setCatchUpWindow] = useState<number | null>(null);
 
   // Empty overrides use the agent's configured defaults when a run starts.
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
@@ -696,6 +718,7 @@ export function CreateScheduledTaskDialog({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
+      setCatchUpWindow(editingTask?.catchUpWindowSeconds ?? null);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -734,9 +757,9 @@ export function CreateScheduledTaskDialog({
         }
       } else {
         setName(
-          initialTrigger
-            ? TRIGGER_TEMPLATES[initialTrigger].name
-            : (sourceSession?.title ?? initialName ?? ""),
+          sourceSession?.title ??
+            initialName ??
+            (initialTrigger ? TRIGGER_TEMPLATES[initialTrigger].name : ""),
         );
         setPickedAgentId(sourceSession?.agentId ?? null);
         setPickedModel("");
@@ -747,7 +770,10 @@ export function CreateScheduledTaskDialog({
         setSessionMode(initialTrigger && !sourceSession ? "continue" : "new");
         setStartNewSession(false);
         setTrigger(sourceSession ? null : initialTrigger);
-        setTriggerFields(emptyTriggerFields(initialTrigger ?? "jira"));
+        setTriggerFields({
+          ...emptyTriggerFields(initialTrigger ?? "jira"),
+          instructions: initialPrompt ?? "",
+        });
         const prefilled =
           !(initialTrigger && !sourceSession) && initialSchedule
             ? parseRRuleToScheduleModel(initialSchedule)
@@ -766,8 +792,8 @@ export function CreateScheduledTaskDialog({
         setBaseBranch(null);
         setNotifications(true);
         setSandboxMode(false);
-        setProjectChoice(null);
-        setPickedProjectId(null);
+        setProjectChoice(initialProject?.name ?? null);
+        setPickedProjectId(initialProject?.id ?? null);
         setMcpServices([]);
       }
       setError(null);
@@ -777,6 +803,7 @@ export function CreateScheduledTaskDialog({
     open,
     initialName,
     initialPrompt,
+    initialProject,
     initialTrigger,
     initialSchedule,
     defaultTriggerSchedule,
@@ -1323,6 +1350,8 @@ export function CreateScheduledTaskDialog({
   const retriesShown = retriesSupported && !usesTriggerSchedule;
   // A trigger has its own check for a busy polling session.
   const overlapShown = overlapModes.length > 1 && !usesTriggerSchedule;
+  // A scheduled run on a pinned connected host can miss a firing while that host is offline.
+  const catchUpShown = !usesTriggerSchedule && !sandboxMode && hostId !== "";
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
@@ -1815,6 +1844,10 @@ export function CreateScheduledTaskDialog({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
+        // A sandbox never misses a run for an offline host; the server clears it on a switch.
+        ...(catchUpShown && catchUpWindow !== (editingTask?.catchUpWindowSeconds ?? null)
+          ? { catchUpWindowSeconds: catchUpWindow }
+          : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -1827,13 +1860,15 @@ export function CreateScheduledTaskDialog({
         ...((editingTask?.sessionMode ?? "new") !== sessionMode ? { sessionMode } : {}),
         ...scheduledWorkflowInput(),
       };
-      const projectInput = await projectChangeInput(
-        // Saving over a deleted project clears it, matching the "No project" shown.
-        effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
-        pickedProjectId,
-        savedProjectId,
-        resolveProjectId,
-      );
+      const projectInput = projectsSupported
+        ? await projectChangeInput(
+            // Saving over a deleted project clears it, matching the "No project" shown.
+            effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
+            pickedProjectId,
+            savedProjectId,
+            resolveProjectId,
+          )
+        : {};
       if (editingTask) {
         // Continued-session edits omit launch settings, except to clear a stored mode
         // the server refuses; new targets clear stale overrides.
@@ -1965,6 +2000,7 @@ export function CreateScheduledTaskDialog({
       <DialogContent
         className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]"
         data-testid="create-scheduled-task-dialog"
+        onCloseAutoFocus={onCloseAutoFocus}
         onOpenAutoFocus={(event) => {
           const title = document.getElementById("task-name");
           if (title) {
@@ -2692,6 +2728,51 @@ export function CreateScheduledTaskDialog({
                             />
                           )}
 
+                          {catchUpShown && (
+                            <div className="flex min-h-9 items-center justify-between gap-4 py-px">
+                              <span className="text-ui text-muted-foreground">Missed runs</span>
+                              <Select
+                                value={
+                                  catchUpWindow === null ? CATCH_UP_OFF : String(catchUpWindow)
+                                }
+                                onValueChange={(value) =>
+                                  setCatchUpWindow(value === CATCH_UP_OFF ? null : Number(value))
+                                }
+                                onOpenChange={handleSelectOpenChange}
+                                componentId="tasks.scheduled.catch_up"
+                              >
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <span className="inline-flex">
+                                      <SelectTrigger asChild hideIcon>
+                                        <ComposerHarnessTrigger
+                                          label="Missed runs"
+                                          model={describeCatchUp(catchUpWindow)}
+                                          icon={<HistoryIcon className="size-4 shrink-0" />}
+                                          className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                          data-testid="task-catch-up-trigger"
+                                        />
+                                      </SelectTrigger>
+                                    </span>
+                                  </TooltipTrigger>
+                                  <TooltipContent className="max-w-xs">
+                                    {AUTOMATION_CATCH_UP_HELP}
+                                  </TooltipContent>
+                                </Tooltip>
+                                <SelectContent position="popper" align="end">
+                                  <SelectItem value={CATCH_UP_OFF}>
+                                    {describeCatchUp(null)}
+                                  </SelectItem>
+                                  {catchUpWindowChoices(catchUpWindow).map((seconds) => (
+                                    <SelectItem key={seconds} value={String(seconds)}>
+                                      {describeCatchUp(seconds)}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (
                             <div className="flex min-h-9 items-center justify-between gap-4 py-px">
                               <span className="text-ui text-muted-foreground">
@@ -2925,7 +3006,10 @@ export function CreateScheduledTaskDialog({
                           )}
                           {!sandboxMode && selectedHost?.status === "offline" && (
                             <p className="text-sm text-muted-foreground">
-                              This host is offline. Runs fail until it reconnects.
+                              {catchUpShown && catchUpWindow !== null
+                                ? "This host is offline. Runs fail until it reconnects, then " +
+                                  "one run catches up what it missed."
+                                : "This host is offline. Runs fail until it reconnects."}
                             </p>
                           )}
                           {sandboxMode && sandboxAutomationNotice && (

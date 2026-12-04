@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
@@ -32,7 +33,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.orm import QueryableAttribute, Session, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
@@ -52,6 +53,8 @@ from omnigent.db.db_models import (
     SqlPolicy,
     SqlPreference,
     SqlProject,
+    SqlProjectDailyCost,
+    SqlSessionDailyCost,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
@@ -110,6 +113,7 @@ from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
+    AGENT_CREATED_VISIBLE_LABEL_KEYS,
     ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -145,6 +149,7 @@ from omnigent.stores.conversation_store import (
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
+    SessionAgent,
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
@@ -165,6 +170,7 @@ from omnigent.stores.conversation_store.overrides import (
     encode_session_overrides as _encode_session_overrides,
 )
 from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_binding
+from omnigent.stores.project_store.access import project_conversation_ids
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -191,6 +197,9 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Ids per statement when reading only roots: two narrow columns, well under every
+# backend's bound-parameter limit.
+_ROOT_READ_BATCH_SIZE = 500
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -198,6 +207,23 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
+
+
+def _status_cache_active() -> bool:
+    from omnigent.server.project_status_cache import project_status_cache
+
+    return project_status_cache.has_entries()
+
+
+def _clear_status_cache(
+    *project_ids: str | None, inputs: tuple[str, ...] = ("spend", "prs", "tickets")
+) -> None:
+    """Drop the projects' cached Summary inputs after a committed write."""
+    from omnigent.server.project_status_cache import project_status_cache
+
+    for project_id in dict.fromkeys(project_ids):
+        if project_id:
+            project_status_cache.invalidate(str(project_id), inputs)  # type: ignore[arg-type]
 
 
 def _decode_session_state(
@@ -415,6 +441,7 @@ def _to_conversation(
         next_position=row.next_position,
         background_work_running=meta.background_work_running if meta else None,
         blocked_on=meta.blocked_on if meta else None,
+        attention_at=meta.attention_at if meta else None,
         project_id=meta.project_id if meta else None,
         side_chat_parent_id=meta.side_chat_parent_id if meta else None,
         family_id=meta.family_id if meta else None,
@@ -1506,13 +1533,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
-        binding + per-session override blob), the Omnigent-DB metadata row, and
-        a label fetch on ``conversation_labels``. They run inside a
-        :func:`shared_read_scope` so the whole read costs one pool checkout per
-        engine — one in single-DB mode, where the metadata table would otherwise
-        force a second checkout (and, with ``pool_pre_ping``, a second network
-        round trip) for every session read in the product.
+        Reads the conversation row (which carries the agent binding + per-session
+        override blob), the Omnigent-DB metadata row, and its labels from
+        ``conversation_labels``. In single-DB mode the row and its metadata come
+        back from one joined query, so the read is two queries; in split-DB mode
+        they live on different engines and are read separately. The reads share
+        one pool checkout per engine.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -1521,10 +1547,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``None``.
         """
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
-            if row is None:
-                return None
-            meta = self._get_meta(conversation_id)
+            key = (current_workspace_id(), conversation_id)
+            if self._conv_engine is self._engine:
+                found = session.execute(
+                    select(SqlConversation, SqlConversationMetadata)
+                    .outerjoin(
+                        SqlConversationMetadata,
+                        and_(
+                            SqlConversationMetadata.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationMetadata.id == SqlConversation.id,
+                        ),
+                    )
+                    .where(
+                        SqlConversation.workspace_id == key[0],
+                        SqlConversation.id == conversation_id,
+                    )
+                ).first()
+                if found is None:
+                    return None
+                row, meta = found.tuple()
+            else:
+                row = session.get(SqlConversation, key)
+                if row is None:
+                    return None
+                meta = self._get_meta(conversation_id)
             return _to_conversation(
                 row, meta, _fetch_labels(session, conversation_id, keys=label_keys)
             )
@@ -1781,6 +1827,62 @@ class SqlAlchemyConversationStore(ConversationStore):
             for row in rows
         }
 
+    def get_session_agents(self, conversation_ids: list[str]) -> dict[str, SessionAgent]:
+        """One read per database of only the columns a ticket card names an agent from."""
+        if not conversation_ids:
+            return {}
+        unique_ids = list(set(conversation_ids))
+        with self._conv_session("get_session_agents") as session:
+            rows = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.agent_id,
+                    SqlConversation.session_overrides,
+                    SqlConversationLabel.value,
+                )
+                .outerjoin(
+                    SqlConversationLabel,
+                    and_(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                        SqlConversationLabel.key == PROJECT_IDENTITY_LABEL_KEY,
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(unique_ids),
+                )
+            ).all()
+        if not rows:
+            return {}
+        with self._session("get_session_agents") as meta_session:
+            meta = {
+                row.id: row
+                for row in meta_session.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.project_id,
+                        SqlConversationMetadata.sub_agent_name,
+                    ).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_([row.id for row in rows]),
+                    )
+                )
+            }
+        result: dict[str, SessionAgent] = {}
+        for row in rows:
+            session_meta = meta.get(row.id)
+            result[row.id] = SessionAgent(
+                project_id=session_meta.project_id if session_meta else None,
+                agent_id=row.agent_id,
+                sub_agent_name=session_meta.sub_agent_name if session_meta else None,
+                harness_override=_decode_session_overrides(row.session_overrides)[
+                    "harness_override"
+                ],
+                identity_id=row.value,
+            )
+        return result
+
     def list_child_conversation_ids_by_parent(
         self,
         parent_conversation_ids: list[str],
@@ -1873,6 +1975,41 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id > after)
         with self._session("list_side_chat_ids") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def list_side_chat_ids_by_parent(
+        self, parent_ids: list[str], *, limit_per_parent: int = 100
+    ) -> dict[str, list[str]]:
+        """One query on the side-chat parent index, numbering each parent's rows to cap them."""
+        if limit_per_parent <= 0:
+            raise ValueError("limit_per_parent must be positive")
+        unique_ids = list(dict.fromkeys(parent_ids))
+        result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
+        if not unique_ids:
+            return result
+        meta = SqlConversationMetadata
+        ranked = (
+            select(
+                meta.side_chat_parent_id.label("parent_id"),
+                meta.id.label("id"),
+                func.row_number()
+                .over(partition_by=meta.side_chat_parent_id, order_by=meta.id)
+                .label("row_num"),
+            )
+            .where(
+                meta.workspace_id == current_workspace_id(),
+                meta.side_chat_parent_id.in_(unique_ids),
+            )
+            .subquery()
+        )
+        stmt = (
+            select(ranked.c.parent_id, ranked.c.id)
+            .where(ranked.c.row_num <= limit_per_parent)
+            .order_by(ranked.c.parent_id, ranked.c.id)
+        )
+        with self._session("list_side_chat_ids_by_parent") as session:
+            for parent_id, side_id in session.execute(stmt).all():
+                result[parent_id].append(side_id)
+        return result
 
     def set_labels(
         self,
@@ -2375,6 +2512,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         File a conversation into a first-class project (or unfile it).
 
+        See :meth:`_file_conversation_project`; afterwards rebuilds the spend
+        rollup of every project the move takes spend from or adds it to.
+        """
+        before = self.get_conversation(conversation_id)
+        root_id = before.root_conversation_id if before is not None else None
+        affected = set(self.project_daily_cost_projects(root_id)) if root_id else set()
+        changed = self._file_conversation_project(conversation_id, project_id)
+        if changed:
+            if project_id is not None:
+                affected.add(project_id)
+            for affected_id in affected:
+                self.rebuild_project_daily_cost(affected_id)
+        return changed
+
+    def _file_conversation_project(
+        self,
+        conversation_id: str,
+        project_id: str | None,
+    ) -> bool:
+        """
+        File a conversation into a first-class project (or unfile it).
+
         Sets ``omnigent_conversation_metadata.project_id``. ``None`` unfiles the
         session. The first-class counterpart to moving a session between
         ``omni_project`` labels.
@@ -2411,7 +2570,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                 return True
 
-            return run_write_transaction(self._session_immediate, "move_session", move_standalone)
+            moved = run_write_transaction(self._session_immediate, "move_session", move_standalone)
+            if moved:
+                _clear_status_cache(source.project_id, project_id)
+            return moved
         family_id = source.family_id
 
         def family_members(session: Session) -> list[str]:
@@ -2466,6 +2628,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(
                 self._session_immediate, "clear_family_project_labels", clear_labels
             )
+        if changed:
+            _clear_status_cache(source.project_id, project_id)
         return changed
 
     def increment_session_usage(
@@ -2671,6 +2835,254 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .where(func.length(SqlUserDailyCost.day_utc) == 10)
             ).scalar_one()
             return float(total or 0.0)
+
+    def add_session_daily_cost(self, conversation_id: str, day_utc: str, delta_usd: float) -> None:
+        """See :meth:`ConversationStore.add_session_daily_cost`.
+
+        In the same transaction, adds the session-day's change in rounded
+        micro-dollars to ``project_daily_cost`` for each project it counts for.
+        """
+        if delta_usd <= 0:
+            return
+        now = now_epoch()
+        touched: list[str] = []
+
+        def write(session: Session) -> None:
+            touched.clear()
+            before = session.execute(
+                select(SqlSessionDailyCost.cost_usd).where(
+                    SqlSessionDailyCost.workspace_id == current_workspace_id(),
+                    SqlSessionDailyCost.conversation_id == conversation_id,
+                    SqlSessionDailyCost.day_utc == day_utc,
+                )
+            ).scalar_one_or_none()
+            write_session_row(session)
+            if len(day_utc) != 10 or not self._keeps_project_daily_cost:
+                return
+            old = float(before or 0.0)
+            micros = _usd_to_micros(old + delta_usd) - _usd_to_micros(old)
+            if micros:
+                for project_id, root_id in _session_cost_projects(session, conversation_id):
+                    _add_project_daily_micros(session, project_id, day_utc, root_id, micros, now)
+                    touched.append(project_id)
+
+        def write_session_row(session: Session) -> None:
+            dialect = session.bind.dialect.name if session.bind is not None else ""
+            if dialect == "sqlite" or is_postgresql_family(dialect):
+                stmt: Any
+                if dialect == "sqlite":
+                    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+                    stmt = sqlite_insert(SqlSessionDailyCost)
+                else:
+                    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+                    stmt = pg_insert(SqlSessionDailyCost)
+                stmt = stmt.values(
+                    conversation_id=conversation_id,
+                    day_utc=day_utc,
+                    cost_usd=delta_usd,
+                    updated_at=now,
+                ).on_conflict_do_update(
+                    index_elements=["workspace_id", "conversation_id", "day_utc"],
+                    set_={
+                        "cost_usd": SqlSessionDailyCost.cost_usd + stmt.excluded.cost_usd,
+                        "updated_at": stmt.excluded.updated_at,
+                    },
+                )
+                session.execute(stmt)
+                return
+            existing = session.get(
+                SqlSessionDailyCost, (current_workspace_id(), conversation_id, day_utc)
+            )
+            if existing is None:
+                session.add(
+                    SqlSessionDailyCost(
+                        conversation_id=conversation_id,
+                        day_utc=day_utc,
+                        cost_usd=delta_usd,
+                        updated_at=now,
+                    )
+                )
+            else:
+                existing.cost_usd = existing.cost_usd + delta_usd
+                existing.updated_at = now
+
+        run_write_transaction(self._session_immediate, "add_session_daily_cost", write)
+        if _status_cache_active():
+            # The rollup names every project the spend counts for, own and root's.
+            projects = touched if self._keeps_project_daily_cost else []
+            _clear_status_cache(
+                *(projects or [self._spend_project_id(conversation_id)]), inputs=("spend",)
+            )
+
+    def _spend_project_id(self, conversation_id: str) -> str | None:
+        """The project a session's spend counts for: its own, else its root's."""
+        workspace_id = current_workspace_id()
+        with self._session("resolve_spend_project") as session:
+            meta = session.get(SqlConversationMetadata, (workspace_id, conversation_id))
+            if meta is not None and meta.project_id:
+                return str(meta.project_id)
+            root_id = session.scalar(
+                select(SqlConversation.root_conversation_id).where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id == conversation_id,
+                )
+            )
+            if not root_id or root_id == conversation_id:
+                return None
+            root = session.get(SqlConversationMetadata, (workspace_id, root_id))
+            return str(root.project_id) if root is not None and root.project_id else None
+
+    def sum_project_daily_cost(self, project_id: str, since_day_utc: str) -> float:
+        """See :meth:`ConversationStore.sum_project_daily_cost`."""
+        with self._session("sum_project_daily_cost") as session:
+            total = session.execute(
+                select(func.coalesce(func.sum(SqlSessionDailyCost.cost_usd), 0.0))
+                .join(
+                    SqlConversationMetadata,
+                    (SqlConversationMetadata.workspace_id == SqlSessionDailyCost.workspace_id)
+                    & (SqlConversationMetadata.id == SqlSessionDailyCost.conversation_id),
+                )
+                .where(SqlSessionDailyCost.workspace_id == current_workspace_id())
+                .where(SqlConversationMetadata.project_id == project_id)
+                .where(SqlSessionDailyCost.day_utc >= since_day_utc)
+            ).scalar_one()
+            return float(total or 0.0)
+
+    def list_project_root_daily_costs(
+        self, project_id: str, since_day_utc: str | None
+    ) -> list[tuple[str, str, float]]:
+        """See :meth:`ConversationStore.list_project_root_daily_costs`."""
+        query = _project_root_cost_query(project_id, since_day_utc)
+        with self._session("list_project_root_daily_costs") as session:
+            return [
+                (str(root_id), str(day), float(cost or 0.0))
+                for root_id, day, cost in session.execute(query)
+            ]
+
+    @property
+    def _keeps_project_daily_cost(self) -> bool:
+        """Whether this store maintains ``project_daily_cost``.
+
+        The rollup joins sessions with their metadata, so it needs both in one
+        database; a split store reads the per-session rows directly instead.
+        """
+        return self._conv_engine is self._engine
+
+    def list_project_daily_costs(
+        self, project_id: str, since_day_utc: str | None, until_day_utc: str
+    ) -> list[tuple[str, str, int]]:
+        """See :meth:`ConversationStore.list_project_daily_costs`."""
+        if not self._keeps_project_daily_cost:
+            micros: dict[tuple[str, str], int] = defaultdict(int)
+            legacy = self.list_project_root_daily_costs(project_id, since_day_utc)
+            for root_id, day, cost in legacy:
+                if cost > 0 and day <= until_day_utc:
+                    micros[(root_id, day)] += _usd_to_micros(cost)
+            return [(root_id, day, value) for (root_id, day), value in micros.items() if value]
+        query = (
+            select(
+                SqlProjectDailyCost.root_id,
+                SqlProjectDailyCost.day_utc,
+                SqlProjectDailyCost.cost_micros,
+            )
+            .where(SqlProjectDailyCost.workspace_id == current_workspace_id())
+            .where(SqlProjectDailyCost.project_id == project_id)
+            .where(SqlProjectDailyCost.day_utc <= until_day_utc)
+            .where(SqlProjectDailyCost.cost_micros > 0)
+        )
+        if since_day_utc is not None:
+            query = query.where(SqlProjectDailyCost.day_utc >= since_day_utc)
+        with self._session("list_project_daily_costs") as session:
+            return [
+                (str(root_id), str(day), int(micros))
+                for root_id, day, micros in session.execute(query)
+            ]
+
+    def rebuild_project_daily_cost(self, project_id: str) -> None:
+        """See :meth:`ConversationStore.rebuild_project_daily_cost`."""
+        if not self._keeps_project_daily_cost:
+            return
+        now = now_epoch()
+
+        def write(session: Session) -> None:
+            session.execute(
+                delete(SqlProjectDailyCost).where(
+                    SqlProjectDailyCost.workspace_id == current_workspace_id(),
+                    SqlProjectDailyCost.project_id == project_id,
+                )
+            )
+            micros: dict[tuple[str, str], int] = defaultdict(int)
+            for root_id, day, cost in session.execute(_project_root_cost_query(project_id, None)):
+                if root_id is not None and cost and cost > 0:
+                    micros[(str(root_id), str(day))] += _usd_to_micros(float(cost))
+            session.add_all(
+                SqlProjectDailyCost(
+                    project_id=project_id,
+                    day_utc=day,
+                    root_id=root_id,
+                    cost_micros=value,
+                    updated_at=now,
+                )
+                for (root_id, day), value in micros.items()
+                if value
+            )
+
+        run_write_transaction(self._session_immediate, "rebuild_project_daily_cost", write)
+        # A rebuild changes the project's spend without passing add_session_daily_cost.
+        _clear_status_cache(project_id, inputs=("spend",))
+
+    def project_daily_cost_projects(self, root_id: str) -> list[str]:
+        """The projects whose spend rollup has rows for root session *root_id*."""
+        if not self._keeps_project_daily_cost:
+            return []
+        with self._session("project_daily_cost_projects") as session:
+            return [
+                str(project_id)
+                for project_id in session.scalars(
+                    select(SqlProjectDailyCost.project_id)
+                    .where(SqlProjectDailyCost.workspace_id == current_workspace_id())
+                    .where(SqlProjectDailyCost.root_id == root_id)
+                    .distinct()
+                )
+            ]
+
+    def get_session_owners(
+        self, conversation_ids: list[str], *, owner_only: bool = False
+    ) -> dict[str, str]:
+        """See :meth:`ConversationStore.get_session_owners`."""
+        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+
+        owners: dict[str, tuple[int, str]] = {}
+        with self._session("select_session_owners") as session:
+            for batch_ids in batched(conversation_ids, _DELETE_METADATA_BATCH_SIZE):
+                query = (
+                    select(
+                        SqlSessionPermission.conversation_id,
+                        SqlSessionPermission.user_id,
+                        SqlSessionPermission.level,
+                    )
+                    .outerjoin(
+                        SqlUser,
+                        and_(
+                            SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                            SqlUser.id == SqlSessionPermission.user_id,
+                        ),
+                    )
+                    .where(SqlSessionPermission.workspace_id == current_workspace_id())
+                    .where(SqlSessionPermission.conversation_id.in_(batch_ids))
+                    .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
+                    .where(SqlUser.deleted_at.is_(None))
+                )
+                if owner_only:
+                    query = query.where(SqlSessionPermission.level >= LEVEL_OWNER)
+                for conversation_id, user_id, level in session.execute(query):
+                    key = str(conversation_id)
+                    # The highest grant wins, as in get_session_owner_authority.
+                    if key not in owners or level > owners[key][0]:
+                        owners[key] = (level, str(user_id))
+        return {key: user_id for key, (_, user_id) in owners.items()}
 
     def list_daily_costs(self, user_id: str, since_day_utc: str) -> list[tuple[str, float]]:
         """
@@ -3734,6 +4146,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     ):
                         # A native turn's delayed input echo must retain its lifecycle fence.
+                        # A terminal harness echoes under its own id: only the first input
+                        # after a witnessed start is that turn's; any other is newer input.
+                        native_echo = (
+                            recovery.awaiting_native_echo
+                            and isinstance(item.data, MessageData)
+                            and (
+                                recovery.phase == "active" or recovery.next_response_id is not None
+                            )
+                        )
                         recovery = (
                             SessionRecovery(
                                 recovery.host_id,
@@ -3742,9 +4163,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 phase="active",
                                 response_id=item.response_id,
                             )
-                            if isinstance(item.data, MessageData)
-                            and not item.data.user_authored
-                            and item.response_id == recovery.next_response_id
+                            if native_echo
+                            or (
+                                isinstance(item.data, MessageData)
+                                and not item.data.user_authored
+                                and item.response_id == recovery.next_response_id
+                            )
                             else None
                         )
                         _write_session_recovery(session, conversation_id, recovery)
@@ -3752,7 +4176,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
-            replacements: dict[str, tuple[int, int]] = {}
+            # A delivered saved input keeps its send time but is filed where the agent
+            # received it, after whatever the session wrote while it waited.
+            replacements: dict[str, int] = {}
             for item, prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
                     continue
@@ -3767,7 +4193,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .limit(1)
                 )
                 if row is not None:
-                    replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
+                    replacements[cast(str, prepared["id"])] = row.created_at
                     session.execute(
                         delete(SqlConversationItem).where(
                             SqlConversationItem.workspace_id == workspace_id,
@@ -3797,7 +4223,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if len(queued) + len(new_pending) > MAX_PENDING_INPUTS:
                     raise OmnigentError(
-                        "Too many messages waiting for startup", code=ErrorCode.CONFLICT
+                        f"This session's queue is full: {MAX_PENDING_INPUTS} messages are "
+                        "already waiting to be delivered. Wait for it to catch up, or press "
+                        "Stop to clear the queue, then send again.",
+                        code=ErrorCode.QUEUE_FULL,
                     )
 
             conv_row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
@@ -3853,12 +4282,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                         continue
                 position = next_pos
+                next_pos += 1
                 values = dict(prepared)
-                replacement = replacements.get(cast(str, values["id"]))
-                if replacement is not None:
-                    position, values["created_at"] = replacement
-                else:
-                    next_pos += 1
+                sent_at = replacements.get(cast(str, values["id"]))
+                if sent_at is not None:
+                    values["created_at"] = sent_at
                 values["position"] = position
                 fresh_items.append((position, item))
                 item_id = cast(str, values["id"])
@@ -4351,9 +4779,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         include_archived: bool = False,
         archived_only: bool = False,
         project: str | None = None,
+        project_owner: str | None = None,
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        exclude_agent_created: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -4411,6 +4841,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``None`` disables the filter. The name→id resolution is scoped to
             ``owned_by`` (projects are owner-private), so pass ``owned_by``
             alongside a specific name for the first-class half to resolve.
+        :param project_owner: Owner whose first-class project the ``project``
+            name resolves against, for a project shared with the viewer.
+            ``None`` resolves against ``owned_by``.
         :param pinned: When ``True``, restrict to sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -4487,6 +4920,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         ).scalars()
                     )
+                    if acl_user is not None:
+                        # Sessions filed in projects the viewer owns or was shared.
+                        accessible_set |= set(
+                            meta_sess.execute(project_conversation_ids(acl_user)).scalars()
+                        )
                 if owned_by is not None or shared_only:
                     # shared_only needs the owned set to subtract from the
                     # accessible set; use accessible_by as the user anchor when
@@ -4568,13 +5006,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # prefetch path.
                 if accessible_by is not None:
                     stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == accessible_by,
+                        or_(
+                            select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == accessible_by,
+                            )
+                            .exists(),
+                            # Sessions filed in projects the viewer owns or was shared.
+                            SqlConversation.id.in_(project_conversation_ids(accessible_by)),
                         )
-                        .exists()
                     )
                 if shared_only:
                     # shared_only = accessible but NOT owned: an anti-semi-join
@@ -4715,7 +5157,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .where(
                             SqlConversationMetadata.workspace_id == current_workspace_id(),
                             SqlProject.workspace_id == current_workspace_id(),
-                            SqlProject.user_id == owned_by,
+                            SqlProject.user_id
+                            == (project_owner if project_owner is not None else owned_by),
                             SqlProject.name == project,
                         )
                     )
@@ -4759,6 +5202,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     pinned_label_key(pinned_owner),
                                     family_pinned_label_key(pinned_owner),
                                 ]
+                            ),
+                        )
+                    )
+                )
+            if exclude_agent_created:
+                # Ticket workers: created by another session and not an automation
+                # run or project identity, which the user reads as chats.
+                labeled = select(SqlConversationLabel.conversation_id).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id()
+                )
+                stmt = stmt.where(
+                    SqlConversation.id.not_in(
+                        labeled.where(
+                            SqlConversationLabel.key == CREATED_BY_SESSION_LABEL_KEY,
+                            SqlConversationLabel.conversation_id.not_in(
+                                labeled.where(
+                                    SqlConversationLabel.key.in_(AGENT_CREATED_VISIBLE_LABEL_KEYS)
+                                )
                             ),
                         )
                     )
@@ -4858,6 +5319,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlSessionPermission.user_id == viewer,
                 )
             ).first()
+            if granted is None:
+                granted = meta_sess.execute(
+                    project_conversation_ids(viewer).where(SqlConversationMetadata.id == cursor_id)
+                ).first()
         if granted is None:
             raise StaleCursorError(cursor_id)
 
@@ -4903,33 +5368,58 @@ class SqlAlchemyConversationStore(ConversationStore):
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
-        """Walk the root index for ids and parents, then read usage by those ids."""
-        with self._conv_session("list_spawn_tree_usage") as session:
-            members = session.execute(
-                select(SqlConversation.id, SqlConversation.parent_conversation_id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.root_conversation_id == root_conversation_id,
-                )
-                .order_by(SqlConversation.id)
-                .limit(limit + 1)
-            ).all()
+        """Read the tree's ids, parents and usage: one joined query when both tables share a
+        database, else the ids from the root index and their usage in batches."""
+        in_tree = (
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.root_conversation_id == root_conversation_id,
+        )
+        usage_by_id: dict[str, str | None] = {}
+        if self._conv_engine is self._engine:
+            with self._conv_session("list_spawn_tree_usage") as session:
+                members = session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.parent_conversation_id,
+                        SqlConversationMetadata.session_usage,
+                    )
+                    .outerjoin(
+                        SqlConversationMetadata,
+                        (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                        & (SqlConversationMetadata.id == SqlConversation.id),
+                    )
+                    .where(*in_tree)
+                    .order_by(SqlConversation.id)
+                    .limit(limit + 1)
+                ).all()
+            usage_by_id = {str(row.id): row.session_usage for row in members}
+        else:
+            with self._conv_session("list_spawn_tree_usage") as session:
+                members = session.execute(
+                    select(SqlConversation.id, SqlConversation.parent_conversation_id)
+                    .where(*in_tree)
+                    .order_by(SqlConversation.id)
+                    .limit(limit + 1)
+                ).all()
+            if members:
+                with self._session("list_spawn_tree_usage") as session:
+                    for batch_ids in batched(
+                        [row.id for row in members[:limit]], _DELETE_METADATA_BATCH_SIZE
+                    ):
+                        usage_by_id.update(
+                            (str(row.id), row.session_usage)
+                            for row in session.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.session_usage,
+                                ).where(
+                                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                    SqlConversationMetadata.id.in_(batch_ids),
+                                )
+                            ).all()
+                        )
         has_more = len(members) > limit
         members = members[:limit]
-        usage_by_id: dict[str, str | None] = {}
-        if members:
-            with self._session("list_spawn_tree_usage") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_([row.id for row in members]),
-                        )
-                    ).all()
-                }
         rows = [
             SpawnTreeUsage(
                 id=str(row.id),
@@ -5072,6 +5562,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param exclude_agent_created: Omit ticket workers; see the base
+            :meth:`ConversationStore.list_conversations`.
         :param title: New title, or ``None`` to leave unchanged.
         :param reasoning_effort: Per-session reasoning effort,
             e.g. ``"high"``. ``None`` leaves unchanged.
@@ -5746,6 +6238,75 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "set_blocked_on", write)
 
+    def mark_attention_pending(self, conversation_id: str) -> None:
+        """
+        Record that a person awaits the session's answer. See the abstract method.
+
+        :param conversation_id: Session/conversation identifier.
+        """
+
+        def write(session: Session) -> None:
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+                .values(attention_pending=True)
+            )
+
+        run_write_transaction(self._session_immediate, "mark_attention_pending", write)
+
+    def settle_attention(self, conversation_id: str, at: int) -> bool:
+        """
+        Stamp ``attention_at`` for an ended person-started turn. See the abstract method.
+
+        :param conversation_id: Session/conversation identifier.
+        :param at: Epoch seconds the turn ended.
+        :returns: Whether a pending person-started turn was settled.
+        """
+
+        def write(session: Session) -> bool:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                        SqlConversationMetadata.attention_pending.is_(True),
+                    )
+                    .values(attention_pending=False, attention_at=at)
+                ),
+            )
+            return result.rowcount > 0
+
+        return run_write_transaction(self._session_immediate, "settle_attention", write)
+
+    def set_attention_at(self, conversation_id: str, at: int) -> None:
+        """
+        Stamp ``attention_at`` for a request for human input. See the abstract method.
+
+        :param conversation_id: Session/conversation identifier.
+        :param at: Epoch seconds of the request.
+        """
+
+        def write(session: Session) -> None:
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                    or_(
+                        SqlConversationMetadata.attention_at.is_(None),
+                        SqlConversationMetadata.attention_at < at,
+                    ),
+                )
+                .values(attention_at=at)
+            )
+
+        run_write_transaction(self._session_immediate, "set_attention_at", write)
+
     def replace_runner_id(
         self,
         conversation_id: str,
@@ -6189,6 +6750,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
             return self._profile_host_binding(meta, snapshot)
 
+    def get_labels_bulk(
+        self, conversation_ids: list[str], keys: tuple[str, ...]
+    ) -> dict[str, dict[str, str]]:
+        with self._conv_session("read_session_labels") as labels:
+            return _fetch_labels_bulk(labels, conversation_ids, keys=keys)
+
     def get_profile_labels(self, conversation_ids: list[str]) -> dict[str, dict[str, str]]:
         with self._conv_session("read_host_session_profiles") as labels:
             return _fetch_labels_bulk(labels, conversation_ids, keys=PROFILE_LABEL_KEYS)
@@ -6602,6 +7169,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        conversation_id: str | None = None,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -6661,7 +7229,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation exists.
         """
         return self._create_session_with_agent_with_id(
-            generate_conversation_id(),
+            conversation_id or generate_conversation_id(),
             agent_id=agent_id,
             agent_name=agent_name,
             agent_bundle_location=agent_bundle_location,
@@ -7689,6 +8257,23 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
+    def get_root_conversation_ids(self, conversation_ids: list[str]) -> dict[str, str]:
+        """See :meth:`ConversationStore.get_root_conversation_ids`; ids and roots only, batched."""
+        roots: dict[str, str] = {}
+        unique_ids = sorted(set(conversation_ids))
+        if not unique_ids:
+            return roots
+        with self._conv_session("get_root_conversation_ids") as session:
+            for batch_ids in batched(unique_ids, _ROOT_READ_BATCH_SIZE):
+                for row in session.execute(
+                    select(SqlConversation.id, SqlConversation.root_conversation_id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(batch_ids),
+                    )
+                ):
+                    roots[str(row.id)] = str(row.root_conversation_id or row.id)
+        return roots
+
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
         """
         Up to *limit* distinct roots of sessions using *agent_id* (see the protocol docstring).
@@ -7846,6 +8431,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
+        # Spend from the deleted subtree leaves these projects' rollups.
+        doomed = self.get_conversation(conversation_id)
+        spend_projects = (
+            self.project_daily_cost_projects(doomed.root_conversation_id)
+            if doomed is not None and doomed.root_conversation_id
+            else []
+        )
+
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
@@ -7992,6 +8585,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 lambda session, batch=batch_ids: delete_metadata(session, batch),
             )
         self._delete_session_journals(subtree_ids)
+        for spend_project in spend_projects:
+            self.rebuild_project_daily_cost(spend_project)
 
         return True
 
@@ -8015,3 +8610,123 @@ class SqlAlchemyConversationStore(ConversationStore):
                 == JOURNAL_DELETE_BATCH
             ):
                 pass
+
+
+def _usd_to_micros(usd: float) -> int:
+    """A USD amount as integer micro-dollars, the unit project spend is summed in."""
+    return round(usd * 1_000_000)
+
+
+def _project_root_cost_query(project_id: str, since_day_utc: str | None) -> Any:
+    """A project's per-session daily spend as ``(root_id, day_utc, cost_usd)`` rows.
+
+    A session counts when it or its root is filed in the project; sub-agent spend
+    reports under its root. Daily rows only.
+    """
+    own_meta = aliased(SqlConversationMetadata)
+    root_meta = aliased(SqlConversationMetadata)
+    query = (
+        select(
+            SqlConversation.root_conversation_id,
+            SqlSessionDailyCost.day_utc,
+            SqlSessionDailyCost.cost_usd,
+        )
+        .join(
+            SqlConversation,
+            (SqlConversation.workspace_id == SqlSessionDailyCost.workspace_id)
+            & (SqlConversation.id == SqlSessionDailyCost.conversation_id),
+        )
+        .outerjoin(
+            own_meta,
+            (own_meta.workspace_id == SqlConversation.workspace_id)
+            & (own_meta.id == SqlConversation.id),
+        )
+        .outerjoin(
+            root_meta,
+            (root_meta.workspace_id == SqlConversation.workspace_id)
+            & (root_meta.id == SqlConversation.root_conversation_id),
+        )
+        .where(SqlSessionDailyCost.workspace_id == current_workspace_id())
+        .where(or_(own_meta.project_id == project_id, root_meta.project_id == project_id))
+        # Daily rows only; longer keys would be period rollups.
+        .where(func.length(SqlSessionDailyCost.day_utc) == 10)
+    )
+    if since_day_utc is not None:
+        query = query.where(SqlSessionDailyCost.day_utc >= since_day_utc)
+    return query
+
+
+def _session_cost_projects(session: Session, conversation_id: str) -> list[tuple[str, str]]:
+    """The ``(project_id, root_id)`` pairs a session's spend counts for.
+
+    Its own project and its root's, as :func:`_project_root_cost_query` reads them.
+    """
+    own_meta = aliased(SqlConversationMetadata)
+    root_meta = aliased(SqlConversationMetadata)
+    row = session.execute(
+        select(SqlConversation.root_conversation_id, own_meta.project_id, root_meta.project_id)
+        .outerjoin(
+            own_meta,
+            (own_meta.workspace_id == SqlConversation.workspace_id)
+            & (own_meta.id == SqlConversation.id),
+        )
+        .outerjoin(
+            root_meta,
+            (root_meta.workspace_id == SqlConversation.workspace_id)
+            & (root_meta.id == SqlConversation.root_conversation_id),
+        )
+        .where(SqlConversation.workspace_id == current_workspace_id())
+        .where(SqlConversation.id == conversation_id)
+    ).one_or_none()
+    if row is None or row[0] is None:
+        return []
+    root_id = str(row[0])
+    return [(str(project), root_id) for project in {row[1], row[2]} - {None}]
+
+
+def _add_project_daily_micros(
+    session: Session, project_id: str, day_utc: str, root_id: str, micros: int, now: int
+) -> None:
+    """Add *micros* to one project, day and root's spend, creating the row if needed."""
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    if dialect == "sqlite" or is_postgresql_family(dialect):
+        stmt: Any
+        if dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+            stmt = sqlite_insert(SqlProjectDailyCost)
+        else:
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            stmt = pg_insert(SqlProjectDailyCost)
+        stmt = stmt.values(
+            project_id=project_id,
+            day_utc=day_utc,
+            root_id=root_id,
+            cost_micros=micros,
+            updated_at=now,
+        ).on_conflict_do_update(
+            index_elements=["workspace_id", "project_id", "day_utc", "root_id"],
+            set_={
+                "cost_micros": SqlProjectDailyCost.cost_micros + stmt.excluded.cost_micros,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        session.execute(stmt)
+        return
+    existing = session.get(
+        SqlProjectDailyCost, (current_workspace_id(), project_id, day_utc, root_id)
+    )
+    if existing is None:
+        session.add(
+            SqlProjectDailyCost(
+                project_id=project_id,
+                day_utc=day_utc,
+                root_id=root_id,
+                cost_micros=micros,
+                updated_at=now,
+            )
+        )
+    else:
+        existing.cost_micros = existing.cost_micros + micros
+        existing.updated_at = now

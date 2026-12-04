@@ -48,13 +48,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import {
-  useMoveToProject,
-  useProjectSessions,
-  useProjects,
-  type Conversation,
-} from "@/hooks/useConversations";
+import { useMoveToProject, useProjectSessions, type Conversation } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { useProjectIdForName } from "@/projectHome/projectRoute";
+import { usePhoneLaneStore } from "./phoneLaneStore";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -196,8 +193,7 @@ export function ProjectKanbanBoard({
 }) {
   const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
-  const { data: projects } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+  const projectId = useProjectIdForName(projectName);
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
   // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
@@ -298,6 +294,7 @@ export function ProjectKanbanBoard({
             >
               {isMobile ? (
                 <KanbanLaneTabs
+                  laneKey={`sessions:${projectName}`}
                   cardCounts={
                     new Map(
                       KANBAN_COLUMNS.map((column) => [column, visibleCards.get(column)!.length]),
@@ -331,17 +328,27 @@ export function ProjectKanbanBoard({
   );
 }
 
-/** Phones show one lane at a time, picked from underline tabs; opens on the first lane with cards. */
+/**
+ * Phones show one lane at a time, picked from underline tabs. A board opens on the lane last
+ * picked for *laneKey*'s project, else on the first lane with cards.
+ */
 export function KanbanLaneTabs({
+  laneKey,
   cardCounts,
   renderLane,
 }: {
+  /** Names the board and its project, so each project keeps its own lane. */
+  laneKey: string;
   cardCounts: ReadonlyMap<StatusBucket, number>;
   renderLane: (column: StatusBucket) => ReactNode;
 }) {
-  const [lane, setLane] = useState<StatusBucket>(
+  const [firstLane] = useState<StatusBucket>(
     () => KANBAN_COLUMNS.find((column) => (cardCounts.get(column) ?? 0) > 0) ?? KANBAN_COLUMNS[0],
   );
+  const picked = usePhoneLaneStore((state) => state.lanes[laneKey]);
+  const setPicked = usePhoneLaneStore((state) => state.setLane);
+  const lane = KANBAN_COLUMNS.find((column) => column === picked) ?? firstLane;
+  const setLane = (next: StatusBucket) => setPicked(laneKey, next);
   return (
     <LaneTabs
       lanes={KANBAN_COLUMNS.map((column) => ({

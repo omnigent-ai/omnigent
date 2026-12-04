@@ -303,7 +303,7 @@ function renderBrowserSidebar(path = "/c/conv_a", basePath = "", embedPath = "")
 
 it.each([
   ["session", () => screen.getByText("conv_b"), "/c/conv_b"],
-  ["project", () => headerButton("My Project"), "/projects/My%20Project"],
+  ["project", () => headerButton("My Project"), "/projects/p_my"],
   ["nav", () => screen.getByRole("link", { name: "Inbox" }), "/inbox"],
   ["removed", () => screen.getByText("conv_b"), null],
 ] as const)(
@@ -356,7 +356,7 @@ it("restores the browser when a replayed project header does not navigate", asyn
   await act(async () => fireEvent.click(headerButton("My Project")));
   expect(browserSetActive).toHaveBeenCalledWith(null);
   await act(async () => acknowledgements[0]());
-  expect(screen.getByTestId("navigation-path")).toHaveTextContent("/projects/My%20Project/");
+  expect(screen.getByTestId("navigation-path")).toHaveTextContent("/projects/p_my");
   expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
 });
 

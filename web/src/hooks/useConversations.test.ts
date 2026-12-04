@@ -65,6 +65,8 @@ import {
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { useScopeCache } from "./useScopeCache";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 
 vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: vi.fn() }));
 
@@ -2907,7 +2909,7 @@ describe("useUpdateProjectConfig cache seeding", () => {
     // Pre-seed both caches with a STALE snapshot: a label-only folder (id=null)
     // and its (empty) config.
     queryClient.setQueryData(["projects"], [{ id: null, name: "Work" }]);
-    queryClient.setQueryData(["project-config", "p_new"], {});
+    queryClient.setQueryData(["project", "p_new"], { id: "p_new", name: "Work", config: {} });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
 
@@ -2923,10 +2925,11 @@ describe("useUpdateProjectConfig cache seeding", () => {
     result.current.mutate({ id: null, name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({
-      agent_id: "ag_x",
-      muted: true,
+    // The project record, with its fresh config, is cached under the NEW id.
+    expect(queryClient.getQueryData(["project", "p_new"])).toEqual({
+      id: "p_new",
+      name: "Work",
+      config: { agent_id: "ag_x", muted: true },
     });
     // The projects list now resolves "Work" → the promoted first-class id, muted.
     expect(queryClient.getQueryData(["projects"])).toEqual([
@@ -4487,6 +4490,32 @@ describe("useDeleteProject", () => {
       ).toMatchObject({ status: "deleted" });
     });
     expect(order).toEqual(["archive", "delete"]);
+  });
+
+  it("rejects a project containing tickets before touching any sessions", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: [{ id: "ticket", stage_id: "open" }], has_more: false }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(
+          CapabilitiesContext.Provider,
+          { value: { ...FALLBACK_SERVER_INFO, project_tickets: true } },
+          children,
+        ),
+      );
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42", stopRunning: true });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(result.current.error?.message).toContain("Projects with tickets cannot be deleted");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1/tickets?limit=1");
+    expect(fetchMock.mock.calls[0][1].method).toBe("GET");
   });
 
   function archivedConv(id: string) {

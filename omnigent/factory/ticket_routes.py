@@ -173,7 +173,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
-    tickets_path = "/projects/{project_id}/tickets"
+    tickets_path = "/projects/{project_id}/factory/tickets"
     ticket_path = tickets_path + "/{ticket_id}"
 
     async def run(

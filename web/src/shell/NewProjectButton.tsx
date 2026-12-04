@@ -8,6 +8,7 @@ import {
   PlusIcon,
   SmilePlusIcon,
 } from "lucide-react";
+import { ComposerWorkspaceTrigger } from "@/components/composer/ComposerControls";
 import { CardRadioGroup, type CardRadioOption } from "@/components/theme/CardRadioGroup";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -20,6 +21,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
@@ -28,28 +30,48 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
 import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
+import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { reuseCreationAttempt, type CreationAttempt } from "@/lib/creationAttempt";
+import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import {
   SANDBOX_HOST_CHOICE,
   sandboxHostChoice,
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { PROJECT_DESCRIPTION_MAX_BYTES, type ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
+import { useNavigate } from "@/lib/routing";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import { ApiError } from "@/lib/sessionsApi";
+import { cn } from "@/lib/utils";
+import {
+  descriptionBytes,
+  PROJECT_DESCRIPTION_PLACEHOLDER,
+} from "@/projectHome/ProjectDescriptionDialog";
+import { projectOrchestratorPath } from "@/projectHome/projectHomeNavigation";
+import {
+  ProjectOrchestratorPicker,
+  projectOrchestratorSummary,
+  useProjectOrchestratorChoices,
+} from "./ProjectOrchestratorPicker";
+import { RecentWorkspaceList } from "./RecentWorkspaceList";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
 
 import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPaletteCommands";
+
+const PROJECT_CONTROL_CLASS = "h-10 rounded-lg px-3 text-ui mobile-app:h-11";
 
 interface WorkspaceSelection {
   hostId: string;
@@ -141,6 +163,9 @@ function friendlyProjectError(error: unknown): string {
   ) {
     return "The project couldn’t be created. Check your connection and try again.";
   }
+  if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+    return error.message;
+  }
   return "The project couldn’t be created. Try again.";
 }
 
@@ -181,9 +206,9 @@ const NO_COMMANDS: PaletteCommand[] = [];
 
 /**
  * "New project" control in the Projects group header. Opens a dialog that
- * creates an EMPTY first-class project (`POST /v1/projects`) — the capability
- * the legacy label model can't express. On success the new folder is expanded
- * (via `onCreated`) so the user can immediately file sessions into it.
+ * creates a first-class project (`POST /v1/projects`) with its Lead agent.
+ * On success the new folder is expanded (via `onCreated`) so the user can
+ * immediately file sessions into it.
  *
  * When the server supports project repositories, the dialog also takes a
  * "Run on" target: a connected host (a folder, or a repository cloned onto it
@@ -207,14 +232,38 @@ export const NewProjectButton = memo(function NewProjectButton({
   /** Offer New project… in the QuickPick ⌘K palette; one mounted button does. */
   inPalette?: boolean;
 }) {
+  const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  // Optional charter for people (mission, scope, roster); skippable, editable later.
+  const [description, setDescription] = useState("");
   const [icon, setIcon] = useState<string | undefined>(undefined);
   const [emojiOpen, setEmojiOpen] = useState(false);
   // Where the project runs: a host id, or a sandbox choice (see sandboxHostChoice).
   const [runOn, setRunOn] = useState<string | null>(null);
   // A host the user picked, as opposed to the default: only a pick is saved for a name-only project.
   const runOnPicked = useRef(false);
+  const [leadDefaultsOpen, setLeadDefaultsOpen] = useState(false);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const creationAttempt = useRef<CreationAttempt | undefined>(undefined);
+  const dropdownOpen = useRef(false);
+  const dropdownClosedAt = useRef(0);
+  const onDropdownOpenChange = (nextOpen: boolean) => {
+    dropdownOpen.current = nextOpen;
+    if (!nextOpen) dropdownClosedAt.current = Date.now();
+  };
+  const guardDialogDismiss = (event: {
+    target: EventTarget | null;
+    preventDefault: () => void;
+  }) => {
+    if (
+      shouldGuardDialogDismiss(event.target, {
+        selectOpen: dropdownOpen.current,
+        msSinceSelectClose: Date.now() - dropdownClosedAt.current,
+      })
+    )
+      event.preventDefault();
+  };
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
   const [createdWorkspace, setCreatedWorkspace] = useState<
@@ -243,6 +292,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   const serverInfo = useServerInfo();
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
+  const descriptionEnabled = serverInfo !== "loading" && serverInfo.project_description === true;
+  const descriptionTooLarge = descriptionBytes(description) > PROJECT_DESCRIPTION_MAX_BYTES;
   const sandboxProviders =
     repositoryCreation && serverInfo.managed_sandboxes_enabled === true
       ? sandboxProviderOptions(serverInfo)
@@ -258,7 +309,15 @@ export const NewProjectButton = memo(function NewProjectButton({
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
-  const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
+  const selectedHost = hosts.find((host) => host.host_id === hostTarget);
+  const hostName = selectedHost?.name ?? "the host";
+  const orchestrator = useProjectOrchestratorChoices(
+    open,
+    selectedHost,
+    runsOnSandbox,
+    sandboxProvider ?? null,
+  );
+  const { recent, addRecent } = useRecentWorkspaces(hostTarget);
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
@@ -283,9 +342,28 @@ export const NewProjectButton = memo(function NewProjectButton({
     if (trimmed === "" || isPending || repositorySubmitting) return;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
+    if (!orchestrator.selected || orchestrator.loading) {
+      setSubmitError("No native agent is available.");
+      return;
+    }
+    if (runOn === null) {
+      setSubmitError("Choose a host.");
+      return;
+    }
+    if (!runsOnSandbox && selectedHost?.status !== "online") {
+      setSubmitError("The host is offline. Reconnect it and try again.");
+      return;
+    }
+    if (orchestrator.unavailable || orchestrator.options.unsupported) {
+      setSubmitError("This harness is unavailable on the selected host.");
+      return;
+    }
 
     // Label-only legacy projects (no id) can be promoted to a project of the same name.
-    if (projects.some((project) => project.id !== null && project.name === trimmed)) {
+    if (
+      !creationAttempt.current &&
+      projects.some((project) => project.id !== null && project.name === trimmed)
+    ) {
       setSubmitError("A project with this name already exists. Use a different name.");
       return;
     }
@@ -373,7 +451,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       }
     }
 
-    const config: ProjectConfig = {};
+    const config: ProjectConfig = { ...orchestrator.config };
     if (icon) config.icon = icon;
     if (runsOnSandbox) {
       config.host_id = SANDBOX_HOST_CHOICE;
@@ -390,18 +468,32 @@ export const NewProjectButton = memo(function NewProjectButton({
       }
     }
     if (locking) config.repository = branch ? { url, branch } : { url };
+    const submittedDescription = descriptionEnabled ? description : "";
+    creationAttempt.current = reuseCreationAttempt(creationAttempt.current, {
+      name: trimmed,
+      config,
+      description: submittedDescription.trim(),
+    });
 
     createProject.mutate(
-      { name: trimmed, config: Object.keys(config).length > 0 ? config : undefined },
+      {
+        name: trimmed,
+        config,
+        idempotencyKey: creationAttempt.current.key,
+        description: submittedDescription,
+      },
       {
         onSuccess: (project) => {
           if (submission !== submissionGeneration.current) return;
           submissionGeneration.current += 1;
           setOpen(false);
           setName("");
+          setDescription("");
           setIcon(undefined);
           setRunOn(null);
           runOnPicked.current = false;
+          creationAttempt.current = undefined;
+          if (config.workspace) addRecent(config.workspace);
           setSourceMode("folder");
           setWorkspace(null);
           setCreatedWorkspace(null);
@@ -416,6 +508,13 @@ export const NewProjectButton = memo(function NewProjectButton({
           setRepositorySubmitting(false);
           setSubmitError(null);
           onCreated(project.name);
+          if (
+            serverInfo !== "loading" &&
+            serverInfo.project_tickets === true &&
+            isFeatureEnabled(serverInfo, "project_kanban")
+          ) {
+            navigate(projectOrchestratorPath(project.id));
+          }
         },
         onError: (error) => {
           if (submission !== submissionGeneration.current) return;
@@ -434,9 +533,12 @@ export const NewProjectButton = memo(function NewProjectButton({
   const openDialog = () => {
     submissionGeneration.current += 1;
     setName("");
+    setDescription("");
     setIcon(undefined);
     setRunOn(hostId);
     runOnPicked.current = false;
+    creationAttempt.current = undefined;
+    setLeadDefaultsOpen(false);
     setSourceMode("folder");
     setWorkspace(null);
     setCreatedWorkspace(null);
@@ -481,7 +583,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       open={open}
       onOpenChange={(next) => {
         // A clone or save in flight keeps the dialog open until it settles.
-        if (!next && repositorySubmitting) return;
+        if (!next && (repositorySubmitting || isPending)) return;
         if (!next) {
           submissionGeneration.current += 1;
         }
@@ -494,7 +596,9 @@ export const NewProjectButton = memo(function NewProjectButton({
       }}
     >
       <DialogContent
-        className="sm:max-w-lg"
+        className="max-h-[85dvh] overflow-y-auto sm:max-w-lg"
+        onPointerDownOutside={guardDialogDismiss}
+        onInteractOutside={guardDialogDismiss}
         onClick={(e) => e.stopPropagation()}
         // emoji-mart preventDefaults the pointer event, so Radix's own
         // outside-dismissal never fires for clicks elsewhere in the modal.
@@ -513,14 +617,12 @@ export const NewProjectButton = memo(function NewProjectButton({
       >
         <DialogHeader>
           <DialogTitle>New project</DialogTitle>
-          <DialogDescription>
-            Create a project, then file sessions into it from a session's menu.
-          </DialogDescription>
+          <DialogDescription className="sr-only">Create a project.</DialogDescription>
         </DialogHeader>
-        <fieldset disabled={repositorySubmitting} className="contents">
+        <fieldset disabled={repositorySubmitting || isPending} className="contents">
           {/* One combined control: emoji tile (left) + name (right) share a
             single border, so it reads as a single input. */}
-          <div className="flex items-stretch overflow-hidden rounded-lg border border-input">
+          <div className="flex h-10 items-stretch overflow-hidden rounded-lg border border-input focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 mobile-app:h-11">
             <Popover open={emojiOpen} onOpenChange={setEmojiOpen}>
               <PopoverTrigger asChild>
                 <button
@@ -566,9 +668,9 @@ export const NewProjectButton = memo(function NewProjectButton({
                 />
               </PopoverContent>
             </Popover>
-            <input
+            <Input
               autoFocus
-              className="w-full bg-transparent px-3 py-2 text-ui outline-none"
+              className="h-full rounded-none border-0 px-3 focus-visible:ring-0"
               placeholder="Project name…"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -595,7 +697,8 @@ export const NewProjectButton = memo(function NewProjectButton({
               <Select
                 value={runOn ?? NO_RUN_ON_TARGET}
                 // Radix opens on pointerdown without checking the fieldset's disabled state.
-                disabled={repositorySubmitting}
+                disabled={repositorySubmitting || isPending}
+                onOpenChange={onDropdownOpenChange}
                 onValueChange={(next) => {
                   runOnPicked.current = true;
                   if (next !== runOn) {
@@ -693,9 +796,11 @@ export const NewProjectButton = memo(function NewProjectButton({
                   setSubmitError(null);
                 }}
                 testIdPrefix="new-project-repo"
+                controlClassName={PROJECT_CONTROL_CLASS}
+                addButtonClassName="w-20 justify-center"
               />
               {repositories.length === 0 && (
-                <input
+                <Input
                   aria-label="Branch"
                   placeholder="Default branch"
                   value={pendingRepoBranch}
@@ -703,18 +808,18 @@ export const NewProjectButton = memo(function NewProjectButton({
                     setPendingRepoBranch(event.target.value);
                     setSubmitError(null);
                   }}
-                  className="h-10 rounded-lg border border-input bg-transparent px-3 text-ui outline-none"
+                  className={PROJECT_CONTROL_CLASS}
                 />
               )}
               {hostTarget !== null ? (
                 <>
-                  <label htmlFor="new-project-clone-into" className="font-medium text-ui">
+                  <label htmlFor="new-project-clone-into" className="text-sm">
                     Clone into
                   </label>
                   <div className="flex items-center gap-2">
-                    <input
+                    <Input
                       id="new-project-clone-into"
-                      className="h-10 min-w-0 flex-1 rounded-lg border border-input bg-transparent px-3 text-ui outline-none"
+                      className={cn(PROJECT_CONTROL_CLASS, "flex-1")}
                       placeholder="~/repository"
                       value={destinationShown}
                       onChange={(event) => {
@@ -725,15 +830,13 @@ export const NewProjectButton = memo(function NewProjectButton({
                     <Button
                       type="button"
                       variant="outline"
+                      className={cn(PROJECT_CONTROL_CLASS, "w-20 border-input")}
                       disabled={isPending}
                       onClick={() => setParentPickerOpen(true)}
                     >
                       Browse
                     </Button>
                   </div>
-                  <p className="text-xs text-muted-foreground">
-                    Cloned onto {hostName} before the project is saved.
-                  </p>
                   <WorkspacePickerDialog
                     open={parentPickerOpen}
                     onOpenChange={setParentPickerOpen}
@@ -747,26 +850,27 @@ export const NewProjectButton = memo(function NewProjectButton({
                     }}
                   />
                 </>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  Saved with this project. The repository will be prepared when you start a session.
-                </p>
-              )}
+              ) : null}
             </div>
           )}
           {folderMode && (
             <Collapsible>
-              <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
-                <span className="font-medium text-ui">
+              <CollapsibleTrigger
+                className={cn(
+                  PROJECT_CONTROL_CLASS,
+                  "group flex w-full cursor-pointer items-center gap-2 border border-input text-left outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+                )}
+              >
+                <span>
                   Working directory{" "}
                   <span className="font-normal text-muted-foreground">(optional)</span>
                 </span>
-                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
+                <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
               </CollapsibleTrigger>
-              <CollapsibleContent className="new-project-working-directory-content mt-2 flex flex-col gap-1.5">
+              <CollapsibleContent className="new-project-working-directory-content mt-2 flex flex-col gap-2 [&>span]:w-full [&>span]:max-w-none">
                 <label
                   htmlFor="new-project-create-workspace"
-                  className={`flex h-10 items-center gap-2 rounded-lg border border-input bg-transparent px-3 text-ui ${
+                  className={`flex min-h-10 items-center gap-2 rounded-lg border border-input bg-transparent px-3 py-1.5 text-ui mobile-app:min-h-11 ${
                     folderCreationDisabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
                   }`}
                 >
@@ -781,29 +885,71 @@ export const NewProjectButton = memo(function NewProjectButton({
                   />
                   <span>Create a folder using the project name</span>
                 </label>
-                <button
-                  id="new-project-workspace"
-                  type="button"
-                  data-testid="new-project-workspace"
-                  aria-label={`Working directory: ${
-                    createWorkspaceFolder
-                      ? joinPath("~", name.trim() || "Project name")
-                      : workspace?.path || "Not selected"
-                  }`}
-                  onClick={() => setWorkspacePickerOpen(true)}
-                  disabled={createWorkspaceFolder || hostTarget === null || isPending}
-                  className="flex h-10 w-full items-center justify-between gap-3 rounded-lg border border-input bg-transparent px-3 text-ui outline-none transition-colors hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50"
+                <Popover
+                  modal
+                  open={workspaceMenuOpen}
+                  onOpenChange={(nextOpen) => {
+                    setWorkspaceMenuOpen(nextOpen);
+                    onDropdownOpenChange(nextOpen);
+                  }}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
-                    <span className="truncate">
-                      {createWorkspaceFolder
-                        ? joinPath("~", name.trim() || "Project name")
-                        : workspace?.path || (hostsLoading ? "Loading hosts…" : "Choose a folder…")}
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-muted-foreground text-sm">Browse</span>
-                </button>
+                  <PopoverTrigger asChild>
+                    <ComposerWorkspaceTrigger
+                      id="new-project-workspace"
+                      data-testid="new-project-workspace"
+                      kind="directory"
+                      menuOpen={workspaceMenuOpen}
+                      tooltip={workspace?.path || "Working directory"}
+                      label={
+                        createWorkspaceFolder
+                          ? joinPath("~", name.trim() || "Project name")
+                          : workspace?.path || "Choose a folder…"
+                      }
+                      aria-label={`Working directory: ${createWorkspaceFolder ? joinPath("~", name.trim() || "Project name") : workspace?.path || "Not selected"}`}
+                      disabled={createWorkspaceFolder || hostTarget === null || isPending}
+                      className={cn(
+                        PROJECT_CONTROL_CLASS,
+                        "w-full justify-start gap-2 border-input outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 [&>svg:last-child]:ml-auto",
+                      )}
+                    />
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-80 max-w-[calc(100vw-2rem)] p-1.5">
+                    {recent.length > 0 && (
+                      <>
+                        <div className="px-2 py-1 text-xs text-muted-foreground">Recents</div>
+                        <RecentWorkspaceList
+                          hostId={hostTarget}
+                          paths={recent}
+                          selectedPath={workspace?.path}
+                          onSelect={(path) => {
+                            if (hostTarget) setWorkspace({ hostId: hostTarget, path });
+                            setWorkspaceMenuOpen(false);
+                            onDropdownOpenChange(false);
+                          }}
+                          onBrowse={(path) => {
+                            if (hostTarget) setWorkspace({ hostId: hostTarget, path });
+                            setWorkspaceMenuOpen(false);
+                            onDropdownOpenChange(false);
+                            setWorkspacePickerOpen(true);
+                          }}
+                        />
+                      </>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-start"
+                      onClick={() => {
+                        setWorkspaceMenuOpen(false);
+                        onDropdownOpenChange(false);
+                        setWorkspacePickerOpen(true);
+                      }}
+                    >
+                      <FolderOpenIcon />
+                      Open folder…
+                    </Button>
+                  </PopoverContent>
+                </Popover>
                 <WorkspacePickerDialog
                   open={workspacePickerOpen}
                   onOpenChange={setWorkspacePickerOpen}
@@ -819,16 +965,88 @@ export const NewProjectButton = memo(function NewProjectButton({
               </CollapsibleContent>
             </Collapsible>
           )}
+          <section aria-label="Lead" className="space-y-3 border-t pt-4">
+            <h3 className="text-xs font-medium text-muted-foreground">Lead</h3>
+            {/* Quiet project defaults; opens by itself when no agent is usable. */}
+            <Collapsible
+              open={leadDefaultsOpen || (!orchestrator.loading && !orchestrator.selected)}
+              onOpenChange={setLeadDefaultsOpen}
+            >
+              <CollapsibleTrigger
+                data-testid="new-project-defaults-toggle"
+                className={cn(
+                  PROJECT_CONTROL_CLASS,
+                  "group flex w-full cursor-pointer items-center gap-2 border border-input text-left outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+                )}
+              >
+                <span className="shrink-0">Agent &amp; model</span>
+                <span className="min-w-0 truncate font-normal text-muted-foreground">
+                  {projectOrchestratorSummary(orchestrator)}
+                </span>
+                <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-3">
+                <ProjectOrchestratorPicker
+                  choices={orchestrator}
+                  host={selectedHost}
+                  sandbox={runsOnSandbox}
+                  onOpenChange={onDropdownOpenChange}
+                />
+              </CollapsibleContent>
+            </Collapsible>
+          </section>
+          {descriptionEnabled && (
+            <section aria-label="Description" className="border-t pt-4">
+              <Collapsible>
+                <CollapsibleTrigger
+                  data-testid="new-project-description-toggle"
+                  className={cn(
+                    PROJECT_CONTROL_CLASS,
+                    "group flex w-full cursor-pointer items-center gap-2 border border-input text-left outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+                  )}
+                >
+                  <span>
+                    Description{" "}
+                    <span className="font-normal text-muted-foreground">(optional)</span>
+                  </span>
+                  <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-2 flex flex-col gap-1.5">
+                  <Textarea
+                    aria-label="Project description"
+                    data-testid="new-project-description"
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
+                    placeholder={PROJECT_DESCRIPTION_PLACEHOLDER}
+                    aria-invalid={descriptionTooLarge || undefined}
+                    className="min-h-32 text-sm"
+                  />
+                  <p
+                    className={cn(
+                      "text-xs",
+                      descriptionTooLarge ? "text-destructive" : "text-muted-foreground",
+                    )}
+                  >
+                    {descriptionTooLarge
+                      ? `Too long: keep it under ${PROJECT_DESCRIPTION_MAX_BYTES.toLocaleString()} bytes.`
+                      : "The project's charter for people. Skip it now and edit it later from the project menu, or let the Lead write it."}
+                  </p>
+                </CollapsibleContent>
+              </Collapsible>
+            </section>
+          )}
           {(submitError || createProject.isError) && (
             <p className="text-ui text-destructive" role="alert">
               {submitError ?? friendlyProjectError(createProject.error)}
             </p>
           )}
         </fieldset>
-        <DialogFooter className="border-t-0 bg-transparent">
+        {/* Sticky so Create stays on screen on phones. */}
+        <DialogFooter className="sticky -bottom-6 z-10 border-t-0 bg-white dark:bg-(--menu-surface-bg)">
           <Button
             type="button"
             variant="ghost"
+            className={PROJECT_CONTROL_CLASS}
             onClick={() => setOpen(false)}
             disabled={isPending || repositorySubmitting}
           >
@@ -836,9 +1054,17 @@ export const NewProjectButton = memo(function NewProjectButton({
           </Button>
           <Button
             type="button"
+            className={PROJECT_CONTROL_CLASS}
             data-testid="new-project-confirm"
             loading={isPending}
-            disabled={name.trim() === "" || isPending || repositorySubmitting}
+            disabled={
+              name.trim() === "" ||
+              descriptionTooLarge ||
+              isPending ||
+              repositorySubmitting ||
+              orchestrator.loading ||
+              !orchestrator.selected
+            }
             onClick={() => void submit()}
           >
             Create

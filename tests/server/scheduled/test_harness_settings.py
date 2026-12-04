@@ -20,6 +20,7 @@ from omnigent.server.scheduled.harness_settings import (
     creator_session_launch_options,
     forget_unrecorded_legacy_run_session,
     note_unrecorded_legacy_run_session,
+    resolved_default_permission_mode,
     session_permission_mode,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
@@ -645,3 +646,24 @@ async def test_tenant_agent_with_custom_handler_is_not_loaded_for_scheduled_harn
     assert not agent.operator_authored
 
     assert await _scheduled_agent_executor(agent, real_agent_cache) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("harness", "configured", "expected"),
+    [
+        ("claude-native", "auto", ("auto", False)),
+        ("claude-sdk", None, ("auto", False)),
+        ("claude-native", None, (None, True)),
+        ("codex-native", None, (None, True)),
+    ],
+    ids=["configured", "sdk_default", "claude_native_host", "codex_native_host"],
+)
+def test_resolved_default_permission_mode(
+    harness: str, configured: str | None, expected: tuple[str | None, bool]
+) -> None:
+    """A native agent with no mode of its own starts in whatever the host's CLI picks."""
+    assert resolved_default_permission_mode(_AGENT, _AgentCache(harness, configured)) == expected
+
+
+def test_resolved_default_permission_mode_is_unknown_without_an_agent() -> None:
+    assert resolved_default_permission_mode(None, _AgentCache("claude-sdk", None)) == (None, False)

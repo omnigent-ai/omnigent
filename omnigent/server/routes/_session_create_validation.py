@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -130,6 +130,9 @@ async def resolve_project_session_create(
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
+        # Starting a Factory identity is the owner's (or the owner's agents'), as on main.
+        if user_id is not None and user_id != project.user_id and not from_agent:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
                 "An identity session cannot have a parent session", code=ErrorCode.INVALID_INPUT
@@ -342,6 +345,16 @@ def validate_session_model_metadata(
     return validated_model, validated_effort
 
 
+def agent_owner_id(user_id: str | None) -> str | None:
+    """The ``created_by`` a user agent carries for *user_id*.
+
+    Single-user schedules store the local owner as None; installs stamp "local".
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
+
+
 def require_user_agent_visible(agent: Any, user_id: str | None) -> None:
     """404 a user agent no session uses (an install, or one whose sessions were
     deleted) for anyone but its owner.
@@ -351,9 +364,7 @@ def require_user_agent_visible(agent: Any, user_id: str | None) -> None:
     binds for no one. Server agents pass through, and so do agents a session
     uses: those are authorized against that session instead.
     """
-    # Single-user schedules store the local owner as None; installs stamp "local".
-    if user_id is None and local_single_user_enabled():
-        user_id = RESERVED_USER_LOCAL
+    user_id = agent_owner_id(user_id)
     if not agent.operator_authored and agent.session_id is None and agent.created_by != user_id:
         raise OmnigentError(f"Agent not found: {agent.id!r}", code=ErrorCode.NOT_FOUND)
 
@@ -367,7 +378,8 @@ async def validate_session_agent(
     conversation_store: ConversationStore,
 ) -> Any:
     """Load a bindable agent and authorize session-scoped agent access."""
-    agent = await asyncio.to_thread(agent_store.get, agent_id)
+    # Loads the agent's project so the project-role rule below can read it; plain reads defer it.
+    agent = await asyncio.to_thread(agent_store.get_for_factory, agent_id)
     if agent is None:
         raise OmnigentError(
             f"Agent not found: {agent_id!r}",
@@ -657,3 +669,43 @@ async def validate_uploaded_bundle_host_workspace(
         spec_cwd=spec_cwd,
         host_name=host_name,
     )
+
+
+def project_model_defaults(
+    config: Mapping[str, Any],
+    requested_fields: Collection[str],
+    *,
+    agent_id: str,
+    harness: str | None,
+) -> dict[str, str]:
+    """
+    The project's default model and effort for a create that names neither.
+
+    Like New Chat's prefill, they apply only to the project's own agent and harness:
+    the session runs the project's agent, or the project names no agent but a
+    harness the session runs on. A model from one harness never reaches another,
+    and permission settings are never inherited here.
+
+    :param config: The project's saved config, e.g. ``{"model": "opus", "effort": "high"}``.
+    :param requested_fields: Fields the create request set; one it set, even to null,
+        keeps its value.
+    :param agent_id: The agent the session runs.
+    :param harness: The harness it runs on, canonical, or ``None`` when unknown.
+    :returns: ``model_override`` / ``reasoning_effort`` updates for *body*.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+
+    project_agent = config.get("agent_id")
+    project_harness = config.get("harness")
+    if project_agent and project_agent != agent_id:
+        return {}
+    if project_harness and canonicalize_harness(project_harness) != harness:
+        return {}
+    if not project_agent and not project_harness:
+        return {}
+    updates: dict[str, str] = {}
+    for source, target in (("model", "model_override"), ("effort", "reasoning_effort")):
+        value = config.get(source)
+        if isinstance(value, str) and value and target not in requested_fields:
+            updates[target] = value
+    return updates

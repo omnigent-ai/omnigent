@@ -36,6 +36,13 @@ from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
+from omnigent.entities.project import (
+    MANDATE_PROPOSALS_MAX_STORED_BYTES,
+    PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
+    PROJECT_IDENTITY_SCOPE_MAX_BYTES,
+    PROJECT_MANDATE_MAX_BYTES,
+    PROJECT_MANDATE_MAX_STORED_BYTES,
+)
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
 from omnigent.util.uuid import uuid_to_bytes as uuid_to_bytes
@@ -758,7 +765,7 @@ class SqlMemory(OmnigentBase):
 
     :param workspace_id: Tenant scope; stamped from :func:`current_workspace_id`.
     :param actor_type: Kind of owner, as a ``MEMORY_ACTOR_TYPE`` code (``1`` for
-        a user).
+        a user, ``2`` for a project).
     :param actor_id: The owner's id within its type, e.g. ``"alice"``.
     :param path: Absolute entry path, e.g. ``"/projects/api/gotchas"``, compared
         byte for byte.
@@ -787,8 +794,8 @@ class SqlMemory(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (
-        # MEMORY_ACTOR_TYPE codes: user.
-        CheckConstraint("actor_type IN (1)", name="ck_memories_actor_type"),
+        # MEMORY_ACTOR_TYPE codes: user, project.
+        CheckConstraint("actor_type IN (1, 2)", name="ck_memories_owner_type"),
         # SQLite ignores declared lengths and types, so bound every column there:
         # strings at up to four bytes per character, envelopes at their stored size.
         CheckConstraint(
@@ -876,6 +883,11 @@ class SqlConversationMetadata(OmnigentBase):
     background_work_reported_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # A person wrote to the session and the turn answering them hasn't ended.
+    attention_pending: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Epoch seconds the session last needed its owner's eyes: the end of a
+    # person-started turn or a request for human input. NULL = never.
+    attention_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # First-class project membership. Relates to projects.id; no DB FK
     # (Rule R032). NULL = unfiled. Coexists with the implicit ``omni_project``
     # label via the store's dual-read until labels are consolidated.
@@ -912,6 +924,14 @@ class SqlConversationMetadata(OmnigentBase):
             "OR typeof(background_work_reported_at) = 'integer'",
             name="ck_conversation_metadata_reported_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "attention_pending IS NULL OR attention_pending IN (0, 1)",
+            name="ck_conversation_metadata_attention_pending_boolean",
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "attention_at IS NULL OR typeof(attention_at) = 'integer'",
+            name="ck_conversation_metadata_attention_at_integer",
+        ).ddl_if(callable_=_on_sqlite_family),
         # Supports list_conversations_by_runner_id and get_runner_ids.
         Index("ix_conversation_metadata_runner_id", "workspace_id", "runner_id", "id"),
         Index("ix_conversation_metadata_host_id", "workspace_id", "host_id", "id"),
@@ -940,8 +960,8 @@ class SqlProject(OmnigentBase):
     here; there is no DB foreign key (Rule R032).
 
     Ownership is stamped on the row via ``user_id`` (like ``scheduled_tasks``),
-    not derived from a permission table the way session ownership is — projects
-    have no ACL of their own and are never shared.
+    not derived from a permission table the way session ownership is. The owner
+    may share the project with other users (``project_shares``).
 
     :param id: Uuid16 primary key (bare 32-char hex in Python).
     :param name: Human-readable project name; unique per owner, enforced in the
@@ -977,6 +997,24 @@ class SqlProject(OmnigentBase):
     # can always override. Opaque and never SQL-filtered — stored compressed
     # (CompressedText).
     config: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    main_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # Read-only rollout fallback; remove after the 0.25 compatibility window.
+    legacy_orchestrator_session_id: Mapped[str | None] = mapped_column(
+        "orchestrator_session_id", Uuid16(), nullable=True
+    )
+    # Board definitions are a single bounded document, separate from session defaults.
+    ticket_stages: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(16383), nullable=True
+    )
+    # Owner-written guidance loaded into every project session; NULL means none.
+    mandate: Mapped[str | None] = mapped_column(
+        EnvelopedText(PROJECT_MANDATE_MAX_STORED_BYTES, max_text_bytes=PROJECT_MANDATE_MAX_BYTES),
+        nullable=True,
+    )
+    # Proposed mandate additions awaiting the owner; never part of any instructions.
+    mandate_proposals: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        EnvelopedJSON(MANDATE_PROPOSALS_MAX_STORED_BYTES), nullable=True
+    )
 
     __table_args__ = (
         # "list my projects" — prefix scan on (workspace_id, user_id) with
@@ -1085,8 +1123,6 @@ class SqlProjectTicket(OmnigentBase):
         .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
         .evaluates_none(),
         nullable=True,
-        deferred=True,
-        deferred_raiseload=True,
     )
     assignee_id: Mapped[str | None] = mapped_column(
         Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
@@ -1094,6 +1130,21 @@ class SqlProjectTicket(OmnigentBase):
     kind: Mapped[str | None] = mapped_column(
         String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
+    # Legacy status code the feature-branch board still writes for older binaries; Factory
+    # writes leave the server default (open).
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    completion_summary: Mapped[str | None] = mapped_column(
+        EnvelopedText(8192, domain=FACTORY_ENVELOPE_DOMAIN), nullable=True
+    )
+    plan: Mapped[str | None] = mapped_column(
+        EnvelopedText(16383, domain=FACTORY_ENVELOPE_DOMAIN), nullable=True
+    )
+    review_summary: Mapped[str | None] = mapped_column(
+        EnvelopedText(8192, domain=FACTORY_ENVELOPE_DOMAIN), nullable=True
+    )
+    # The workspace-wide short ticket number the feature-branch board gives out; NULL on
+    # tickets Factory created.
+    number: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1109,6 +1160,8 @@ class SqlProjectTicket(OmnigentBase):
             uuids=("project_id", "id", "assignee_id"),
             integers=(
                 "workspace_id",
+                "status",
+                "number",
                 "comment_count",
                 "next_event_position",
                 "created_at",
@@ -1117,6 +1170,10 @@ class SqlProjectTicket(OmnigentBase):
         ),
         # A project's tickets, newest first.
         Index("ix_project_tickets_created", "workspace_id", "project_id", "created_at", "id"),
+        Index("ux_project_tickets_number", "workspace_id", "number", unique=True),
+        Index(
+            "ix_project_tickets_status", "workspace_id", "project_id", "status", "created_at", "id"
+        ),
         # One board column: a project's tickets in one stage, newest first.
         Index(
             "ix_project_tickets_stage",
@@ -1333,6 +1390,16 @@ class SqlProjectIdentity(OmnigentBase):
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # Feature-branch board settings for the role's sessions.
+    model: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    effort: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The role's "Owns / Doesn't own" lists: {"owns": [...], "excludes": [...]}; NULL for none.
+    scope: Mapped[dict[str, list[str]] | None] = mapped_column(
+        EnvelopedJSON(PROJECT_IDENTITY_SCOPE_MAX_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=True,
+    )
+    # The seat's project-scoped agent (an ``agents`` row), or NULL until it is made.
+    project_agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1372,10 +1439,16 @@ class SqlProjectShare(OmnigentBase):
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     # String(128) matches session_permissions.user_id.
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    level: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # Board shares written with only ``role`` default to edit level (2). Python-side, so the
+    # migrated table, which has no SQL default here, matches the models.
+    level: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=2)
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The feature-branch board's ``member`` or ``manager``.
+    role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="member", server_default="member"
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1386,6 +1459,407 @@ class SqlProjectShare(OmnigentBase):
         ),
         # The projects shared with one user, for "shared with me" pages.
         Index("ix_project_shares_user", "workspace_id", "user_id", "project_id"),
+    )
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last ticket number a workspace gave out. Numbers are never reused."""
+
+    __tablename__ = "project_ticket_counters"
+
+    # Not auto-incrementing, so MySQL stores workspace 0 as given.
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectTicketRead(OmnigentBase):
+    """A viewer's last-seen activity position on one ticket; later positions read as new."""
+
+    __tablename__ = "project_ticket_reads"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # Single-user mode stores the reserved local user rather than NULL.
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    seen_position: Mapped[int] = mapped_column(Integer, nullable=False)
+    seen_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectMergedPr(OmnigentBase):
+    """One counted merge in a project's "PRs merged": a PR, or a PR-less Merged ticket.
+
+    Derived rows, recomputed per project from session PR panels and Merged-stage
+    tickets (``omnigent.server.project_status_prs``); safe to drop and rebuild.
+    """
+
+    __tablename__ = "project_merged_prs"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # Canonical PR URL, or ``ticket:<id>``; longer keys are stored as ``sha256:<hex>``.
+    pr_key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    # NULL for a PR stored as merged before merge times were recorded.
+    merged_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    member_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # Space-separated ids of the tickets and sessions that claim the merge.
+    claimed_by: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_project_merged_prs_merged_at", "workspace_id", "project_id", "merged_at"),
+    )
+
+
+class SqlProjectMergedPrRefresh(OmnigentBase):
+    """When a project's ``project_merged_prs`` rows were last computed; absent means never."""
+
+    __tablename__ = "project_merged_pr_refreshes"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    refreshed_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectCommitLineStats(OmnigentBase):
+    """Lines a landed commit added and removed, generated files left out; set by a host."""
+
+    __tablename__ = "project_commit_line_stats"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    sha: Mapped[str] = mapped_column(String(40), primary_key=True)
+    added: Mapped[int] = mapped_column(Integer, nullable=False)
+    removed: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_added: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_removed: Mapped[int] = mapped_column(Integer, nullable=False)
+    files: Mapped[int] = mapped_column(Integer, nullable=False)
+    recorded_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectKpiRevision(OmnigentBase):
+    """One append-only revision of a project's KPI set; the highest revision is current."""
+
+    __tablename__ = "project_kpi_revisions"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # 1, 2, 3... per project; the primary key makes concurrent appends collide.
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kpis: Mapped[list[dict[str, Any]]] = mapped_column(EnvelopedJSON(16383), nullable=False)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The agent session that wrote it, or NULL for a person in the UI.
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectRoleKpiRevision(OmnigentBase):
+    """One append-only revision of a project role's KPI set; the highest revision is current.
+
+    Kept apart from project revisions so a server that doesn't know roles never
+    reads a role's set as the project's.
+    """
+
+    __tablename__ = "project_role_kpi_revisions"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # 1, 2, 3... per role; the primary key makes concurrent appends collide.
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kpis: Mapped[list[dict[str, Any]]] = mapped_column(EnvelopedJSON(16383), nullable=False)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectIdentityProposal(OmnigentBase):
+    """New persona text for a role, or a new Lead charter, waiting for the project owner.
+
+    Never part of any instructions: accepting one copies its text onto the role
+    (or the Lead's charter) and deletes the row; dismissing just deletes it.
+    """
+
+    __tablename__ = "project_identity_proposals"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # A role's id, or "orchestrator" for the Lead's charter.
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    instructions: Mapped[str] = mapped_column(
+        EnvelopedText(16383, max_text_bytes=PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES),
+        nullable=False,
+    )
+    reason: Mapped[str] = mapped_column(EnvelopedText(8191), nullable=False)
+    # SHA-256 of the text it replaces, so a stale proposal can't overwrite newer text.
+    base_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    ticket_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_project_identity_proposals_created",
+            "workspace_id",
+            "project_id",
+            "created_at",
+            "id",
+        ),
+    )
+
+
+class SqlProjectOwnershipTransfer(OmnigentBase):
+    """An owner's offer to hand a project to one of its members, kept as its history.
+
+    At most one offer per project is open at a time; the store enforces that
+    with the project row locked. Accepting moves ``projects.user_id`` in the same
+    transaction that marks the row accepted. Resolved rows stay as the record of
+    who handed the project to whom, and when.
+    """
+
+    __tablename__ = "project_ownership_transfers"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    from_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    to_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # "manager" keeps the old owner as a Manager; "leave" removes them.
+    old_owner_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    keep_old_owner_approver: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
+    # offered, accepted, declined, withdrawn or expired.
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    resolved_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # What the handover moved and paused, written on acceptance.
+    summary: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(8191), nullable=True)
+
+    # "Offers waiting for me", for the recipient's Inbox and banner.
+    __table_args__ = (
+        Index(
+            "ix_project_ownership_transfers_recipient",
+            "workspace_id",
+            "to_user_id",
+            "status",
+        ),
+    )
+
+
+class SqlProjectSlackBinding(OmnigentBase):
+    """A project's link to one Slack channel, watched by an automation the owner runs.
+
+    Unique on both ends (Slack channel IDs are unique across workspaces, and a
+    shared channel keeps one ID): a channel belongs to at most one project and a project
+    to at most one channel, so claiming is a single insert the database arbitrates.
+    Disabling keeps the row (and the claim); unlinking deletes it.
+    """
+
+    __tablename__ = "project_slack_bindings"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    # Filled in by the watcher's first run when the link didn't carry it.
+    slack_team_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    channel_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # claimed | active | disabled | error | needs_reconnect
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    # Where the watcher automation runs: {"host", "org", "repo", "model"}.
+    destination: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(4096), nullable=True)
+    automation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # SHA-256 of the per-binding relay key; the key itself is never stored.
+    relay_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Newest Slack ts the watcher has fully read; advanced only after acceptance.
+    channel_cursor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    thread_sync_cursor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    owner_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_by_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_by_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "channel_id", name="uq_project_slack_bindings_channel"),
+        UniqueConstraint("workspace_id", "project_id", name="uq_project_slack_bindings_project"),
+    )
+
+
+class SqlProjectSlackThread(OmnigentBase):
+    """A Slack thread a project is talking in, and the request it is answering."""
+
+    __tablename__ = "project_slack_threads"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    binding_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    thread_ts: Mapped[str] = mapped_column(String(32), primary_key=True)
+    root_user: Mapped[str] = mapped_column(String(32), nullable=False)
+    # The newest human message the Lead was handed, and the one its root author
+    # was last mentioned for, so each new request pings them once.
+    request_ts: Mapped[str] = mapped_column(String(32), nullable=False)
+    mentioned_request_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_seen_ts: Mapped[str] = mapped_column(String(32), nullable=False)
+    ticket_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    worker_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectSlackMessage(OmnigentBase):
+    """A Slack message already handled for a link; replays are skipped."""
+
+    __tablename__ = "project_slack_messages"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    binding_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    message_ts: Mapped[str] = mapped_column(String(32), primary_key=True)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectSlackOutbox(OmnigentBase):
+    """A reply waiting for the watcher to post it in its Slack thread."""
+
+    __tablename__ = "project_slack_outbox"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    binding_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    thread_ts: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # pending | claimed | uncertain | posted | failed
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    slack_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_project_slack_outbox_binding_state", "workspace_id", "binding_id", "state"),
+    )
+
+
+class SqlProjectSlackAudit(OmnigentBase):
+    """One audited Slack-link event: who changed a binding, or what the relay did."""
+
+    __tablename__ = "project_slack_audit"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    binding_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    action: Mapped[str] = mapped_column(String(48), nullable=False)
+    detail: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(4096), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_project_slack_audit_project", "workspace_id", "project_id", "created_at"),
+    )
+
+
+class SqlUsageEvent(OmnigentBase):
+    """One product-usage event for project telemetry: names and IDs only, never content.
+
+    Kept in the server's own database and pruned after a retention period; nothing
+    here is sent anywhere else.
+    """
+
+    __tablename__ = "usage_events"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # An enumerated event name, e.g. "message.sent".
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # The person, or NULL for an agent; single-user mode stores "local".
+    user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # An enumerated client or entry point, e.g. "web" or "slack".
+    surface: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # The ticket, session or role the event is about.
+    subject_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Small enumerated properties, e.g. which role fields changed; never their values.
+    props: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(2048), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_usage_events_project_time", "workspace_id", "project_id", "created_at"),
+        Index("ix_usage_events_user_time", "workspace_id", "user_id", "created_at"),
+        Index("ix_usage_events_time", "workspace_id", "created_at"),
+    )
+
+
+class SqlProjectTicketStageMove(OmnigentBase):
+    """One ticket stage move, with the member it counts for, for status metrics.
+
+    A projection of the ticket's created and stage-change events, so metrics read
+    an indexed table instead of decoding event payloads and resolving each mover's
+    session per request. Built for a project on its first read, then kept current
+    as events are written.
+    """
+
+    __tablename__ = "project_ticket_stage_moves"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # The event's position on its ticket.
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    moved_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stage_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Whether the stage was a completed one when the ticket moved there.
+    is_complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # The ticket's creation, not a move.
+    is_creation: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # Who the move counts for, e.g. "user:a@example.com" or "identity:orchestrator".
+    member_key: Mapped[str] = mapped_column(String(160), nullable=False)
+
+    __table_args__ = (
+        Index("ix_project_ticket_stage_moves_time", "workspace_id", "project_id", "moved_at"),
+    )
+
+
+class SqlProjectTicketStageMoveBuild(OmnigentBase):
+    """Marks a project whose stage moves have been built from its events."""
+
+    __tablename__ = "project_ticket_stage_move_builds"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    built_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectTicketLink(OmnigentBase):
+    """An untyped, undirected link stored once with the smaller ticket ID first."""
+
+    __tablename__ = "project_ticket_links"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    related_ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_links_reverse",
+            "workspace_id",
+            "project_id",
+            "related_ticket_id",
+            "ticket_id",
+        ),
     )
 
 
@@ -2044,6 +2518,70 @@ class SqlUserDailyCost(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(Integer)
 
 
+class SqlSessionDailyCost(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_daily_cost`` table.
+
+    A per-session, per-UTC-day rollup of LLM spend, written beside
+    ``user_daily_cost`` at each priced turn. Lets a project sum the spend
+    that happened within a window (e.g. the trailing 7 days) across its
+    sessions instead of their lifetime totals.
+
+    :param conversation_id: The session (or sub-agent) that incurred the cost.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param cost_usd: USD spend for this session on this day.
+    :param updated_at: Unix epoch seconds of the last increment.
+    """
+
+    __tablename__ = "session_daily_cost"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(String(10), primary_key=True)
+    cost_usd: Mapped[float] = mapped_column(Float, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer)
+
+
+class SqlProjectDailyCost(OmnigentBase):
+    """
+    SQLAlchemy model for the ``project_daily_cost`` table.
+
+    A per-project rollup of ``session_daily_cost``: each row is one root
+    session's spend on one UTC day, counted for a project the session or its
+    root is filed in. The project Summary reads a window as a primary-key
+    range scan instead of joining every session's rows.
+
+    :param project_id: The project the spend counts for.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param root_id: The root session whose family incurred it.
+    :param cost_micros: Spend in integer micro-dollars: the sum of each
+        session-day's ``cost_usd`` rounded to micros, so totals match the
+        per-session rows exactly.
+    :param updated_at: Unix epoch seconds of the last change.
+    """
+
+    __tablename__ = "project_daily_cost"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(String(10), primary_key=True)
+    root_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    cost_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer)
+
+
 class SqlScheduledTask(OmnigentBase):
     """
     SQLAlchemy model for the ``scheduled_tasks`` table.
@@ -2216,6 +2754,12 @@ class SqlScheduledTask(OmnigentBase):
     # The saved workflow every run starts as a run of. Relates to workflows.id.
     # No DB foreign key (Rule R032).
     workflow_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    # The project role each run takes the persona of, in a fresh side chat of the
+    # role's current session. Relates to project_identities.id. No DB foreign key.
+    project_identity_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    # How long after a firing missed while the pinned host was offline the task
+    # still runs it once, when the host is back. NULL = a missed firing stays missed.
+    catch_up_window_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Stable int code: automation=1, reminder=2, timer=3. Defaults to automation so
     # existing tasks keep listing as automations.
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
@@ -2264,6 +2808,8 @@ class SqlScheduledTask(OmnigentBase):
         ),
         # Pages one agent's tasks across owners, e.g. every proactive-agent task.
         Index("ix_scheduled_tasks_agent", "workspace_id", "agent_id", "id"),
+        # Finds the tasks that catch up missed runs.
+        Index("ix_scheduled_tasks_catch_up", "catch_up_window_seconds", "workspace_id", "id"),
     )
 
 

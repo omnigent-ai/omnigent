@@ -173,6 +173,9 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
         )
         store.set_session_usage(child.id, {"total_cost_usd": 1.0})
 
+    # The tree reads ids and usage in one go up to a size limit; below it, the full
+    # paged listing (and its restart on a dead cursor) is what's under test.
+    monkeypatch.setattr(builder, "_USAGE_TREE_READ_LIMIT", 10)
     proxy = _DeleteCursorBetweenPages(store)
     usage = load_session_usage(root.id, proxy)
 

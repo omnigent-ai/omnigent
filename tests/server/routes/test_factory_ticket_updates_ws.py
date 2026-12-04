@@ -42,7 +42,7 @@ def board(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
         project, actor_user_id=ALICE, changes={"enabled": True}
     )
     response = client.post(
-        f"/v1/projects/{project}/tickets", json={"title": "Slow page"}, headers=AS_ALICE
+        f"/v1/projects/{project}/factory/tickets", json={"title": "Slow page"}, headers=AS_ALICE
     )
     assert response.status_code == 200, response.text
     ticket = response.json()["id"]
@@ -103,7 +103,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
             )
         else:
             response = client.post(
-                f"/v1/projects/{project}/tickets/{ticket}/comments",
+                f"/v1/projects/{project}/factory/tickets/{ticket}/comments",
                 json={"text": "Local write"},
                 headers=AS_ALICE,
             )
@@ -221,7 +221,7 @@ def test_watch_after_rollout_and_session_only_watch_preserves_tickets(
         deadline = time.monotonic() + 15
         assert (
             client.post(
-                f"/v1/projects/{project}/tickets/{ticket}/comments",
+                f"/v1/projects/{project}/factory/tickets/{ticket}/comments",
                 json={"text": "Still watching"},
                 headers=AS_ALICE,
             ).status_code

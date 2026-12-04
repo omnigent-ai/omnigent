@@ -27,6 +27,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
+from omnigent.server.app import DEFAULT_HOST_INSTALL_SPEC
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
 from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -244,6 +245,52 @@ def _build_liveness_app(
 
 
 @pytest.mark.asyncio
+async def test_health_reuses_liveness_reads_briefly_but_sees_this_servers_tunnels_at_once(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tunnel dropping here shows on the next poll; a host going stale within the TTL."""
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setenv("OMNIGENT_HEALTH_LIVENESS_TTL_S", "1.5")
+    wired = _build_liveness_app(db_uri, tmp_path)
+    host = "2fd786c75c03cfbbec099a6820c08b62"
+    conv = wired.conversation_store.create_conversation(
+        runner_id="rnr_flip", host_id=host, workspace="/tmp/ws"
+    )
+    _register_live_runner(wired.app, "rnr_flip")
+    reads: list[list[str]] = []
+    read_connectivity = wired.conversation_store.get_session_connectivity
+
+    def counted(ids: list[str]) -> Any:
+        reads.append(ids)
+        return read_connectivity(ids)
+
+    monkeypatch.setattr(wired.conversation_store, "get_session_connectivity", counted)
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+
+        async def poll() -> dict[str, Any]:
+            resp = await c.get(f"/health?session_ids={conv.id}")
+            assert resp.status_code == 200
+            return resp.json()["sessions"][conv.id]
+
+        first = await poll()
+        assert (first["runner_online"], first["host_online"]) == (True, True)
+        wired.app.state.tunnel_registry.deregister("rnr_flip")
+        dropped = await poll()
+        assert dropped["runner_online"] is False
+        assert len(reads) == 1  # the second poll reused the row
+
+        HostStore(db_uri).set_offline(host)
+        assert (await poll())["host_online"] is True  # still within the TTL
+        await asyncio.sleep(1.6)  # custom-lint: disable=sleep-then-assert -- outlasts the TTL
+        assert (await poll())["host_online"] is False
+        assert len(reads) == 2
+
+
+@pytest.mark.asyncio
 async def test_health_batch_reports_strict_runner_and_host_liveness(
     db_uri: str,
     tmp_path: Path,
@@ -326,6 +373,7 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "runner_online": True,
         "host_online": None,
         "host_version": None,
+        "host_project_tools": None,
     }
     # (b) Dead runner, live host: strict runner_online is False (no
     # host-relaunch optimism), but host_online surfaces the live host so
@@ -335,18 +383,21 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "runner_online": False,
         "host_online": True,
         "host_version": None,
+        "host_project_tools": None,
     }
     # (c) Dead runner, offline host ⇒ both False.
     assert sessions[runner_down_host_down.id] == {
         "runner_online": False,
         "host_online": False,
         "host_version": None,
+        "host_project_tools": None,
     }
     # (d) Dead runner, no host ⇒ runner_online False, host_online None.
     assert sessions[runner_down_no_host.id] == {
         "runner_online": False,
         "host_online": None,
         "host_version": None,
+        "host_project_tools": None,
     }
     # Stopped + live host: NOT special-cased — reads exactly like (b). If
     # this regressed to False/True-with-stopped-collapse, the stopped marker
@@ -355,12 +406,14 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "runner_online": False,
         "host_online": True,
         "host_version": None,
+        "host_project_tools": None,
     }
     # Unknown id (no conversation row) ⇒ reachable, no host.
     assert sessions["fee171f70cf25c4cff8203046e727fd4"] == {
         "runner_online": True,
         "host_online": None,
         "host_version": None,
+        "host_project_tools": None,
     }
 
 
@@ -400,6 +453,7 @@ async def test_health_single_session_reports_both_liveness_fields(
         "runner_online": False,
         "host_online": True,
         "host_version": None,
+        "host_project_tools": None,
     }
 
 
@@ -440,12 +494,101 @@ async def test_health_reports_host_version_from_live_registry(
 
     assert resp.status_code == 200
     # host_online True (DB store) AND host_version from the live registry.
+    # The hello advertised no project_tools, so the session gets an update hint.
     assert resp.json()["session"] == {
         "id": conv.id,
         "runner_online": False,
         "host_online": True,
         "host_version": "9.9.9-test",
+        "host_project_tools": False,
+        "host_install_spec": DEFAULT_HOST_INSTALL_SPEC,
     }
+
+
+@pytest.mark.asyncio
+async def test_health_reports_whether_the_host_relays_project_tools(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host advertising ``project_tools`` needs no update; an older one gets the install spec."""
+    from omnigent.host.frames import CAP_PROJECT_TOOLS, HostHelloFrame
+
+    monkeypatch.setenv(
+        "OMNIGENT_HOST_INSTALL_SPEC", "git+https://git.example.com/omnigent.git@build"
+    )
+    wired = _build_liveness_app(db_uri, tmp_path)
+    registry = wired.app.state.host_registry
+    registry.register(
+        "2fd786c75c03cfbbec099a6820c08b62",
+        _StubWebSocket(),
+        HostHelloFrame(
+            version="9.9.9", frame_protocol_version=1, name="new", capabilities=[CAP_PROJECT_TOOLS]
+        ),
+        "alice@example.com",
+    )
+    current = wired.conversation_store.create_conversation(
+        runner_id="rnr_a", host_id="2fd786c75c03cfbbec099a6820c08b62", workspace="/tmp/ws"
+    )
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        single = (await c.get(f"/health?session_id={current.id}")).json()["session"]
+        batch = (await c.get(f"/health?session_ids={current.id}")).json()["sessions"]
+    assert single["host_project_tools"] is True and "host_install_spec" not in single
+    assert batch[current.id]["host_project_tools"] is True
+
+    registry.register(
+        "2fd786c75c03cfbbec099a6820c08b62",
+        _StubWebSocket(),
+        HostHelloFrame(version="0.23.0", frame_protocol_version=1, name="old"),
+        "alice@example.com",
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        single = (await c.get(f"/health?session_id={current.id}")).json()["session"]
+    assert single["host_project_tools"] is False
+    assert single["host_install_spec"] == "git+https://git.example.com/omnigent.git@build"
+
+
+@pytest.mark.asyncio
+async def test_host_update_names_the_install_spec_only_when_needed(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """``/v1/sessions/{id}/host-update`` asks for an update only for a host without the tools."""
+    from omnigent.host.frames import CAP_PROJECT_TOOLS, HostHelloFrame
+
+    wired = _build_liveness_app(db_uri, tmp_path)
+    registry = wired.app.state.host_registry
+    conv = wired.conversation_store.create_conversation(
+        runner_id="rnr_a", host_id="2fd786c75c03cfbbec099a6820c08b62", workspace="/tmp/ws"
+    )
+    transport = httpx.ASGITransport(app=wired.app)
+
+    def connect(capabilities: list[str]) -> None:
+        registry.register(
+            "2fd786c75c03cfbbec099a6820c08b62",
+            _StubWebSocket(),
+            HostHelloFrame(
+                version="0.24.0.dev0",
+                frame_protocol_version=1,
+                name="laptop",
+                capabilities=capabilities,
+            ),
+            None,
+        )
+
+    connect([])
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        old = (await c.get(f"/v1/sessions/{conv.id}/host-update")).json()
+    assert old == {
+        "needed": True,
+        "host_id": "2fd786c75c03cfbbec099a6820c08b62",
+        "host_version": "0.24.0.dev0",
+        "install_spec": DEFAULT_HOST_INSTALL_SPEC,
+    }
+    connect([CAP_PROJECT_TOOLS])
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        new = (await c.get(f"/v1/sessions/{conv.id}/host-update")).json()
+    assert new["needed"] is False and new["install_spec"] is None
 
 
 @pytest.mark.asyncio
@@ -2246,13 +2389,16 @@ def test_ensure_default_debby_agent_skips_when_bundle_absent(
 
 @pytest.mark.parametrize(
     "seeder",
-    [server_app._ensure_default_polly_agent, server_app._ensure_default_debby_agent],
+    [
+        server_app._ensure_default_polly_agent,
+        server_app._ensure_default_debby_agent,
+    ],
     ids=["polly", "debby"],
 )
 def test_bundle_agent_seeders_skip_when_not_allowlisted(
     seed_stores: _SeedStores, seeder: Callable[..., frozenset[str]]
 ) -> None:
-    """Polly and Debby are gated like the native rows and still return their name."""
+    """Bundle agents honor the allowlist and still return their reserved name."""
     (name,) = seeder(
         seed_stores.agent_store, seed_stores.artifact_store, seed_stores.agent_cache, frozenset()
     )
@@ -2393,6 +2539,8 @@ def test_ensure_default_agents_allowlist_recognizes_every_packaged_name(
     stores = (seed_stores.agent_store, seed_stores.artifact_store, seed_stores.agent_cache)
     monkeypatch.setenv(SEEDED_AGENTS_ENV, "")
     packaged = server_app._ensure_default_agents(*stores)
+    assert "claude-native-ui" in packaged
+    assert "maestro" not in packaged
 
     def seeded() -> set[str]:
         # The proactive agent is seeded outside the allowlist and never listed.
@@ -2400,6 +2548,7 @@ def test_ensure_default_agents_allowlist_recognizes_every_packaged_name(
         return {a.name for a in rows} - {PROACTIVE_AGENT_NAME}
 
     assert seeded() <= packaged
+    assert seed_stores.agent_store.get_by_name("maestro") is None
 
     monkeypatch.setenv(SEEDED_AGENTS_ENV, ",".join(sorted(packaged)))
     assert server_app._ensure_default_agents(*stores) == frozenset()

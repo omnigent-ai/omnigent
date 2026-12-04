@@ -1,3 +1,4 @@
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -244,6 +245,12 @@ import {
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
+import { reuseCreationAttempt, type CreationAttempt } from "@/lib/creationAttempt";
+import type { ProjectTicket } from "@/lib/projectTicketsApi";
+import { AgentChatIdentity } from "@/components/chat/AgentChatIdentity";
+import { firstAvailableNativeAgent } from "@/projectHome/projectAgentDefaults";
+import { leadManualModeLaunchArgs, withoutApprovalSkippingModes } from "@/lib/roleSessionModes";
+import { useLaunchModelOptions } from "@/hooks/useLaunchModelOptions";
 import {
   onProjectLaunchDefaultsCleared,
   readProjectLaunchDefaults,
@@ -320,12 +327,14 @@ import {
 } from "@/lib/nativeCodingAgents";
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
+  CLAUDE_NATIVE_INITIAL_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import {
   AGY_NATIVE_DEFAULT_SKIP_MODE,
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
+  APPROVAL_SKIPPING_PERMISSION_MODES,
   AUTO_PERMISSION_MODE,
   nativePermissionOptions,
   CODEX_NATIVE_APPROVAL_MODES,
@@ -333,6 +342,7 @@ import {
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
   CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+  CODEX_NATIVE_INITIAL_APPROVAL_MODE,
   CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -449,7 +459,11 @@ import { panelAllowsHost, panelDestinations } from "./floatingComposer/panelDest
 import { buildAgentBundle, type AgentBundleInput } from "@/lib/agentBundle";
 import { installAgentBundle } from "@/lib/agentsApi";
 import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
-import { promoteSessionDraft, recoverFailedSessionDraft } from "@/lib/sessionDrafts";
+import {
+  promoteSessionDraft,
+  recoverFailedSessionDraft,
+  type SessionDraft,
+} from "@/lib/sessionDrafts";
 import {
   NEW_SESSION_HANDOFF_PARAM,
   forgetNewSessionHandoff,
@@ -567,7 +581,7 @@ export function resolveThisMachineHostId(
   return serverIsLocal && onlineHostIds.length === 1 ? onlineHostIds[0] : null;
 }
 
-function HostOption({
+export function HostOption({
   host,
   displayName = host.name,
   subtitle,
@@ -2191,6 +2205,11 @@ export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
+  mainCreation?: CreationAttempt & {
+    provisional: ReturnType<typeof newTempConversation>;
+    managedHostId?: string;
+    bundle?: File;
+  };
 }
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
@@ -2331,11 +2350,23 @@ export function NewChatLandingScreen({
   projectName,
   onSessionStarted,
   onClose,
-}: { projectName?: string; onSessionStarted?: () => void; onClose?: () => void } = {}) {
+  onMainSessionConflict,
+  projectMainSession,
+  ticketContext,
+}: {
+  projectName?: string;
+  onSessionStarted?: () => void | Promise<unknown>;
+  onClose?: () => void;
+  onMainSessionConflict?: (
+    draft: Pick<SessionDraft, "text" | "files" | "mentions">,
+  ) => Promise<boolean>;
+  projectMainSession?: { projectId: string; expectedMainSessionId: string | null };
+  ticketContext?: Pick<ProjectTicket, "id" | "project_id" | "title">;
+} = {}) {
   const floating = useComposerPresentation().kind === "floating";
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const siblingSourceId = params.get("sibling");
+  const siblingSourceId = projectMainSession ? null : params.get("sibling");
   const info = useServerInfo();
   const supportsNested = info !== "loading" && info.sibling_sessions === true;
   const source = useQuery({
@@ -2372,12 +2403,19 @@ export function NewChatLandingScreen({
     );
   const content = (
     <NewChatLandingContent
-      key={siblingSourceId ?? "standalone"}
+      key={
+        projectMainSession
+          ? `main:${projectMainSession.projectId}`
+          : (siblingSourceId ?? "standalone")
+      }
       siblingSourceId={siblingSourceId}
       siblingSource={source.data}
       projectHomeName={projectName}
       onSessionStarted={onSessionStarted}
       onClose={onClose}
+      onMainSessionConflict={onMainSessionConflict}
+      projectMainSession={projectMainSession}
+      ticketContext={ticketContext}
     />
   );
   // The panel is a desktop window narrower than the mobile breakpoint by design.
@@ -2394,16 +2432,27 @@ function NewChatLandingContent({
   projectHomeName,
   onSessionStarted,
   onClose,
+  onMainSessionConflict,
+  projectMainSession,
+  ticketContext,
 }: {
   siblingSourceId: string | null;
   siblingSource?: Awaited<ReturnType<typeof getSessionSlim>>;
   projectHomeName?: string;
-  onSessionStarted?: () => void;
+  onSessionStarted?: () => void | Promise<unknown>;
   onClose?: () => void;
+  onMainSessionConflict?: (
+    draft: Pick<SessionDraft, "text" | "files" | "mentions">,
+  ) => Promise<boolean>;
+  projectMainSession?: { projectId: string; expectedMainSessionId: string | null };
+  ticketContext?: Pick<ProjectTicket, "id" | "project_id" | "title">;
 }) {
   const [draftState] = useState<LandingDraftState>(() => {
-    const state = landingDrafts.get(siblingSourceId) ?? { draft: null, revision: 0 };
-    landingDrafts.set(siblingSourceId, state);
+    const key = projectMainSession
+      ? `main:${getOmnigentServerIdentity()}:${getCurrentUserId()}:${projectMainSession.projectId}`
+      : siblingSourceId;
+    const state = landingDrafts.get(key) ?? { draft: null, revision: 0 };
+    landingDrafts.set(key, state);
     return state;
   });
   const landingDraft = draftState.draft;
@@ -2471,10 +2520,11 @@ function NewChatLandingContent({
   const { data: projectList, isLoading: projectListLoading } = useProjects();
   const configProjectId = useMemo(
     () =>
-      projectParam !== ""
+      projectMainSession?.projectId ??
+      (projectParam !== ""
         ? ((projectList ?? []).find((p) => p.name === projectParam)?.id ?? null)
-        : null,
-    [projectList, projectParam],
+        : null),
+    [projectList, projectParam, projectMainSession?.projectId],
   );
   const { data: storedProjectConfig, isLoading: projectConfigLoading } =
     useProjectConfig(configProjectId);
@@ -2528,7 +2578,11 @@ function NewChatLandingContent({
           repository: projectRepository(c.repository),
         }
       : {};
-    return withProjectLaunchDefaults(stored, projectLaunch);
+    const resolved = withProjectLaunchDefaults(stored, projectLaunch);
+    // A replacement defaults to an available native agent, not the general last agent.
+    return projectMainSession
+      ? { ...resolved, agentId: undefined, launchAgentId: undefined }
+      : resolved;
   }, [
     projectParam,
     projectListLoading,
@@ -2536,6 +2590,7 @@ function NewChatLandingContent({
     projectConfigLoading,
     storedProjectConfig,
     projectLaunch,
+    projectMainSession,
   ]);
 
   // Preserve a configured agent through name deduplication when it is in the
@@ -2635,28 +2690,31 @@ function NewChatLandingContent({
   // visit (or a plain one) must not beat THIS visit's project defaults —
   // strip them so the prefill machine (fill-empty-only) can seed. Read once
   // per mount; only the lazy state initializers below consume it.
-  const restoredDraft: LandingDraft | null =
-    landingDraft === null || landingDraft.project === projectParam
-      ? landingDraft
-      : {
-          ...landingDraft,
-          pickedAgentId: null,
-          pickedHarness: null,
-          selectedHostId: null,
-          sandboxSelected: false,
-          sandboxProvider: null,
-          sandboxProfile: null,
-          // The repo inputs compose the managed create's workspace string, so
-          // they are location state too — keeping them would clone another
-          // project's repository into this project's sandbox.
-          sandboxRepoSelections: [],
-          workspace: "",
-          branchName: "",
-          // The branch may be the worktree-default's auto-seed, generated for
-          // the other visit's workspace — drop the marker with it so the
-          // seed/retract machinery starts clean for this visit.
-          autoSeededBranch: "",
-        };
+  const restoredDraft = useMemo<LandingDraft | null>(
+    () =>
+      landingDraft === null || landingDraft.project === projectParam
+        ? landingDraft
+        : {
+            ...landingDraft,
+            pickedAgentId: null,
+            pickedHarness: null,
+            selectedHostId: null,
+            sandboxSelected: false,
+            sandboxProvider: null,
+            sandboxProfile: null,
+            // The repo inputs compose the managed create's workspace string, so
+            // they are location state too — keeping them would clone another
+            // project's repository into this project's sandbox.
+            sandboxRepoSelections: [],
+            workspace: "",
+            branchName: "",
+            // The branch may be the worktree-default's auto-seed, generated for
+            // the other visit's workspace — drop the marker with it so the
+            // seed/retract machinery starts clean for this visit.
+            autoSeededBranch: "",
+          },
+    [landingDraft, projectParam],
+  );
 
   // Restore from storage only without a parked draft. A parked draft with the
   // same text takes over cleanup of the kept copy; a different one (e.g. a
@@ -2702,6 +2760,17 @@ function NewChatLandingContent({
   const messageBeforeLinkRef = useRef<string | null>(
     handoff === null && linkedPrompt?.trim() ? (restoredDraft?.message ?? "") : null,
   );
+  const addedTicket = useRef<string | null>(null);
+  useEffect(() => {
+    if (!ticketContext || addedTicket.current === ticketContext.id) return;
+    addedTicket.current = ticketContext.id;
+    const reference = `Ticket ID: ${ticketContext.id}\n> Project ID: ${ticketContext.project_id}`;
+    setMessage((current) =>
+      current.includes(reference)
+        ? current
+        : `${current}${current ? "\n\n" : ""}> ${ticketContext.title}\n> ${reference}\n\n`,
+    );
+  }, [ticketContext]);
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
   // The link last taken: React's development replay of this effect, before the link's query is
@@ -3712,6 +3781,9 @@ function NewChatLandingContent({
     pickedAgentId !== PENDING_AGENT_ID &&
     !agentList.some((a) => a.id === pickedAgentId);
   const selectedHost = allHosts.find((host) => host.host_id === selectedHostId);
+  const mainDefaultAgent = projectMainSession
+    ? firstAvailableNativeAgent(agentList, sandboxSelected ? undefined : selectedHost)
+    : undefined;
   // Readiness is meaningful only for a connected host; managed sandboxes
   // provision their own tooling and should not drive fallback warnings.
   const harnessWarningHost = !sandboxSelected ? selectedHost : undefined;
@@ -3748,9 +3820,11 @@ function NewChatLandingContent({
               agentList.some((agent) => agent.id === cachedPickerOptions?.agent.id)
             ? cachedPickerOptions!.agent.id
             : // No remembered pick: use the configured default, else the first agent.
-              (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
-              agentList[0]?.id ??
-              null);
+              projectMainSession
+              ? (mainDefaultAgent?.id ?? null)
+              : (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
+                agentList[0]?.id ??
+                null);
   const effectiveAgentId = automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId;
   // The remembered agent is not one this deployment offers, so the configured
   // default runs in its place. Drives the harness re-seed below: an override
@@ -3779,6 +3853,24 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
+  const mainSdkHarness =
+    projectMainSession &&
+    !sandboxSelected &&
+    !isAutoHarness(pickedHarness) &&
+    selectedNativeHarness === null &&
+    selectedAgent?.harness &&
+    selectedAgent.harness in brainHarnessLabelsAll
+      ? (pickedHarness ?? selectedAgent.harness)
+      : null;
+  const mainSdkModels = useLaunchModelOptions({
+    host: selectedHost,
+    sandbox: false,
+    provider: null,
+    harness: mainSdkHarness,
+    agentId: effectiveAgentId,
+    model: pickedModel,
+    enabled: mainSdkHarness !== null,
+  });
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4045,6 +4137,19 @@ function NewChatLandingContent({
       selectedAgent?.harness != null &&
       selectedAgent.harness in brainHarnessLabelsAll);
   const configSummary = useMemo((): { label: string; value: string }[] => {
+    if (mainSdkHarness !== null) {
+      const model = mainSdkModels.models.find((option) => option.id === pickedModel);
+      return [
+        { label: "SDK", value: brainHarnessLabelsAll[mainSdkHarness] ?? mainSdkHarness },
+        {
+          label: "Model",
+          value: model
+            ? nativeModelLabel(model)
+            : pickedModel || defaultModelLabel(mainSdkModels.models),
+        },
+        ...(pickedEffort ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }] : []),
+      ];
+    }
     const sourceRows = (options: readonly NativeModelOption[]) => {
       if (routingOn) return [];
       if (sandboxHasModelCatalog && sandboxModels.data?.provider_label) {
@@ -4173,6 +4278,8 @@ function NewChatLandingContent({
     }
     return routingRow;
   }, [
+    mainSdkHarness,
+    mainSdkModels.models,
     sandboxHasModelCatalog,
     sandboxCatalog,
     sandboxModels.data?.provider_label,
@@ -4210,18 +4317,22 @@ function NewChatLandingContent({
   const permissionConfigRow = configSummary.find(
     (row) => row.label === "Permission mode" || row.label === "Mode",
   );
-  const pickerModelOptions: readonly NativeModelOption[] = sandboxHasModelCatalog
-    ? (sandboxCatalog ?? [])
-    : supportsPermissionMode
-      ? claudeModelOptions
-      : selectedNativeHarness === "devin-native"
-        ? devinModelOptions
-        : selectedNativeHarness === "pi-native"
-          ? piModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+  const pickerModelOptions: readonly NativeModelOption[] =
+    mainSdkHarness !== null
+      ? mainSdkModels.models
+      : sandboxHasModelCatalog
+        ? (sandboxCatalog ?? [])
+        : supportsPermissionMode
+          ? claudeModelOptions
+          : selectedNativeHarness === "devin-native"
+            ? devinModelOptions
+            : selectedNativeHarness === "pi-native"
+              ? piModelOptions
+              : selectedNativeHarness === "codex-native"
+                ? codexModelOptions
+                : [];
   const pickerModelsLoading =
+    mainSdkModels.loading ||
     sandboxCatalogPending ||
     (!sandboxSelected &&
       selectedHostId !== null &&
@@ -4234,20 +4345,25 @@ function NewChatLandingContent({
             : selectedNativeHarness === "devin-native"
               ? hostDevinModelsLoading
               : false));
-  const pickerModelsError = sandboxSelected
-    ? sandboxCatalogError || sandboxDefaultCatalogError
-      ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
-      : null
-    : selectedNativeHarness === "claude-native"
-      ? hostClaudeModelsError
-      : selectedNativeHarness === "codex-native"
-        ? hostCodexModelsError
-        : selectedNativeHarness === "devin-native"
-          ? hostDevinModelsError
-          : null;
+  const pickerModelsError =
+    mainSdkHarness !== null
+      ? mainSdkModels.error
+      : sandboxSelected
+        ? sandboxCatalogError || sandboxDefaultCatalogError
+          ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
+          : null
+        : selectedNativeHarness === "claude-native"
+          ? hostClaudeModelsError
+          : selectedNativeHarness === "codex-native"
+            ? hostCodexModelsError
+            : selectedNativeHarness === "devin-native"
+              ? hostDevinModelsError
+              : null;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
-    : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
+    : mainSdkHarness !== null
+      ? selectedHost?.status === "online"
+      : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
     harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
@@ -4364,12 +4480,15 @@ function NewChatLandingContent({
   }, [pickerCacheKey, pickerLoading, permissionPreview]);
   const visiblePermissionRow =
     pickerLoading && !interactiveWhileLoading ? cachedPermission?.row : permissionConfigRow;
-  const pickerEffortOptions = sandboxDefaultModelsEnabled
-    ? sandboxEffortLevels(pickerModelOptions, pickedModel).map((value) => ({
-        value,
-        label: normalizeEffortLabel(value),
-      }))
-    : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
+  const pickerEffortOptions =
+    mainSdkHarness !== null
+      ? mainSdkModels.efforts
+      : sandboxDefaultModelsEnabled
+        ? sandboxEffortLevels(pickerModelOptions, pickedModel).map((value) => ({
+            value,
+            label: normalizeEffortLabel(value),
+          }))
+        : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
   const rememberPickerOptions = (harness: string, options: HarnessOptions) => {
     const picked = pickedOptionKeysRef.current.get(harness) ?? new Set<string>();
     for (const key of Object.keys(options)) picked.add(key);
@@ -4390,7 +4509,7 @@ function NewChatLandingContent({
   };
   const selectPickerModel = (model: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      mainSdkHarness ?? selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     // Every model-picker commit also settles the effort (routing and Fusion clear it).
     userPickedModelRef.current = true;
@@ -4417,6 +4536,17 @@ function NewChatLandingContent({
       return;
     }
     const picked = model === MODEL_SELECT_DEFAULT ? "" : model;
+    if (mainSdkHarness !== null) {
+      const effort = mainSdkModels
+        .effortsForModel(picked)
+        .some((option) => option.value === pickedEffort)
+        ? pickedEffort
+        : "";
+      setPickedModel(picked);
+      setPickedEffort(effort);
+      rememberPickerOptions(mainSdkHarness, { model: picked, effort });
+      return;
+    }
     // Gateway catalogs carry no default row, so Default keeps no effort.
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
@@ -4437,7 +4567,7 @@ function NewChatLandingContent({
   };
   const selectPickerEffort = (effort: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      mainSdkHarness ?? selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     const picked = effort === EFFORT_SELECT_NONE ? "" : effort;
     userPickedEffortRef.current = true;
@@ -4495,6 +4625,7 @@ function NewChatLandingContent({
   // "Models unavailable" and offers no harness Default row.
   const sandboxOffersHarnessDefault = sandboxUsesHarnessDefault && !routingOn;
   const modelSection: ComposerConfigSection | undefined =
+    mainSdkHarness !== null ||
     sandboxHasModelCatalog ||
     supportsModelPicker ||
     supportsPermissionMode ||
@@ -4529,7 +4660,8 @@ function NewChatLandingContent({
           ),
           choices: [
             // Default can't launch once the provider rules the harness out.
-            ...((sandboxDefaultModelsEnabled && !sandboxSelectedUnsupported) ||
+            ...(mainSdkHarness !== null ||
+            (sandboxDefaultModelsEnabled && !sandboxSelectedUnsupported) ||
             (!sandboxInferenceConfigured &&
               (pickerModelOptions.length > 0 || sandboxOffersHarnessDefault) &&
               !pickerModelOptions.some((option) => option.isDefault))
@@ -4730,9 +4862,12 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
+  // A Lead never offers a mode that skips approvals; auto is the most hands-off.
   const directModeOptions = smartRoutingHarnessSelected
     ? []
-    : nativePermissionOptions(selectedNativeHarness);
+    : projectMainSession
+      ? withoutApprovalSkippingModes(nativePermissionOptions(selectedNativeHarness))
+      : nativePermissionOptions(selectedNativeHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -4776,6 +4911,44 @@ function NewChatLandingContent({
   const userPickedModelRef = useRef(false);
   // Same guard for an explicit effort pick against the project's default effort.
   const userPickedEffortRef = useRef(false);
+  const mainSdkSeed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!mainSdkHarness) {
+      mainSdkSeed.current = null;
+      return;
+    }
+    if (projectConfigLoading) return;
+    const key = `${effectiveAgentId}:${mainSdkHarness}`;
+    if (mainSdkSeed.current === key) return;
+    const restore =
+      mainSdkSeed.current === null &&
+      restoredDraft?.pickedAgentId === effectiveAgentId &&
+      restoredDraft.pickedHarness === pickedHarness;
+    mainSdkSeed.current = key;
+    const saved = readRememberedHarnessOptions(mainSdkHarness);
+    const projectMatches =
+      storedProjectConfig?.harness === mainSdkHarness &&
+      (!storedProjectConfig.agent_id || storedProjectConfig.agent_id === effectiveAgentId);
+    setPickedModel(
+      restore
+        ? restoredDraft.pickedModel
+        : ((projectMatches ? storedProjectConfig.model : undefined) ?? saved.model ?? ""),
+    );
+    setPickedEffort(
+      restore
+        ? restoredDraft.pickedEffort
+        : ((projectMatches ? storedProjectConfig.effort : undefined) ?? saved.effort ?? ""),
+    );
+  }, [
+    mainSdkHarness,
+    effectiveAgentId,
+    pickedHarness,
+    projectConfigLoading,
+    storedProjectConfig,
+    readRememberedHarnessOptions,
+    setPickedModel,
+    restoredDraft,
+  ]);
   useEffect(() => {
     const prev = prevAgentIdRef.current;
     prevAgentIdRef.current = effectiveAgentId;
@@ -4843,10 +5016,34 @@ function NewChatLandingContent({
       pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === selectedNativeHarness
         ? pickerEdits.options
         : {};
-    const stored = {
+    const draftModes: Record<string, string> = restoredDraft
+      ? {
+          "claude-native": restoredDraft.permissionMode,
+          "codex-native": restoredDraft.bypassSandbox
+            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+            : restoredDraft.approvalMode,
+          "cursor-native": restoredDraft.cursorExecMode,
+          "antigravity-native": restoredDraft.agySkipMode,
+          "devin-native": restoredDraft.devinPermissionMode,
+        }
+      : {};
+    const orchestratorMode =
+      restoredDraft?.pickedAgentId === effectiveAgentId
+        ? draftModes[selectedNativeHarness]
+        : undefined;
+    const stored: HarnessOptions = {
       ...readRememberedHarnessOptions(selectedNativeHarness),
+      // A Lead starts in its harness's default mode unless its draft chose one.
+      ...(projectMainSession && !pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode")
+        ? { mode: orchestratorMode }
+        : {}),
       ...editedOptions,
     };
+    // A Lead never starts in a mode that skips approvals, even a restored one.
+    const leadSkipsApproval =
+      projectMainSession &&
+      stored.mode != null &&
+      APPROVAL_SKIPPING_PERMISSION_MODES.has(stored.mode);
     // Resolve the mode to the stored value when it's still valid for this
     // harness, else the harness default. The else branch must RESET (not
     // early-return) because codex-native and opencode-native share the single
@@ -4855,7 +5052,9 @@ function NewChatLandingContent({
     // OpenCode — and flow into the launch args unchanged. A stale value not in
     // the current list resolves to the default for the same reason.
     const resolve = (modes: readonly { value: string }[], dflt: string) =>
-      stored.mode != null && modes.some((m) => m.value === stored.mode) ? stored.mode : dflt;
+      stored.mode != null && !leadSkipsApproval && modes.some((m) => m.value === stored.mode)
+        ? stored.mode
+        : dflt;
     // A remembered "route every turn" outranks a remembered concrete model: the
     // two are mutually exclusive, and sending both makes the server treat the
     // session as model-pinned and never route. Read from storage (not state) so
@@ -4905,8 +5104,9 @@ function NewChatLandingContent({
       );
     }
     if (supportsPermissionMode) {
+      // With no pick remembered, a new session starts in Auto.
       setPermissionMode(
-        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_INITIAL_PERMISSION_MODE),
       );
       // The model + effort picker remembers its own last pick (same per-harness
       // snapshot the mode knob uses), validated against the current vocab. With
@@ -4931,9 +5131,19 @@ function NewChatLandingContent({
     } else if (supportsApprovalMode) {
       setBypassSandbox(
         selectedNativeHarness === "codex-native" &&
+          !leadSkipsApproval &&
           stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
       );
-      setApprovalMode(resolve(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE));
+      // With no pick remembered, a new Codex session starts in its auto preset. OpenCode
+      // shares these presets but has no auto mode.
+      setApprovalMode(
+        resolve(
+          CODEX_NATIVE_APPROVAL_MODES,
+          selectedNativeHarness === "codex-native"
+            ? CODEX_NATIVE_INITIAL_APPROVAL_MODE
+            : CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+        ),
+      );
       // A remembered routing "on" outranks a remembered concrete model, and
       // also drops any model/effort left in the shared state (e.g. seeded for
       // Claude Code before the harness switch).
@@ -4982,6 +5192,8 @@ function NewChatLandingContent({
     piModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
+    projectMainSession,
+    restoredDraft,
     readRememberedHarnessOptions,
   ]);
   useEffect(() => {
@@ -5400,7 +5612,7 @@ function NewChatLandingContent({
       sandboxSelected,
       managedSandboxesEnabled,
       selectedHostId,
-      lastAgentId: readLastAgentId(),
+      lastAgentId: projectMainSession ? (mainDefaultAgent?.id ?? null) : readLastAgentId(),
       config: prefillConfig,
     });
     if (step === null) return;
@@ -5427,7 +5639,7 @@ function NewChatLandingContent({
         setPickedHarness(
           writes.agentId === projectLaunch?.agentId && projectLaunch.pickedHarness !== undefined
             ? projectLaunch.pickedHarness
-            : readLastHarness(writes.agentId),
+            : (storedProjectConfig?.harness ?? readLastHarness(writes.agentId)),
         );
         // Config-sourced seed into an empty slot (as opposed to the last-agent
         // fallback): the create omits the field until any other write flips this.
@@ -5459,6 +5671,9 @@ function NewChatLandingContent({
     projectLaunch,
     defaultSandboxProvider,
     sandboxProviderRows,
+    projectMainSession,
+    mainDefaultAgent?.id,
+    storedProjectConfig?.harness,
   ]);
 
   // Nested agents reuse their source checkout unless a new worktree is explicitly chosen.
@@ -6111,7 +6326,7 @@ function NewChatLandingContent({
     setPickerEdits(null);
     agentFromConfigRef.current = false;
     setPickedAgentId(placeholder.id);
-    writeLastAgentId(placeholder.id);
+    if (!projectMainSession) writeLastAgentId(placeholder.id);
     setPickedHarness(AUTO_NATIVE_HARNESS_ID);
     writeLastHarness(placeholder.id, AUTO_NATIVE_HARNESS_ID);
     _setCostControlMode("on");
@@ -6139,7 +6354,7 @@ function NewChatLandingContent({
     // own choice: send it with the create rather than default-filling.
     agentFromConfigRef.current = false;
     setPickedAgentId(agent.id);
-    writeLastAgentId(agent.id);
+    if (!projectMainSession) writeLastAgentId(agent.id);
     if (pickerEdits?.agentId !== agent.id) {
       setPickerEdits(
         pickerLoading
@@ -6329,6 +6544,7 @@ function NewChatLandingContent({
         ? { ...draftRef.current, message: "", files: [] }
         : draftRef.current;
     const returnedDraft = recoverFailedSessionDraft(originalDraft, temporaryConversationId);
+    draftRef.current = returnedDraft;
     if (onScreenRef.current) {
       setMessage(returnedDraft.message);
       // The draft's files were validated when the user attached them, so
@@ -6338,6 +6554,24 @@ function NewChatLandingContent({
       if (returnedDraft.mentions) resetMentions(returnedDraft.mentions);
     } else {
       writeLandingDraft(draftState, returnedDraft);
+    }
+    return returnedDraft;
+  }
+
+  async function recoverMainConflict(draft: LandingDraft) {
+    if (!onMainSessionConflict) {
+      await onSessionStarted?.();
+      return;
+    }
+    const recovered = await onMainSessionConflict({
+      text: draft.message,
+      files: draft.files,
+      mentions: draft.mentions,
+    });
+    if (recovered) {
+      submittedRef.current = true;
+      writeLandingDraft(draftState, null);
+      draftState.mainCreation = undefined;
     }
   }
 
@@ -6489,6 +6723,7 @@ function NewChatLandingContent({
         // the New-Chat selection never reaches `_auto_create_devin_terminal`
         // and Devin launches on its own config default.
         (sandboxHasModelCatalog ||
+          mainSdkHarness !== null ||
           agentSupportsModelPicker ||
           nativeAgent?.harness === "codex-native" ||
           nativeAgent?.harness === "devin-native") &&
@@ -6499,6 +6734,7 @@ function NewChatLandingContent({
         !smartRoutingHarnessSelected &&
         !routingOwnsModel &&
         (sandboxDefaultModelsEnabled ||
+          mainSdkHarness !== null ||
           agentSupportsPermissionMode ||
           selectedNativeHarness === "pi-native" ||
           nativeAgent?.harness === "codex-native" ||
@@ -6553,6 +6789,7 @@ function NewChatLandingContent({
       // (the server treats it as authoritative and only warns on mismatch).
       // The value-equality guard checks the server's config, so it also sends last-start seeds.
       const agentFromProjectConfig =
+        !projectMainSession &&
         createProjectId !== null &&
         agentFromConfigRef.current &&
         storedProjectConfig?.agent_id != null &&
@@ -6598,6 +6835,67 @@ function NewChatLandingContent({
               type: "message",
               data: { role: "user", content: [{ type: "input_text", text: initialPrompt }] },
             };
+      let mainAttempt = projectMainSession ? draftState.mainCreation : undefined;
+      if (projectMainSession) {
+        const attempt = reuseCreationAttempt(
+          mainAttempt,
+          {
+            projectMainSession,
+            draft: draftRef.current,
+            effectiveAgentId,
+            normalizedModelOverride,
+            normalizedReasoningEffort,
+            costControlOverride,
+            baseBranch,
+            pendingAgent,
+            initialPrompt,
+          },
+          files,
+        );
+        if (attempt !== mainAttempt) {
+          mainAttempt = { ...attempt, provisional: newTempConversation() };
+          draftState.mainCreation = mainAttempt;
+        }
+      }
+      const mainMetadata = projectMainSession
+        ? {
+            project_id: projectMainSession.projectId,
+            project_main_session: true,
+            expected_main_session_id: projectMainSession.expectedMainSessionId,
+            title: "Lead",
+          }
+        : {};
+      // The server starts a Lead whose args name no mode in auto, so a Lead's manual
+      // pick is named.
+      const leadManualArgs =
+        projectMainSession && !smartRoutingHarnessSelected
+          ? leadManualModeLaunchArgs({
+              claudeMode: agentSupportsPermissionMode ? permissionMode : null,
+              codexMode:
+                agentSupportsApprovalMode && nativeAgent?.harness === "codex-native"
+                  ? approvalMode
+                  : null,
+            })
+          : null;
+      const pickedModeLaunchArgs = smartRoutingHarnessSelected
+        ? undefined
+        : agentSupportsPermissionMode && permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+          ? ["--permission-mode", permissionMode]
+          : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
+            ? (CODEX_NATIVE_APPROVAL_MODES.find((mode) => mode.value === approvalMode)?.args ?? [])
+            : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
+              ? (CURSOR_NATIVE_EXEC_MODES.find((mode) => mode.value === cursorExecMode)?.args ?? [])
+              : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                ? (AGY_NATIVE_SKIP_MODES.find((mode) => mode.value === agySkipMode)?.args ?? [])
+                : agentSupportsDevinPermission &&
+                    devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+                  ? (DEVIN_NATIVE_PERMISSION_MODES.find(
+                      (mode) => mode.value === devinPermissionMode,
+                    )?.args ?? [])
+                  : projectMainSession && selectedNativeHarness !== null
+                    ? []
+                    : undefined;
+      const terminalLaunchArgs = leadManualArgs ?? pickedModeLaunchArgs;
       let data: { id: string };
       // The agent the create ran; a custom agent's id comes back from its create.
       let launchedAgentId = effectiveAgentId;
@@ -6605,7 +6903,14 @@ function NewChatLandingContent({
       if (effectiveAgentId === PENDING_AGENT_ID && pendingAgent) {
         // Custom agents upload their bundle with the session. Sibling and managed
         // creates launch server-side; ordinary connected-host creates launch below.
-        const bundle = await buildAgentBundle(pendingAgent);
+        const bundle =
+          mainAttempt?.bundle ??
+          (await buildAgentBundle(
+            projectMainSession && pickedHarness
+              ? { ...pendingAgent, harness: pickedHarness }
+              : pendingAgent,
+          ));
+        if (mainAttempt) mainAttempt.bundle = bundle;
         let bundledGitOptions: Parameters<typeof launchRunner>[3];
         if (shouldCreateWorktree) {
           bundledGitOptions = {
@@ -6615,7 +6920,17 @@ function NewChatLandingContent({
         } else if (startInExistingWorktree) {
           bundledGitOptions = { branchName: activeWorktree!.branch!, existingWorktree: true };
         }
-        const metadata: Parameters<typeof createBundledSession>[1] = { labels: createLabels };
+        const metadata: Parameters<typeof createBundledSession>[1] = {
+          labels: createLabels,
+          ...mainMetadata,
+          ...(projectMainSession
+            ? {
+                model_override: normalizedModelOverride ?? undefined,
+                reasoning_effort: normalizedReasoningEffort ?? undefined,
+                terminal_launch_args: terminalLaunchArgs,
+              }
+            : {}),
+        };
         if (siblingSourceId) metadata.sibling_source_id = siblingSourceId;
         // The new sandbox's host id, minted client-side as the JSON create does.
         const managedBundleHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
@@ -6633,7 +6948,7 @@ function NewChatLandingContent({
             metadata.git = null;
           }
           if (serverOwnsInitialInput) metadata.initial_input = initialInput;
-        } else if (siblingSourceId && selectedHostId) {
+        } else if ((siblingSourceId || projectMainSession) && selectedHostId) {
           metadata.host_id = selectedHostId;
           if (bundledGitOptions) {
             metadata.git = {
@@ -6663,11 +6978,11 @@ function NewChatLandingContent({
           // session groups under its project from its first sidebar appearance,
           // same as the JSON path (see `createLabels`).
         }
-        const bundled = await createBundledSession(
-          bundle,
-          metadata,
-          serverOwnsInitialInput ? files : [],
-        );
+        const bundled = projectMainSession
+          ? await createBundledSession(bundle, metadata, serverOwnsInitialInput ? files : [], {
+              idempotencyKey: mainAttempt!.key,
+            })
+          : await createBundledSession(bundle, metadata, serverOwnsInitialInput ? files : []);
         data = { id: bundled.id };
         createdSessionId = data.id;
         launchedAgentId = bundled.agentId ?? null;
@@ -6677,7 +6992,13 @@ function NewChatLandingContent({
         // otherwise both sandbox and computer bundled creates emit nothing. Split
         // by the picked host; interactionTelemetry completes/settles the span.
         markSessionCreated(data.id, sandboxSelected ? "sandbox" : "computer");
-        if (!siblingSourceId && !sandboxSelected && selectedHostId && workspaceTrimmed) {
+        if (
+          !siblingSourceId &&
+          !projectMainSession &&
+          !sandboxSelected &&
+          selectedHostId &&
+          workspaceTrimmed
+        ) {
           await launchRunner(selectedHostId, data.id, workspaceTrimmed, bundledGitOptions);
         }
         // Only now does the session exist for this create: a runner that failed to launch
@@ -6690,7 +7011,8 @@ function NewChatLandingContent({
         setPendingAgent(null);
       } else {
         // Normal path: bind to an existing registered agent.
-        const provisional = siblingSource ? nestedProvisional : newTempConversation();
+        const provisional =
+          mainAttempt?.provisional ?? (siblingSource ? nestedProvisional : newTempConversation());
         try {
           // The floating panel delivers the first message itself; no window shows a temp chat.
           localConv = floating
@@ -6727,8 +7049,12 @@ function NewChatLandingContent({
         const matchOwnCreate = (item: SessionListWireItem) =>
           item.parent_session_id == null &&
           item.labels?.[CLIENT_CREATE_TOKEN_LABEL] === createToken;
-        const managedHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
+        const managedHostId = sandboxSelected
+          ? (mainAttempt?.managedHostId ?? (await managedSandboxHostId(info)))
+          : undefined;
+        if (mainAttempt) mainAttempt.managedHostId = managedHostId;
         const createPayload = JSON.stringify({
+          ...mainMetadata,
           ...(siblingSourceId ? { sibling_source_id: siblingSourceId } : {}),
           ...(serverOwnsInitialInput ? { initial_input: initialInput } : {}),
           // Config-seeded agent on a `project_id` create: omitted so the
@@ -6797,22 +7123,7 @@ function NewChatLandingContent({
           },
           // Permission / approval / cursor mode → CLI flag pair, persisted as
           // terminal_launch_args. Omitted for the default and non-native agents.
-          terminal_launch_args: smartRoutingHarnessSelected
-            ? undefined
-            : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-              ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-                ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                  ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
-                    ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
-                    : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                      ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                          ?.args ?? [])
-                      : undefined,
+          terminal_launch_args: terminalLaunchArgs,
           // Model + reasoning effort, persisted on the session row before
           // the runner launches. An unselected ("") knob is omitted so the
           // harness keeps its own configured/default value.
@@ -6838,6 +7149,7 @@ function NewChatLandingContent({
         const createRequest = authenticatedFetch("/v1/sessions", {
           method: "POST",
           headers: {
+            ...(mainAttempt ? { "Idempotency-Key": mainAttempt.key } : {}),
             ...(createForm === null ? { "Content-Type": "application/json" } : {}),
             ...backgroundSessionTitlesRequestHeaders(),
             ...timezoneRequestHeaders(),
@@ -6847,10 +7159,13 @@ function NewChatLandingContent({
         // Managed launch validation continues after the row is announced, so
         // only its HTTP response can resolve the temp chat.
         const abortPush = new AbortController();
-        const pushedRow = sandboxSelected
-          ? Promise.resolve(null)
-          : nextPushedSession(matchOwnCreate, abortPush.signal);
-        const confirmed = (async (): Promise<{ id: string } | { error: string }> => {
+        const pushedRow =
+          sandboxSelected || projectMainSession
+            ? Promise.resolve(null)
+            : nextPushedSession(matchOwnCreate, abortPush.signal);
+        const confirmed = (async (): Promise<
+          { id: string } | { error: string; status: number }
+        > => {
           const response = await createRequest;
           if (!response.ok) {
             if (sandboxSelected) {
@@ -6866,7 +7181,7 @@ function NewChatLandingContent({
                 ),
               });
             }
-            return { error: await describeCreateError(response) };
+            return { error: await describeCreateError(response), status: response.status };
           }
           const created = (await response.json()) as {
             id: string;
@@ -6881,26 +7196,30 @@ function NewChatLandingContent({
         })();
         // Once the create answers, its id is authoritative — stop listening.
         void confirmed.finally(() => abortPush.abort()).catch(() => {});
-        const created = await new Promise<{ id: string } | { error: string }>((resolve, reject) => {
-          // Only a match settles this; an abort resolves null and leaves the
-          // response to decide.
-          void pushedRow.then((row) => {
-            if (row !== null) resolve({ id: row.id });
-          });
-          confirmed.then(resolve, reject);
-        });
+        const created = await new Promise<{ id: string } | { error: string; status: number }>(
+          (resolve, reject) => {
+            // Only a match settles this; an abort resolves null and leaves the
+            // response to decide.
+            void pushedRow.then((row) => {
+              if (row !== null) resolve({ id: row.id });
+            });
+            confirmed.then(resolve, reject);
+          },
+        );
         abortPush.abort();
         // A row is only written (and announced) after the create has validated
         // the workspace and agent, so winning on the push can't skip past an
         // error the user needed to see on this screen.
         if ("error" in created) {
-          returnDraftToUser(localConv?.tempConvId);
+          const returnedDraft = returnDraftToUser(localConv?.tempConvId);
           // On the navigate-first path the landing screen is unmounted, so tear
           // down the phantom chat, return to landing, and surface the error as a
           // toast (survives the remount); inline error only when still on landing.
           tearDownLocalConversation();
-          if (localConv !== null) showToast(created.error);
+          if (localConv !== null && !projectMainSession) showToast(created.error);
           else setCreateError(created.error);
+          if (returnedDraft && projectMainSession && created.status === 409)
+            await recoverMainConflict(returnedDraft);
           return;
         }
         data = { id: created.id };
@@ -6949,6 +7268,14 @@ function NewChatLandingContent({
           costControlMode,
         });
         if (launchedOptions !== null) {
+          if (
+            projectMainSession &&
+            !pickedOptionKeysRef.current.get(selectedNativeHarness ?? "")?.has("mode")
+          ) {
+            // The Orchestrator default must not become the default for ordinary sessions.
+            const { mode: _mode, ...otherOptions } = launchedOptions;
+            launchedOptions = otherOptions;
+          }
           writeHarnessOption(selectedNativeHarness, launchedOptions);
         }
       }
@@ -7074,8 +7401,9 @@ function NewChatLandingContent({
           if (!serverOwnsInitialInput)
             setPendingInitialPrompt(data.id, { text: initialPrompt, skill, files: files });
           // Only the full chat delivers a pending prompt, so the project home hands off to it.
+          // Project replacement resolves the saved session after its pointer refresh.
           if (
-            (!onProjectHome || !serverOwnsInitialInput) &&
+            (!onProjectHome || (!serverOwnsInitialInput && !projectMainSession)) &&
             onScreenRef.current &&
             window.location.href === createLocation
           ) {
@@ -7083,8 +7411,19 @@ function NewChatLandingContent({
           }
         }
       }
-      if (onProjectHome && onScreenRef.current) onSessionStarted?.();
-    } catch {
+      if (projectMainSession) draftState.mainCreation = undefined;
+      if (onProjectHome && onScreenRef.current) await onSessionStarted?.();
+    } catch (error) {
+      if (projectMainSession && createdSessionId) {
+        if (undeliveredPrompt) setPendingInitialPrompt(createdSessionId, undeliveredPrompt);
+        if (localConv) removeLocalConversation(localConv.tempConvId);
+        draftState.mainCreation = undefined;
+        void queryClient.invalidateQueries({
+          queryKey: projectQueryKey(projectMainSession.projectId),
+        });
+        showToast("Session created, but setup didn't finish. Open the session to continue.");
+        return;
+      }
       if (siblingSource && createdSessionId) {
         const stillViewing = localConv
           ? stillViewingLocalSession(localConv.tempConvId)
@@ -7104,12 +7443,24 @@ function NewChatLandingContent({
         }
         return;
       }
-      const msg = "Couldn't reach the server. Check your connection and try again.";
-      returnDraftToUser(localConv?.tempConvId);
+      const msg =
+        error instanceof Error && "status" in error
+          ? error.message
+          : "Couldn't reach the server. Check your connection and try again.";
+      const returnedDraft = returnDraftToUser(localConv?.tempConvId);
       tearDownLocalConversation();
       // Toast when the landing screen is gone (navigate-first); inline otherwise.
-      if (localConv !== null) showToast(msg);
+      if (localConv !== null && !projectMainSession) showToast(msg);
       else setCreateError(msg);
+      if (
+        returnedDraft &&
+        projectMainSession &&
+        error instanceof Error &&
+        "status" in error &&
+        error.status === 409
+      ) {
+        await recoverMainConflict(returnedDraft);
+      }
     } finally {
       if (!creationNoted) noteSessionCreationFailed(creationAttempt);
       if (createAttemptRef.current === createAttempt) {
@@ -7662,6 +8013,7 @@ function NewChatLandingContent({
           ? "min-h-0 flex-1 overflow-y-auto"
           : !onProjectHome &&
               "min-h-0 flex-1 items-stretch justify-center md:items-center md:pb-24",
+        projectMainSession && "min-h-0 flex-1 items-center justify-center px-4",
       )}
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
@@ -7677,11 +8029,19 @@ function NewChatLandingContent({
             ? "flex-1"
             : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
+          projectMainSession && "max-w-[800px] items-center",
         )}
       >
         {/* The panel has its own header, so it shows no heading. */}
         {floating ? null : onProjectHome ? (
-          isMobileViewport && workspaceControls
+          <>
+            {projectMainSession && selectedAgent && (
+              <div className="mb-8">
+                <AgentChatIdentity agent={selectedAgent} />
+              </div>
+            )}
+            {isMobileViewport && workspaceControls}
+          </>
         ) : (
           /* On phones the heading yields its height first, so a long draft cannot
             push Send below the keyboard. */

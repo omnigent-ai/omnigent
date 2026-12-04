@@ -1,4 +1,10 @@
-"""Project access: who may open a project, and at which level.
+"""Project access: membership, and who may open a project at which level.
+
+A project's owner, ``projects.user_id``, may share it with users as a ``member``
+or a ``manager``; a Manager may also invite and remove ordinary members.
+Everything else owner-only stays with the owner. The helpers here are shared by
+the project, ticket, conversation and permission stores so every gate agrees on
+who may open a project and the sessions filed in it.
 
 A :class:`ProjectAccessProvider` answers project-level access questions for the
 Factory project work: a caller's level on a project, the projects shared with a
@@ -25,11 +31,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import Generic, Literal, Protocol, TypeVar, runtime_checkable
 
+from sqlalchemy import ColumnElement, Select, asc, func, or_, select, union
+from sqlalchemy.orm import QueryableAttribute, Session
+
+from omnigent.db.db_models import (
+    SqlConversationMetadata,
+    SqlProject,
+    SqlProjectShare,
+    SqlSessionPermission,
+    current_workspace_id,
+)
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 
 # The project levels, all grantable to anyone but the owner, whose MANAGE isn't a grant.
 GRANTABLE_LEVELS: tuple[int, ...] = (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE)
@@ -41,12 +57,24 @@ __all__ = [
     "GRANTABLE_LEVELS",
     "LEVEL_EDIT",
     "LEVEL_MANAGE",
+    "LEVEL_OWNER",
     "LEVEL_READ",
     "MAX_LEVELS_BATCH",
+    "SHARE_ROLES",
     "DefaultProjectAccessProvider",
     "Grant",
     "Page",
     "ProjectAccessProvider",
+    "ProjectRole",
+    "ShareRole",
+    "accessible_project_ids",
+    "find_share",
+    "matching_shares",
+    "project_conversation_ids",
+    "project_role",
+    "project_session_owners",
+    "same_member",
+    "same_user_id",
     "session_level_via_project",
 ]
 
@@ -206,3 +234,134 @@ class DefaultProjectAccessProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         del project
+
+
+ProjectRole = Literal["owner", "manager", "member"]
+ShareRole = Literal["manager", "member"]
+SHARE_ROLES: tuple[ShareRole, ...] = ("member", "manager")
+
+
+def same_member(
+    column: ColumnElement[str] | QueryableAttribute[str], user_id: str
+) -> ColumnElement[bool]:
+    """Match a stored member ID to a signed-in ID, ignoring letter case.
+
+    A sign-in header may carry ``Ann@example.com`` while the owner typed ``ann@example.com``.
+    """
+    return func.lower(column) == func.lower(user_id)
+
+
+def same_user_id(left: str | None, right: str | None) -> bool:
+    """Whether two user IDs name the same person, ignoring letter case."""
+    return left is not None and right is not None and left.lower() == right.lower()
+
+
+def find_share(
+    session: Session, workspace_id: int, project_id: str, user_id: str
+) -> SqlProjectShare | None:
+    """Return *user_id*'s share of a project: an exact match, else one differing in case."""
+    exact = session.get(SqlProjectShare, (workspace_id, project_id, user_id))
+    if exact is not None:
+        return exact
+    return session.scalar(
+        select(SqlProjectShare)
+        .where(
+            SqlProjectShare.workspace_id == workspace_id,
+            SqlProjectShare.project_id == project_id,
+            same_member(SqlProjectShare.user_id, user_id),
+        )
+        .order_by(asc(SqlProjectShare.created_at), asc(SqlProjectShare.user_id))
+        .limit(1)
+    )
+
+
+def matching_shares(
+    session: Session, workspace_id: int, project_id: str, user_id: str
+) -> list[SqlProjectShare]:
+    """Every share of a project naming *user_id* in any letter case, an exact match first."""
+    rows = session.scalars(
+        select(SqlProjectShare)
+        .where(
+            SqlProjectShare.workspace_id == workspace_id,
+            SqlProjectShare.project_id == project_id,
+            same_member(SqlProjectShare.user_id, user_id),
+        )
+        .order_by(asc(SqlProjectShare.created_at), asc(SqlProjectShare.user_id))
+    ).all()
+    return sorted(rows, key=lambda share: share.user_id != user_id)
+
+
+def project_role(
+    session: Session, row: SqlProject | None, user_id: str | None
+) -> ProjectRole | None:
+    """Return the caller's role on a loaded project row, or ``None`` without access."""
+    if row is None:
+        return None
+    if row.user_id == user_id:
+        return "owner"
+    if user_id is None:
+        return None
+    share = find_share(session, row.workspace_id, row.id, user_id)
+    if share is None:
+        return None
+    return "manager" if share.role == "manager" else "member"
+
+
+def accessible_project_ids(user_id: str | None) -> Select[tuple[str]]:
+    """SELECT the ids of projects *user_id* owns or was shared."""
+    workspace = current_workspace_id()
+    owned = select(SqlProject.id).where(
+        SqlProject.workspace_id == workspace,
+        SqlProject.user_id.is_(None) if user_id is None else SqlProject.user_id == user_id,
+    )
+    if user_id is None:
+        return owned
+    shared = select(SqlProjectShare.project_id).where(
+        SqlProjectShare.workspace_id == workspace,
+        same_member(SqlProjectShare.user_id, user_id),
+    )
+    return select(union(owned, shared).subquery().c[0])
+
+
+def project_session_owners(user_id: str) -> Select[tuple[str, str | None]]:
+    """SELECT ``(session id, project owner)`` for sessions *user_id* reaches via a project.
+
+    Only sessions owned by the project's owner or a current member count, so a
+    session filed in the project by anyone else grants nothing through it.
+    """
+    participant_owned = (
+        select(SqlSessionPermission.conversation_id)
+        .where(
+            SqlSessionPermission.workspace_id == SqlConversationMetadata.workspace_id,
+            SqlSessionPermission.conversation_id == SqlConversationMetadata.id,
+            SqlSessionPermission.level >= LEVEL_OWNER,
+            or_(
+                SqlSessionPermission.user_id == SqlProject.user_id,
+                func.lower(SqlSessionPermission.user_id).in_(
+                    select(func.lower(SqlProjectShare.user_id)).where(
+                        SqlProjectShare.workspace_id == SqlProject.workspace_id,
+                        SqlProjectShare.project_id == SqlProject.id,
+                    )
+                ),
+            ),
+        )
+        .exists()
+    )
+    return (
+        select(SqlConversationMetadata.id, SqlProject.user_id)
+        .join(
+            SqlProject,
+            (SqlProject.workspace_id == SqlConversationMetadata.workspace_id)
+            & (SqlProject.id == SqlConversationMetadata.project_id),
+        )
+        .where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlProject.id.in_(accessible_project_ids(user_id)),
+            participant_owned,
+        )
+    )
+
+
+def project_conversation_ids(user_id: str) -> Select[tuple[str]]:
+    """SELECT ids of sessions *user_id* reaches through project membership."""
+    return select(project_session_owners(user_id).subquery().c[0])

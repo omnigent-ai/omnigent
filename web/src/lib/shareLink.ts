@@ -1,5 +1,7 @@
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentTransformShareLink } from "@/lib/host";
+import { ticketNumberPath } from "@/lib/projectTicketsApi";
+import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 
 function fileShareParams(filePath: string): URLSearchParams {
   return new URLSearchParams({ file: filePath, fullscreen: "1" });
@@ -63,4 +65,36 @@ export function getShareableSessionLink(
     rebasePath,
     filePath ? fileShareParams(filePath) : undefined,
   );
+}
+
+/**
+ * The absolute URL of a project's home, resolved like `getShareableSessionLink`
+ * so embedded hosts and base-path deployments get a link others can open.
+ */
+export function getShareableProjectLink(
+  projectRef: string,
+  rebasePath: (path: string) => string,
+): string {
+  return getShareableAppLink(projectHomePath(projectRef), rebasePath);
+}
+
+/** The absolute URL that opens a ticket in a project's board, with the ticket selected. */
+export function getShareableTicketLink(
+  projectRef: string,
+  ticketId: string,
+  rebasePath: (path: string) => string,
+): string {
+  return getShareableAppLink(
+    projectHomePath(projectRef),
+    rebasePath,
+    new URLSearchParams({ ticket: ticketId }),
+  );
+}
+
+/** The absolute short URL that opens ticket *number*'s page, such as `…/tickets/T-412`. */
+export function getShareableTicketNumberLink(
+  number: number,
+  rebasePath: (path: string) => string,
+): string {
+  return getShareableAppLink(ticketNumberPath(number), rebasePath);
 }

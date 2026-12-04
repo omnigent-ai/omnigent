@@ -90,7 +90,9 @@ import {
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
 } from "@/lib/projectsApi";
+import { projectQueryKey } from "@/lib/projectQueryKey";
 import { releaseConversation, useChatStore } from "@/store/chatStore";
+import { listTickets } from "@/lib/projectTicketsApi";
 import type { Session, SessionFamily } from "@/lib/types";
 import type { SessionPullRequestSummary } from "@/hooks/useSessionPullRequests";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
@@ -324,6 +326,12 @@ export interface Conversation {
    * Per-viewer; lifts the active-row dot suppression on the client.
    */
   viewer_unread?: boolean;
+  /**
+   * Epoch seconds the session last needed its owner's eyes: a person-started
+   * turn ended, or it asked for human input. `0` = never. The Inbox lists
+   * only sessions whose attention is unseen (see `session_attention`).
+   */
+  attention_at?: number | null;
   /**
    * Excerpt of the chat content that matched the current `search_query`,
    * centered on the match with `…` marking elided ends. Present only on
@@ -2489,6 +2497,10 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Whether the viewer muted every session in the project (`config.muted`). */
   muted?: boolean;
+  /** Owner of a first-class project, telling same-named projects apart. */
+  owner_user_id?: string | null;
+  /** The HTML project file the project opens on, from `config.home_page`. */
+  home_page?: string | null;
 }
 
 /**
@@ -3047,6 +3059,7 @@ async function fetchProjectSessionsPage(
   sortBy: SessionSortBy = "updated_at",
   archived = false,
   signal?: AbortSignal,
+  excludeWorkers = false,
 ): Promise<ConversationsPage> {
   const params = new URLSearchParams({
     order: "desc",
@@ -3056,6 +3069,8 @@ async function fetchProjectSessionsPage(
     project,
     expand_families: "true",
   });
+  // Ticket workers are found from their tickets; older servers ignore this.
+  if (excludeWorkers) params.set("exclude_agent_created", "true");
   // The all+project path resolves owned first-class projects on older servers too.
   if (archived) params.set("include_archived", "true");
   if (after) params.set("after", after);
@@ -3079,6 +3094,30 @@ async function fetchProjectSessionsPage(
 }
 
 /**
+ * One page of a project's live, non-worker sessions, including other members'.
+ * The folder's own list holds only the viewer's sessions.
+ */
+export async function fetchSharedProjectSessions(
+  project: string,
+  signal?: AbortSignal,
+): Promise<Conversation[]> {
+  const params = new URLSearchParams({
+    order: "desc",
+    sort_by: "updated_at",
+    limit: "100",
+    // The server's shared+project path lists nothing; all+project resolves shared projects.
+    visibility: "all",
+    project,
+    exclude_agent_created: "true",
+  });
+  const readMarker = muteReadMarker();
+  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const fetched = (await res.json()) as ConversationsPage;
+  return applySessionTombstones(fetched, readMarker, true, fetched, project).data;
+}
+
+/**
  * Cursor-paginated list of the sessions filed under one project, fetched
  * server-side via `?project=` so a folder shows ALL its members regardless of
  * how far the global sidebar list has been scrolled. `archived` selects the
@@ -3094,6 +3133,8 @@ export function useProjectSessions(
   enabled: boolean,
   sortBy: SessionSortBy = "updated_at",
   archived = false,
+  /** Not in the key: toggling it resets every folder (see `useSidebarSources`). */
+  excludeWorkers = false,
 ) {
   const queryKey = ["project-sessions", project, sortBy, archived];
   const query = useInfiniteQuery({
@@ -3107,6 +3148,7 @@ export function useProjectSessions(
         sortBy,
         archived,
         signal,
+        excludeWorkers,
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
@@ -3156,6 +3198,7 @@ export type DeleteProjectResult =
  */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
+  const info = useServerInfo();
   return useMutation({
     mutationFn: async ({
       id,
@@ -3168,6 +3211,12 @@ export function useDeleteProject() {
       deleteTickets?: boolean;
       onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
+      if (id !== null && info !== "loading" && info.project_tickets) {
+        const tickets = await listTickets(id, { limit: 1 });
+        if (tickets.data.length > 0) {
+          throw new Error("Projects with tickets cannot be deleted; ticket history is retained.");
+        }
+      }
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
@@ -3250,16 +3299,24 @@ export function useDeleteProject() {
 }
 
 /**
- * Create an empty first-class project (`POST /v1/projects`). This is the
- * capability the label model can't express — a project with no members. The
+ * Create a first-class project and its Main session (`POST /v1/projects`). The
  * server rejects a duplicate name (409); the error message is surfaced to the
  * caller for inline display.
  */
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      idempotencyKey,
+      description,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      idempotencyKey?: string;
+      description?: string;
+    }) => apiCreateProject(name, config, idempotencyKey, description),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
@@ -3353,9 +3410,10 @@ export function useRenameProject() {
  * `id` is `null` (a label-only folder has no first-class row to read).
  */
 export function useProjectConfig(id: string | null) {
-  return useQuery<ProjectConfig>({
-    queryKey: ["project-config", id],
-    queryFn: async () => (await apiGetProject(id as string)).config ?? {},
+  return useQuery({
+    queryKey: projectQueryKey(id),
+    queryFn: () => apiGetProject(id as string),
+    select: (project): ProjectConfig => project.config ?? {},
     enabled: id !== null,
     staleTime: 30_000,
   });
@@ -3388,7 +3446,7 @@ export function useUpdateProjectConfig() {
       // — the prefill settles once and would otherwise latch onto the stale
       // cached value during the 30s staleTime window while a refetch is still
       // in flight.
-      queryClient.setQueryData<ProjectConfig>(["project-config", project.id], project.config ?? {});
+      queryClient.setQueryData(projectQueryKey(project.id), project);
       // Upsert the projects list too, so a just-promoted label-only folder
       // resolves to its NEW first-class id immediately (name → id is how the
       // composer keys the config lookup); a stale `id: null` would resolve the
@@ -3405,7 +3463,7 @@ export function useUpdateProjectConfig() {
           ? prev.map((p) => (p.name === project.name ? summary : p))
           : [...prev, summary];
       });
-      void queryClient.invalidateQueries({ queryKey: ["project-config"] });
+      void queryClient.invalidateQueries({ queryKey: ["project"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
   });

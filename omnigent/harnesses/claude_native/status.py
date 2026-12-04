@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 _CONTEXT_FILE = "context.json"
@@ -27,11 +28,15 @@ CONTEXT_RAW_FILE = "context_raw.json"
 _MAX_VERSION_CHARS = 32
 
 
-def normalize_status_payload(payload: dict[str, object]) -> dict[str, object] | None:
+def normalize_status_payload(
+    payload: dict[str, object], captured_at: float | None = None
+) -> dict[str, object] | None:
     """
     Extract the ``context.json`` record from a raw statusLine payload.
 
     :param payload: Decoded statusLine stdin JSON from Claude Code.
+    :param captured_at: Epoch seconds the payload was rendered, e.g. the raw
+        file's mtime; with ``cost.total_duration_ms`` it dates the Claude process.
     :returns: The record to persist, or ``None`` when the payload carries
         no usable ``context_window`` (nothing worth recording).
     """
@@ -69,6 +74,16 @@ def normalize_status_payload(payload: dict[str, object]) -> dict[str, object] | 
             and api_duration >= 0
         ):
             record["total_api_duration_ms"] = float(api_duration)
+        # The cost restarts at 0 with each Claude process (e.g. a resume after a host
+        # restart); its start time lets the server tell a new process from a late report.
+        duration_ms = cost.get("total_duration_ms")
+        if (
+            captured_at is not None
+            and isinstance(duration_ms, (int, float))
+            and not isinstance(duration_ms, bool)
+            and duration_ms >= 0
+        ):
+            record["process_started_at"] = round(captured_at - duration_ms / 1000, 1)
     # The active model, rewritten on every render — including right after an
     # in-pane ``/model`` switch — so gates see the switch before the next turn.
     model = payload.get("model")
@@ -117,7 +132,7 @@ def sync_raw_status_context(
         return last_sig
     if not isinstance(payload, dict):
         return sig
-    record = normalize_status_payload(payload)
+    record = normalize_status_payload(payload, captured_at=stat.st_mtime_ns / 1e9)
     if record is not None:
         _write_record_atomic(bridge_dir, record)
     return sig
@@ -176,7 +191,7 @@ def _write_context_atomic(bridge_dir: Path, payload: dict[str, object]) -> None:
     :param bridge_dir: Bridge directory shared with the forwarder.
     :param payload: Decoded statusLine stdin JSON.
     """
-    record = normalize_status_payload(payload)
+    record = normalize_status_payload(payload, captured_at=time.time())
     if record is None:
         return
     try:

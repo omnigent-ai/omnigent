@@ -10,6 +10,7 @@ import tarfile
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, ClassVar
 
 import click
@@ -1408,3 +1409,22 @@ def install_recording_runner(
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
     return runner
+
+
+def seed_native_agents(db_uri: str, tmp_path: Path) -> None:
+    """Seed the built-in native agents that a real server start seeds in its lifespan.
+
+    Project creation starts a Lead on one of them, and apps built without the lifespan
+    need them seeded first.
+    """
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import _ensure_default_native_agents
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    _ensure_default_native_agents(
+        SqlAlchemyAgentStore(db_uri),
+        artifacts,
+        AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "seed-cache"),
+    )

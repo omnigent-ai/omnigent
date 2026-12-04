@@ -87,7 +87,7 @@ function serve({
         reply = [500, { error: { message: "Unavailable" } }];
       } else if (url.pathname === `${project}/factory`) {
         reply = [200, { stages: { stages }, review_stage: reviewStage, permission_level: level }];
-      } else if (url.pathname === `${project}/tickets/summary`) {
+      } else if (url.pathname === `${project}/factory/tickets/summary`) {
         const summary = stages.map((stage) => ({
           id: stage.id,
           count: counts[String(stage.id)] ?? 0,

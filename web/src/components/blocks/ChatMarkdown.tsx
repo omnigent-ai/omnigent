@@ -55,11 +55,14 @@ import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
+import { parseProjectContentLink, type ProjectContentTarget } from "@/lib/projectFileScope";
+import { useProjectContentViewer } from "@/projectHome/ProjectFileViewer";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
+import { PersonaAvatar } from "@/components/PersonaAvatar";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -87,6 +90,12 @@ import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
 import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
 import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
+import {
+  parseTicketReferenceTitle,
+  remarkTicketReferences,
+  useTicketReferencesEnabled,
+} from "@/lib/ticketReferences";
+import { TicketReferenceLink } from "@/projectHome/TicketReferenceLink";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -408,6 +417,14 @@ function WorkspaceFileLink({
         </PullRequestRefLink>
       );
     }
+    const projectContent = typeof href === "string" ? parseProjectContentLink(href) : null;
+    if (projectContent) {
+      return (
+        <ProjectContentLink target={projectContent} className={className} title={title}>
+          {children}
+        </ProjectContentLink>
+      );
+    }
     const sessionPath = currentServerSessionPath(href);
     if (sessionPath) {
       return (
@@ -703,6 +720,45 @@ function useSessionGithubHosts(sessionId: string | undefined): readonly string[]
   return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
 }
 
+/**
+ * A link to a project file or ticket attachment. It opens with the viewer's own
+ * credentials, like the project Files panel, whatever host runs the session.
+ */
+function ProjectContentLink({
+  target,
+  className,
+  title,
+  children,
+}: {
+  target: ProjectContentTarget;
+  className?: string;
+  title?: string;
+  children: React.ReactNode;
+}) {
+  const viewer = useProjectContentViewer();
+  return (
+    <>
+      <a
+        href={withBasePath(target.contentPath)}
+        className={cn(STREAMDOWN_LINK_CLASS, className)}
+        title={title}
+        data-streamdown="link"
+        data-testid="project-content-link"
+        onClick={(event) => {
+          // The project page's own viewer may already have taken the click.
+          if (event.defaultPrevented || event.button !== 0) return;
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          viewer.open(target);
+        }}
+      >
+        {children}
+      </a>
+      {viewer.dialog}
+    </>
+  );
+}
+
 /** Right-click menu that copies the path a file link names. */
 function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
   const copyPath = () =>
@@ -839,8 +895,17 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const ticketNumber = parseTicketReferenceTitle(props.title);
+  if (ticketNumber !== null) {
+    return (
+      <TicketReferenceLink number={ticketNumber} className={STREAMDOWN_LINK_CLASS}>
+        {props.children}
+      </TicketReferenceLink>
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
+  if (target.kind === "person") return <PersonMentionPill name={target.name} />;
   if (target.kind === "file") {
     return (
       <FileMentionPill path={target.path} isDir={target.isDir} lineSpan={target.lineSpan}>
@@ -852,6 +917,15 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
     <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
       {props.children}
     </SessionMentionPill>
+  );
+}
+
+/** A person or team member tagged in a ticket, like a chat app's @mention. */
+function PersonMentionPill({ name }: { name: string }) {
+  return (
+    <span data-testid="person-mention-pill" className={cn(MENTION_PILL_CLASS, "cursor-default")}>
+      <PersonaAvatar name={name} size="xs" />@{name}
+    </span>
   );
 }
 
@@ -1090,13 +1164,19 @@ export function FilePathAwareMessageResponse({
 }) {
   const components =
     leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const ticketReferences = useTicketReferencesEnabled();
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
+  // Ticket numbers link after GFM has turned bare URLs into links.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
+      breaks ||
+      literalHtml ||
+      linkPullRequestRefs ||
+      leadingCommand !== undefined ||
+      ticketReferences
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
@@ -1107,9 +1187,10 @@ export function FilePathAwareMessageResponse({
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
               : []),
             ...(breaks ? [remarkBreaks] : []),
+            ...(ticketReferences ? [remarkTicketReferences] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, leadingCommand, ticketReferences],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few

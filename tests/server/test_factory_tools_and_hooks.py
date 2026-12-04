@@ -47,7 +47,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import create_test_agent, create_test_session
+from tests.server.helpers import create_test_agent, create_test_session, seed_native_agents
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
 TOKEN = "runner-token"
@@ -90,6 +90,7 @@ async def make(
 
     async def build(features: str, *, opted_in: bool) -> tuple[FastAPI, httpx.AsyncClient, str]:
         app = _app(db_uri, tmp_path, features)
+        seed_native_agents(db_uri, tmp_path)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
@@ -329,6 +330,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
     )
+    seed_native_agents(db_uri, tmp_path)
     alice = {"X-Forwarded-Email": ALICE}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -511,6 +513,7 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
 
     monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
     app = _app(db_uri, tmp_path, features)
+    seed_native_agents(db_uri, tmp_path)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -574,6 +577,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
     app = _app(db_uri, tmp_path, "")
+    seed_native_agents(db_uri, tmp_path)
     app.state.feature_flags = OwnerFlags()
     app.state.factory_background_gate = True
     async with app.router.lifespan_context(app):

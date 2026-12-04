@@ -170,6 +170,8 @@ class ErrorCode:
     :cvar INVALID_INPUT: Request validation failed (HTTP 400).
     :cvar ALREADY_EXISTS: Duplicate resource (HTTP 409).
     :cvar CONFLICT: Operation conflicts with current state (HTTP 409).
+    :cvar QUEUE_FULL: The session already holds the most messages waiting
+        to be delivered; the sender must wait or clear the queue (HTTP 409).
     :cvar INTERNAL_ERROR: Unexpected server error (HTTP 500).
     :cvar HARNESS_PROTOCOL_VIOLATION: A harness emitted an SSE
         sequence that violates the Omnigent↔harness contract — e.g.
@@ -249,6 +251,7 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    QUEUE_FULL = "queue_full"
     INTERNAL_ERROR = "internal_error"
     STORAGE_UNAVAILABLE = "storage_unavailable"
     STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
@@ -289,6 +292,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.QUEUE_FULL: 409,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
     ErrorCode.STORED_CONTENT_UNREADABLE: 500,
@@ -345,6 +349,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.QUEUE_FULL: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
@@ -420,6 +425,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.QUEUE_FULL: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
@@ -449,6 +455,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.QUEUE_FULL: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
@@ -640,6 +647,20 @@ class StaleCursorError(OmnigentError):
             code=ErrorCode.STALE_CURSOR,
         )
         self.cursor_id = cursor_id
+
+
+class QueueFullError(OmnigentError):
+    """A session already has as many waiting messages of this kind as it may hold.
+
+    :param message: What is full and what to do, e.g. ``"The Lead has 10 of your
+        messages waiting. Wait, or stop its current turn."``.
+    :param details: Machine-readable specifics returned with the error, e.g.
+        ``{"class": "person", "limit": "per_person", "queued": 10, "cap": 10}``.
+    """
+
+    def __init__(self, message: str, *, details: dict[str, object]) -> None:
+        super().__init__(message, code=ErrorCode.QUEUE_FULL)
+        self.details = details
 
 
 class WrongReplicaError(OmnigentError):

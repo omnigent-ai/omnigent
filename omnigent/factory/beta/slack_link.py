@@ -220,9 +220,9 @@ def _audit_json(event: Event) -> dict[str, Any]:
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """The owner's link routes, under ``/v1/projects/{project_id}/slack``."""
+    """The owner's link routes, under ``/v1/projects/{project_id}/factory/slack``."""
     owner = Depends(gate.project(owner_only=True))
-    base = "/v1/projects/{project_id}/slack"
+    base = "/v1/projects/{project_id}/factory/slack"
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta

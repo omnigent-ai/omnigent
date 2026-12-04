@@ -32,7 +32,7 @@ deployment-wide `-automations` switch takes precedence over that access gate.
 
 There are three surfaces, all writing the same rows.
 
-**Web UI.** Open the `/tasks` page (sidebar: *Automations*, or the command palette: *Go to Automations*). The create dialog takes the schedule, the agent, the prompt, and optionally a model, a reasoning effort, and a project to file each run's session into (pick one or type a new name to create it). A new automation runs on a host you pick, starting with your first online host; when the server supports managed sandboxes, the host picker also offers a new sandbox for each run. An automation saved without a host (over the API or by an agent) runs on your most recently active live host, and the UI shows it as *Most recently active host* until you pick one. Each row shows the schedule and, when armed, a live relative next-run time. The API exposes the last run's status as `last_run_status`; the row does not display it.
+**Web UI.** Open the `/tasks` page (sidebar: *Automations*, or the command palette: *Go to Automations*). The create dialog takes the schedule, the agent, the prompt, and optionally a model, a reasoning effort, and a project to file each run's session into (pick one or type a new name to create it). A new automation runs on a host you pick, starting with your first online host; when the server supports managed sandboxes, the host picker also offers a new sandbox for each run. An automation saved without a host (over the API or by an agent) runs on your most recently active live host, and the UI shows it as *Most recently active host* until you pick one. Each row shows the schedule and, when armed, a live relative next-run time. A row whose last run failed shows a red warning, and when the failure has a known cause it says so, such as *The host was offline.* The API exposes the last run's status as `last_run_status` and, for a failed or skipped run, its `last_run_error_code`. A row whose pinned host reported that nothing starts it at boot says *Host doesn't start at boot* (see [Hosts that run schedules](#hosts-that-run-schedules)).
 
 **REST API.** `POST /v1/scheduled-tasks`. Required: `name`, `prompt`, `rrule`, `agent_id`. Optional: `timezone` (omitted defaults to `UTC`; explicit `null` requests the owner's recorded browser timezone, falling back to `UTC`), `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `max_retries` (see **Retrying failed starts** below), `overlap_mode` (see **When the previous run is still going** below), `session_mode` (`new` or `continue`, defaults to `new`), `session_id`, `source_session_id`, `workspace`, `host_id`, `execution_target` (defaults to `connected_host`), `project_id`, `first_run_at`, and `kind` (both described in the API reference below). Unknown fields are rejected. For `connected_host`, the two optional targeting fields are not independent: sending a `workspace` without a `host_id` is a 400 (`host_id required when workspace is set`), because only a host can resolve a path. Sending neither is fine -- the fire resolves both. Existing managed sandbox hosts cannot be pinned or automatically selected for connected-host runs.
 
@@ -240,6 +240,19 @@ For a `continue` task with a `session_id`, steps 2 to 4 are replaced: the sessio
 Firing is fire-and-forget: the guard steps run synchronously so a dead fire costs nothing, then session creation and launch move to a background task and the scheduler re-arms immediately. A failure in that background work is logged and never crashes the scheduler.
 
 The transcript hides only the exact tagged unattended-run note appended by the scheduler. The agent still receives it, and stored messages retain it. Modified notes, other text inside the tags, and older untagged messages remain visible and copyable.
+
+## Hosts that run schedules
+
+A connected-host automation runs only while its host is online. A run that fires while the host is down fails with `host_offline` and is not retried; the next occurrence runs normally once the host is back. To keep a host up across reboots, install it as a service on that machine:
+
+```bash
+omni host enable                 # a per-user service that restarts the host
+loginctl enable-linger "$USER"   # Linux: start that service at boot, without a login
+```
+
+On Linux the user service starts only at login unless linger is on, which matters on a machine nobody logs into, such as a dev VM that stops and boots on its own schedule. On macOS the service is a launch agent, which starts at login. A host reports whether it starts at boot (`starts_at_boot` on `GET /v1/hosts`, `null` when unknown or from an older host), and the Automations list warns on automations pinned to a host that reported `false`.
+
+When a run can't start, the owner's Inbox lists it as *Automation failed* with the cause until a later run of that automation succeeds. For an automation filed in a project, the reliability loop also tells the project's Lead once per streak of failed runs, with the cause and what to do, so the Lead can tell the owner; it is told again only after a run succeeds and a later one fails.
 
 ## Runs
 

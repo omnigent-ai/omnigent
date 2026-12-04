@@ -123,6 +123,34 @@ describe("parseRetryAfterMs", () => {
 });
 
 describe("apiErrorFromResponse", () => {
+  it("explains a gateway error from a restarting app and keeps the app's own errors", async () => {
+    const errors = await Promise.all(
+      [502, 503, 504].map((status) =>
+        apiErrorFromResponse(
+          new Response("<html>Bad Gateway</html>", { status, statusText: "Bad Gateway" }),
+        ),
+      ),
+    );
+    for (const [index, status] of [502, 503, 504].entries()) {
+      expect(errors[index]!.message).toBe(
+        `Omnigent is restarting. Your session will resume shortly. (HTTP ${status})`,
+      );
+      expect(errors[index]!.code).toBeNull();
+    }
+    // The app answering 503 itself keeps its message and code.
+    const runner = await apiErrorFromResponse(
+      new Response(
+        JSON.stringify({ error: { code: "runner_unavailable", message: "Runner is starting" } }),
+        { status: 503 },
+      ),
+    );
+    expect(runner.message).toBe("Runner is starting");
+    const other = await apiErrorFromResponse(
+      new Response("oops", { status: 500, statusText: "Internal Server Error" }),
+    );
+    expect(other.message).toBe("500 Internal Server Error");
+  });
+
   it("records the response's Retry-After for the retry policy", async () => {
     const throttled = new Response(JSON.stringify({ error: { code: "rate_limited" } }), {
       status: 429,
@@ -214,6 +242,7 @@ describe("createSession", () => {
       contextWindow: undefined,
       labels: undefined,
       projectId: null,
+      projectMainSession: false,
       sideChatParentId: null,
       sideChatAllowed: null,
       lastTaskError: undefined,
@@ -1491,6 +1520,7 @@ describe("getSession", () => {
       mockJsonResponse({
         id: "conv_abc",
         agent_id: "agent_xyz",
+        agent_name: "codex-native-ui",
         status: "idle",
         created_at: 1704067200,
         items: [],
@@ -1507,6 +1537,7 @@ describe("getSession", () => {
       "/v1/sessions/conv_abc?include_items=false&include_liveness=false&include_usage=false",
     );
     expect(session.agentId).toBe("agent_xyz");
+    expect(session.agentName).toBe("codex-native-ui");
     expect(session.items).toEqual([]);
     expect(session.usageIncluded).toBe(false);
     expect(session.totalCostUsd).toBeNull();

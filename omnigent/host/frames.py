@@ -107,6 +107,9 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host's runners relay the project board and team tools (``sys_ticket_*``,
+# ``sys_project_identity_*``) to native sessions, so their writes count as the agent:
+CAP_PROJECT_TOOLS = "project_tools"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -131,6 +134,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_PROJECT_TOOLS,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -254,6 +258,8 @@ class HostFrameKind(str, Enum):
     RUNNER_STATUS_RESULT = "host.runner_status_result"
     STAT = "host.stat"
     STAT_RESULT = "host.stat_result"
+    AUTOMATION_REQUEST = "host.automation_request"
+    AUTOMATION_RESULT = "host.automation_result"
     LIST_DIR = "host.list_dir"
     LIST_DIR_RESULT = "host.list_dir_result"
     CREATE_WORKTREE = "host.create_worktree"
@@ -355,6 +361,9 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param starts_at_boot: Whether an operating-system service starts this host
+        when the machine boots (see :func:`omnigent.host.service.starts_at_boot`).
+        ``None`` when unknown, including from an older host.
     """
 
     version: str
@@ -372,6 +381,7 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    starts_at_boot: bool | None = None
 
 
 @dataclass
@@ -653,6 +663,45 @@ class HostStatResultFrame:
     exists: bool = False
     type: str | None = None
     canonical_path: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostAutomationRequestFrame:
+    """Server → host: call a scheduled-task automation API as the host's owner.
+
+    The host signs the call with its owner's Databricks login for the URL's own
+    workspace, so the server needs no credential for that workspace. The host
+    refuses anything but a ``…/scheduled-tasks`` call over HTTPS.
+
+    :param request_id: Unique ID for correlating the result.
+    :param method: ``"GET"``, ``"POST"``, ``"PATCH"`` or ``"DELETE"``.
+    :param url: Full HTTPS URL, e.g.
+        ``"https://automation.example.com/api/2.0/agent/scheduled-tasks"``.
+    :param body: JSON body, or ``None``.
+    """
+
+    request_id: str
+    method: str
+    url: str
+    body: dict[str, Any] | None = None
+
+
+@dataclass
+class HostAutomationResultFrame:
+    """Host → server: outcome of an automation API call.
+
+    :param request_id: Correlates to the :class:`HostAutomationRequestFrame`.
+    :param status_code: The API's HTTP status, or ``0`` when the host couldn't
+        make the call (see *error*).
+    :param body: The response body as text, truncated to 64 KiB.
+    :param error: Why the host refused or couldn't sign the call, e.g. no
+        Databricks login for that workspace. ``None`` when a call was made.
+    """
+
+    request_id: str
+    status_code: int
+    body: str = ""
     error: str | None = None
 
 
@@ -1713,6 +1762,8 @@ HostFrame = (
     | HostRunnerStatusResultFrame
     | HostStatFrame
     | HostStatResultFrame
+    | HostAutomationRequestFrame
+    | HostAutomationResultFrame
     | HostListDirFrame
     | HostListDirResultFrame
     | HostCreateWorktreeFrame
@@ -1865,6 +1916,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                "starts_at_boot": frame.starts_at_boot,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1978,6 +2030,26 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "exists": frame.exists,
                 "type": frame.type,
                 "canonical_path": frame.canonical_path,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostAutomationRequestFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.AUTOMATION_REQUEST.value,
+                "request_id": frame.request_id,
+                "method": frame.method,
+                "url": frame.url,
+                "body": frame.body,
+            }
+        )
+    if isinstance(frame, HostAutomationResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.AUTOMATION_RESULT.value,
+                "request_id": frame.request_id,
+                "status_code": frame.status_code,
+                "body": frame.body,
                 "error": frame.error,
             }
         )
@@ -2825,6 +2897,10 @@ def _decode_known_host_frame(
             return _decode_stat(msg)
         case HostFrameKind.STAT_RESULT:
             return _decode_stat_result(msg)
+        case HostFrameKind.AUTOMATION_REQUEST:
+            return _decode_automation_request(msg)
+        case HostFrameKind.AUTOMATION_RESULT:
+            return _decode_automation_result(msg)
         case HostFrameKind.LIST_DIR:
             return _decode_list_dir(msg)
         case HostFrameKind.LIST_DIR_RESULT:
@@ -3082,6 +3158,9 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        starts_at_boot=(
+            msg["starts_at_boot"] if isinstance(msg.get("starts_at_boot"), bool) else None
+        ),
     )
 
 
@@ -3247,6 +3326,33 @@ def _decode_stat_result(msg: _JsonObject) -> HostStatResultFrame:
         exists=_required_bool(msg, "exists"),
         type=_optional_nullable_str(msg, "type"),
         canonical_path=_optional_nullable_str(msg, "canonical_path"),
+        error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_automation_request(msg: _JsonObject) -> HostAutomationRequestFrame:
+    """Decode a host.automation_request frame."""
+    body = msg.get("body")
+    if body is not None and not isinstance(body, dict):
+        raise ValueError("host.automation_request body must be an object or null")
+    return HostAutomationRequestFrame(
+        request_id=_required_str(msg, "request_id"),
+        method=_required_str(msg, "method"),
+        url=_required_str(msg, "url"),
+        body=body,
+    )
+
+
+def _decode_automation_result(msg: _JsonObject) -> HostAutomationResultFrame:
+    """Decode a host.automation_result frame."""
+    status_code = msg.get("status_code")
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        raise ValueError("host.automation_result status_code must be an integer")
+    body = msg.get("body")
+    return HostAutomationResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status_code=status_code,
+        body=body if isinstance(body, str) else "",
         error=_optional_nullable_str(msg, "error"),
     )
 

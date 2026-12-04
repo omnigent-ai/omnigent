@@ -261,7 +261,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.MEMORY,
-        description="Long-term memory: the memory_* tools and the /v1/memory routes",
+        description=(
+            "Long-term personal memory: the memory_* tools and /v1/memory outside projects. "
+            "Projects turn their own memory on in Project settings; -memory turns it off "
+            "for every project"
+        ),
         owner="server",
         review_by_release="0.24.0",
         frontend_visible=False,
@@ -518,6 +522,10 @@ class FeatureFlags:
     def intent(self, feature: Feature) -> FeatureIntent:
         """Return what the deployment asked for *feature*, apart from its resolved value."""
         return self.intents.get(feature, FeatureIntent.AUTOMATIC)
+
+    def explicitly_disabled(self, feature: Feature) -> bool:
+        """Return whether the deployment turned *feature* off by name, e.g. ``-memory``."""
+        return self.intent(feature) is FeatureIntent.OFF
 
     def frontend_dict(self) -> dict[str, bool]:
         """Return every frontend-visible feature and its resolved value."""

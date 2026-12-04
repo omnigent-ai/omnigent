@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
+from sqlalchemy import CursorResult, and_, asc, case, desc, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -660,6 +660,81 @@ class SqlAlchemyAgentStore(AgentStore):
                     break
                 consumed += 1
                 if _is_original(row):
+                    kept.append(sql_agent_to_entity(row))
+            last_read = read[consumed - 1].id if consumed else None
+        return PagedList(
+            data=kept,
+            first_id=kept[0].id if kept else None,
+            last_id=last_read,
+            has_more=len(rows) > consumed,
+        )
+
+    def list_personal_agents(
+        self,
+        owner: str | None,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> PagedList[Agent]:
+        """
+        List *owner*'s own agents outside any project, newest first.
+
+        Unlike :meth:`list_user_agents`, this leaves out project role agents. One keyset
+        seek on ``ix_agents_owner_project_created`` reading at most ``_USER_AGENT_READ_CAP``
+        rows.
+
+        :param owner: Owning user id, or ``None`` on an auth-less server.
+        :param limit: Maximum agents to return, e.g. ``50``.
+        :param after: ``last_id`` of the previous page.
+        :returns: The page; ``last_id`` is the last row read.
+        :raises StaleCursorError: When the *after* row no longer exists.
+        """
+        return self._owned_agent_page(owner, None, limit, after, originals_only=True)
+
+    def _owned_agent_page(
+        self,
+        owner: str | None,
+        project_id: str | None,
+        limit: int,
+        after: str | None,
+        *,
+        originals_only: bool,
+    ) -> PagedList[Agent]:
+        """One owner's user agents in one scope (personal when *project_id* is ``None``)."""
+        owned = (
+            SqlAgent.workspace_id == current_workspace_id(),
+            SqlAgent.kind == encode_agent_kind("user"),
+            SqlAgent.created_by == owner,
+            SqlAgent.project_id.is_(None)
+            if project_id is None
+            else SqlAgent.project_id == project_id,
+        )
+        with self._session("list_personal_agents") as session:
+            stmt = select(SqlAgent).where(*owned)
+            if after:
+                cursor_at = session.execute(
+                    select(SqlAgent.created_at).where(*owned, SqlAgent.id == after)
+                ).scalar_one_or_none()
+                if cursor_at is None:
+                    raise StaleCursorError(after)
+                # The non-strict bound makes the index seek start at the cursor.
+                stmt = stmt.where(
+                    SqlAgent.created_at <= cursor_at,
+                    or_(
+                        SqlAgent.created_at < cursor_at,
+                        and_(SqlAgent.created_at == cursor_at, SqlAgent.id < after),
+                    ),
+                )
+            stmt = stmt.order_by(desc(SqlAgent.created_at), desc(SqlAgent.id))
+            read_cap = _USER_AGENT_READ_CAP if originals_only else limit
+            rows = list(session.execute(stmt.limit(read_cap + 1)).scalars())
+            read = rows[:read_cap]
+            kept: builtins.list[Agent] = []
+            consumed = 0
+            for row in read:
+                if len(kept) >= limit:
+                    break
+                consumed += 1
+                if not originals_only or _is_original(row):
                     kept.append(sql_agent_to_entity(row))
             last_read = read[consumed - 1].id if consumed else None
         return PagedList(

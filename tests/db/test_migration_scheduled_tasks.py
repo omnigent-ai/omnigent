@@ -164,6 +164,8 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "notifications",
         "max_retries",
         "overlap_mode",
+        "project_identity_id",
+        "catch_up_window_seconds",
     }
 
 

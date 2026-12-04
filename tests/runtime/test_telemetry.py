@@ -721,6 +721,32 @@ def test_init_with_endpoint_installs_sdk_provider(
     assert isinstance(otel_trace.get_tracer_provider(), SdkTracerProvider)
 
 
+def test_init_with_endpoint_uses_the_capped_sampler_when_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``OTEL_TRACES_SAMPLER=parentbased_traceidratio_capped`` reaches the installed provider."""
+    from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_traceidratio_capped")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "0.1")
+    monkeypatch.setenv("OMNIGENT_TRACES_PER_SECOND", "5")
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
+    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "none")
+    monkeypatch.setattr(telemetry, "_initialized", False)
+    monkeypatch.setattr(telemetry, "_metrics_initialized", False)
+    monkeypatch.setattr(telemetry, "_logs_initialized", False)
+    otel_trace._TRACER_PROVIDER = None  # type: ignore[attr-defined]
+    otel_trace._TRACER_PROVIDER_SET_ONCE._done = False  # type: ignore[attr-defined]
+
+    telemetry.init()
+
+    provider = otel_trace.get_tracer_provider()
+    assert isinstance(provider, SdkTracerProvider)
+    description = provider.sampler.get_description()
+    assert "Capped{TraceIdRatioBased{0.1},5/s}" in description
+
+
 def test_init_respects_capture_content_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

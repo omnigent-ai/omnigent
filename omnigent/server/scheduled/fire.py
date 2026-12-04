@@ -91,6 +91,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.server import session_queue_stats
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -119,6 +120,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.scheduled import run_release
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -195,6 +197,8 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     muted_labels,
 )
@@ -669,6 +673,21 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
     return session_busy
 
 
+def build_host_online(deps: FireDeps) -> Callable[[int, str], bool] | None:
+    """Build the persistent scheduler's check that a pinned host is connected here.
+
+    ``None`` without a host registry, so no missed run is caught up.
+    """
+    registry = deps.host_registry
+    if registry is None:
+        return None
+
+    def host_online(workspace_id: int, host_id: str) -> bool:
+        return registry.get(host_id, workspace_id) is not None
+
+    return host_online
+
+
 def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
     """Build the persistent scheduler's check for when to poll a trigger automation.
 
@@ -682,6 +701,10 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     """
 
     async def busy_until(task: ScheduledTask, now: int) -> int | None:
+        # A role's automation runs in its own side chat, so the role's chat being busy
+        # never holds it back.
+        if task.project_identity_id:
+            return None
         session = await _continued_session_activity(deps, task)
         if session is None:
             return None
@@ -929,6 +952,24 @@ async def _run_fire_for_task(
         )
         return
 
+    role_labels: dict[str, str] = {}
+    if task.project_identity_id is not None:
+        # A role's automation runs in a fresh side chat of the role's current session.
+        start_fire_stage("session_validation")
+        role = await _role_run(deps, task)
+        if isinstance(role, str):
+            _logger.warning("scheduled fire: task %s cannot run as its role: %s", task.id, role)
+            await recorder.finish("failed", error=role, error_code="role_unavailable")
+            return
+        task = replace(
+            task,
+            session_mode="new",
+            session_id=None,
+            source_session_id=None,
+            agent_id=role.agent_id,
+        )
+        role_labels = {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: role.session_id}
+
     if (
         task.continues_session
         and not is_one_time_rule(task.rrule)
@@ -1045,6 +1086,7 @@ async def _run_fire_for_task(
             effective,
             labels={
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
+                **role_labels,
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
             },
@@ -1326,6 +1368,18 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     return problem is None
 
 
+def _note_timer_prompt_sent(session_id: str, task_id: str, conv: Conversation) -> None:
+    """Note the prompt as waiting in a busy session; bookkeeping that never fails the run."""
+    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
+
+    try:
+        native = _native_coding_agent_for_session(conv) is not None
+    except (AttributeError, TypeError, ValueError, LookupError):
+        # Unknown harness: treat it as native, so only the agent reading input clears it.
+        native = True
+    session_queue_stats.note_timer_sent(session_id, task_id, native=native)
+
+
 async def _continue_session(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1408,6 +1462,23 @@ async def _continue_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
+    if session_queue_stats.timer_waiting(session_id, task.id):
+        # A busy session already holds this automation's last prompt: one is enough.
+        _logger.warning(
+            "scheduled fire: task %s's previous prompt still waits in busy session %s; "
+            "not sending another",
+            task.id,
+            session_id,
+        )
+        session_queue_stats.record(session_id, "timer", "merged")
+        await recorder.finish(
+            "skipped",
+            conversation_id=session_id,
+            error="The session is still busy and hasn't taken this automation's previous "
+            "prompt yet, so this run's prompt wasn't sent again",
+            error_code="previous_prompt_waiting",
+        )
+        return
     progress = _PromptSendProgress(recorder.dispatching)
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
@@ -1426,6 +1497,7 @@ async def _continue_session(
         conv.labels[SCHEDULED_TASK_RUN_LABEL_KEY] = recorder.run_id
         start_fire_stage("runner_start", session_id=session_id)
         await dispatch(conv, task)
+        _note_timer_prompt_sent(session_id, task.id, conv)
     except BaseException as exc:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
@@ -1449,6 +1521,8 @@ async def _continue_session(
     finally:
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
+    # The run counts as done once its prompt is in, so the release waits for the turn.
+    run_release.schedule(session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
 
 
@@ -2152,6 +2226,44 @@ async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
     )
 
 
+@dataclass(frozen=True)
+class _RoleRun:
+    """Where a role's automation run starts: a side chat of this session, on its agent."""
+
+    session_id: str
+    agent_id: str
+
+
+async def _role_run(deps: FireDeps, task: ScheduledTask) -> _RoleRun | str:
+    """The role session a role-bound run side-chats from, or why it can't run.
+
+    It never falls back to another session: a run for a role that's gone fails, so
+    its owner and the project's Lead hear about it.
+    """
+    if task.project_id is None or deps.project_store is None:
+        return "The automation runs as a project role but has no project"
+    owner = task.user_id if task.user_id is not None else deps.single_user_owner
+    project = await asyncio.to_thread(deps.project_store.get, task.project_id, user_id=owner)
+    if project is None:
+        return "The automation's project is gone, or its owner no longer has access to it"
+    identity = await asyncio.to_thread(
+        deps.project_store.get_identity,
+        project.id,
+        task.project_identity_id,
+        user_id=project.user_id,
+    )
+    if identity is None:
+        return "The role this automation runs as was retired or removed"
+    if not identity.active_session_id:
+        return f"{identity.name} has no session yet; open it once from the project's team"
+    conv = await asyncio.to_thread(
+        deps.conversation_store.get_conversation, identity.active_session_id
+    )
+    if conv is None or conv.archived or conv.project_id != project.id:
+        return f"{identity.name}'s session is unavailable; open it again from the project's team"
+    return _RoleRun(session_id=conv.id, agent_id=conv.agent_id)
+
+
 async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
     """Return the project to file a fired session into, or ``None``.
 
@@ -2340,6 +2452,11 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=await _fire_project_id(deps, task),
+                side_chat_parent_id=(
+                    labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    if labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                    else None
+                ),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:

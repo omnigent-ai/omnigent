@@ -352,6 +352,29 @@ def test_fork_drops_the_automation_source_label(
     assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in fork.labels
 
 
+def test_a_fork_of_a_rolled_over_lead_is_not_rolled_over(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork continues a Lead as a session of its own, so it drops the rollover links,
+    which would otherwise lock its composer and point it at the current Lead."""
+    from omnigent.stores.conversation_store import (
+        LEAD_PREDECESSOR_LABEL_KEY,
+        LEAD_SUCCESSOR_LABEL_KEY,
+    )
+
+    lead = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        lead.id,
+        {LEAD_SUCCESSOR_LABEL_KEY: "s" * 32, LEAD_PREDECESSOR_LABEL_KEY: "p" * 32, "kept": "yes"},
+    )
+
+    fork = conversation_store.fork_conversation(lead.id)
+
+    assert fork.labels["kept"] == "yes"
+    assert LEAD_SUCCESSOR_LABEL_KEY not in fork.labels
+    assert LEAD_PREDECESSOR_LABEL_KEY not in fork.labels
+
+
 @pytest.mark.parametrize("closed_by", ["label", "legacy_title"])
 def test_fork_of_a_closed_child_is_open(
     conversation_store: SqlAlchemyConversationStore,
@@ -480,6 +503,38 @@ def test_side_chats_page_by_parent_in_id_order(tmp_path: Path) -> None:
             plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
             assert "ix_conversation_metadata_side_chat_parent_id" in plan, plan
             assert "TEMP B-TREE" not in plan, plan
+
+
+def test_side_chats_of_several_parents_read_in_one_query_capped_per_parent(
+    tmp_path: Path,
+) -> None:
+    """Each parent gets its own first page, in id order, from a single query."""
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conversations.db"
+    )
+    busy, quiet, empty = (store.create_conversation() for _ in range(3))
+    busy_chats = sorted(
+        store.create_conversation(side_chat_parent_id=busy.id).id for _ in range(3)
+    )
+    quiet_chat = store.create_conversation(side_chat_parent_id=quiet.id).id
+    queries = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        listed = store.list_side_chat_ids_by_parent(
+            [busy.id, quiet.id, empty.id, busy.id], limit_per_parent=2
+        )
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    assert listed == {busy.id: busy_chats[:2], quiet.id: [quiet_chat], empty.id: []}
+    assert len(queries) == 1
+    # Each parent's page matches what the one-parent read returns.
+    assert listed[busy.id] == store.list_side_chat_ids(busy.id, limit=2)
+    assert store.list_side_chat_ids_by_parent([]) == {}
 
 
 def test_fork_lists_a_side_chat_and_marks_what_it_copied(
@@ -678,6 +733,58 @@ def test_get_conversations_bulk(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
             )
         assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+
+
+def test_get_session_agents_matches_the_full_session_read(
+    conversation_store: SqlAlchemyConversationStore,
+    agent_store: SqlAlchemyAgentStore,
+) -> None:
+    """The narrow agent read gives what the full sessions give, field for field.
+
+    Covers a filed session with a harness override and a role label, a sub-agent,
+    an unfiled session without an agent, and an unknown id, which is omitted.
+    """
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ConversationStore,
+        SessionAgent,
+    )
+
+    agent = agent_store.create(
+        agent_id="f1e73205d3a559f97d5e9021d95832d2",
+        name="alpha",
+        bundle_location="f1e73205d3a559f97d5e9021d95832d2/h",
+    )
+    project_id = "b" * 32
+    filed = conversation_store.create_conversation(
+        agent_id=agent.id,
+        project_id=project_id,
+        harness_override="codex",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "builder", "omnigent.ui": "terminal"},
+    )
+    child = conversation_store.create_conversation(
+        agent_id=agent.id,
+        kind="sub_agent",
+        title="researcher:sub_001",
+        parent_conversation_id=filed.id,
+        sub_agent_name="researcher",
+    )
+    plain = conversation_store.create_conversation(title="no agent")
+    ids = [filed.id, child.id, plain.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
+
+    narrow = conversation_store.get_session_agents(ids)
+
+    assert narrow == ConversationStore.get_session_agents(conversation_store, ids)
+    assert narrow[filed.id] == SessionAgent(
+        project_id=project_id,
+        agent_id=agent.id,
+        sub_agent_name=None,
+        harness_override="codex",
+        identity_id="builder",
+    )
+    assert narrow[child.id].sub_agent_name == "researcher"
+    assert narrow[plain.id] == SessionAgent(None, None, None, None, None)
+    assert conversation_store.get_session_agents([]) == {}
 
 
 def test_get_conversations_empty_input_skips_query(
@@ -8272,6 +8379,40 @@ def test_list_conversations_filters_by_project_name_dual_read(
     assert labelled.id not in unfiled_ids
 
 
+def test_list_conversations_excludes_agent_created_workers(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``exclude_agent_created`` drops sessions another session created, but
+    keeps automation runs and project identities, which read as chats."""
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    )
+
+    chat = conversation_store.create_conversation(title="chat")
+    worker = conversation_store.create_conversation(title="worker")
+    automation_worker = conversation_store.create_conversation(title="automation worker")
+    launched = conversation_store.create_conversation(title="launched")
+    identity = conversation_store.create_conversation(title="identity")
+    conversation_store.set_labels(worker.id, {CREATED_BY_SESSION_LABEL_KEY: chat.id})
+    for row, extra in (
+        (automation_worker, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"}),
+        (launched, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"}),
+        (identity, {PROJECT_IDENTITY_LABEL_KEY: "identity_1"}),
+    ):
+        conversation_store.set_labels(row.id, {CREATED_BY_SESSION_LABEL_KEY: chat.id, **extra})
+
+    every = {c.id for c in conversation_store.list_conversations(limit=50).data}
+    assert worker.id in every
+    listed = {
+        c.id
+        for c in conversation_store.list_conversations(limit=50, exclude_agent_created=True).data
+    }
+    assert listed == every - {worker.id}
+
+
 @pytest.mark.parametrize("user_id", ["alice", "a" * 112])
 def test_list_conversations_filters_by_pinned_label(
     conversation_store: SqlAlchemyConversationStore,
@@ -9891,7 +10032,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """Sharing one checkout must not collapse the reads' semantic names."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -9917,11 +10058,51 @@ def test_get_conversation_keeps_distinct_query_names(
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
+    # In single-DB mode the row and its metadata are one joined read.
     assert names == [
         "omnigent.conversation_store.select_conversation_by_id",
-        "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
     ], names
+
+
+def test_get_conversation_reads_the_row_and_its_metadata_together(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """In single-DB mode one query brings the row and its metadata, and one its labels."""
+    from sqlalchemy import delete
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    created = conversation_store.create_conversation(title="joined", runner_id="runner-a")
+    conversation_store.set_labels(created.id, {"tag": "value"})
+    selects: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _ctx, _many) -> None:  # type: ignore[no-untyped-def]
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        loaded = conversation_store.get_conversation(created.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert loaded is not None
+    assert (loaded.runner_id, loaded.labels.get("tag")) == ("runner-a", "value")
+    assert len(selects) == 2, selects
+
+    # A conversation without a metadata row still loads, with the defaults.
+    with conversation_store._session_immediate("test_drop_metadata") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == created.id,
+            )
+        )
+    bare = conversation_store.get_conversation(created.id)
+    assert bare is not None
+    assert (bare.id, bare.runner_id, bare.kind) == (created.id, None, "default")
 
 
 @pytest.mark.parametrize("operation", ["clear", "replace"])
@@ -10356,6 +10537,52 @@ def test_spawn_tree_read_examines_rows_through_the_root_index(
             assert "TEMP B-TREE" not in plan, plan
 
 
+def test_root_conversation_ids_read_only_ids_and_roots(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    # Small batches, so the ids span several statements.
+    monkeypatch.setattr(sqlalchemy_store, "_ROOT_READ_BATCH_SIZE", 2)
+    root = conversation_store.create_conversation(labels={"note": "x" * 100})
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    other = conversation_store.create_conversation()
+    statements: list[str] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
+    engines = {conversation_store._conv_engine, conversation_store._engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        roots = conversation_store.get_root_conversation_ids(
+            [grandchild.id, child.id, other.id, root.id, "f" * 32, child.id]
+        )
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    # Missing ids are left out, and a top-level session is its own root.
+    assert roots == {
+        root.id: root.id,
+        child.id: root.id,
+        grandchild.id: root.id,
+        other.id: other.id,
+    }
+    # Five distinct ids in batches of two; connection PRAGMAs are setup, not reads.
+    reads = [s for s in statements if not s.startswith("PRAGMA")]
+    assert len(reads) == 3
+    assert not any("conversation_labels" in s or "conversation_metadata" in s for s in reads)
+    assert conversation_store.get_root_conversation_ids([]) == {}
+
+
 def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -10404,6 +10631,34 @@ def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
                 )
                 assert "ix_conversations_root_conversation_id" in plan, plan
                 assert "TEMP B-TREE" not in plan, plan
+
+
+def test_spawn_tree_usage_on_a_split_store_reads_usage_in_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'main.db'}",
+        conversation_storage_location=f"sqlite:///{tmp_path / 'conversations.db'}",
+    )
+    assert store._conv_engine is not store._engine
+    root = store.create_conversation()
+    children = [
+        store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+        for _ in range(4)
+    ]
+    for index, child in enumerate(children):
+        store.set_session_usage(child.id, {"total_cost_usd": float(index)})
+    tree = store.list_spawn_tree_usage(root.id, limit=10)
+    by_id = {row.id: row for row in tree.data}
+    assert set(by_id) == {root.id, *(child.id for child in children)} and not tree.has_more
+    assert by_id[root.id].session_usage == {}
+    assert [by_id[child.id].session_usage for child in children] == [
+        {"total_cost_usd": float(index)} for index in range(4)
+    ]
+    assert by_id[children[2].id].parent_conversation_id == root.id
 
 
 @pytest.mark.asyncio

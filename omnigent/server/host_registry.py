@@ -552,6 +552,9 @@ class HostConnection:
     pending_stats: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_automation_requests: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     pending_list_dirs: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -679,6 +682,9 @@ class HostRegistry:
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
+        # Whether each host starts at boot, as it last reported; kept across a disconnect,
+        # which is when the Automations page needs it.
+        self._starts_at_boot: dict[str, bool] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -814,6 +820,10 @@ class HostRegistry:
                 )
             else:
                 self._interactive_shells.pop(host_id, None)
+            if hello.starts_at_boot is not None:
+                self._starts_at_boot[host_id] = hello.starts_at_boot
+            else:
+                self._starts_at_boot.pop(host_id, None)
         return conn
 
     def deregister(
@@ -1010,6 +1020,11 @@ class HostRegistry:
         with self._lock:
             reported = self._interactive_shells.get(_canonical_host_id(host_id))
         return list(reported) if reported is not None else None
+
+    def starts_at_boot(self, host_id: str) -> bool | None:
+        """Whether *host_id* last reported a service that starts it at boot, or ``None``."""
+        with self._lock:
+            return self._starts_at_boot.get(_canonical_host_id(host_id))
 
     async def admit_launch(
         self,

@@ -832,7 +832,9 @@ class FactoryRuntime:
             if from_agent:
                 # Session create places an agent's session on the agent's own host,
                 # while the route keeps the identity's placement.
-                route = f"/v1/projects/{project.id}/identities/{api_identity_id(identity.id)}"
+                route = (
+                    f"/v1/projects/{project.id}/factory/identities/{api_identity_id(identity.id)}"
+                )
                 raise OmnigentError(
                     f"An agent starts {identity.name}'s session from its own session, "
                     f"with POST {route}/session",

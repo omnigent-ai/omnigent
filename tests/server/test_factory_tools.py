@@ -416,7 +416,7 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
         ):
             failed, output = await _call(client, chat, name, **arguments)
             assert failed and "role's own session" in output, (session.title, name, output)
-        base = f"/v1/projects/{project_id}"
+        base = f"/v1/projects/{project_id}/factory"
         ticket_url = f"{base}/tickets/{ticket['id']}"
         for method, url, body in (
             ("POST", f"{base}/tickets", {"title": "From a side chat"}),

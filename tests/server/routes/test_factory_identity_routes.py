@@ -79,7 +79,7 @@ async def board(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterato
 
 
 def _url(project_id: str, suffix: str = "") -> str:
-    return f"/v1/projects/{project_id}/identities{suffix}"
+    return f"/v1/projects/{project_id}/factory/identities{suffix}"
 
 
 def _router_url(project_id: str) -> str:

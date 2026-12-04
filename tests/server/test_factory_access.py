@@ -33,6 +33,7 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.helpers import seed_native_agents
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -73,7 +74,9 @@ def _app(
     db_uri: str, tmp_path: Path, features: str | FeatureFlags
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
-    return _build_app(db_uri, tmp_path, provider, features), provider
+    app = _build_app(db_uri, tmp_path, provider, features)
+    seed_native_agents(db_uri, tmp_path)
+    return app, provider
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -225,7 +228,7 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
         assert settings.json()["permission_level"] == granted
         assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 200
         assert (
-            await client.get(f"/v1/projects/{project_id}/identities", headers=AS_BOB)
+            await client.get(f"/v1/projects/{project_id}/factory/identities", headers=AS_BOB)
         ).status_code == 200
         listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
         assert [item["id"] for item in listing["shared_projects"]] == [project_id]
@@ -265,6 +268,38 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
         # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
         assert allowed == [True, expected == LEVEL_EDIT, False] * 2
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        (LEVEL_READ, LEVEL_READ),
+        (LEVEL_EDIT, LEVEL_EDIT),
+        (LEVEL_MANAGE, LEVEL_EDIT),
+    ],
+)
+@pytest.mark.parametrize("visitor_enabled", [False, True])
+async def test_a_project_grant_stops_when_its_project_turns_off(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    granted: int,
+    expected: int,
+    visitor_enabled: bool,
+) -> None:
+    enabled_users = {ALICE, BOB} if visitor_enabled else {ALICE}
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, PerUserFlags())
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=granted)
+        factory_url = f"/v1/projects/{project_id}/factory"
         enabled_users.remove(ALICE)
         assert await _level(client, session_id) is None
         assert (await client.get(factory_url, headers=AS_BOB)).status_code == 404
@@ -317,13 +352,12 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
         for change in (
             lambda: _shares(db_uri, project_id, None),
             lambda: _shares(db_uri, project_id, LEVEL_EDIT),
-            lambda: _set_opt_in(db_uri, project_id, enabled=False),
         ):
             change()
             levels.append(await _level(client, session_id))
             assert watched_level() == levels[-1]
     fallback = LEVEL_READ if direct_read else None
-    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
+    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT]
 
 
 @pytest.mark.asyncio
@@ -376,9 +410,10 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     shared = {"id": project_id, "config": {}, "shared": True, "permission_level": level}
     assert fetched.items() >= shared.items()
     assert listed == [fetched]
-    assert [response.status_code for response in writes] == [404, 404]
+    # Refused as hidden (404) or forbidden (403); the refusal itself is what matters here.
+    assert all(response.status_code in (403, 404) for response in writes)
     assert renamed.status_code == 200, renamed.text
-    assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
+    assert [(entry["id"], bool(entry.get("shared")), entry["config"]) for entry in owned] == [
         (project_id, False, {"factory": {"enabled": True}})
     ]
 

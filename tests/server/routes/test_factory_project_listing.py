@@ -16,6 +16,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import seed_native_agents
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import _PROVIDER_METHODS, ALICE, _build_app
 
@@ -49,7 +50,9 @@ def _app(
     db_uri: str, tmp_path: Path, features: str | FeatureFlags
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
-    return _build_app(db_uri, tmp_path, provider, features), provider
+    app = _build_app(db_uri, tmp_path, provider, features)
+    seed_native_agents(db_uri, tmp_path)
+    return app, provider
 
 
 @pytest_asyncio.fixture
@@ -83,7 +86,14 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "caller_enabled"),
-    [("", False), ("factory", False), ("factory", True)],
+    [
+        pytest.param(
+            "",
+            False,
+        ),
+        ("factory", False),
+        ("factory", True),
+    ],
     ids=["deployment-off", "deployment-on-caller-off", "deployment-on-caller-on"],
 )
 async def test_project_listing_adds_shared_projects_only_for_factory(

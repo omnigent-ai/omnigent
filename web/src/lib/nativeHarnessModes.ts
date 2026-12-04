@@ -192,6 +192,8 @@ export const DEVIN_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
 // running-session picker shows the same name the session was created with.
 // Keep in sync with https://developers.openai.com/codex/agent-approvals-security
 export const CODEX_NATIVE_DEFAULT_APPROVAL_MODE = "default";
+// The preset a new Codex session starts in when the person hasn't picked one.
+export const CODEX_NATIVE_INITIAL_APPROVAL_MODE = "approve-for-me";
 export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   {
     value: "default",

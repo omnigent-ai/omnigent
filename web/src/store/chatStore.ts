@@ -91,6 +91,7 @@ import {
   fetchSessionItemsPage,
   HOST_OFFLINE_CODE,
   INITIAL_WINDOW_ITEMS,
+  QUEUE_FULL_CODE,
   interrupt as interruptSession,
   OLDER_HISTORY_PAGE_ITEMS,
   openSessionStream,
@@ -208,7 +209,8 @@ import { supportsEffortControl } from "@/lib/sessionCapabilities";
 import { fetchHarnessCatalog, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
 import { codexApprovalModeFromSession } from "@/lib/codexApprovalMode";
-import { codexPlanModeFromSession, isCodexNativeSession } from "@/lib/codexPlanMode";
+import { codexPlanModeFromSession } from "@/lib/codexPlanMode";
+import { permissionChipKind } from "@/lib/permissionModeCycle";
 import {
   getCurrentAuthorId,
   getCurrentUserId,
@@ -240,6 +242,7 @@ import {
   withoutAttachedMarkers,
 } from "@/lib/systemMessage";
 import {
+  effectiveNativeWrapperLabel,
   isNativeTerminalSession as isNativeTerminalSessionFn,
   nativeCodingAgentForHarness,
 } from "@/lib/nativeCodingAgents";
@@ -1617,6 +1620,8 @@ export interface ChatActions {
    * snapshot. No-ops for inactive or missing conversations.
    */
   refreshSessionState: (conversationId?: string) => Promise<void>;
+  /** Drop one "Not delivered" message the person sent again or dismissed. */
+  forgetFailedInput: (conversationId: string, pendingId: string) => void;
   /** Dismiss the too-many-tabs banner for the current over-budget episode. */
   dismissStreamBudgetBanner: () => void;
   /** Hide the launch's `action_required` banner while the launch keeps asking for *details*. */
@@ -3701,6 +3706,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // arrive, so its card names the send for the commit that retracts it. A cancel
       // or a parked upload already says what happened, so it adds none.
       const sentText = failGet().isNativeTerminalSession ? messageContentText(content) : "";
+      // Its card lands above the queued bubbles, out of sight, so say it at the composer too.
+      if (code === QUEUE_FULL_CODE && !callerHandlesError) {
+        toast.error(message, { duration: QUEUE_FULL_TOAST_MS });
+      }
       const failureCard: ErrorBlock | null =
         deliveredDespiteFailure || parked !== null
           ? null
@@ -4284,6 +4293,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const draft: SessionDraft = { ...text, files };
     setSessionDraft(target, draft);
     useChatStore.setState({ rewindPrefill: { ...draft, conversationId: target } });
+  },
+
+  forgetFailedInput: (conversationId, pendingId) => {
+    setterFor(conversationId)((s) => ({
+      failedInputs: s.failedInputs.filter((input) => input.pendingId !== pendingId),
+    }));
   },
 
   refreshSessionState: async (conversationId) => {
@@ -5272,22 +5287,21 @@ type NativeModelFamily = "claude" | "codex";
  * The wrapper label is authoritative. Custom YAML agents carry no
  * presentation label, so for label-less sessions the resolved harness is the
  * fallback — mirroring the composer capability gates, so a custom
- * codex-native session keeps its reported model in the composer label.
+ * native session keeps its reported model in the composer label.
  *
  * :param session: Session snapshot from the API.
  * :returns: ``"claude"`` / ``"codex"`` for native sessions, else ``null``.
  */
 function nativeModelFamilyForSession(
-  session: Pick<Session, "labels" | "harness">,
+  session: Pick<Session, "labels" | "harness" | "parentSessionId">,
 ): NativeModelFamily | null {
-  const wrapper = session.labels?.["omnigent.wrapper"];
-  switch (wrapper) {
+  switch (effectiveNativeWrapperLabel(session)) {
     case "claude-code-native-ui":
       return "claude";
     case "codex-native-ui":
       return "codex";
     default:
-      return wrapper == null && session.harness === "codex-native" ? "codex" : null;
+      return null;
   }
 }
 
@@ -5610,9 +5624,8 @@ function sessionBindingPatch(
     claudePermissionMode: isNativeTerminalSessionFn(session)
       ? (claudePermissionModeFromSession(session) ?? "")
       : "",
-    codexApprovalMode: isCodexNativeSession(session)
-      ? (codexApprovalModeFromSession(session) ?? "")
-      : "",
+    codexApprovalMode:
+      permissionChipKind(session) === "codex" ? (codexApprovalModeFromSession(session) ?? "") : "",
     contextWindow: session.contextWindow ?? null,
     gitBranch: session.gitBranch ?? null,
     codexModelOptions: session.codexModelOptions ?? [],
@@ -5752,6 +5765,9 @@ async function refreshFailedInputs(id: string): Promise<void> {
     };
   });
 }
+
+/** Long enough to read the queue-full refusal and its Stop hint. */
+const QUEUE_FULL_TOAST_MS = 10_000;
 
 /** Retries of a snapshot load that failed in a way a retry can fix. */
 const SNAPSHOT_LOAD_RETRIES = 2;
@@ -9697,6 +9713,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         terminalPending: event.pending,
         mcpStartupLaunch: updateMcpStartupLaunch(s.mcpStartupLaunch, event.pending),
       }));
+      return;
+    case "session_inputs_failed":
+      // A queued bubble the server gave up on reads as "Not delivered" without a reload.
+      void refreshFailedInputs(event.conversationId);
       return;
     case "session_sandbox_status": {
       const launchEntry =

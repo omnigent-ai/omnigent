@@ -160,7 +160,7 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     assert not failed and _fenced(rest).endswith("\n\ntail"), rest[-300:]
     assert json.loads(_fenced(rest).split("\n\n", 1)[0])["next_offset"] is None
     image = await client.post(
-        f"/v1/projects/{project_id}/files",
+        f"/v1/projects/{project_id}/factory/files",
         files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
         headers=HEADERS,
     )
@@ -203,7 +203,7 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
     )
     assert failed and "not a ticket's attachments" in refused, refused
 
-    comments = f"/v1/projects/{project_id}/files/{saved['id']}/comments"
+    comments = f"/v1/projects/{project_id}/factory/files/{saved['id']}/comments"
     asked = await client.post(
         comments,
         json={"body": "Cut scope?", "start_index": 0, "end_index": 4, "anchor_content": "Plan"},

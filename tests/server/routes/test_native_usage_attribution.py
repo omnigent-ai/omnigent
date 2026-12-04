@@ -269,6 +269,97 @@ def test_lowered_report_does_not_claw_back_bucket(db_uri: str) -> None:
     assert usage["by_model"]["m1"]["total_cost_usd"] == pytest.approx(10.0)
 
 
+def test_a_resumed_process_total_counts_as_new_spend(db_uri: str) -> None:
+    # claude-native's total restarts at 0 in each process (e.g. a resume after a host
+    # restart); the process start tells a new process from a late report.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="resumed", agent_id=_AGENT_ID)
+    first, second = 1_800_000_000.0, 1_800_050_000.0
+
+    def report(cost: float, started: float | None) -> None:
+        data: dict = {"cumulative_cost_usd": cost, "model": "m1"}
+        if started is not None:
+            data["cost_process_started_at"] = started
+        _persist_native_cumulative_usage(conv.id, data, store)
+
+    report(4.0, first)
+    report(10.0, first + 30)  # same process, start re-derived a little later
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(10.0)
+    report(2.0, second)  # resumed process
+    report(6.0, second)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(16.0)
+    report(9.0, first)  # a late report from the first process
+    report(5.0, second)  # a late lower report from this one
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] == pytest.approx(16.0)
+    assert usage["by_model"]["m1"]["total_cost_usd"] == pytest.approx(16.0)
+
+
+def test_the_budget_gate_counts_a_resumed_process_in_full(db_uri: str) -> None:
+    # The gate reads policy_cost_usd; a resumed process restarts that figure at 0 too.
+    from omnigent.policies.builtins.cost import cost_budget
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="resumed budget", agent_id=_AGENT_ID)
+    first, second = 1_800_000_000.0, 1_800_050_000.0
+
+    def report(cost: float, started: float, policy: float | None = None) -> float:
+        data = {"cumulative_cost_usd": cost, "cost_process_started_at": started}
+        data["policy_cost_usd"] = cost if policy is None else policy
+        _persist_native_cumulative_usage(conv.id, data, store)
+        return load_session_usage(conv.id, store)["policy_cost_usd"]
+
+    def gate(spent: float) -> str:
+        event = {
+            "type": "tool_call",
+            "target": "sys_os_shell",
+            "data": {"name": "sys_os_shell", "arguments": {}},
+            "context": {"actor": {}, "usage": {"total_cost_usd": spent}, "model": "opus"},
+        }
+        return cost_budget(max_cost_usd=10.0)(event)["result"]
+
+    assert report(8.0, first) == pytest.approx(8.0)
+    assert report(1.0, second) == pytest.approx(9.0)  # resumed: 8 + 1, not max(8, 1)
+    assert gate(9.0) == "ALLOW"
+    spent = report(2.5, second)
+    assert spent == pytest.approx(10.5)
+    assert gate(spent) == "DENY"
+    # An in-flight estimate above the total still leads; a late or forged low report
+    # from either process never lowers the figure.
+    assert report(2.5, second, policy=12.0) == pytest.approx(12.0)
+    assert report(0.1, first) == pytest.approx(12.0)
+    assert report(0.2, second, policy=0.2) == pytest.approx(12.0)
+
+
+def test_a_drifted_start_with_a_higher_total_adds_only_the_growth(db_uri: str) -> None:
+    # The start is derived from a render time, so a clock step can move it within one process.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="drifted", agent_id=_AGENT_ID)
+    started = 1_800_000_000.0
+    for cost, start in ((300.0, started), (301.0, started + 180), (302.0, started)):
+        _persist_native_cumulative_usage(
+            conv.id, {"cumulative_cost_usd": cost, "cost_process_started_at": start}, store
+        )
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(302.0)
+
+
+def test_a_first_dated_report_below_the_total_is_a_resumed_process(db_uri: str) -> None:
+    # Spend recorded before reports were dated: a lower dated report is a resumed process.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="upgraded", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(conv.id, {"cumulative_cost_usd": 50.0}, store)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 12.0, "cost_process_started_at": 1_800_000_000.0}, store
+    )
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(62.0)
+    other = store.create_conversation(title="continuing", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(other.id, {"cumulative_cost_usd": 5.0}, store)
+    _persist_native_cumulative_usage(
+        other.id, {"cumulative_cost_usd": 7.0, "cost_process_started_at": 1_800_000_000.0}, store
+    )
+    assert _usage(store, other.id)["total_cost_usd"] == pytest.approx(7.0)
+
+
 def test_per_model_tokens_accumulate_from_cumulative(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="tokens", agent_id=_AGENT_ID)
@@ -617,10 +708,17 @@ async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> N
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 1, (
-        f"flush issued {len(point_reads)} conversation point reads (expected "
-        f"1: the persist's fresh clamp baseline); statements={point_reads}"
+    # Recording the day's cost also looks up the projects its spend counts for (the
+    # per-project daily rollup): a narrow root-and-project read, not a row re-read.
+    rollup_reads = [
+        q for q in point_reads if q.startswith("SELECT conversations.root_conversation_id, ")
+    ]
+    row_reads = [q for q in point_reads if q not in rollup_reads]
+    assert len(row_reads) == 1, (
+        f"flush issued {len(row_reads)} conversation point reads (expected "
+        f"1: the persist's fresh clamp baseline); statements={row_reads}"
     )
+    assert len(rollup_reads) == 1, rollup_reads
     # The subtree roll-up and the ancestor publish share one tree load; on a
     # large spawn tree each load pages the whole tree.
     tree_scans = _conversation_tree_scans(statements)
@@ -859,3 +957,99 @@ async def test_flush_telemetry_reports_the_callers_installation_id(db_uri: str) 
         )
 
     assert [e.host_installation_id for e in events] == ["inst-host-9", None]
+
+
+def _per_token_cost(monkeypatch: pytest.MonkeyPatch, priced: bool = True) -> None:
+    """Price every token at a cent (or leave the model unpriced), without the live catalog."""
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: {"stub": True} if priced else None,
+    )
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.compute_llm_cost",
+        lambda usage, pricing: float(usage.get("total_tokens", 0)) * 0.01,
+    )
+
+
+def _codex_report(thread: str | None, input_tokens: int) -> dict:
+    report = {"cumulative_input_tokens": input_tokens, "cumulative_output_tokens": 0}
+    report["model"] = "gpt-5.6-luna"
+    if thread is not None:
+        report["usage_thread_id"] = thread
+    return report
+
+
+def test_each_codex_thread_adds_its_own_growth_past_a_restart(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restarted Codex session keeps counting, and a continuation never counts twice."""
+    _per_token_cost(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-threads", agent_id=_AGENT_ID)
+
+    def report(thread: str, input_tokens: int) -> float:
+        _persist_native_cumulative_usage(conv.id, _codex_report(thread, input_tokens), store)
+        return _usage(store, conv.id)["total_cost_usd"]
+
+    assert report("a", 1000) == pytest.approx(10.0)  # The session's first thread counts in full.
+    # After a restart a fresh thread starts near 0: its first report is its baseline...
+    assert report("b", 50) == pytest.approx(10.0)
+    # ...and its growth counts, though it stays far below the session's earlier total.
+    assert report("b", 300) == pytest.approx(12.5)
+    assert report("b", 500) == pytest.approx(14.5)
+    # A continuation inherits b's 500 tokens: only what it adds afterwards is new.
+    assert report("c", 520) == pytest.approx(14.5)
+    assert report("c", 600) == pytest.approx(15.3)
+    # A late report from an earlier thread adds nothing, and nothing goes down.
+    assert report("b", 400) == pytest.approx(15.3)
+    usage = _usage(store, conv.id)
+    assert usage["by_model"]["gpt-5.6-luna"]["total_cost_usd"] == pytest.approx(15.3)
+
+
+def test_codex_reports_without_a_thread_keep_the_sessions_highest_total(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older forwarder names no thread: a lower report never lowers or adds to the total."""
+    _per_token_cost(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-legacy", agent_id=_AGENT_ID)
+    for input_tokens in (1000, 50, 300):
+        _persist_native_cumulative_usage(conv.id, _codex_report(None, input_tokens), store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(10.0)
+    # A malformed thread id is the same as none.
+    for bad in (7, "", "x" * 201):
+        report = {**_codex_report(None, 200), "usage_thread_id": bad}
+        _persist_native_cumulative_usage(conv.id, report, store)
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] == pytest.approx(10.0)
+    assert "native_usage_thread_id" not in usage
+
+
+def test_a_threaded_report_continues_a_session_priced_before_threads_were_named(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the upgrade, the running thread's later growth counts at once."""
+    _per_token_cost(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-upgrade", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(conv.id, _codex_report(None, 5000), store)
+    # The upgraded forwarder's first report is a thread worth less than the session.
+    _persist_native_cumulative_usage(conv.id, _codex_report("live", 200), store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(50.0)
+    _persist_native_cumulative_usage(conv.id, _codex_report("live", 450), store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(52.5)
+
+
+def test_an_unpriced_codex_model_records_tokens_but_never_a_cost(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no price, threaded reports keep tokens and leave the cost unmeasured, not $0."""
+    _per_token_cost(monkeypatch, priced=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-unpriced", agent_id=_AGENT_ID)
+    for thread, input_tokens in (("a", 1000), ("b", 50), ("b", 300)):
+        _persist_native_cumulative_usage(conv.id, _codex_report(thread, input_tokens), store)
+    usage = _usage(store, conv.id)
+    assert usage["input_tokens"] == 300
+    assert "total_cost_usd" not in usage
+    assert "total_cost_usd" not in usage["by_model"]["gpt-5.6-luna"]

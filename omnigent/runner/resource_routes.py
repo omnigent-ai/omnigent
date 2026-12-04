@@ -1383,10 +1383,15 @@ def register_resource_routes(
             }
             for rec in raw_changes
         ]
-        return JSONResponse(
-            status_code=200,
-            content={"object": "list", "data": data, "has_more": False},
-        )
+        content: dict[str, Any] = {"object": "list", "data": data, "has_more": False}
+        # Repositories a multi-repository workspace left out, so the view can say so.
+        session_registry = await _changes_registry(session_id, environment_id, agent_spec)
+        skipped = getattr(session_registry, "skipped_repositories", None)
+        if skipped:
+            content["skipped_repositories"] = [
+                {"name": repository.name, "reason": repository.reason} for repository in skipped
+            ]
+        return JSONResponse(status_code=200, content=content)
 
     @app.get(
         "/v1/sessions/{session_id}/resources/environments"

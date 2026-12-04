@@ -167,15 +167,15 @@ function serve({
     if (path === `${PROJECT}/factory/settings` && method === "PATCH") {
       return [200, { ...settings, ...(body as object) }];
     }
-    if (path.startsWith(`${PROJECT}/tickets`) || path === `${PROJECT}/read-state`) {
+    if (path.startsWith(`${PROJECT}/factory/tickets`) || path === `${PROJECT}/read-state`) {
       return [200, path.endsWith("/summary") ? { stages: [] } : list([])];
     }
-    if (path === `${PROJECT}/identities` && method === "POST") {
+    if (path === `${PROJECT}/factory/identities` && method === "POST") {
       const created = identity({ id: "33333333333333333333333333333333", ...(body as object) });
       storedIdentities = [...storedIdentities, created];
       return [201, created];
     }
-    if (path === `${PROJECT}/identities` && method === "GET") {
+    if (path === `${PROJECT}/factory/identities` && method === "GET") {
       return [
         200,
         {
@@ -185,7 +185,7 @@ function serve({
         },
       ];
     }
-    const match = new RegExp(`^${PROJECT}/identities/([^/]+)(/.*)?$`).exec(path);
+    const match = new RegExp(`^${PROJECT}/factory/identities/([^/]+)(/.*)?$`).exec(path);
     if (match) {
       const [, id, rest = ""] = match;
       const found = (storedIdentities as { id: string }[]).find((item) => item.id === id) ?? {};
@@ -413,9 +413,9 @@ describe("a role's session settings", () => {
       pick(dialog, "Designer");
       expect(
         recorded.find(
-          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/factory/identities`),
         )?.path,
-      ).toBe(`${PROJECT}/identities?limit=100`);
+      ).toBe(`${PROJECT}/factory/identities?limit=100`);
       expect(
         within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
       ).toBeInTheDocument();
@@ -438,7 +438,7 @@ describe("a role's session settings", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
       const [patch] = writes(recorded);
-      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}`);
+      expect(patch.path).toBe(`${PROJECT}/factory/identities/${DESIGNER_ID}`);
       expect(JSON.parse(patch.body!)).toEqual({
         session_overrides: {
           ...(!redacted && { permission_mode: "approve-for-me", workspace: "/work/design" }),
@@ -461,7 +461,7 @@ describe("a role's session settings", () => {
         level: MANAGER,
         identities: legacy,
         override: (method, path) =>
-          method === "GET" && path === `${PROJECT}/identities`
+          method === "GET" && path === `${PROJECT}/factory/identities`
             ? [
                 200,
                 {
@@ -713,7 +713,7 @@ describe("a role's session settings", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities`);
+    expect(writes(recorded)[0].path).toBe(`${PROJECT}/factory/identities`);
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       name: "PM",
       instructions: "",
@@ -738,7 +738,7 @@ describe("the Factory Team", () => {
       expect(recorded.some((call) => call.path === `${PROJECT}/factory`)).toBe(true),
     );
     expect(screen.queryByRole("button", { name: "Team" })).not.toBeInTheDocument();
-    expect(recorded.filter((call) => /\/identities/.test(call.path))).toEqual([]);
+    expect(recorded.filter((call) => /\/factory\/identities/.test(call.path))).toEqual([]);
   });
 
   it.each([
@@ -796,7 +796,7 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/${DESIGNER_ID}`,
+        path: `${PROJECT}/factory/identities/${DESIGNER_ID}`,
         body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
       },
     ]);
@@ -820,7 +820,7 @@ describe("the Factory Team", () => {
     serve({
       owned: true,
       override: (method, path) =>
-        failed && method === "GET" && path === `${PROJECT}/identities`
+        failed && method === "GET" && path === `${PROJECT}/factory/identities`
           ? [503, { error: { message: "Temporary failure" } }]
           : undefined,
     });
@@ -840,8 +840,8 @@ describe("the Factory Team", () => {
     serve({
       owned: true,
       override: (method, path) => {
-        if (method === "POST" && path === `${PROJECT}/identities`) created = true;
-        return created && method === "GET" && path === `${PROJECT}/identities`
+        if (method === "POST" && path === `${PROJECT}/factory/identities`) created = true;
+        return created && method === "GET" && path === `${PROJECT}/factory/identities`
           ? [503, { error: { message: "Temporary failure" } }]
           : undefined;
       },
@@ -873,11 +873,11 @@ describe("the Factory Team", () => {
     serve({
       owned: true,
       override: (method, path, body) => {
-        if (method === "PATCH" && path === `${PROJECT}/identities/orchestrator`) {
+        if (method === "PATCH" && path === `${PROJECT}/factory/identities/orchestrator`) {
           saved = true;
           return [200, { ...LEAD, ...(body as object) }];
         }
-        return saved && method === "GET" && path === `${PROJECT}/identities`
+        return saved && method === "GET" && path === `${PROJECT}/factory/identities`
           ? [503, { error: { message: "Temporary failure" } }]
           : undefined;
       },
@@ -907,7 +907,7 @@ describe("the Factory Team", () => {
       owned: false,
       level: MANAGER,
       override: (method, path) =>
-        method === "GET" && path === `${PROJECT}/identities`
+        method === "GET" && path === `${PROJECT}/factory/identities`
           ? [
               200,
               {
@@ -995,11 +995,14 @@ describe("the Factory Team", () => {
       const recorded = serve({
         owned: true,
         override: async (method, path) => {
-          if (method === "PATCH" || (method === "POST" && path === `${PROJECT}/identities`)) {
+          if (
+            method === "PATCH" ||
+            (method === "POST" && path === `${PROJECT}/factory/identities`)
+          ) {
             await pendingWrite;
             written = true;
           }
-          if (written && method === "GET" && path === `${PROJECT}/identities`) {
+          if (written && method === "GET" && path === `${PROJECT}/factory/identities`) {
             refreshing = true;
             await pendingRefresh;
             if (kind === "role") return [503, { error: { message: "Team unavailable" } }];
@@ -1099,7 +1102,7 @@ describe("the Factory Team", () => {
             await pendingWrite;
             written = true;
           }
-          if (written && method === "GET" && path === `${PROJECT}/identities`) {
+          if (written && method === "GET" && path === `${PROJECT}/factory/identities`) {
             refreshing = true;
             await pendingRefresh;
             return [503, { error: { message: "Team unavailable" } }];
@@ -1174,7 +1177,7 @@ describe("the Factory Team", () => {
     serve({
       owned: true,
       override: (method, path) =>
-        method === "GET" && path === `${PROJECT}/identities` && failRefresh
+        method === "GET" && path === `${PROJECT}/factory/identities` && failRefresh
           ? [503, { error: { message: "Temporary failure" } }]
           : undefined,
     });
@@ -1204,7 +1207,11 @@ describe("the Factory Team", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
     );
     expect(writes(recorded)).toEqual([
-      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+      {
+        method: "POST",
+        path: `${PROJECT}/factory/identities/${DESIGNER_ID}/session`,
+        body: undefined,
+      },
     ]);
   });
 
@@ -1213,7 +1220,7 @@ describe("the Factory Team", () => {
       owned: true,
       identities: [{ ...LEAD, active_session_id: LIVE_SESSION }, REVIEWER],
       override: (method, path) =>
-        method === "POST" && path === `${PROJECT}/identities/orchestrator/session`
+        method === "POST" && path === `${PROJECT}/factory/identities/orchestrator/session`
           ? [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: false }]
           : undefined,
     });
@@ -1226,7 +1233,11 @@ describe("the Factory Team", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
     );
     expect(writes(recorded)).toEqual([
-      { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+      {
+        method: "POST",
+        path: `${PROJECT}/factory/identities/orchestrator/session`,
+        body: undefined,
+      },
     ]);
   });
 
@@ -1317,15 +1328,15 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/orchestrator`,
+        path: `${PROJECT}/factory/identities/orchestrator`,
         body: JSON.stringify({ instructions: "Batch reviews daily." }),
       },
       {
         method: "POST",
-        path: `${PROJECT}/identities/${DESIGNER_ID}/retire`,
+        path: `${PROJECT}/factory/identities/${DESIGNER_ID}/retire`,
         body: JSON.stringify({ reason: "Design is done" }),
       },
-      { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
+      { method: "DELETE", path: `${PROJECT}/factory/identities/${DESIGNER_ID}`, body: undefined },
     ]);
   });
 
@@ -1346,7 +1357,7 @@ describe("the Factory Team", () => {
         ],
         override: (method, path) => {
           if (method === "POST" || method === "DELETE") changed = true;
-          return changed && method === "GET" && path === `${PROJECT}/identities`
+          return changed && method === "GET" && path === `${PROJECT}/factory/identities`
             ? [503, { error: { message: "Temporary failure" } }]
             : undefined;
         },
@@ -1399,7 +1410,7 @@ describe("the Factory Team", () => {
     serve({
       owned: true,
       override: (method, path) => {
-        if (method === "PATCH" && path === `${PROJECT}/identities/${REVIEWER_ID}`) {
+        if (method === "PATCH" && path === `${PROJECT}/factory/identities/${REVIEWER_ID}`) {
           return [
             403,
             {
@@ -1438,7 +1449,7 @@ describe("the Factory Team", () => {
     await waitFor(() =>
       expect(within(dialog).getByText("Reviewer is retired; restore it")).toBeInTheDocument(),
     );
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments");
+    expect(screen.getByTestId("location")).toHaveTextContent(`/projects/${PROJECT_ID}`);
   });
 });
 
@@ -1507,7 +1518,10 @@ describe("Factory routing and opt-in", () => {
         level: MANAGER,
         override: (method, path) => {
           if (method === "PUT") written = true;
-          return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
+          return failRefresh &&
+            written &&
+            method === "GET" &&
+            path === `${PROJECT}/factory/identities`
             ? [503, { error: { message: "Team unavailable" } }]
             : undefined;
         },
@@ -1534,7 +1548,7 @@ describe("Factory routing and opt-in", () => {
       );
       expect(
         recorded.filter(
-          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/factory/identities`),
         ).length,
       ).toBeGreaterThan(1);
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Receives routed events" }), {
@@ -1557,7 +1571,10 @@ describe("Factory routing and opt-in", () => {
         owned: true,
         override: (method, path) => {
           if (method === "PUT") written = true;
-          return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
+          return failRefresh &&
+            written &&
+            method === "GET" &&
+            path === `${PROJECT}/factory/identities`
             ? [503, { error: { message: "Team unavailable" } }]
             : undefined;
         },
@@ -1583,7 +1600,7 @@ describe("Factory routing and opt-in", () => {
       );
       expect(
         recorded.filter(
-          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
+          (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/factory/identities`),
         ).length,
       ).toBeGreaterThan(1);
     },
@@ -1602,7 +1619,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0]).toEqual({
       method: "POST",
-      path: `${PROJECT}/identities/${DESIGNER_ID}/restore`,
+      path: `${PROJECT}/factory/identities/${DESIGNER_ID}/restore`,
       body: undefined,
     });
     await within(dialog).findByRole("button", { name: "Retire…" });

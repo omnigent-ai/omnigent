@@ -1336,8 +1336,22 @@ async def test_list_projects_returns_names_sorted(
     assert resp.status_code == 200
     # Label-only projects (no first-class row) list with id=None, sorted by name.
     assert resp.json() == [
-        {"id": None, "name": "Customer X", "icon": None, "muted": False},
-        {"id": None, "name": "Sprint 42", "icon": None, "muted": False},
+        {
+            "id": None,
+            "name": "Customer X",
+            "icon": None,
+            "muted": False,
+            "owner_user_id": None,
+            "home_page": None,
+        },
+        {
+            "id": None,
+            "name": "Sprint 42",
+            "icon": None,
+            "muted": False,
+            "owner_user_id": None,
+            "home_page": None,
+        },
     ]
 
 
@@ -1788,6 +1802,48 @@ async def test_list_sessions_pinned_filter(
     assert other_user_pin.id not in ids
 
 
+async def test_list_sessions_excludes_agent_created_workers(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """``?exclude_agent_created=true`` omits sessions another session created;
+    the default listing still returns them."""
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_id = generate_agent_id()
+    agent_store.create(agent_id, name="worker-agent", bundle_location="test:///bundle")
+    chat = conv_store.create_conversation(agent_id=agent_id)
+    worker = conv_store.create_conversation(agent_id=agent_id)
+    conv_store.set_labels(worker.id, {CREATED_BY_SESSION_LABEL_KEY: chat.id})
+
+    default_ids = [s["id"] for s in (await client.get("/v1/sessions")).json()["data"]]
+    assert {chat.id, worker.id} <= set(default_ids)
+    resp = await client.get("/v1/sessions?exclude_agent_created=true")
+    assert resp.status_code == 200
+    ids = [s["id"] for s in resp.json()["data"]]
+    assert chat.id in ids
+    assert worker.id not in ids
+
+
+async def test_a_new_session_cannot_claim_to_be_a_rolled_over_lead(
+    client: httpx.AsyncClient,
+) -> None:
+    """Only a rollover links Leads, so a create can't seed either rollover label."""
+    agent = await create_test_agent(client, name="rollover-labels")
+    for label_key in (
+        "omnigent.project.successor_session",
+        "omnigent.project.predecessor_session",
+    ):
+        response = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "labels": {label_key: "f" * 32}},
+        )
+        assert response.status_code == 400, response.text
+        assert "server-internal" in response.text
+
+
 @pytest.mark.parametrize(
     "label_key",
     [
@@ -1795,6 +1851,9 @@ async def test_list_sessions_pinned_filter(
         "omnigent.scheduled_task_worktree_source_sha256",
         # Deleting a session with this label deletes the automation it names.
         "omnigent.scheduled_task_source",
+        # A rolled-over Lead's links: the web locks a session with a successor.
+        "omnigent.project.successor_session",
+        "omnigent.project.predecessor_session",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(

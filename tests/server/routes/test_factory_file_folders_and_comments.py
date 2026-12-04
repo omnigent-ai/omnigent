@@ -63,7 +63,7 @@ async def test_file_metadata_and_comments_scan_agent_text_before_storage(
 
         monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
     headers = _from_agent(db_uri, ALICE) if by_agent else AS_ALICE
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Review"}, headers=AS_ALICE))
     saved = _created(
         await _upload(
@@ -95,7 +95,7 @@ async def test_file_metadata_and_comments_scan_agent_text_before_storage(
         expected,
         expected,
     )
-    comments_url = f"/v1/projects/{project_id}/files/{saved['id']}/comments"
+    comments_url = f"/v1/projects/{project_id}/factory/files/{saved['id']}/comments"
     comment = _created(
         await client.post(
             comments_url,
@@ -157,7 +157,11 @@ async def test_file_metadata_and_comments_scan_agent_text_before_storage(
     caplog.clear()
     before = comments_store.list_page(files.files_scope(project_id))[0]
     refused = await _upload(
-        client, f"/v1/projects/{project_id}/files", f"{secret}.md", headers=headers, title=secret
+        client,
+        f"/v1/projects/{project_id}/factory/files",
+        f"{secret}.md",
+        headers=headers,
+        title=secret,
     )
     assert refused.status_code == 409
     with pytest.raises(OmnigentError) as refused_reply:
@@ -190,7 +194,7 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
     db_uri: str,
 ) -> None:
     client, _app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     folders_url = f"{url}/folders"
     spec = _created(
         await _upload(client, url, title="Spec", folder=" design / research ", description="v1")
@@ -198,7 +202,7 @@ async def test_files_keep_a_folder_in_their_metadata_and_list_by_it(
     assert spec["folder"] == "design/research"
     top = _created(await _upload(client, url, "top.md"))
     assert top["folder"] == ""
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Review"}, headers=AS_ALICE))
     attached = _created(
         await _upload(client, f"{tickets_url}/{ticket['id']}/attachments", folder="design")
@@ -273,7 +277,7 @@ async def test_a_viewer_reads_folders_and_an_agent_moves_only_agents_files(
     db_uri: str,
 ) -> None:
     client, _app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     folders_url = f"{url}/folders"
     upload = _created(await _upload(client, url, folder="docs"))
     _share(db_uri, project_id, LEVEL_READ)
@@ -305,7 +309,7 @@ async def test_a_viewer_reads_folders_and_an_agent_moves_only_agents_files(
     assert _ok(await client.patch(f"{url}/{upload['id']}", **move))["folder"] == "elsewhere"
     # Another project's file isn't in this one's scope.
     other = await _project(client, db_uri)
-    elsewhere = _created(await _upload(client, f"/v1/projects/{other}/files"))
+    elsewhere = _created(await _upload(client, f"/v1/projects/{other}/factory/files"))
     missing = await client.patch(
         f"{url}/{elsewhere['id']}", json={"folder": "x"}, headers=AS_ALICE
     )
@@ -318,7 +322,7 @@ async def test_file_comments_live_under_the_files_scope_at_each_level(
 ) -> None:
     client, app, project_id = board
     store = _with_comments(app, db_uri)
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     doc = _created(await _upload(client, url, "design.md", b"# Design\nUse folders."))
     other = _created(await _upload(client, url, "other.md"))
     comments = f"{url}/{doc['id']}/comments"
@@ -427,7 +431,7 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
 ) -> None:
     client, app, project_id = board
     store = _with_comments(app, db_uri)
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     doc = _created(await _upload(client, url, folder="a/b"))
     anchor = {"start_index": 0, "end_index": 1}
     for body in ("one", "two"):
@@ -437,10 +441,12 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
             )
         )
     kept_project = await _project(client, db_uri)
-    kept_doc = _created(await _upload(client, f"/v1/projects/{kept_project}/files", folder="k"))
+    kept_doc = _created(
+        await _upload(client, f"/v1/projects/{kept_project}/factory/files", folder="k")
+    )
     kept = _created(
         await client.post(
-            f"/v1/projects/{kept_project}/files/{kept_doc['id']}/comments",
+            f"/v1/projects/{kept_project}/factory/files/{kept_doc['id']}/comments",
             json={"body": "kept", **anchor},
             headers=AS_ALICE,
         )
@@ -448,7 +454,7 @@ async def test_project_delete_removes_folders_and_file_comments_in_batches(
     file_store = SqlAlchemyFileStore(db_uri)
     folders = file_folders.folders_scope(project_id)
     scope = files.files_scope(project_id)
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     _ok(await client.post(tickets_url, json={"title": "Open"}, headers=AS_ALICE))
     # A remaining ticket refuses deletion before any folder or comment is drained.
     refused = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
@@ -491,7 +497,7 @@ async def test_project_delete_retries_review_cleanup_after_storage_failure(
 ) -> None:
     client, app, project_id = board
     original_comments = _with_comments(app, db_uri)
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     doc = _created(await _upload(client, url, folder="old"))
     _created(
         await client.post(
@@ -571,8 +577,8 @@ async def test_a_folder_is_registered_only_after_its_file_is_saved_or_moved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    url = f"/v1/projects/{project_id}/factory/files"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Full"}, headers=AS_ALICE))
     file_store = SqlAlchemyFileStore(db_uri)
     folders = file_folders.folders_scope(project_id)
@@ -618,7 +624,7 @@ async def test_deletion_marker_refuses_all_file_review_writers(
     client, app, project_id = board
     comments_store = _with_comments(app, db_uri)
     factory = app.state.factory
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     saved = _created(await _upload(client, url, folder="before"))
     comments = f"{url}/{saved['id']}/comments"
     first = _created(
@@ -677,7 +683,11 @@ async def test_deletion_marker_refuses_all_file_review_writers(
     if barrier == "missing":
         return
     # Data written before the barrier is removed in file/folder/comment order.
-    _ok(await client.post(f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE))
+    _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/factory/tickets:delete-all", headers=AS_ALICE
+        )
+    )
     _ok(await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE))
     assert file_store.get(saved["id"]) is None
     assert file_store.list(file_folders.folders_scope(project_id)).data == []

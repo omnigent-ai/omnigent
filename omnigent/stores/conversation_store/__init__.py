@@ -149,6 +149,13 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# Server-owned: "<slack link id>:<thread ts>" for the session that answers one Slack
+# thread. It may reply only in that thread, so clients can't set it and forks drop it.
+SLACK_RESPONDER_LABEL_KEY = "omnigent.slack_responder"
+# Server-owned: the role whose setup the responder answers with, an identity id or
+# "orchestrator" for the Lead. It scopes which role's memory the responder may read.
+SLACK_RESPONDER_ROLE_LABEL_KEY = "omnigent.slack_responder.role"
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -253,6 +260,13 @@ PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# Agent-created sessions carrying any of these stay in default lists: automation
+# runs and project identities are what the user reads, not background workers.
+AGENT_CREATED_VISIBLE_LABEL_KEYS = (
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -312,8 +326,15 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # source's id would route the fork to the wrong host. Mirrors the server's
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
+# Set only by a Lead rollover: the old Lead names its successor, the new one its
+# predecessor. The web makes a session with a successor read-only and links onward.
+LEAD_SUCCESSOR_LABEL_KEY = "omnigent.project.successor_session"
+LEAD_PREDECESSOR_LABEL_KEY = "omnigent.project.predecessor_session"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CREATED_BY_SESSION_LABEL_KEY,
+    # A fork of a Lead is a session of its own, not a step in its rollovers.
+    LEAD_SUCCESSOR_LABEL_KEY,
+    LEAD_PREDECESSOR_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
@@ -327,6 +348,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CLOSED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
+    SLACK_RESPONDER_ROLE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # A truncated fork's newest item differs; its next append recomputes it.
@@ -413,6 +436,29 @@ class SessionConnectivity:
     needs_workspace: bool
     imported: bool = False
     runner_last_seen: int | None = None
+
+
+@dataclass(frozen=True)
+class SessionAgent:
+    """
+    What a ticket card needs to name a session's agent, without the full session row.
+
+    Returned by :meth:`ConversationStore.get_session_agents`. The fields match the
+    :class:`Conversation` fields of the same names.
+
+    :param project_id: The project the session is filed in, or ``None``.
+    :param agent_id: The bound agent, or ``None``.
+    :param sub_agent_name: For a sub-agent session, the sub-agent it runs.
+    :param harness_override: The session's own harness choice, which wins over the agent's.
+    :param identity_id: The project identity the session runs as
+        (its ``PROJECT_IDENTITY_LABEL_KEY`` label), or ``None``.
+    """
+
+    project_id: str | None
+    agent_id: str | None
+    sub_agent_name: str | None
+    harness_override: str | None
+    identity_id: str | None
 
 
 @dataclass(frozen=True)
@@ -909,6 +955,27 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_session_agents(self, conversation_ids: list[str]) -> dict[str, SessionAgent]:
+        """
+        The agent fields of a batch of sessions, for naming their agents on ticket cards.
+
+        This default reads the full sessions; stores override it with a narrower read.
+
+        :param conversation_ids: Session ids, e.g. ``["conv_abc123"]``. Duplicates are
+            tolerated; ids without a row are omitted.
+        :returns: Mapping ``{conversation_id: SessionAgent}``.
+        """
+        return {
+            conversation_id: SessionAgent(
+                project_id=conversation.project_id,
+                agent_id=conversation.agent_id,
+                sub_agent_name=conversation.sub_agent_name,
+                harness_override=conversation.harness_override,
+                identity_id=(conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY),
+            )
+            for conversation_id, conversation in self.get_conversations(conversation_ids).items()
+        }
+
     @abstractmethod
     def list_child_conversation_ids_by_parent(
         self,
@@ -967,6 +1034,24 @@ class ConversationStore(ABC):
         :returns: Side-chat ids, e.g. ``["conv_side1"]``.
         """
         ...
+
+    def list_side_chat_ids_by_parent(
+        self, parent_ids: list[str], *, limit_per_parent: int = 100
+    ) -> dict[str, list[str]]:
+        """:meth:`list_side_chat_ids`'s first page for several parents at once.
+
+        Same access rule as :meth:`list_side_chat_ids`. This default reads one
+        parent at a time; SQL stores read every parent in one query.
+
+        :param parent_ids: Sessions whose side chats to list; duplicates are fine.
+        :param limit_per_parent: Maximum ids per parent.
+        :returns: Every unique parent id mapped to its side-chat ids in id order,
+            e.g. ``{"conv_abc123": ["conv_side1"], "conv_def456": []}``.
+        """
+        return {
+            parent_id: self.list_side_chat_ids(parent_id, limit=limit_per_parent)
+            for parent_id in dict.fromkeys(parent_ids)
+        }
 
     @abstractmethod
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
@@ -1108,9 +1193,11 @@ class ConversationStore(ABC):
         include_archived: bool = False,
         archived_only: bool = False,
         project: str | None = None,
+        project_owner: str | None = None,
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        exclude_agent_created: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1219,6 +1306,9 @@ class ConversationStore(ABC):
             the filter. The name→id resolution is owner-scoped (projects are
             owner-private), so pass ``owned_by`` alongside a specific name.
             See ``designs/PROJECTS_PRD.md``.
+        :param project_owner: Owner whose first-class project the ``project``
+            name resolves against, for a project shared with the viewer.
+            ``None`` resolves against ``owned_by``.
         :param pinned: When ``True``, only return sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -1230,6 +1320,10 @@ class ConversationStore(ABC):
             Powers the ``(agent, title)`` child-session lookup in
             ``sys_session_send`` so the server can resolve the target
             in a single indexed query instead of fetching all children.
+        :param exclude_agent_created: When ``True``, omit sessions another
+            session created (``omnigent.created_by_session_id``) unless they
+            carry one of :data:`AGENT_CREATED_VISIBLE_LABEL_KEYS`. Hides ticket
+            workers from project folders. ``False`` (default) disables it.
         :returns: A :class:`PagedList` of :class:`Conversation`
             objects.
         :raises omnigent.errors.StaleCursorError: If the ``after``/``before``
@@ -1847,6 +1941,98 @@ class ConversationStore(ABC):
         """
         ...
 
+    def add_session_daily_cost(self, conversation_id: str, day_utc: str, delta_usd: float) -> None:
+        """
+        Add *delta_usd* to one session's spend for one UTC day.
+
+        :param conversation_id: The session or sub-agent that incurred it.
+        :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+        :param delta_usd: USD amount to add; ``<= 0`` is a no-op.
+        """
+        del conversation_id, day_utc, delta_usd
+
+    def sum_project_daily_cost(self, project_id: str, since_day_utc: str) -> float:
+        """
+        Sum the spend of a project's sessions on UTC days ``>= since_day_utc``.
+
+        :param project_id: The project whose sessions (and sub-agents) to sum.
+        :param since_day_utc: Inclusive lower-bound UTC day, ``"YYYY-MM-DD"``.
+        :returns: The summed ``cost_usd``, or ``0.0`` when nothing matches.
+        """
+        del project_id, since_day_utc
+        return 0.0
+
+    def list_project_root_daily_costs(
+        self, project_id: str, since_day_utc: str | None
+    ) -> list[tuple[str, str, float]]:
+        """
+        List a project's spend per root session and UTC day.
+
+        A sub-agent's spend is reported under its root session, and a session
+        counts for the project when it or its root belongs to it.
+
+        :param project_id: The project, as a 32-char hex id.
+        :param since_day_utc: Inclusive lower-bound UTC day, or ``None`` for all days.
+        :returns: ``(root_conversation_id, day_utc, cost_usd)`` rows; the same
+            root and day may repeat (one row per sub-agent).
+        """
+        del project_id, since_day_utc
+        return []
+
+    def list_project_daily_costs(
+        self, project_id: str, since_day_utc: str | None, until_day_utc: str
+    ) -> list[tuple[str, str, int]]:
+        """
+        List a project's spend per root session and UTC day from its rollup.
+
+        The same spend as :meth:`list_project_root_daily_costs`, summed per root
+        and day in integer micro-dollars, read as one indexed range.
+
+        :param project_id: The project, as a 32-char hex id.
+        :param since_day_utc: Inclusive lower-bound UTC day, or ``None`` for all days.
+        :param until_day_utc: Inclusive upper-bound UTC day, ``"YYYY-MM-DD"``.
+        :returns: ``(root_conversation_id, day_utc, cost_micros)`` rows with positive spend.
+        """
+        del project_id, since_day_utc, until_day_utc
+        return []
+
+    def rebuild_project_daily_cost(self, project_id: str) -> None:
+        """
+        Recompute a project's spend rollup from the per-session daily rows.
+
+        Run after a change that moves spend between projects, such as filing a
+        session or deleting one.
+
+        :param project_id: The project, as a 32-char hex id.
+        """
+        del project_id
+
+    def project_daily_cost_projects(self, root_id: str) -> list[str]:
+        """
+        The projects whose spend rollup counts root session *root_id*.
+
+        :param root_id: A root session id.
+        :returns: Project ids, as 32-char hex.
+        """
+        del root_id
+        return []
+
+    def get_session_owners(
+        self, conversation_ids: list[str], *, owner_only: bool = False
+    ) -> dict[str, str]:
+        """
+        Read several sessions' owners in one query.
+
+        The batched form of :meth:`get_session_owner_authority`: each session's
+        highest live grant, excluding the public user.
+
+        :param conversation_ids: Sessions to read.
+        :param owner_only: Require an explicit owner-level grant.
+        :returns: ``{conversation_id: user_id}`` for sessions that have one.
+        """
+        del conversation_ids, owner_only
+        return {}
+
     @abstractmethod
     def list_daily_costs(self, user_id: str, since_day_utc: str) -> list[tuple[str, float]]:
         """
@@ -2099,6 +2285,44 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def mark_attention_pending(self, conversation_id: str) -> None:
+        """
+        Record that a person wrote to the session and awaits its answer.
+
+        The end of the next turn then stamps ``attention_at`` (see
+        :meth:`settle_attention`). Must NOT bump ``updated_at``.
+
+        :param conversation_id: Session/conversation identifier.
+        """
+        ...
+
+    @abstractmethod
+    def settle_attention(self, conversation_id: str, at: int) -> bool:
+        """
+        Stamp ``attention_at`` when a turn ends that a person started.
+
+        Writes only while ``attention_pending`` is set and clears it, so the
+        end of an automatic turn changes nothing. Must NOT bump ``updated_at``.
+
+        :param conversation_id: Session/conversation identifier.
+        :param at: Epoch seconds the turn ended.
+        :returns: Whether a pending person-started turn was settled.
+        """
+        ...
+
+    @abstractmethod
+    def set_attention_at(self, conversation_id: str, at: int) -> None:
+        """
+        Stamp ``attention_at`` directly, e.g. when the session asks for human input.
+
+        Never moves it backwards. Must NOT bump ``updated_at``.
+
+        :param conversation_id: Session/conversation identifier.
+        :param at: Epoch seconds of the request.
+        """
+        ...
+
+    @abstractmethod
     def replace_runner_id(
         self,
         conversation_id: str,
@@ -2262,6 +2486,12 @@ class ConversationStore(ABC):
 
     def get_profile_host_binding(self, conversation_id: str) -> ProfileHostBinding:
         """Read host metadata and canonical profile labels by their complete unique keys."""
+        raise NotImplementedError
+
+    def get_labels_bulk(
+        self, conversation_ids: list[str], keys: tuple[str, ...]
+    ) -> dict[str, dict[str, str]]:
+        """Read many sessions' labels with *keys* in one query; unlabeled ones are absent."""
         raise NotImplementedError
 
     def get_profile_labels(self, conversation_ids: list[str]) -> dict[str, dict[str, str]]:
@@ -2510,6 +2740,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        conversation_id: str | None = None,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
@@ -2748,6 +2979,23 @@ class ConversationStore(ABC):
             if both are set.
         """
         ...
+
+    def get_root_conversation_ids(self, conversation_ids: list[str]) -> dict[str, str]:
+        """
+        Each existing conversation's spawn-tree root, its own id for a top-level one.
+
+        For callers that only need to group sessions by root, such as spend
+        attribution, without loading rows, labels or metadata. Missing ids are
+        omitted. Default: read full rows with :meth:`get_conversations`.
+
+        :param conversation_ids: Conversation ids, e.g. ``["conv_abc123"]``.
+            Duplicates are tolerated.
+        :returns: Mapping ``conversation_id -> root conversation id``.
+        """
+        return {
+            conversation_id: conversation.root_conversation_id or conversation_id
+            for conversation_id, conversation in self.get_conversations(conversation_ids).items()
+        }
 
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
         """

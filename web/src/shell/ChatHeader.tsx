@@ -69,6 +69,7 @@ import { TerminalSplitControls } from "./TerminalSplitControls";
 import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
 import { useChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import { SidebarOpenButton } from "./SidebarOpenButton";
+import { usePhoneHeaderBackAction } from "./phoneHeaderBack";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
@@ -204,7 +205,7 @@ interface ChatHeaderProps {
    * making the title a way back out. ``undefined`` renders it as plain text.
    */
   titleLinkTo?: string;
-  /** Left-slot title for a page with no conversation, such as a project home; makes the header taller. */
+  /** Left-slot title for a page with no conversation, such as a project home. */
   pageTitle?: ReactNode;
   /** Right-slot actions for a page with no conversation. */
   pageActions?: ReactNode;
@@ -414,6 +415,9 @@ export function ChatHeader({
   const overrides = activeUiFeatureOverrides(info);
   const overrideNames = overrides.map(({ label, value }) => `${label} ${value ? "On" : "Off"}`);
   const overrideLabel = `UI feature flags overridden: ${overrideNames.join(", ")}`;
+  // A page that fills a phone's screen, such as an open ticket, can turn the menu into Back.
+  const requestedBack = usePhoneHeaderBackAction();
+  const pageBack = isMobile && !conversationId ? requestedBack : null;
   const canvas = useCanvasWorkspace();
   useCanvasHeaderPaletteCommands(canvas);
   const { trackClick } = useOmnigentAnalytics();
@@ -636,11 +640,10 @@ export function ChatHeader({
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header @container/topbar absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title sits below the sidebar controls.
-        hasPageTitle &&
-          "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
+        // Project pages keep a compact title row above their view tabs.
+        hasPageTitle && "md:h-16 md:py-0",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -666,19 +669,34 @@ export function ChatHeader({
           !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
         )}
       >
-        {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
-          <div
-            className={cn(
-              "contents",
-              hasPageTitle && "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center",
-            )}
+        {pageBack ? (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={pageBack.label}
+            componentId="chat.header.page_back"
+            onClick={pageBack.onBack}
+            className="mobile-touch-target pointer-events-auto border-none text-muted-foreground hover:text-foreground max-md:size-11"
           >
-            <SidebarOpenButton
-              onOpenSidebar={onOpenSidebar}
-              settingsMode={settingsMode}
-              componentId="chat.header.open_sidebar"
-            />
-          </div>
+            <ArrowLeftIcon className="size-5" />
+          </MobileHeaderButton>
+        ) : (
+          !sidebarOpen &&
+          (!canvas || canvas.compact || canvas.focused) && (
+            <div
+              className={cn(
+                "contents",
+                hasPageTitle && "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center",
+              )}
+            >
+              <SidebarOpenButton
+                onOpenSidebar={onOpenSidebar}
+                settingsMode={settingsMode}
+                componentId="chat.header.open_sidebar"
+              />
+            </div>
+          )
         )}
         {canvas?.compact && (
           <Button
@@ -961,7 +979,8 @@ export function ChatHeader({
             </TooltipContent>
           </Tooltip>
         )}
-        {!conversationId && pageActions}
+        {/* A page with its own Back puts its actions in the controls slot instead. */}
+        {!conversationId && !pageBack && pageActions}
         {/* Mobile-only session-actions kebab, rightmost in the cluster. Same
             menu the desktop breadcrumb hangs off its title. */}
         {isMobile && conversationMenu}

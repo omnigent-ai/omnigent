@@ -1,6 +1,7 @@
 import type * as ToastModule from "@/components/ui/toast";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
+import type * as HostsModule from "@/hooks/useHosts";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,7 +42,9 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
   showToast: mocks.showToast,
 }));
 
-vi.mock("@/hooks/useHosts", () => ({
+// No hosts; the other host hooks keep their real (host-less, disabled) behavior.
+vi.mock("@/hooks/useHosts", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostsModule>()),
   useHosts: () => ({ data: [] }),
 }));
 

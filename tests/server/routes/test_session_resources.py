@@ -9969,6 +9969,10 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
         identity["pending_id"] = next_pending
     elif identity_kind == "malformed":
         identity["input_stable_id"] = "invalid identity"
+    # The first message came from another session, which hears only of a proven loss.
+    told: list[pending_inputs.UndeliveredMessage] = []
+    pending_inputs.set_undelivered_listener(told.append)
+    pending_inputs.note_sender(sid, first_pending, "sender-session", "alice@example.com")
     # Script only the executor boundary; the real adapter must transport its evidence.
     executor = MockExecutor()
     executor.enqueue_events(
@@ -10013,7 +10017,14 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
                 first_pending,
                 next_pending,
             ]
+            assert pending_inputs.delivery_status(sid, first_pending)["status"] == "queued"
+            assert told == []
             return
+
+        assert pending_inputs.delivery_status(sid, first_pending)["status"] == "not_delivered"
+        assert [(t.pending_id, t.sender_session_id, t.sender_user_id) for t in told] == [
+            (first_pending, "sender-session", "alice@example.com")
+        ]
 
         assert [item.type for item in store.appended_items] == ["message", "error"]
         first, failure = store.appended_items
@@ -10043,8 +10054,11 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
         assert [item.type for item in store.appended_items] == ["message", "error", "message"]
         assert store.appended_items[-1].data.content == next_content
         assert pending_inputs.snapshot_for(sid) == []
+        assert pending_inputs.delivery_status(sid, next_pending)["status"] == "delivered"
+        assert len(told) == 1
     finally:
         await adapter.on_shutdown()
+        pending_inputs.set_undelivered_listener(None)
         pending_inputs.reset_for_tests()
 
 

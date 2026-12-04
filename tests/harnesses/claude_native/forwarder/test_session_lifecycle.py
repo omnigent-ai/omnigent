@@ -1042,6 +1042,63 @@ async def test_forwarder_mirrors_external_session_id_after_hook_event(
 
 
 @pytest.mark.asyncio
+async def test_a_failing_external_session_id_patch_backs_off_instead_of_retrying_every_poll(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow server got the PATCH every poll; it now waits out a backoff between tries."""
+    # The backoff runs on a clock only this test moves: rendering the failure's traceback
+    # can take longer than the 1 s backoff, which would make the next poll due on its own.
+    now = [1000.0]
+    monkeypatch.setattr(forwarder.time, "monotonic", lambda: now[0])
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir, {"hook_event_name": "StopFailure", "session_id": "claude-sid-backoff"}
+    )
+    patches: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        patches.append(request.url.path)
+        if len(patches) <= 2:
+            raise httpx.ReadTimeout("slow server", request=request)
+        return httpx.Response(200, json={})
+
+    retries = forwarder._PostRetryTracker(
+        max_delay_s=forwarder._EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S
+    )
+    key = forwarder._EXTERNAL_SESSION_ID_RETRY_KEY
+
+    def make_due() -> None:
+        now[0] = retries._entries[key].next_attempt_at
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+
+        async def mirror() -> bool:
+            return await forwarder._maybe_mirror_external_session_id(
+                client=client, session_id="conv_backoff", bridge_dir=bridge_dir, retries=retries
+            )
+
+        assert await mirror() is False
+        assert await mirror() is False, "a retry before the backoff is due sends nothing"
+        assert len(patches) == 1
+        make_due()
+        assert await mirror() is False
+        assert len(patches) == 2
+        make_due()
+        assert await mirror() is True
+        assert len(patches) == 3
+
+    assert not retries.has_retry_state(key)
+    failures = [r for r in caplog.records if "Transient transport error" in r.getMessage()]
+    assert len(failures) == 2
+    assert [bool(r.exc_info) for r in failures] == [True, False], (
+        "only the first failure carries the traceback"
+    )
+    assert "will retry in 1s" in failures[0].getMessage()
+    assert "will retry in 2s" in failures[1].getMessage()
+
+
 async def test_forwarder_mirrors_external_session_id_at_most_once(
     tmp_path: Path,
 ) -> None:

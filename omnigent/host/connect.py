@@ -68,6 +68,7 @@ from omnigent.harness_aliases import (
 )
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
+from omnigent.host import service as host_service
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -76,6 +77,7 @@ from omnigent.host.frames import (
     RUNNER_LOG_TAIL_HEADING,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostAutomationRequestFrame,
     HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
@@ -1308,6 +1310,19 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+def recover_interrupted_sessions_enabled(host_config: object) -> bool:
+    """Whether this host asks the server to continue its interrupted sessions.
+
+    On unless the ``host`` section of ``config.yaml`` sets
+    ``recover_interrupted_sessions: false``.
+
+    :param host_config: The ``host`` section, e.g. ``{"recover_interrupted_sessions": False}``.
+    """
+    if not isinstance(host_config, dict):
+        return True
+    return host_config.get("recover_interrupted_sessions", True) is not False
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1359,10 +1374,8 @@ class HostProcess:
         self._runners: dict[str, _RunnerHandle] = {}
         from omnigent.onboarding.provider_config import load_config
 
-        host_config = load_config().get("host", {})
-        self._recover_interrupted_sessions = (
-            isinstance(host_config, dict)
-            and host_config.get("recover_interrupted_sessions") is True
+        self._recover_interrupted_sessions = recover_interrupted_sessions_enabled(
+            load_config().get("host", {})
         )
         from omnigent.host.skills import HostSkillDiscovery
 
@@ -4408,6 +4421,39 @@ class HostProcess:
         """
         harness = canonicalize_harness(frame.harness) or frame.harness
         with_source = functools.partial(_with_model_configuration_source, harness=harness)
+        if harness == "codex":
+            # SDK Codex uses its own provider binding, not the native wrapper's routes.
+            from omnigent.models.model_catalog import list_models_for_worker
+            from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+            spec = AgentSpec(
+                spec_version=1,
+                name="codex-prelaunch",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "codex"}),
+            )
+            try:
+                listing = await asyncio.to_thread(list_models_for_worker, spec, "codex")
+            except Exception:
+                _logger.exception("Failed to resolve pre-launch Codex SDK model options")
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="failed to resolve Codex SDK model options",
+                )
+            if not listing.models:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="No model catalog is available for this host's Codex SDK configuration",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(
+                    [{"id": model.id, "displayName": model.id} for model in listing.models]
+                ),
+                routable_models=[model.id for model in listing.models],
+            )
         if harness == "codex-native":
             # Harness-truth lane: every launch shape is answered from the
             # shared catalog, probed from the configured Codex binary itself.
@@ -5936,6 +5982,7 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            starts_at_boot=host_service.starts_at_boot(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6274,6 +6321,12 @@ class HostProcess:
             await self._send_text(ws, self._encode_frame(stop_result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
+        elif isinstance(frame, HostAutomationRequestFrame):
+            # Signing may shell out to the Databricks CLI; keep the event loop free.
+            from omnigent.host.automation_requests import run_automation_request
+
+            automation_result = await asyncio.to_thread(run_automation_request, frame)
+            await self._send_text(ws, self._encode_frame(automation_result))
         elif isinstance(frame, HostStatFrame):
             # Even a single metadata lookup can block on a mounted filesystem.
             stat_result = await asyncio.to_thread(self._handle_stat, frame)

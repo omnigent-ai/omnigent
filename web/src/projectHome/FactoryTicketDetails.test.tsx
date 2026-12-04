@@ -33,7 +33,7 @@ const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const RELATED_ID = "11111111111111112222222222222222";
 const ENGINEER_ID = "b".repeat(32);
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
-const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
+const TICKET = `${PROJECT}/factory/tickets/${TICKET_ID}`;
 const STAGES: FactoryStage[] = [
   { id: "open", name: "Open" },
   { id: "done", name: "Done" },
@@ -110,7 +110,7 @@ function serve(
     if (path === `${TICKET}/sessions`) return [200, list([])];
     if (path === `${TICKET}/seen`) return [200, { ticket_id: TICKET_ID, seen_position: 0 }];
     if (path === `${TICKET}/comments`) return [200, { ticket: ticket(shown), comment: {} }];
-    if (path === `${PROJECT}/identities`) return [200, IDENTITIES];
+    if (path === `${PROJECT}/factory/identities`) return [200, IDENTITIES];
     return [404, { error: { code: "not_found", message: "Not found." } }];
   }
   vi.stubGlobal(
@@ -285,7 +285,9 @@ describe("Factory ticket details", () => {
   it("says when the project's roles couldn't load, and tries again", async () => {
     let fail = true;
     serve({}, (_method, path) =>
-      fail && path === `${PROJECT}/identities` ? [500, { error: { message: "Down" } }] : undefined,
+      fail && path === `${PROJECT}/factory/identities`
+        ? [500, { error: { message: "Down" } }]
+        : undefined,
     );
     await renderPanel(true);
     const roles = await screen.findByRole("region", { name: "Roles and sessions" });
@@ -417,7 +419,7 @@ describe("Factory ticket details", () => {
 
   it("treats the router as the default assignee when the owner chose another role", async () => {
     const recorded = serve({}, (_method, path) =>
-      path === `${PROJECT}/identities`
+      path === `${PROJECT}/factory/identities`
         ? [200, { ...IDENTITIES, router_identity_id: ENGINEER_ID }]
         : undefined,
     );

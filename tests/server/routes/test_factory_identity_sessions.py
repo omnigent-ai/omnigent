@@ -409,7 +409,7 @@ def _start(
     client: httpx.AsyncClient, project_id: str, identity_id: str, headers: dict[str, str] = HEADERS
 ) -> Any:
     return client.post(
-        f"/v1/projects/{project_id}/identities/{identity_id}/session", headers=headers
+        f"/v1/projects/{project_id}/factory/identities/{identity_id}/session", headers=headers
     )
 
 
@@ -436,7 +436,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
     assert replaced["created"] is True and replaced["session_id"] != session.id
 
     # A retired identity offers no session and starts none; its running one isn't stopped.
-    identity_url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    identity_url = f"/v1/projects/{project_id}/factory/identities/{identity_id}"
     retire = await client.post(f"{identity_url}/retire", json={"reason": "Done"}, headers=HEADERS)
     assert retire.status_code == 200 and retire.json()["active_session_id"] is None
     assert (await _start(client, project_id, identity_id)).status_code == 400
@@ -476,7 +476,7 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project_id, actor_user_id=ALICE, changes={"enabled": True}
     )
-    lead_url = f"/v1/projects/{project_id}/identities/orchestrator"
+    lead_url = f"/v1/projects/{project_id}/factory/identities/orchestrator"
     for mode in sorted(APPROVAL_SKIPPING_PERMISSION_MODES):
         refused = await client.patch(
             lead_url, json={"session_overrides": {"permission_mode": mode}}, headers=HEADERS
@@ -615,7 +615,9 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     refused = await _start(client, project_id, identity_id, side_chat)
     assert refused.status_code == 403 and "role's own session" in refused.text, refused.text
     created = await client.post(
-        f"/v1/projects/{project_id}/identities", json={"name": "Delegate"}, headers=side_chat
+        f"/v1/projects/{project_id}/factory/identities",
+        json={"name": "Delegate"},
+        headers=side_chat,
     )
     assert created.status_code == 403 and "role's own session" in created.text, created.text
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -630,7 +632,9 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403 and "role's own session" in refused.text, refused.text
         created = await client.post(
-            f"/v1/projects/{project_id}/identities", json={"name": "Delegate"}, headers=headers
+            f"/v1/projects/{project_id}/factory/identities",
+            json={"name": "Delegate"},
+            headers=headers,
         )
         assert created.status_code == 403, created.text
     conversations.set_labels(
@@ -641,7 +645,7 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     for headers in (side_chat, descendant):
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403, refused.text
-    retire = f"/v1/projects/{project_id}/identities/{identity_id}/retire"
+    retire = f"/v1/projects/{project_id}/factory/identities/{identity_id}/retire"
     assert (await client.post(retire, json={"reason": "Done"}, headers=HEADERS)).status_code == 200
     assert (await _start(client, project_id, identity_id, agent)).status_code == 400
 
@@ -659,7 +663,7 @@ async def test_session_create_holds_identity_starts_to_the_same_rules(
     placed = _agent_in(db_uri, project_id, placed=True)
     elsewhere = _agent_in(db_uri, uuid.uuid4().hex, placed=True)
     spoofed = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: placed[ORCHESTRATION_SOURCE_HEADER]}
-    route = f"POST /v1/projects/{project_id}/identities/{identity_id}/session"
+    route = f"POST /v1/projects/{project_id}/factory/identities/{identity_id}/session"
     # An agent starts an identity only through its start route, with or without placement.
     for headers, extra in (
         (placed, {}),
@@ -1798,7 +1802,16 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert "skipping approval" in refused.text
 
 
-@pytest.mark.parametrize("features", ["factory", ""], ids=["factory-on", "factory-off"])
+@pytest.mark.parametrize(
+    "features",
+    [
+        "factory",
+        pytest.param(
+            "",
+        ),
+    ],
+    ids=["factory-on", "factory-off"],
+)
 async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
     client_for: Any, db_uri: str, features: str
 ) -> None:

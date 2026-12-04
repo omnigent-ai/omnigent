@@ -14,7 +14,7 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { type ComponentProps, useMemo } from "react";
+import { type ComponentProps, useMemo, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
@@ -242,6 +242,7 @@ import {
   setWorkspaceSidebarSourceForTests,
 } from "@/lib/workspaceSidebarSource";
 import { repositoryContextKey } from "@/hooks/useRepositoryContext";
+import { projectFileScopeId } from "@/lib/projectFileScope";
 
 const useCommentsMock = vi.mocked(useComments);
 const useOptionalCommentSenderMock = vi.mocked(useOptionalCommentSender);
@@ -310,6 +311,12 @@ interface RenderProps {
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
   queryClient?: QueryClient;
+  title?: string;
+  labelledActions?: boolean;
+  fileLink?: string;
+  onOpenInNewTab?: () => void;
+  headerEnd?: ReactNode;
+  conversationId?: string;
 }
 
 /**
@@ -346,6 +353,12 @@ function viewerTree({
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  title,
+  labelledActions,
+  fileLink,
+  onOpenInNewTab,
+  headerEnd,
+  conversationId = "conv_1",
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   return (
@@ -363,7 +376,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -376,6 +389,11 @@ function viewerTree({
           linkedCommentId={linkedCommentId}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
+          title={title}
+          labelledActions={labelledActions}
+          fileLink={fileLink}
+          onOpenInNewTab={onOpenInNewTab}
+          headerEnd={headerEnd}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -2306,6 +2324,14 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(screen.queryByRole("button", { name: /^View mode/ })).toBeNull();
   });
 
+  it("keeps HTML's preview-default and preview ↔ source toggle intact", () => {
+    renderViewer({ open: true, path: "page.html" });
+    expect(viewModeOf()).toBe("preview");
+    // In preview, the single toggle switches to source (existing behavior).
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
+    expect(viewModeOf()).toBe("source");
+  });
+
   it.each(["page.html", "results.csv", "export.tsv"])(
     "opens %s in preview and guards unsaved source edits when toggling back",
     (path) => {
@@ -2821,6 +2847,62 @@ describe("FileViewer view-settings menu", () => {
       expect(screen.getByRole("menuitem", { name: "Download file" })).toBeInTheDocument();
       expect(screen.queryByRole("menuitem", { name: /Open in GitHub/ })).toBeNull();
     });
+  });
+
+  it("a titled viewer shows its title as the heading and names Comments, Download and Copy link", () => {
+    render(viewerTree({ open: true, title: "Weekly report", labelledActions: true }));
+    expect(screen.getByTestId("file-viewer-title")).toHaveTextContent("Weekly report");
+    expect(screen.queryByRole("button", { name: /^Copy file path/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Show comments" })).toHaveTextContent("Comments");
+    expect(screen.getByRole("button", { name: "Download file" })).toHaveTextContent("Download");
+    expect(screen.getByRole("button", { name: "Copy link" })).toHaveTextContent("Copy link");
+    expect(screen.queryByRole("button", { name: "Copy link to file" })).toBeNull();
+    openSettingsMenu();
+    expect(screen.queryByRole("menuitem", { name: "Copy link" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Download file" })).toBeNull();
+  });
+
+  it("a ticket attachment has no comments and names itself once", () => {
+    render(
+      viewerTree({
+        open: true,
+        conversationId: projectFileScopeId("p1", "a1", "attachment"),
+        path: "shot.png",
+        title: "shot.png",
+        labelledActions: true,
+      }),
+    );
+    expect(screen.getByTestId("file-viewer-title")).toHaveTextContent(/^shot\.png$/);
+    expect(screen.queryByRole("button", { name: "Show comments" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeInTheDocument();
+  });
+
+  it("a file with its own link copies that link and opens it in a new tab", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const onOpenInNewTab = vi.fn();
+    const fileLink = "https://omnigent.example.com/projects/p1?artifact=f1";
+    render(
+      viewerTree({
+        open: true,
+        path: "notes.md",
+        title: "Notes",
+        labelledActions: true,
+        fileLink,
+        onOpenInNewTab,
+        headerEnd: <button type="button">Dialog close</button>,
+        initialSearch: "tab=files&comment=c9",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Dialog close" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(writeText).toHaveBeenCalledWith(fileLink);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Copy link" })).toHaveTextContent("Copied"),
+    );
+    // Any file type, not only HTML, opens in a new tab through the given handler.
+    fireEvent.click(screen.getByRole("button", { name: "Open in new tab" }));
+    expect(onOpenInNewTab).toHaveBeenCalledOnce();
   });
 
   it("toggling Wrap lines in a code file flips the code viewer's wrapLines prop", () => {

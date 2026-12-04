@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
+import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
+from omnigent.server import session_queue_stats
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -67,6 +70,89 @@ _FAILED_INPUT_NOTE = (
 # recording it (e.g. a slash command Claude Code answers only in its TUI), and then
 # no echo comes. Matches the in-memory pending-input TTL.
 _RECEIPT_TIMEOUT_S = 600.0
+# How long a submitted native input whose echo hasn't come yet holds back the saved
+# inputs behind it. After that they go out in order, and its receipt watch carries on:
+# a late echo still settles it, and a missing one no longer delays everything else.
+_RECEIPT_HOLD_S = 30.0
+# Claude submits a prompt typed during a busy turn only at the next tool boundary
+# or when the turn ends, so the timeout waits out a turn still running, up to this
+# long after the send, then allows the echo a moment to arrive.
+_RECEIPT_BUSY_CAP_S = 3600.0
+_RECEIPT_BUSY_RECHECK_S = 15.0
+_RECEIPT_IDLE_GRACE_S = 30.0
+# "<item id>:<unix time>" of the input last submitted to a native harness, so the
+# receipt timeout survives a server restart.
+SENT_AT_LABEL = "omnigent.startup.sent"
+
+AUTOMATIC_TTL_ENV = "OMNIGENT_AUTOMATIC_MESSAGE_TTL_SECONDS"
+_DEFAULT_AUTOMATIC_TTL_S = 720.0
+# "<oldest expired created_at>:<count>" while automatic turns expired unseen.
+EXPIRED_AUTOMATIC_LABEL = "omnigent.expired_automatic"
+CATCH_UP = "catch_up"
+
+
+def _automatic_ttl_s() -> float:
+    raw = os.environ.get(AUTOMATIC_TTL_ENV, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else _DEFAULT_AUTOMATIC_TTL_S
+    except ValueError:
+        return _DEFAULT_AUTOMATIC_TTL_S
+
+
+def automatic_kind(item: ConversationItem, session_id: str) -> str | None:
+    """
+    What sent a saved input on its own, e.g. ``"ticket_update"``, or None.
+
+    None for a person's message and for the input a session was created for,
+    such as a scheduled run's prompt in its new session: those stay for retry.
+    """
+    if item.id == initial_input_id(session_id):
+        return None
+    options = (
+        item.data.startup_options
+        if isinstance(item.data, (MessageData, SlashCommandData))
+        else None
+    )
+    if options is None:
+        return None
+    if options.automatic:
+        return options.automatic
+    return "scheduled_prompt" if options.scheduled_run is not None else None
+
+
+def peer_sender(item: ConversationItem) -> str | None:
+    """The session that sent a saved peer message, or None for anyone else's input."""
+    options = item.data.startup_options if isinstance(item.data, MessageData) else None
+    return options.from_session if options is not None else None
+
+
+def _expired_ledger(conv: Conversation | None) -> tuple[int, int] | None:
+    raw = conv.labels.get(EXPIRED_AUTOMATIC_LABEL) if conv is not None else None
+    try:
+        since, count = (int(part) for part in (raw or "").split(":"))
+    except ValueError:
+        return None
+    return since, count
+
+
+def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> str:
+    """The one turn that replaces automatic messages this session never received."""
+    minutes = max(1, round((now - since) / 60))
+    started = time.strftime("%H:%M UTC", time.gmtime(since))
+    plural = "" if count == 1 else "s"
+    return (
+        f"Catch-up: this session couldn't receive messages for about {minutes} minute"
+        f"{'' if minutes == 1 else 's'} (since {started}), so {count} automatic update"
+        f"{plural} (ticket digests, ticket updates or scheduled prompts) expired instead of "
+        "being delivered. Messages people typed and messages from other sessions were kept. "
+        + (
+            f"Re-read the board for tickets that changed since {started} before acting."
+            if on_board
+            else "Check anything those updates would have covered before acting."
+        )
+    )
+
+
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
@@ -93,16 +179,6 @@ def _settled_startup(conv: Conversation) -> str | None:
     return None
 
 
-def automatic_kind(item: ConversationItem) -> str | None:
-    """What sent a saved input nobody typed, e.g. ``"ticket_update"``, or ``None``."""
-    options = (
-        item.data.startup_options
-        if isinstance(item.data, (MessageData, SlashCommandData))
-        else None
-    )
-    return options.automatic if options is not None else None
-
-
 def initial_input_id(session_id: str) -> str:
     """Stable identity for a create request's first input."""
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
@@ -116,6 +192,33 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
             {"type": "input_text", "text": f"/{data['name']} {data.get('arguments', '')}".strip()}
         ]
     return data.get("content", [])
+
+
+def session_is_busy(conv: Conversation) -> bool:
+    """Whether the session's agent is mid-turn, by this replica's status or the saved one."""
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    return _session_status_cache.get(conv.id, conv.live_status) in ("running", "waiting")
+
+
+async def late_native_receipt(
+    store: ConversationStore, session_id: str, text: str
+) -> ConversationItem | None:
+    """
+    The failed saved input a transcript mirror with no queued match belongs to.
+
+    An input failed for want of its receipt may still be submitted later, e.g.
+    after a turn that outlasted the timeout; its echo then settles it as delivered.
+
+    :param text: The mirrored user message text.
+    :returns: The oldest failed input whose text matches, or ``None``.
+    """
+    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+        if item.status == "failed" and pending_inputs.mirror_matches_content(
+            text, input_content(item)
+        ):
+            return item
+    return None
 
 
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
@@ -152,6 +255,7 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    submitted_at: float | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -168,6 +272,7 @@ class StartupInputContext:
             status="incomplete",
         )
         if self.submitted:
+            self.submitted_at = time.time()
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
 
@@ -241,9 +346,16 @@ async def deliver_turn(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        include_external_hosts: bool = False,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        self.include_external_hosts = include_external_hosts
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -252,6 +364,10 @@ class ManagedStartupInputs:
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        # When each submitted input still awaiting its echo was sent, for the hold.
+        self._sent_at: dict[tuple[int, str, str], float] = {}
+        # Submitted inputs whose hold has ended: they no longer hold back the rest.
+        self._released: set[tuple[int, str, str]] = set()
         # Sessions without a managed host, each drained by its own task while it has inputs.
         self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
         #: The session access the server's projects confer. Saved inputs are delivered
@@ -267,6 +383,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        from_session: str | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -309,6 +426,7 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    from_session=from_session,
                 )
             }
         )
@@ -317,6 +435,12 @@ class ManagedStartupInputs:
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
+            )
+        kind = automatic_kind(saved[0], session_id)
+        if kind is not None and not saved[0].deduplicated:
+            # A person's or peer's arrival is counted where the send is checked.
+            session_queue_stats.record(
+                session_id, session_queue_stats.input_class(kind), "arrived"
             )
         if first:
             await to_thread_joined(
@@ -328,13 +452,7 @@ class ManagedStartupInputs:
             if settled is not None:
                 # Settled after this was admitted, possibly after the settlement
                 # failed what it saw: settle this input the same way.
-                if await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    saved[0].id,
-                    expected="in_progress",
-                    status="failed",
-                ):
+                if await self._fail_or_expire(session_id, saved[0], expected="in_progress"):
                     withdrawn = settled == STARTUP_WITHDRAWN
                     await self._report_failure(
                         session_id,
@@ -378,12 +496,8 @@ class ManagedStartupInputs:
                 self.conversations.list_pending_inputs, session_id
             ):
                 if item.status == "in_progress":
-                    undelivered |= await asyncio.to_thread(
-                        self.conversations.transition_pending_input,
-                        session_id,
-                        item.id,
-                        expected="in_progress",
-                        status="failed",
+                    undelivered |= await self._fail_or_expire(
+                        session_id, item, expected="in_progress"
                     )
         reason = await reason() if callable(reason) else reason
         if undelivered:
@@ -420,13 +534,7 @@ class ManagedStartupInputs:
         undelivered = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "in_progress":
-                undelivered |= await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status="failed",
-                )
+                undelivered |= await self._fail_or_expire(session_id, item, expected="in_progress")
         if undelivered:
             await self._report_failure(
                 session_id, "launch_withdrawn", message, publish_status=False
@@ -475,27 +583,29 @@ class ManagedStartupInputs:
             for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         )
 
-    async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    async def snapshot(
+        self, conv: Conversation
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[ConversationItem]]:
         """
         Render the session's saved inputs for its snapshot.
 
-        :param session_id: Session/conversation identifier.
-        :returns: ``(queued, failed)``, each a list of
+        :param conv: The session, as the caller just read it.
+        :returns: ``(queued, failed, saved)``: the first two each a list of
             ``{"pending_id", "content", "created_by"?, "origin"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
             Each also carries ``preceding_item_ids`` and ``following_item_ids``,
             the transcript items saved just before it (newest first) and just
             after it (oldest first), so clients show it where it was sent.
+            ``saved`` is the rows they came from.
         """
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None:
-            return [], []
+        session_id = conv.id
+        cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if conv.labels.get(STARTUP_LABEL) == "cancelled" and item.status == "incomplete":
-                continue
+        rows = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        saved = [item for item in rows if not (cancelled and item.status == "incomplete")]
+        for item in saved:
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
@@ -512,7 +622,39 @@ class ManagedStartupInputs:
                 failed.append(
                     {**entry, "preceding_item_ids": preceding, "following_item_ids": following}
                 )
-        return queued, failed
+        return queued, failed, saved
+
+    async def has_waiting_automatic(
+        self,
+        session_id: str,
+        kind: str,
+        *,
+        other_than: str | None = None,
+        sent_within_s: float = 0.0,
+    ) -> bool:
+        """
+        Whether an automatic input of ``kind`` still waits for the session's agent.
+
+        It waits while it is queued and not sent, or was sent within ``sent_within_s``
+        and its echo hasn't come back. A sender whose content the board already holds
+        can wait for it and then send one combined turn, instead of queueing another
+        behind it; the window keeps a lost echo from holding that sender for long.
+
+        :param other_than: An input id to leave out, e.g. the one the caller is about
+            to re-send after a crash, which dedupes instead of queueing again.
+        """
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        now = time.time()
+        for item in items:
+            if item.id == other_than or automatic_kind(item, session_id) != kind:
+                continue
+            if item.status == "in_progress":
+                return True
+            if item.status == "incomplete" and sent_within_s > 0:
+                sent_at = self._sent_at.get((current_workspace_id(), session_id, item.id))
+                if sent_at is not None and now - sent_at < sent_within_s:
+                    return True
+        return False
 
     def _neighbor_item_ids(
         self, session_id: str, item_id: str
@@ -539,7 +681,9 @@ class ManagedStartupInputs:
                 wake.set()
                 return
             worker.cancel()
-        if connection is None or not connection.registered_with_managed_token:
+        if connection is None or (
+            not connection.registered_with_managed_token and not self.include_external_hosts
+        ):
             return
         wake = asyncio.Event()
 
@@ -628,12 +772,15 @@ class ManagedStartupInputs:
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
-        of the session's managed host, or else of its runner."""
+        of the session's managed host (any host with ``include_external_hosts``), or else
+        of its runner."""
         if conv.archived or conv.agent_id is None:
             return False
         if conv.host_id is not None:
             connection = self.hosts.get(conv.host_id)
-            if connection is not None and connection.registered_with_managed_token:
+            if connection is not None and (
+                connection.registered_with_managed_token or self.include_external_hosts
+            ):
                 return True
         tunnels = getattr(app.state, "tunnel_registry", None)
         return (
@@ -647,9 +794,9 @@ class ManagedStartupInputs:
     ) -> bool:
         """Start delivering the session's saved inputs, in order; whether it started.
 
-        A managed host's worker delivers its sessions' inputs; any other session the
-        server can reach gets a task that delivers them until none are left. Inputs a
-        server can't deliver stay saved.
+        A managed host's worker (any host's, with ``include_external_hosts``) delivers
+        its sessions' inputs; any other session the server can reach gets a task that
+        delivers them until none are left. Inputs a server can't deliver stay saved.
 
         :param conv: The session, when the caller has just read it.
         """
@@ -663,7 +810,11 @@ class ManagedStartupInputs:
             return False
         if conv.host_id is not None:
             connection = self.hosts.get(conv.host_id)
-            if connection is None or connection.registered_with_managed_token:
+            if (
+                connection is None
+                or connection.registered_with_managed_token
+                or self.include_external_hosts
+            ):
                 # This also retires the worker of a host that went away.
                 self.host_changed(app, conv.host_id)
                 if connection is not None:
@@ -696,7 +847,7 @@ class ManagedStartupInputs:
                         interrupted = [item for item in items if item.status == "incomplete"]
                         if interrupted:
                             for item in interrupted:
-                                self._watch_receipt(session_id, item.id)
+                                self._watch_receipt(conv, item)
                             with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(wake.wait(), timeout=0.25)
                             continue
@@ -712,13 +863,14 @@ class ManagedStartupInputs:
                             return
                         self._drains[key] = (task, wake)
                         continue
-                    if head.status == "in_progress" and key not in self._deliveries:
-                        await self._deliver(app, session_id, head)
+                    deliver, waiting = self._next_input(conv, items)
+                    if deliver is not None and key not in self._deliveries:
+                        await self._deliver(app, session_id, deliver)
                         delay = 0.25
                     else:
-                        # Submitted and waiting for its receipt, or being delivered.
-                        if head.status == "incomplete":
-                            self._watch_receipt(session_id, head.id)
+                        # Held back by one awaiting its receipt, or being delivered.
+                        if waiting is not None:
+                            self._watch_receipt(conv, waiting)
                         delay = min(delay * 2, 5.0)
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
@@ -734,7 +886,7 @@ class ManagedStartupInputs:
     ) -> bool:
         """Advance one session's startup here; return whether work is in flight."""
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None or conv.host_id != connection.host_id:
+        if conv is None or conv.archived or conv.host_id != connection.host_id:
             return False
         from omnigent.server.managed_hosts import is_move_claim, move_claim_is_live
 
@@ -751,25 +903,25 @@ class ManagedStartupInputs:
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:
                 for item in interrupted:
-                    self._watch_receipt(session_id, item.id)
+                    self._watch_receipt(conv, item)
                 return False
             await self._finish(session_id)
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
         # transcript receipt still does: it may already have run.
-        head = next((item for item in items if item.status != "failed"), None)
-        if head is not None:
+        if any(item.status != "failed" for item in items):
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
             key = (current_workspace_id(), session_id)
-            if head.status == "in_progress" and key not in self._deliveries:
+            deliver, waiting = self._next_input(conv, items)
+            if deliver is not None and key not in self._deliveries:
                 task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                    self._deliver(app, session_id, deliver), name=f"startup-input-{session_id}"
                 )
                 self._deliveries[key] = task
-            elif head.status == "incomplete":
-                self._watch_receipt(session_id, head.id)
-            return head.status == "in_progress"
+            elif waiting is not None:
+                self._watch_receipt(conv, waiting)
+            return deliver is not None
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
@@ -824,6 +976,7 @@ class ManagedStartupInputs:
         self._deliveries[key] = task
         context: StartupInputContext | None = None
         sent = False
+        catch_up = False
         dispatch_id = uuid4().hex
         try:
             conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
@@ -835,6 +988,13 @@ class ManagedStartupInputs:
                 or current.response_id != PENDING_INPUT_RESPONSE_ID
                 or current.status != "in_progress"
             ):
+                return
+            kind = automatic_kind(current, session_id)
+            if kind not in (None, CATCH_UP) and time.time() - current.created_at > (
+                _automatic_ttl_s()
+            ):
+                # Stale automatic turns are replaced by one catch-up note.
+                catch_up = await self._expire_stale(session_id)
                 return
             options = (
                 item.data.startup_options
@@ -870,6 +1030,11 @@ class ManagedStartupInputs:
                 raise ValueError(str(response.get("reason", "Input denied by policy")))
             if context.submitted:
                 sent = True
+                session_queue_stats.record(
+                    session_id,
+                    session_queue_stats.input_class(automatic_kind(item, session_id)),
+                    "taken",
+                )
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
                 if not response.get("pending_id") and not response.get("item_id"):
@@ -891,7 +1056,13 @@ class ManagedStartupInputs:
                         cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
                     )
                 elif pending_id := response.get("pending_id"):
-                    self._watch_receipt(session_id, item.id, str(pending_id))
+                    self._start_receipt_watch(
+                        session_id,
+                        item.id,
+                        str(pending_id),
+                        _RECEIPT_TIMEOUT_S,
+                        sent_at=context.submitted_at or time.time(),
+                    )
                 # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
                     self.conversations.replace_label_if,
@@ -900,6 +1071,17 @@ class ManagedStartupInputs:
                     expected=conv.labels.get(STARTUP_LABEL),
                     value="ready",
                 )
+                await asyncio.to_thread(
+                    self.conversations.set_labels,
+                    session_id,
+                    {SENT_AT_LABEL: f"{item.id}:{context.submitted_at or time.time()}"},
+                )
+                if kind == CATCH_UP:
+                    await asyncio.to_thread(
+                        self.conversations.delete_label, session_id, EXPIRED_AUTOMATIC_LABEL
+                    )
+                else:
+                    catch_up = True
         except asyncio.CancelledError:
             log_delivery(
                 "scheduled_run_prompt_dispatch_interrupted",
@@ -931,15 +1113,11 @@ class ManagedStartupInputs:
                 exception_type=type(exc).__name__,
             )
             _logger.exception("Unable to deliver saved message for session %s", session_id)
-            if (context is None or not context.submitted) and automatic_kind(item):
-                # Nobody typed it and what it said is kept elsewhere, so it's dropped.
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status=None,
-                )
+            if (context is None or not context.submitted) and automatic_kind(
+                item, session_id
+            ) is not None:
+                # Nobody typed it: it expires quietly instead of showing as undelivered.
+                await self._expire_automatic(session_id, item, expected="in_progress")
                 return
             if context is None or not context.submitted:
                 await asyncio.to_thread(
@@ -964,6 +1142,11 @@ class ManagedStartupInputs:
             )
         finally:
             self._deliveries.pop(key, None)
+            if catch_up:
+                try:
+                    await self._catch_up(app, session_id, item.created_by)
+                except Exception:
+                    _logger.exception("Unable to send a catch-up note to session %s", session_id)
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.
@@ -982,30 +1165,176 @@ class ManagedStartupInputs:
         _logger.info("Saved message for session %s waits for /clear to finish", session_id)
         return True
 
-    def _watch_receipt(self, session_id: str, item_id: str, pending_id: str | None = None) -> None:
-        """Arm one receipt deadline for a fresh or recovered submission, without replaying it."""
+    def _start_receipt_watch(
+        self, session_id: str, item_id: str, pending_id: str, delay: float, *, sent_at: float
+    ) -> None:
         key = (current_workspace_id(), session_id, item_id)
-        if key in self._receipt_watches:
-            return
-        pending_id = (
-            pending_id
-            or pending_inputs.pending_id_for_stable_id(session_id, item_id)
-            or pending_inputs.make_pending_id(session_id, item_id)
-        )
+        existing = self._receipt_watches.get(key)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        self._sent_at[key] = sent_at
         watch = asyncio.create_task(
-            self._expire_unconfirmed(session_id, item_id, pending_id),
+            self._expire_unconfirmed(
+                session_id, item_id, pending_id, delay=delay, sent_at=sent_at
+            ),
             name=f"startup-input-receipt-{session_id}",
         )
         self._receipt_watches[key] = watch
-        watch.add_done_callback(lambda _done: self._receipt_watches.pop(key, None))
 
-    async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._receipt_watches.get(key) is done:
+                self._receipt_watches.pop(key, None)
+                self._sent_at.pop(key, None)
+                self._released.discard(key)
+
+        watch.add_done_callback(forget)
+
+    def _next_input(
+        self, conv: Conversation, items: list[ConversationItem]
+    ) -> tuple[ConversationItem | None, ConversationItem | None]:
+        """The saved input to deliver next, else the submitted one it waits on.
+
+        Failed inputs wait for an explicit retry and hold nothing back. A submitted
+        input awaiting its echo holds back the ones behind it for :data:`_RECEIPT_HOLD_S`;
+        after that they go out in order while its receipt watch carries on.
+        """
+        session_queue_stats.record_queue_depth(
+            conv.id, sum(1 for item in items if item.status != "failed")
+        )
+        first_automatic = None
+        for item in items:
+            if item.status == "failed":
+                continue
+            if item.status == "incomplete":
+                if self._holds_back(conv, item):
+                    return None, item
+                self._watch_receipt(conv, item)
+                continue
+            # A person's or another session's message goes before automatic ones.
+            if automatic_kind(item, conv.id) is None:
+                return item, None
+            if first_automatic is None:
+                first_automatic = item
+        return first_automatic, None
+
+    def _holds_back(self, conv: Conversation, item: ConversationItem) -> bool:
+        """Whether a submitted input awaiting its echo is still within its hold."""
+        key = (current_workspace_id(), conv.id, item.id)
+        if key in self._released:
+            return False
+        sent_at = self._sent_at.get(key)
+        if sent_at is None:
+            # After a restart, only the last input sent has a recorded send time.
+            recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
+            if recorded_id == item.id:
+                with contextlib.suppress(ValueError):
+                    sent_at = float(raw_time)
+        return sent_at is not None and time.time() - sent_at < _RECEIPT_HOLD_S
+
+    def _watch_receipt(self, conv: Conversation, item: ConversationItem) -> None:
+        """
+        Time out a submitted input found awaiting its echo with no watch here.
+
+        After a restart the in-memory watch is gone; the timeout runs from the
+        recorded send time, or from now when none was recorded.
+        """
+        key = (current_workspace_id(), conv.id, item.id)
+        if key in self._receipt_watches:
+            return
+        now = time.time()
+        sent_at = now
+        recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
+        if recorded_id == item.id:
+            with contextlib.suppress(ValueError):
+                sent_at = min(now, float(raw_time))
+        _logger.info(
+            "Saved input %s for session %s awaits its receipt; timing out in %.0fs",
+            item.id,
+            conv.id,
+            max(0.0, sent_at + _RECEIPT_TIMEOUT_S - now),
+        )
+        self._start_receipt_watch(
+            conv.id,
+            item.id,
+            pending_inputs.pending_id_for_stable_id(conv.id, item.id)
+            or pending_inputs.make_pending_id(conv.id, item.id),
+            max(0.0, sent_at + _RECEIPT_TIMEOUT_S - now),
+            sent_at=sent_at,
+        )
+
+    async def _end_hold(self, session_id: str, item_id: str, sent_at: float | None) -> None:
+        """Let the inputs behind a submitted one whose echo is late go out, and say why."""
+        current = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+        if current is None or current.status != "incomplete":
+            return
+        self._released.add((current_workspace_id(), session_id, item_id))
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None:
+            return
+        _logger.warning(
+            "Saved input %s for session %s has had no transcript echo %.0fs after it was "
+            "sent; the inputs behind it go out without waiting for it",
+            item_id,
+            session_id,
+            time.time() - sent_at if sent_at is not None else _RECEIPT_HOLD_S,
+            extra={"session_id": session_id},
+        )
+        if conv.host_id is not None:
+            wake_startup_worker(conv.host_id)
+        if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+            drain[1].set()
+
+    async def _wait_out_busy_turn(self, session_id: str, sent_at: float) -> None:
+        """Wait while the session is mid-turn, so an input Claude holds for it isn't failed."""
+        waited = False
+        while time.time() - sent_at < _RECEIPT_BUSY_CAP_S:
+            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if conv is None or not session_is_busy(conv):
+                break
+            waited = True
+            await asyncio.sleep(_RECEIPT_BUSY_RECHECK_S)
+        if waited:
+            await asyncio.sleep(_RECEIPT_IDLE_GRACE_S)
+
+    async def _expire_unconfirmed(
+        self,
+        session_id: str,
+        item_id: str,
+        pending_id: str,
+        *,
+        delay: float,
+        sent_at: float | None = None,
+    ) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
-        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        hold = (
+            delay
+            if sent_at is None
+            else min(delay, max(0.0, sent_at + _RECEIPT_HOLD_S - time.time()))
+        )
+        if hold < delay:
+            await asyncio.sleep(hold)
+            await self._end_hold(session_id, item_id, sent_at)
+        await asyncio.sleep(delay - hold)
+        await self._wait_out_busy_turn(session_id, time.time() if sent_at is None else sent_at)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
         cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
+        current = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+        if (
+            not cancelled
+            and current is not None
+            and automatic_kind(current, session_id) is not None
+        ):
+            if await self._expire_automatic(
+                session_id, current, expected="incomplete", counted=False
+            ):
+                pending_inputs.resolve(session_id, pending_id)
+                if conv.host_id is not None:
+                    wake_startup_worker(conv.host_id)
+                if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+                    drain[1].set()
+            return
         # The echo replaces the row, so only an input still awaiting it changes here.
         if not await asyncio.to_thread(
             self.conversations.transition_pending_input,
@@ -1025,6 +1354,150 @@ class ManagedStartupInputs:
             wake_startup_worker(conv.host_id)
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
+
+    async def _fail_or_expire(
+        self, session_id: str, item: ConversationItem, *, expected: str
+    ) -> bool:
+        """Fail an undeliverable input a person sent; an automatic one expires. Returns failed."""
+        if automatic_kind(item, session_id) is not None:
+            await self._expire_automatic(session_id, item, expected=expected)
+            return False
+        return await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item.id,
+            expected=expected,
+            status="failed",
+        )
+
+    async def _expire_automatic(
+        self, session_id: str, item: ConversationItem, *, expected: str, counted: bool = True
+    ) -> bool:
+        """
+        Drop an automatic input and count it toward the session's catch-up note.
+
+        :param counted: ``False`` for one already submitted, which the agent may
+            have received, so the note doesn't report it as missed.
+        """
+        if not await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item.id,
+            expected=expected,
+            status=None,
+        ):
+            return False
+        pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
+        kind = automatic_kind(item, session_id)
+        session_queue_stats.record(session_id, session_queue_stats.input_class(kind), "dropped")
+        _logger.warning(
+            "Expired automatic %s message %s for session %s", kind, item.id, session_id
+        )
+        if not counted or automatic_kind(item, session_id) == CATCH_UP:
+            return True
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        since, count = _expired_ledger(conv) or (item.created_at, 0)
+        with contextlib.suppress(ConversationNotFoundError):
+            await asyncio.to_thread(
+                self.conversations.set_labels,
+                session_id,
+                {EXPIRED_AUTOMATIC_LABEL: f"{min(since, item.created_at)}:{count + 1}"},
+            )
+        return True
+
+    async def _expire_stale(self, session_id: str) -> bool:
+        """Expire every queued automatic input older than the expiry window."""
+        before = time.time() - _automatic_ttl_s()
+        expired = False
+        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            kind = automatic_kind(item, session_id)
+            if (
+                item.status == "in_progress"
+                and kind not in (None, CATCH_UP)
+                and item.created_at < before
+            ):
+                expired |= await self._expire_automatic(session_id, item, expected="in_progress")
+        return expired
+
+    async def _catch_up(self, app: Any, session_id: str, user_id: str | None) -> None:
+        """Queue one catch-up note once a session that missed automatic turns takes input."""
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        ledger = _expired_ledger(conv)
+        if conv is None or conv.archived or ledger is None:
+            return
+        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        if any(automatic_kind(item, session_id) == CATCH_UP for item in items):
+            return
+        since, count = ledger
+        from omnigent.server.system_turns import system_turn
+
+        text = system_turn(
+            catch_up_message(
+                since=since, count=count, now=time.time(), on_board=conv.project_id is not None
+            ),
+            "Catch-up",
+        )
+        await self.enqueue(
+            session_id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": uuid5(
+                        NAMESPACE_URL, f"catch-up:{session_id}:{since}:{count}"
+                    ).hex,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=user_id,
+            headers=Headers(),
+            first=False,
+            automatic=CATCH_UP,
+        )
+        await self.deliver_pending(app, session_id)
+
+    async def _failed_input(self, session_id: str, pending_id: str) -> ConversationItem | None:
+        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            if (
+                item.status == "failed"
+                and pending_inputs.make_pending_id(session_id, item.id) == pending_id
+            ):
+                return item
+        return None
+
+    async def retry_one(self, app: Any, session_id: str, pending_id: str) -> bool:
+        """Queue one undelivered input again; ``False`` when it isn't undelivered any more."""
+        from omnigent.server.routes.sessions import _publish_inputs_failed
+
+        item = await self._failed_input(session_id, pending_id)
+        if item is None or not await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item.id,
+            expected="failed",
+            status="in_progress",
+        ):
+            return False
+        _publish_inputs_failed(session_id)
+        await self.deliver_pending(app, session_id)
+        return True
+
+    async def dismiss(self, session_id: str, pending_id: str) -> bool:
+        """Remove one undelivered input; ``False`` when it isn't undelivered any more."""
+        from omnigent.server.routes.sessions import _publish_inputs_failed
+
+        item = await self._failed_input(session_id, pending_id)
+        if item is None or not await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item.id,
+            expected="failed",
+            status=None,
+        ):
+            return False
+        # Other open chats re-read the undelivered list and drop it too.
+        _publish_inputs_failed(session_id)
+        return True
 
     async def retry(self, session_id: str) -> bool:
         changed = False
@@ -1054,11 +1527,19 @@ class ManagedStartupInputs:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        conv = (
+            await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if interrupted
+            else None
+        )
+        listed = {item.id: item for item in items}
         for item_id in interrupted:
             pending_inputs.mark_interrupted(
                 session_id, [pending_inputs.make_pending_id(session_id, item_id)]
             )
-            self._watch_receipt(session_id, item_id)
+            # One saved after the listing is armed by the session's next recovery pass.
+            if conv is not None and item_id in listed:
+                self._watch_receipt(conv, listed[item_id])
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
 
@@ -1066,7 +1547,11 @@ class ManagedStartupInputs:
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True
     ) -> None:
         """Record a startup failure in the transcript and, by default, the session's status."""
-        from omnigent.server.routes.sessions import _publish_sandbox_status, _publish_status
+        from omnigent.server.routes.sessions import (
+            _publish_inputs_failed,
+            _publish_sandbox_status,
+            _publish_status,
+        )
 
         if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
             return
@@ -1090,6 +1575,9 @@ class ManagedStartupInputs:
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
+        else:
+            # Open chats still show the input as queued; let them re-read it.
+            _publish_inputs_failed(session_id)
 
     async def shutdown(self) -> None:
         tasks = [

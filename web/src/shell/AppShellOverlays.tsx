@@ -2,6 +2,7 @@ import { lazy, memo, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
+import { WhatsNew } from "@/components/WhatsNew";
 import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
@@ -100,6 +101,8 @@ export const AppShellOverlays = memo(function AppShellOverlays({
       {/* Keyboard-shortcuts reference. Self-contained (owns its open state +
           ⌘/Ctrl+/ opener); ungated so it works on every route. */}
       <KeyboardShortcutsDialog />
+      {/* Release notes, opened from the sidebar's card or the profile menu. */}
+      {!isEmbedded && <WhatsNew />}
       {/* Opens the import modal once per newly connected host. */}
       {!isEmbedded && <ImportReviewGate />}
       {/* Dev-only `?import-preview` for the post-setup import modal. */}

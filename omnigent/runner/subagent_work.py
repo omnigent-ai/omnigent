@@ -25,6 +25,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -1156,7 +1157,9 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
-    inbox.put_nowait(item)
+    bounded_put(
+        inbox, item, cap=INBOX_CAP, what="sub-agent inbox", session_id=entry.parent_session_id
+    )
     entry.delivered = True
     return _SubagentDeliveryAck(
         entry=entry,

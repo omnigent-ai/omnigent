@@ -96,7 +96,7 @@ async def test_upload_continues_after_opportunistic_recovery_page_failure(
         raise OSError("Recovery read unavailable")
 
     monkeypatch.setattr(app.state.factory.file_lifecycle, "_page", fail_page)
-    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    saved = _created(await _upload(client, f"/v1/projects/{project_id}/factory/files"))
     stored = app.state.factory.file_store.get(
         saved["id"], session_id=files.files_scope(project_id)
     )
@@ -119,7 +119,7 @@ async def test_saturated_upload_retains_recoverable_failed_compensation(
     try:
         with monkeypatch.context() as failure:
             failure.setattr(artifacts, "delete", fail_delete)
-            result = await _upload(client, f"/v1/projects/{project_id}/files")
+            result = await _upload(client, f"/v1/projects/{project_id}/factory/files")
             assert result.status_code == 409 and "Too many file uploads" in result.text
         assert lifecycle._page(project_id, "active", limit=1) == []
         assert lifecycle._page(project_id, "pending", limit=1) == []
@@ -136,7 +136,7 @@ async def test_saturated_upload_retains_recoverable_failed_compensation(
 
 async def test_project_files_upload_list_get_and_delete(board: Any, db_uri: str) -> None:
     client, app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     notes = _created(await _upload(client, url, title="Release notes", description="Draft"))
     assert (notes["kind"], notes["title"], notes["description"]) == (
         "upload",
@@ -202,7 +202,7 @@ async def test_uploads_take_the_session_attachment_types_and_limits(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, _app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     archive = await _upload(client, url, "build.zip", b"PK", "application/zip")
     assert archive.status_code == 400 and "images, PDFs or text" in archive.text
     long_type = await _upload(client, url, content_type="text/" + "x" * 252)
@@ -244,7 +244,7 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, app, project_id = board
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     ticket = _ok(await client.post(tickets_url, json={"title": "Fix the login"}, headers=AS_ALICE))
     other = _ok(await client.post(tickets_url, json={"title": "Slow page"}, headers=AS_ALICE))
     changes: list[runtime_module.TicketActivityChange] = []
@@ -311,9 +311,15 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     )
     assert older["data"] == [] and older["next_cursor"] is None
     # The attachments are project files too, and a removed one stays in the activity.
-    project_files = _ok(await client.get(f"/v1/projects/{project_id}/files", headers=AS_ALICE))
+    project_files = _ok(
+        await client.get(f"/v1/projects/{project_id}/factory/files", headers=AS_ALICE)
+    )
     assert {second["id"], first["id"]} <= {item["id"] for item in project_files["data"]}
-    _ok(await client.delete(f"/v1/projects/{project_id}/files/{first['id']}", headers=AS_ALICE))
+    _ok(
+        await client.delete(
+            f"/v1/projects/{project_id}/factory/files/{first['id']}", headers=AS_ALICE
+        )
+    )
     listed = _ok(await client.get(attachments, headers=AS_ALICE))
     assert [item["output"]["file_id"] for item in listed["data"]] == [second["id"], first["id"]]
     assert listed["data"][1]["file"] is None
@@ -347,14 +353,14 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
         project_id, "deleting"
     )
     assert _blobs(app).exists(retry_id)
-    _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    _created(await _upload(client, f"/v1/projects/{project_id}/factory/files"))
     assert app.state.factory.file_store.get(retry_id) is None
     assert not _blobs(app).exists(retry_id)
 
 
 async def test_a_core_file_route_cannot_read_a_scope_file(board: Any, db_uri: str) -> None:
     client, _app, project_id = board
-    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    saved = _created(await _upload(client, f"/v1/projects/{project_id}/factory/files"))
     scope = files.files_scope(project_id)
     stored = SqlAlchemyFileStore(db_uri).get(saved["id"])
     assert stored is not None and stored.session_id == scope
@@ -376,13 +382,13 @@ async def test_a_viewer_reads_files_and_only_editors_change_them(
 ) -> None:
     client, app, project_id = board
     monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner == ALICE)
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     ticket = _ok(
         await client.post(
-            f"/v1/projects/{project_id}/tickets", json={"title": "Plan"}, headers=AS_ALICE
+            f"/v1/projects/{project_id}/factory/tickets", json={"title": "Plan"}, headers=AS_ALICE
         )
     )
-    attachments = f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments"
+    attachments = f"/v1/projects/{project_id}/factory/tickets/{ticket['id']}/attachments"
     upload = _created(await _upload(client, url))
     _share(db_uri, project_id, LEVEL_READ)
     for read in (url, f"{url}/{upload['id']}", upload["url"], attachments):
@@ -403,7 +409,7 @@ async def test_a_viewer_reads_files_and_only_editors_change_them(
     _ok(await client.delete(f"{url}/{upload['id']}", headers=AS_BOB))
     # Another project's file isn't in this one's scope.
     other = await _project(client, db_uri)
-    elsewhere = _created(await _upload(client, f"/v1/projects/{other}/files"))
+    elsewhere = _created(await _upload(client, f"/v1/projects/{other}/factory/files"))
     assert (await client.get(f"{url}/{elsewhere['id']}", headers=AS_ALICE)).status_code == 404
 
 
@@ -412,12 +418,14 @@ async def test_project_delete_removes_its_files_in_batches(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, disabled: str | None
 ) -> None:
     client, app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
+    url = f"/v1/projects/{project_id}/factory/files"
     saved = [_created(await _upload(client, url, f"note{index}.md")) for index in range(3)]
-    kept = _created(await _upload(client, f"/v1/projects/{await _project(client, db_uri)}/files"))
+    kept = _created(
+        await _upload(client, f"/v1/projects/{await _project(client, db_uri)}/factory/files")
+    )
     ticket = _ok(
         await client.post(
-            f"/v1/projects/{project_id}/tickets",
+            f"/v1/projects/{project_id}/factory/tickets",
             json={"title": "Keep history until files are gone"},
             headers=AS_ALICE,
         )
@@ -440,7 +448,9 @@ async def test_project_delete_removes_its_files_in_batches(
     assert all(file_store.get(item["id"]) and _blobs(app).exists(item["id"]) for item in saved)
     assert not any("FROM files" in statement for statement in blocked_statements)
     cleared = _ok(
-        await client.post(f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE)
+        await client.post(
+            f"/v1/projects/{project_id}/factory/tickets:delete-all", headers=AS_ALICE
+        )
     )
     assert cleared["remaining"] == 0
     with recorded_statements(db_uri) as statements:
@@ -465,7 +475,9 @@ async def test_project_delete_cleans_committed_batches_after_a_later_failure(
 ) -> None:
     client, app, project_id = board
     saved = [
-        _created(await _upload(client, f"/v1/projects/{project_id}/files", f"note{index}.md"))
+        _created(
+            await _upload(client, f"/v1/projects/{project_id}/factory/files", f"note{index}.md")
+        )
         for index in range(2)
     ]
     file_store = app.state.factory.file_store
@@ -494,7 +506,7 @@ async def test_project_delete_cleans_committed_batches_after_a_later_failure(
 
 async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri: str) -> None:
     client, app, project_id = board
-    tickets_url = f"/v1/projects/{project_id}/tickets"
+    tickets_url = f"/v1/projects/{project_id}/factory/tickets"
     doomed = _ok(await client.post(tickets_url, json={"title": "Old"}, headers=AS_ALICE))
     kept = _ok(await client.post(tickets_url, json={"title": "New"}, headers=AS_ALICE))
     attached = [
@@ -503,7 +515,7 @@ async def test_ticket_delete_removes_the_files_in_its_outputs(board: Any, db_uri
     ]
     others = [
         _created(await _upload(client, f"{tickets_url}/{kept['id']}/attachments")),
-        _created(await _upload(client, f"/v1/projects/{project_id}/files")),
+        _created(await _upload(client, f"/v1/projects/{project_id}/factory/files")),
     ]
     factory = app.state.factory
     assert factory.delete_ticket(project_id, doomed["id"]) is True
@@ -521,7 +533,7 @@ async def test_failed_blob_cleanup_returns_conflict_and_delete_retries(
     board: Any, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     client, app, project_id = board
-    file_url = f"/v1/projects/{project_id}/files"
+    file_url = f"/v1/projects/{project_id}/factory/files"
     saved = _created(await _upload(client, file_url))
     delete_url = f"{file_url}/{saved['id']}" if target == "file" else f"/v1/projects/{project_id}"
 
@@ -553,7 +565,7 @@ async def test_unsupported_file_storage_only_allows_empty_project_deletion(
     original = app.state.factory.file_store
     _created(
         await client.post(
-            f"/v1/projects/{project_id}/files/folders",
+            f"/v1/projects/{project_id}/factory/files/folders",
             json={"path": "old"},
             headers=AS_ALICE,
         )
@@ -562,7 +574,7 @@ async def test_unsupported_file_storage_only_allows_empty_project_deletion(
     old_files = original if missing or older_store == "project" else separate
     if older_store:
         old_files.create("old.txt", 1, session_id=files.files_scope(project_id))
-    upload = await _upload(client, f"/v1/projects/{project_id}/files")
+    upload = await _upload(client, f"/v1/projects/{project_id}/factory/files")
     assert upload.status_code == 400 and "doesn't keep project files" in upload.text
     result = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
     assert result.status_code == (409 if older_store else 200), result.text
@@ -581,12 +593,12 @@ async def test_missing_storage_retains_project_with_existing_files(
     board: Any, missing: str
 ) -> None:
     client, app, project_id = board
-    saved = _created(await _upload(client, f"/v1/projects/{project_id}/files"))
+    saved = _created(await _upload(client, f"/v1/projects/{project_id}/factory/files"))
     factory = app.state.factory
     original = getattr(factory, missing)
     setattr(factory, missing, None)
     refused = await client.delete(
-        f"/v1/projects/{project_id}/files/{saved['id']}", headers=AS_ALICE
+        f"/v1/projects/{project_id}/factory/files/{saved['id']}", headers=AS_ALICE
     )
     assert refused.status_code == 400, refused.text
     assert "doesn't keep project files" in refused.text

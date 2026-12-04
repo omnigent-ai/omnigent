@@ -1,0 +1,204 @@
+"""Turn time, waiting time and input counters behind ``queue_stats``."""
+
+from uuid import uuid4
+
+import pytest
+
+from omnigent.server import session_queue_stats as stats
+
+
+@pytest.fixture
+def session_id():
+    session = uuid4().hex
+    yield session
+    stats.forget(session)
+
+
+def test_an_unknown_session_has_no_utilization(session_id: str) -> None:
+    assert stats.utilization(session_id, now=1000.0) is None
+
+
+@pytest.mark.parametrize(
+    ("busy", "waiting", "expected"),
+    [
+        # (start, end) offsets into the 300 s window ending at t=1300.
+        ([], [], ("idle", 0.0, 0.0)),
+        ([(1200, 1250)], [], ("ok", 50.0, 0.0)),
+        ([(1000, 1220)], [], ("ok", 220.0, 0.0)),
+        ([(1000, 1225)], [], ("busy", 225.0, 0.0)),
+        # Input waited 30 s while the session was busy: falling behind.
+        ([(1200, 1300)], [(1250, 1280)], ("over", 100.0, 30.0)),
+        # Waiting while idle doesn't count as falling behind.
+        ([(1200, 1220)], [(1230, 1290)], ("ok", 20.0, 0.0)),
+        # Time before the window is left out.
+        ([(500, 1010)], [], ("ok", 10.0, 0.0)),
+    ],
+    ids=["idle", "light", "just-under-75", "75-percent", "over", "waited-idle", "old-turn"],
+)
+def test_utilization_state_follows_turn_and_waiting_time(
+    session_id: str,
+    busy: list[tuple[float, float]],
+    waiting: list[tuple[float, float]],
+    expected: tuple[str, float, float],
+) -> None:
+    stats.record_status(session_id, "idle", now=0.0)
+    for start, end in busy:
+        stats.record_status(session_id, "running", now=start)
+        stats.record_status(session_id, "idle", now=end)
+    for start, end in waiting:
+        stats.record_queue_depth(session_id, 2, now=start)
+        stats.record_queue_depth(session_id, 0, now=end)
+    state, busy_s, queued_s = expected
+    assert stats.utilization(session_id, now=1300.0) == {
+        "busy_5m_s": busy_s,
+        "queued_while_busy_5m_s": queued_s,
+        "utilization_state": state,
+    }
+
+
+def test_a_turn_still_running_counts_up_to_now(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.record_status(session_id, "waiting", now=1100.0)
+    stats.record_queue_depth(session_id, 1, now=1250.0)
+    assert stats.utilization(session_id, now=1300.0) == {
+        "busy_5m_s": 300.0,
+        "queued_while_busy_5m_s": 50.0,
+        "utilization_state": "over",
+    }
+
+
+def test_counts_keep_15_minutes_per_class(session_id: str) -> None:
+    stats.record(session_id, "person", "arrived", now=100.0)
+    stats.record(session_id, "person", "arrived", now=950.0)
+    stats.record(session_id, "person", "refused", now=960.0)
+    stats.record(session_id, "automatic", "merged", now=970.0)
+    counts = stats.counts(session_id, now=1010.0)
+    assert counts["person"] == {
+        "arrived_15m": 1,
+        "taken_15m": 0,
+        "merged_15m": 0,
+        "dropped_15m": 0,
+        "refused_15m": 1,
+    }
+    assert counts["automatic"]["merged_15m"] == 1
+    assert counts["peer"] == dict.fromkeys(
+        ("arrived_15m", "taken_15m", "merged_15m", "dropped_15m", "refused_15m"), 0
+    )
+
+
+def test_input_waiting_in_either_queue_counts_once(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.record_queue_depth(session_id, 1, source="saved", now=1200.0)
+    stats.record_queue_depth(session_id, 2, source="pending", now=1220.0)
+    stats.record_queue_depth(session_id, 0, source="saved", now=1240.0)
+    stats.record_queue_depth(session_id, 0, source="pending", now=1260.0)
+    assert stats.utilization(session_id, now=1300.0)["queued_while_busy_5m_s"] == 60.0  # type: ignore[index]
+
+
+def test_the_pending_index_reports_its_depth_after_each_change(session_id: str) -> None:
+    from omnigent.runtime import pending_inputs
+
+    seen: list[tuple[str, int]] = []
+    pending_inputs.set_depth_listener(
+        lambda conversation, queued: seen.append((conversation, queued))
+    )
+    try:
+        first = pending_inputs.record(session_id, [{"type": "input_text", "text": "one"}])
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "two"}])
+        pending_inputs.resolve(session_id, first)
+    finally:
+        pending_inputs.set_depth_listener(None)
+        pending_inputs.reset_for_tests()
+    assert seen == [(session_id, 1), (session_id, 2), (session_id, 1)]
+
+
+def test_the_pending_index_reports_each_message_it_drops(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    monkeypatch.setattr(pending_inputs, "_MAX_ENTRIES_PER_CONVERSATION", 1)
+    dropped: list[tuple[str, bool, str]] = []
+    pending_inputs.set_drop_listener(lambda *drop: dropped.append(drop))
+    try:
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "one"}])
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "two"}])
+    finally:
+        pending_inputs.set_drop_listener(None)
+        pending_inputs.reset_for_tests()
+    assert dropped == [(session_id, False, "over_cap")]
+
+
+def test_a_plain_read_reports_entries_its_expiry_dropped(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    dropped: list[tuple[str, bool, str]] = []
+    pending_inputs.set_drop_listener(lambda *drop: dropped.append(drop))
+    try:
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "old"}])
+        clock[0] += pending_inputs._TTL_S + 1
+        assert pending_inputs.outstanding(session_id) == []
+        assert dropped == [(session_id, False, "expired")]
+        # Reported once: a later read finds nothing new to report.
+        pending_inputs.snapshot_for(session_id)
+        assert len(dropped) == 1
+    finally:
+        pending_inputs.set_drop_listener(None)
+        pending_inputs.reset_for_tests()
+
+
+def test_runner_buffered_messages_clear_when_the_turn_ends(session_id: str) -> None:
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.note_buffered(session_id, "ann", from_peer=False)
+    stats.note_buffered(session_id, "ann", from_peer=True)
+    assert stats.buffered(session_id) == [("ann", False), ("ann", True)]
+    stats.record_status(session_id, "waiting", now=1010.0)
+    assert len(stats.buffered(session_id)) == 2
+    stats.record_status(session_id, "idle", now=1020.0)
+    assert stats.buffered(session_id) == []
+
+
+def test_a_chained_turn_takes_what_was_buffered_and_waiting(session_id: str) -> None:
+    """A non-native runner chains turns with no idle edge; each turn start settles the rest."""
+    stats.record_status(session_id, "running", now=1000.0)
+    for _ in range(3):
+        stats.note_buffered(session_id, "ann", from_peer=False)
+    stats.note_timer_sent(session_id, "task_1", native=False)
+    stats.turn_started(session_id)
+    assert stats.buffered(session_id) == []
+    assert not stats.timer_waiting(session_id, "task_1")
+    for _ in range(3):
+        stats.note_buffered(session_id, "ann", from_peer=False)
+    assert len(stats.buffered(session_id)) == 3
+
+
+def test_a_running_edge_for_a_new_turn_settles_buffered_messages(session_id: str) -> None:
+    """The status edge naming the next turn's response clears what that turn took in."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    try:
+        sessions_module._publish_status(session_id, "running", response_id="resp_1")
+        stats.note_buffered(session_id, "ann", from_peer=False)
+        sessions_module._publish_status(session_id, "running", response_id="resp_1")
+        assert len(stats.buffered(session_id)) == 1
+        sessions_module._publish_status(session_id, "running", response_id="resp_2")
+        assert stats.buffered(session_id) == []
+    finally:
+        sessions_module._session_active_response_cache.pop(session_id, None)
+        sessions_module._session_status_cache.pop(session_id, None)
+
+
+def test_a_native_sessions_waiting_prompt_clears_when_its_transcript_shows_input(
+    session_id: str,
+) -> None:
+    """A native runner starts a turn as the prompt reaches the terminal, before it's read."""
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.note_timer_sent(session_id, "task_1", native=True)
+    stats.turn_started(session_id)
+    assert stats.timer_waiting(session_id, "task_1")
+    stats.input_taken(session_id)
+    assert not stats.timer_waiting(session_id, "task_1")

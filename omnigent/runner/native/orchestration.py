@@ -100,6 +100,7 @@ from omnigent.runner.memory_guidance import (
     memory_startup_guidance,
     release_claude_memory_import_offer,
 )
+from omnigent.runner.project_orchestrator import append_project_instructions
 from omnigent.runner.resource_registry import (
     ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
     CLAUDE_NATIVE_TERMINAL_ROLE,
@@ -2119,7 +2120,10 @@ async def _auto_create_opencode_terminal(
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
     if (session_instructions := latest_session_instructions(session_id)) is not None:
         agents_md = "\n\n".join(part for part in (agents_md, session_instructions) if part)
-    instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
+    instructions_path = write_opencode_instructions(
+        xdg_config_home,
+        await append_project_instructions(agents_md, server_client, session_id, opencode_spec),
+    )
     config = build_opencode_config(
         model=model_override,
         gateway=gateway,
@@ -4425,7 +4429,16 @@ async def _auto_create_devin_terminal(
         build_native_startup_instructions(None if rule_is_live else spec),
         latest_session_instructions(session_id),
     )
-    write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
+    write_agent_instructions_preamble(
+        bridge_dir,
+        await append_project_instructions(
+            "\n\n".join(part for part in preamble if part),
+            server_client,
+            session_id,
+            spec,
+        )
+        or "",
+    )
     if rule_is_live:
         # Record the workspace so the SessionEnd hook can remove this rule when
         # the session ends, rather than leaving it to load into a later Devin run.
@@ -6079,12 +6092,16 @@ async def _auto_create_codex_terminal(
     codex_ws_url = f"ws://127.0.0.1:{codex_ws_port}"
 
     # Configure the shared MCP bridge before Codex can launch its MCP server.
+    # Publish tools before Codex starts or resumes a thread: its first MCP
+    # discovery must not cache an empty tool list for the first turn.
     from omnigent.harnesses.codex_native.bridge import (
         codex_mcp_config_overrides,
         write_mcp_bridge_config,
     )
 
     write_mcp_bridge_config(bridge_dir)
+    if ensure_comment_relay is not None:
+        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
     mcp_overrides = codex_mcp_config_overrides(bridge_dir)
 
     # Omnigent coordinates for the codex-native policy hook. The hook runs as a
@@ -6204,11 +6221,6 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         turn_routing=launch_config.turn_routing,
     )
-    # Codex can list tools during startup or resume, before the first turn.
-    # Keep notification asynchronous: its lazy MCP server may not exist yet.
-    if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
-
     app_server.listen_url = codex_ws_url
     await app_server.start()
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
@@ -8224,7 +8236,13 @@ async def _native_startup_instructions(
         await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
         latest_session_instructions(session_id),
     ]
-    return "\n\n".join(part for part in parts if part)
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    return (
+        await append_project_instructions(
+            "\n\n".join(part for part in parts if part), server_client, session_id, spec
+        )
+        or ""
+    )
 
 
 # Claude Code's own setting for its machine-local auto memory.

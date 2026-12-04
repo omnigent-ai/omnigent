@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -16,6 +16,7 @@ import { resetUiFeatureOverridesForTests, writeUiFeatureOverride } from "@/lib/u
 import { useFeatureFlagsPickerStore } from "@/store/featureFlagsPicker";
 import { ChatHeader } from "./ChatHeader";
 import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
+import { usePhoneHeaderBack } from "./phoneHeaderBack";
 import {
   TerminalFirstContextProvider,
   type TerminalFirstContextValue,
@@ -105,6 +106,7 @@ function renderHeader(props: {
   onOpenSidebar?: (peek?: boolean) => void;
   onFork?: () => void;
   settingsMode?: boolean;
+  pageActions?: ReactNode;
 }) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -145,6 +147,7 @@ function renderHeader(props: {
             rightPanelCollapsesItself={props.rightPanelCollapsesItself}
             pending={props.pending}
             mobileMenu={props.mobileMenu ?? mobileMenu}
+            pageActions={props.pageActions}
           />
         </TooltipProvider>
       </QueryClientProvider>
@@ -155,6 +158,11 @@ function renderHeader(props: {
       ),
     },
   );
+}
+
+function PhonePageBack({ onBack }: { onBack: (() => void) | null }) {
+  usePhoneHeaderBack("Back to board", onBack);
+  return null;
 }
 
 afterEach(() => {
@@ -304,6 +312,34 @@ describe("ChatHeader — workspace pane shortcut", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("ChatHeader — a page's own Back on a phone", () => {
+  it("turns the menu button into Back and lets the page's corner actions give way", () => {
+    isMobileMock.mockReturnValue(true);
+    const onBack = vi.fn();
+    render(<PhonePageBack onBack={onBack} />);
+    renderHeader({ sidebarOpen: false, pageActions: <button type="button">Project menu</button> });
+    expect(screen.queryByRole("button", { name: "Open sidebar" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Project menu" })).toBeNull();
+    const back = screen.getByRole("button", { name: "Back to board" });
+    expect(back.querySelector("svg")).toHaveClass("lucide-arrow-left");
+    fireEvent.click(back);
+    expect(onBack).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the menu and page actions when no page asks for Back, or on a desktop", () => {
+    isMobileMock.mockReturnValue(true);
+    renderHeader({ sidebarOpen: false, pageActions: <button type="button">Project menu</button> });
+    expect(screen.getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Project menu" })).toBeInTheDocument();
+    cleanup();
+    isMobileMock.mockReturnValue(false);
+    render(<PhonePageBack onBack={vi.fn()} />);
+    renderHeader({ sidebarOpen: false, pageActions: <button type="button">Project menu</button> });
+    expect(screen.queryByRole("button", { name: "Back to board" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Project menu" })).toBeInTheDocument();
   });
 });
 

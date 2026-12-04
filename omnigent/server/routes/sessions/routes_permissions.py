@@ -66,6 +66,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_sharing import (
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
+    resolve_share_grantee,
 )
 from omnigent.spec.types import (
     FunctionPolicySpec,
@@ -151,7 +152,11 @@ def register_permissions_routes(
                 "Permissions not enabled",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        grantee = canonical_grantee_id(auth_provider, body.user_id)
+        grantee, grantee_in_use = await asyncio.to_thread(
+            resolve_share_grantee,
+            permission_store,
+            canonical_grantee_id(auth_provider, body.user_id),
+        )
         require_grantee_id_fits(grantee)
         if grantee == user_id:
             raise OmnigentError(
@@ -189,6 +194,8 @@ def register_permissions_routes(
             user_id=perm.user_id,
             conversation_id=perm.conversation_id,
             level=perm.level,
+            # Nobody uses the app under this ID: someone new, or a mistyped address.
+            new_account=not grantee_in_use,
         )
 
     @router.delete(

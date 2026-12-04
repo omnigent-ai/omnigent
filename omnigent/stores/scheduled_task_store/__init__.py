@@ -166,6 +166,8 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        project_identity_id: str | None = None,
+        catch_up_window_seconds: int | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -224,6 +226,8 @@ class ScheduledTaskStore(ABC):
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
             The first run is still the next occurrence after now.
+        :param catch_up_window_seconds: How long after a firing missed while the
+            pinned host was offline it still runs once; ``None`` disables catch-up.
         :returns: The newly created :class:`ScheduledTask`.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
@@ -262,14 +266,17 @@ class ScheduledTaskStore(ABC):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
+        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """
         List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         :param owner_user_id: When given, return only tasks owned by this user.
+        :param project_id: When given, return only tasks filed into this project.
         :param exclude_agent_ids: Leave out tasks bound to these agents.
         :param kinds: When given, return only tasks of these kinds, e.g.
             ``("automation",)``; ``None`` returns every kind.
+        :param project_id: When given, return only tasks filed in this project.
         :returns: List of :class:`ScheduledTask` instances.
         """
         ...
@@ -356,6 +363,8 @@ class ScheduledTaskStore(ABC):
         base_branch: str | None = _UNSET,
         host_id: str | None = _UNSET,
         project_id: str | None = _UNSET,
+        project_identity_id: str | None = _UNSET,
+        catch_up_window_seconds: int | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
         last_run_at: int | None = None,
@@ -368,11 +377,12 @@ class ScheduledTaskStore(ABC):
 
         Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
-        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
-        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
-        passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
-        default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
-        clearing a host binding or nulling out a deleted last-run conversation.
+        ``host_id``, ``project_id``, ``max_cost_usd``, ``catch_up_window_seconds``,
+        ``session_id``, ``workflow_id``, and ``last_run_conversation_id``, the sentinel
+        default means "not provided / leave unchanged"; passing ``None`` explicitly sets
+        the column to NULL — so resetting an override to the agent default actually
+        clears it (e.g. turning a set ``bypassPermissions`` back off), and clearing a host
+        binding or nulling out a deleted last-run conversation.
 
         Passing ``rrule`` updates the recurring trigger; ``None``
         leaves it unchanged. ``mcp_services`` replaces the task's MCP services
@@ -730,3 +740,20 @@ class ScheduledTaskStore(ABC):
             at least one run.
         """
         ...
+
+    def list_latest_run_error_codes_for_tasks(
+        self,
+        scheduled_task_ids: builtins.list[str],
+    ) -> dict[str, str]:
+        """
+        Return why each task's most recent run didn't run, when it failed or was skipped.
+
+        The same latest run as :meth:`list_latest_run_status_for_tasks`, so the
+        Tasks list can say "Host offline" next to a failed badge. Tasks whose latest
+        run succeeded, is still going, or carries no error code are absent.
+
+        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
+        :returns: ``{scheduled_task_id: error_code}``, e.g. ``"host_offline"``.
+        """
+        del scheduled_task_ids  # A store without run outcomes knows no reasons.
+        return {}

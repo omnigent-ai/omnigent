@@ -9,7 +9,6 @@ import os
 import re
 import tarfile
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -39,6 +38,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import StatementTally, tally_statements
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -58,6 +58,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    QueueFullError,
     WrongReplicaError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
@@ -105,6 +106,7 @@ from omnigent.server import (
     workflows,
 )
 from omnigent.server.auth import (
+    LEVEL_READ,
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
     AuthProvider,
@@ -129,6 +131,7 @@ from omnigent.server.feature_flags import (
     harness_install_enabled,
     resolve_feature_flags,
 )
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -150,6 +153,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
@@ -167,6 +171,7 @@ from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_
 from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
+from omnigent.server.routes.project_transfers import create_project_transfers_router
 from omnigent.server.routes.projects import create_projects_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
@@ -210,6 +215,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.slow_requests import SlowRequestLog
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -268,6 +274,16 @@ class _HostOfflineHold:
     session_owners: dict[str, tuple[object, int, str | None, str | None]]
 
 
+class SessionHostUpdate(BaseModel):
+    """Whether the viewer should update the computer hosting a session."""
+
+    needed: bool
+    host_id: str | None = None
+    host_version: str | None = None
+    #: What to ``uv tool install`` on that computer; set only when ``needed``.
+    install_spec: str | None = None
+
+
 class SmartRoutingSourcesInfo(BaseModel):
     external: bool
     oss: bool
@@ -321,6 +337,23 @@ class ServerInfoResponse(BaseModel):
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
+    project_tickets: bool = False
+    project_ticket_lifecycle: bool = False
+    project_ticket_agent_involvement: bool = False
+    project_ticket_stages: bool = False
+    project_ticket_summary: bool = False
+    # ``GET /v1/projects/{id}/tickets/search`` finds a board's tickets by keyword.
+    project_ticket_search: bool = False
+    # ``GET …/tickets/{id}/events`` takes ``before``, so a ticket can open on its newest activity.
+    project_ticket_events_before: bool = False
+    # Projects store an owner-written mandate loaded into every project session.
+    project_mandate: bool = False
+    # Projects store a description (charter) for people; the owner or Lead writes it.
+    project_description: bool = False
+    # Agents propose role personas and Lead charters; the owner approves them on a card.
+    project_identity_proposals: bool = False
+    # Owners can hand a project to a member, who accepts it (``/v1/projects/{id}/transfer``).
+    project_transfers: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -506,6 +539,8 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_projects: bool = False
     # Bounded latest-failure feed for the Inbox.
     scheduled_task_inbox: bool = False
+    # Session rows carry ``attention_at``; the Inbox lists only sessions needing the user.
+    session_attention: bool = False
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -538,8 +573,11 @@ class ServerInfoResponse(BaseModel):
     # An agent's create that names a project other than its source's project makes a
     # standalone session; older servers refuse it while sibling sessions are on.
     sibling_other_project_standalone: bool = False
-    # ``/v1/memory`` is mounted and enabled; the runner offers the memory_* tools only then.
+    # Personal memory: ``/v1/memory`` outside projects, on with the deployment's flag.
     memory: bool = False
+    # Projects have agent memory unless one switches it off in Project settings: the
+    # deployment didn't turn memory off with ``-memory``.
+    project_memory: bool = False
     branding: BrandingInfo
     picker: PickerInfo = PickerInfo()
 
@@ -588,6 +626,21 @@ def _server_version() -> str:
     from omnigent.version import VERSION
 
     return VERSION
+
+
+#: Package spec hosts install to get this server's tools; operators running an
+#: unreleased build point it at that build, e.g. ``git+https://…/omnigent.git@<ref>``.
+HOST_INSTALL_SPEC_ENV = "OMNIGENT_HOST_INSTALL_SPEC"
+
+
+#: The build with the project board tools, until they ship in a release; go back
+#: to plain "omnigent" once they do.
+DEFAULT_HOST_INSTALL_SPEC = "omnigent[databricks] @ git+https://github.com/omnigent-ai/omnigent.git@feat/project-ticket-board"
+
+
+def host_install_spec() -> str:
+    """What ``uv tool install`` should install on a host to match this server."""
+    return os.environ.get(HOST_INSTALL_SPEC_ENV, "").strip() or DEFAULT_HOST_INSTALL_SPEC
 
 
 def _register_web_mimetypes() -> None:
@@ -2236,6 +2289,10 @@ def create_app(
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
     """
+    from omnigent.server import running_commit
+
+    # The code this process loaded; a checkout move only shows after a restart.
+    running_commit.capture()
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
 
@@ -2400,6 +2457,7 @@ def create_app(
     # a running event loop.
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
+    slow_request_log = SlowRequestLog()
     server_metrics_otel = ServerMetricsOtelPublisher()
 
     @asynccontextmanager
@@ -2426,11 +2484,18 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Bump AnyIO default thread limiter from 40 → 200; every
-        # ``asyncio.to_thread`` and FastAPI sync route grabs one.
+        # Bump AnyIO default thread limiter from 40 → 200; every FastAPI sync
+        # route grabs one.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        # ``asyncio.to_thread`` uses the loop's default executor instead, which
+        # Python caps at 32 or fewer threads; size it for the database pool.
+        from omnigent.server.thread_pool import install_default_executor
+
+        install_default_executor(
+            asyncio.get_running_loop(), getattr(conversation_store, "storage_location", None)
+        )
 
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
@@ -2588,6 +2653,7 @@ def create_app(
                 ClaimedRunExecutor,
                 FireDeps,
                 build_busy_until,
+                build_host_online,
                 build_on_fire,
                 build_run_now,
                 build_session_busy,
@@ -2643,6 +2709,10 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    # Catching up relies on the built-in executor's host checks.
+                    host_online=(
+                        build_host_online(fire_deps) if dispatch_hooks.on_fire is None else None
+                    ),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
@@ -2744,6 +2814,32 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
+        from omnigent.server import session_queue_stats, undelivered_notice
+
+        # A session hears when a message it sent another session never reached that agent.
+        undelivered_notice.install(app_inst)
+        # Waiting messages in the pending index count toward a session's queue time.
+        session_queue_stats.install()
+        if scheduled_task_store is not None:
+            from omnigent.server.scheduled import run_release
+
+            # Finished scheduled runs give their runner and harness processes back.
+            run_release.configure(
+                run_release.for_app(app_inst, conversation_store, scheduled_task_store)
+            )
+        auto_rollover = None
+        reliability_loop = None
+        if project_ticket_notifications is not None:
+            project_ticket_notifications.start(app_inst)
+            from omnigent.server.project_orchestrator_rollover import start_auto_rollover
+
+            auto_rollover = start_auto_rollover(app_inst)
+            from omnigent.server import project_reliability
+
+            reliability_loop = project_reliability.start(app_inst)
+            from omnigent.server import project_landing
+
+            project_landing.start(app_inst)
         try:
             with monitor_event_loop():
                 yield
@@ -2755,7 +2851,20 @@ def create_app(
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
+            if reliability_loop is not None:
+                await reliability_loop.stop()
+            if auto_rollover is not None:
+                auto_rollover.cancel()
+                with suppress(asyncio.CancelledError):
+                    await auto_rollover
+            if project_ticket_notifications is not None:
+                await project_ticket_notifications.stop()
             session_pull_requests.install_refresher(None)
+            undelivered_notice.uninstall()
+            if scheduled_task_store is not None:
+                from omnigent.server.scheduled import run_release
+
+                run_release.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
                 app.state.factory_retention_task.cancel()
@@ -2844,11 +2953,13 @@ def create_app(
     app.state.host_registry = host_registry
     from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
-    # Only managed creates accept a durable first input, and only managed hosts
-    # need their startup recovered on the replica holding the tunnel.
+    # Managed creates and project ticket updates use the same durable input path.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
-        if sandbox_config is not None and sandbox_config.managed_launch_supported
+        ManagedStartupInputs(
+            conversation_store, host_registry, include_external_hosts=project_store is not None
+        )
+        if project_store is not None
+        or (sandbox_config is not None and sandbox_config.managed_launch_supported)
         else None
     )
     app.state.startup_inputs = startup_inputs
@@ -2897,6 +3008,24 @@ def create_app(
         generation = account.account_generation if account is not None else None
         return account_authority_scope(owner_id, generation)
 
+    project_ticket_notifications = None
+    ticket_store = None
+    if project_store is not None and startup_inputs is not None:
+        from omnigent.server.project_ticket_notifications import ProjectTicketNotifications
+        from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+        ticket_store = ProjectTicketStore(project_store.storage_location)
+        if conversation_store is not None:
+            from omnigent.server.routes.project_status import move_member_resolver
+
+            # Stage moves are credited to members as they're written, not per request.
+            ticket_store.set_move_member_resolver(
+                lambda project: move_member_resolver(project, conversation_store)
+            )
+        project_ticket_notifications = ProjectTicketNotifications(
+            ticket_store, project_store, startup_inputs
+        )
+    app.state.project_ticket_notifications = project_ticket_notifications
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
@@ -3064,11 +3193,19 @@ def create_app(
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
+    app.state.memory_store = memory_store
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
+    )
+    from omnigent.server.project_memory import project_memory_available, session_memory_state
+
+    # Project memory follows each project's own switch; see project_memory.
+    app.state.project_memory_available = lambda: project_memory_available(app)
+    app.state.session_memory_state = lambda conversation, user_id: session_memory_state(
+        app, conversation_store, project_store, conversation, user_id=user_id
     )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
     # Agent timers are scheduled tasks only the database scheduler fires. Creating them
@@ -3414,6 +3551,13 @@ def create_app(
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
 
+    # Identical polls in flight together share one run. Inside sign-in and the
+    # request metrics, so every caller is authenticated and counted.
+    from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
+
+    if single_flight_enabled():
+        app.add_middleware(PollSingleFlightMiddleware)
+
     @app.middleware("http")
     async def _record_server_metrics(
         request: Request,
@@ -3432,7 +3576,7 @@ def create_app(
             the matched route and returns its response.
         :returns: The downstream route response.
         """
-        request_id = uuid.uuid4().hex
+        request_id = new_request_id()
         request.state.audit_request_id = request_id
         set_request_id_for_access_log(request_id)
         set_current_request_id(request_id)
@@ -3489,9 +3633,12 @@ def create_app(
 
         failed = False
         status_code: int | None = None
+        statement_tally: StatementTally | None = None
         started_at = server_metrics.request_started()
         try:
-            response = await call_next(request)
+            # The handler runs in a child context, which inherits the tally.
+            with tally_statements() as statement_tally:
+                response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response
@@ -3527,6 +3674,14 @@ def create_app(
             )
             set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
+            slow_request_log.observe(
+                request.method,
+                route,
+                duration_seconds,
+                status_code,
+                in_flight=server_metrics.in_flight,
+                statements=statement_tally,
+            )
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
             # routes with no {session_id} path param) puts it in the bag; the
@@ -3685,11 +3840,13 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
+        error: dict[str, Any] = (
             _wrong_replica_error_body(request, exc)
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
+        if isinstance(exc, QueueFullError):
+            error["details"] = exc.details
         return JSONResponse(status_code=exc.http_status, content={"error": error})
 
     @app.exception_handler(RequestValidationError)
@@ -4015,6 +4172,17 @@ def create_app(
                 versions[host_id] = host_conn.hello.version
         return versions
 
+    def _bulk_host_project_tools(host_ids: list[str]) -> dict[str, bool]:
+        """Whether each live host relays the project board tools (``CAP_PROJECT_TOOLS``)."""
+        from omnigent.host.frames import CAP_PROJECT_TOOLS
+
+        supported: dict[str, bool] = {}
+        for host_id in set(host_ids):
+            host_conn = host_registry.get(host_id)
+            if host_conn is not None:
+                supported[host_id] = CAP_PROJECT_TOOLS in host_conn.hello.capabilities
+        return supported
+
     def _session_liveness(sid: str) -> SessionLiveness:
         """
         Resolve strict runner + host liveness for one session.
@@ -4032,7 +4200,11 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    health_liveness_reads = HealthLivenessReads()
+
+    def _bulk_session_liveness(
+        ids: list[str], *, kept_reads: bool = False
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -4071,13 +4243,20 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param kept_reads: Reuse database reads up to a couple of seconds
+            old (:class:`HealthLivenessReads`); only the polled ``/health``
+            route passes ``True``.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        connectivity = (
+            health_liveness_reads.connectivity(ids, conversation_store.get_session_connectivity)
+            if kept_reads
+            else conversation_store.get_session_connectivity(ids)
+        )
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -4099,8 +4278,13 @@ def create_app(
         host_ids_to_check = {
             conn.host_id for conn in connectivity.values() if conn.host_id is not None
         }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
+        online_hosts = (
+            health_liveness_reads.hosts_online(host_ids_to_check, _bulk_hosts_online)
+            if kept_reads and host_store is not None
+            else _bulk_hosts_online(list(host_ids_to_check))
+        )
         host_versions = _bulk_host_versions(list(host_ids_to_check))
+        host_project_tools = _bulk_host_project_tools(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
         for sid in ids:
             conn = connectivity.get(sid)
@@ -4109,12 +4293,14 @@ def create_app(
                 # binding, matching the legacy single-session behavior.
                 result[sid] = SessionLiveness(runner_online=True, host_online=None)
                 continue
+            project_tools: bool | None = None
             if conn.host_id is None:
                 host_online: bool | None = None
                 host_version: str | None = None
             else:
                 host_online = conn.host_id in online_hosts
                 host_version = host_versions.get(conn.host_id)
+                project_tools = host_project_tools.get(conn.host_id)
             if conn.runner_id is None:
                 # No runner binding: an in-process executor (or a session
                 # not yet dispatched) is reachable — EXCEPT sessions that have
@@ -4132,6 +4318,7 @@ def create_app(
                 runner_online=runner_online,
                 host_online=host_online,
                 host_version=host_version,
+                host_project_tools=project_tools,
             )
         return result
 
@@ -4180,7 +4367,13 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        # The poll re-asks every second or two, so it may reuse reads a couple of seconds
+        # old (see health_liveness_cache); this server's runner tunnels are checked live.
+        liveness = (
+            await asyncio.to_thread(_bulk_session_liveness, all_ids, kept_reads=True)
+            if all_ids
+            else {}
+        )
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)
@@ -4196,17 +4389,56 @@ def create_app(
                 "runner_online": single.runner_online,
                 "host_online": single.host_online,
                 "host_version": single.host_version,
+                "host_project_tools": single.host_project_tools,
             }
+            if single.host_project_tools is False:
+                # What to install on that machine so its sessions get the board tools.
+                result["session"]["host_install_spec"] = host_install_spec()
         if session_ids is not None:
             result["sessions"] = {
                 sid: {
                     "runner_online": (sl := _liveness_or_missing(sid)).runner_online,
                     "host_online": sl.host_online,
                     "host_version": sl.host_version,
+                    "host_project_tools": sl.host_project_tools,
                 }
                 for sid in batch_ids
             }
         return result
+
+    host_update_writes = None
+    if ticket_store is not None and project_store is not None:
+        from omnigent.server.host_update import AttributedBoardWrites
+
+        host_update_writes = AttributedBoardWrites(project_store.storage_location)
+
+    @app.get("/v1/sessions/{session_id}/host-update", response_model=SessionHostUpdate)
+    async def session_host_update(request: Request, session_id: str) -> dict[str, Any]:
+        """Whether the viewer should update the computer hosting this session.
+
+        ``needed`` is true only for the owner of the session's live host when
+        that host doesn't relay the project board tools and the session hasn't
+        written to its board as itself in the last week. Any reader may ask.
+        """
+        from omnigent.server.host_update import host_update
+        from omnigent.server.routes._auth_helpers import require_access, require_user
+
+        user_id = require_user(request, auth_provider)
+        await require_access(user_id, session_id, LEVEL_READ, permission_store, conversation_store)
+
+        def resolve() -> dict[str, Any]:
+            conversation = conversation_store.get_conversation(session_id)
+            host_id = getattr(conversation, "host_id", None)
+            connection = host_registry.get(host_id) if host_id else None
+            found = host_update(conversation, connection, user_id, host_update_writes)
+            return {
+                "needed": found.needed,
+                "host_id": found.host_id,
+                "host_version": found.host_version,
+                "install_spec": host_install_spec() if found.needed else None,
+            }
+
+        return await asyncio.to_thread(resolve)
 
     @app.get("/api/version")
     async def version() -> dict[str, str]:
@@ -4215,10 +4447,13 @@ def create_app(
 
         Used by the web UI to include version info in bug reports.
 
-        :returns: ``{"version": "<semver string>"}``,
-            e.g. ``{"version": "0.1.0"}``.
+        :returns: ``{"version": "<semver string>"}``, e.g. ``{"version": "0.1.0"}``,
+            plus ``commit``, the full SHA this server process runs, when it is known.
         """
-        return {"version": _server_version()}
+        from omnigent.server.running_commit import running_commit
+
+        commit = running_commit()
+        return {"version": _server_version(), **({"commit": commit} if commit else {})}
 
     @app.get("/.well-known/omnigent.json")
     async def well_known_manifest() -> dict[str, object]:
@@ -4486,10 +4721,21 @@ def create_app(
                 # Implementation support also applies to shared-project grantees.
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
-                "durable_initial_input": startup_inputs is not None,
+                "durable_initial_input": startup_inputs is not None and managed_sandboxes_enabled,
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "project_tickets": ticket_store is not None,
+                "project_ticket_lifecycle": ticket_store is not None,
+                "project_ticket_agent_involvement": ticket_store is not None,
+                "project_ticket_stages": ticket_store is not None,
+                "project_ticket_summary": ticket_store is not None,
+                "project_ticket_search": ticket_store is not None,
+                "project_ticket_events_before": ticket_store is not None,
+                "project_mandate": project_store is not None,
+                "project_description": project_store is not None,
+                "project_identity_proposals": project_store is not None,
+                "project_transfers": project_store is not None,
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -4575,6 +4821,7 @@ def create_app(
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
+                "session_attention": True,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,
@@ -4601,6 +4848,8 @@ def create_app(
                 "session_archive_runner_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
+                # Whether projects may turn their agent memory on (no -memory kill switch).
+                "project_memory": app.state.project_memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
@@ -4741,6 +4990,15 @@ def create_app(
                 app.state, "runner_event_ingest", handler
             ),
             register_session_create=lambda handler: setattr(app.state, "session_create", handler),
+            register_project_session_create=lambda handler: setattr(
+                app.state, "project_session_create", handler
+            ),
+            register_project_session_delete=lambda handler: setattr(
+                app.state, "project_session_delete", handler
+            ),
+            register_project_session_branch=lambda handler: setattr(
+                app.state, "project_session_branch", handler
+            ),
         ),
         prefix="/v1",
         tags=["sessions"],
@@ -4788,6 +5046,7 @@ def create_app(
             artifact_store=artifact_store,
             conversation_store=conversation_store,
             auth_provider=auth_provider,
+            project_store=project_store,
         ),
         prefix="/v1",
         tags=["agents"],
@@ -4957,6 +5216,20 @@ def create_app(
         prefix="/v1",
         tags=["policy_registry"],
     )
+    from omnigent.runtime import set_policy_tool_facts
+    from omnigent.server.scheduled_task_policy_facts import scheduled_task_tool_facts_provider
+
+    # The scheduled-task approval reads the stored task an agent's update would change.
+    set_policy_tool_facts(
+        scheduled_task_tool_facts_provider(
+            scheduled_task_store,
+            conversation_store,
+            agents=agent_store,
+            agent_cache=agent_cache,
+        )
+        if scheduled_task_store is not None
+        else None
+    )
     if scheduled_task_store is not None:
         app.include_router(
             create_scheduled_tasks_router(
@@ -5004,6 +5277,7 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                project_store=project_store,
             ),
             prefix="/v1",
             tags=["memory"],
@@ -5028,10 +5302,221 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                create_session=app.state.project_session_create,
+                register_mention_targets=lambda targets: setattr(
+                    app.state, "persona_mention_targets", targets
+                ),
+                agent_store=agent_store,
+                artifact_store=artifact_store,
+                inbox_item_store=inbox_item_store,
+                ticket_store=ticket_store,
             ),
             prefix="/v1",
             tags=["projects"],
         )
+        app.include_router(
+            create_project_transfers_router(
+                project_store,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                inbox_item_store=inbox_item_store,
+            ),
+            prefix="/v1",
+            tags=["projects"],
+        )
+        if ticket_store is not None:
+            from omnigent.server.routes.project_tickets import (
+                create_project_tickets_router,
+                create_ticket_numbers_router,
+            )
+
+            app.include_router(
+                create_ticket_numbers_router(ticket_store, auth_provider=auth_provider),
+                prefix="/v1",
+                tags=["project tickets"],
+            )
+            app.include_router(
+                create_project_tickets_router(
+                    ticket_store,
+                    conversation_store,
+                    auth_provider=auth_provider,
+                    permissions=permission_store,
+                    agents=agent_store,
+                    agent_cache=agent_cache,
+                    projects=project_store,
+                ),
+                prefix="/v1",
+                tags=["project tickets"],
+            )
+            from omnigent.server.routes.project_lead_messages import (
+                create_project_lead_messages_router,
+            )
+
+            app.include_router(
+                create_project_lead_messages_router(
+                    conversation_store,
+                    project_store,
+                    auth_provider=auth_provider,
+                    permissions=permission_store,
+                ),
+                prefix="/v1",
+                tags=["projects"],
+            )
+            from omnigent.server.routes.project_board_reads import (
+                create_project_board_reads_router,
+            )
+
+            app.include_router(
+                create_project_board_reads_router(
+                    ticket_store,
+                    conversation_store,
+                    project_store,
+                    auth_provider=auth_provider,
+                    permissions=permission_store,
+                ),
+                prefix="/v1",
+                tags=["projects"],
+            )
+            from omnigent.server.routes.project_status import create_project_status_router
+
+            app.include_router(
+                create_project_status_router(
+                    project_store,
+                    ticket_store,
+                    conversation_store,
+                    auth_provider=auth_provider,
+                ),
+                prefix="/v1",
+                tags=["projects"],
+            )
+            usage_location = getattr(project_store, "storage_location", None)
+            if usage_location:
+                from omnigent.stores.usage_event_store import UsageEventStore
+
+                app.state.usage_events = UsageEventStore(usage_location)
+                from omnigent.server.usage_events import set_turn_cost_store
+
+                set_turn_cost_store(app.state.usage_events)
+            kpi_location = getattr(project_store, "storage_location", None)
+            if kpi_location:
+                from omnigent.server.routes.project_kpis import create_project_kpis_router
+                from omnigent.stores.project_kpi_store import ProjectKpiStore
+
+                app.include_router(
+                    create_project_kpis_router(
+                        project_store,
+                        ProjectKpiStore(kpi_location),
+                        ticket_store,
+                        conversation_store,
+                        auth_provider=auth_provider,
+                    ),
+                    prefix="/v1",
+                    tags=["projects"],
+                )
+                from omnigent.server.routes.project_slack import create_project_slack_router
+                from omnigent.stores.project_slack_store import ProjectSlackStore
+
+                app.state.project_slack_store = ProjectSlackStore(kpi_location)
+                from omnigent.server.slack_provisioning import (
+                    SlackAutomationConfig,
+                    SlackProvisioner,
+                )
+
+                app.state.slack_provisioner = SlackProvisioner(
+                    SlackAutomationConfig.from_env(),
+                    app.state.project_slack_store,
+                    connection_store=getattr(app.state, "databricks_store", None),
+                    connection_client=getattr(app.state, "databricks_client", None),
+                    host_registry=getattr(app.state, "host_registry", None),
+                    conversations=conversation_store,
+                    projects=project_store,
+                )
+                from omnigent.server.routes.slack_relay import create_slack_relay_router
+                from omnigent.stores.project_slack_relay_store import SlackRelayStore
+
+                app.state.project_slack_relay_store = SlackRelayStore(kpi_location)
+                if conversation_store is not None:
+                    app.include_router(
+                        create_slack_relay_router(
+                            project_store,
+                            app.state.project_slack_store,
+                            app.state.project_slack_relay_store,
+                            conversation_store,
+                            auth_provider=auth_provider,
+                            permissions=permission_store,
+                        ),
+                        prefix="/v1",
+                        tags=["projects"],
+                    )
+                app.include_router(
+                    create_project_slack_router(
+                        project_store,
+                        app.state.project_slack_store,
+                        auth_provider=auth_provider,
+                    ),
+                    prefix="/v1",
+                    tags=["projects"],
+                )
+            if conversation_store is not None and getattr(
+                conversation_store, "storage_location", None
+            ):
+                from omnigent.server.routes.project_telemetry import (
+                    create_project_telemetry_router,
+                )
+
+                app.include_router(
+                    create_project_telemetry_router(
+                        project_store,
+                        ticket_store,
+                        conversation_store,
+                        permission_store,
+                        auth_provider=auth_provider,
+                    ),
+                    prefix="/v1",
+                    tags=["projects"],
+                )
+            from omnigent.server.routes.ticket_requests import create_ticket_requests_router
+
+            app.include_router(
+                create_ticket_requests_router(ticket_store, auth_provider=auth_provider),
+                prefix="/v1",
+                tags=["project tickets"],
+            )
+            if file_store is not None and artifact_store is not None:
+                from omnigent.server.routes.project_ticket_attachments import (
+                    create_project_ticket_attachments_router,
+                )
+
+                app.include_router(
+                    create_project_ticket_attachments_router(
+                        ticket_store,
+                        file_store,
+                        artifact_store,
+                        auth_provider=auth_provider,
+                        conversation_store=conversation_store,
+                        project_store=project_store,
+                    ),
+                    prefix="/v1",
+                    tags=["project tickets"],
+                )
+                from omnigent.server.routes.project_files import create_project_files_router
+
+                app.include_router(
+                    create_project_files_router(
+                        ticket_store,
+                        file_store,
+                        artifact_store,
+                        comment_store=comment_store,
+                        auth_provider=auth_provider,
+                        conversation_store=conversation_store,
+                        permission_store=permission_store,
+                        project_store=project_store,
+                    ),
+                    prefix="/v1",
+                    tags=["project files"],
+                )
     # Mounted on every server; each Factory route answers 404 while Factory is gated off.
     factory_module.register(
         app,
@@ -5997,6 +6482,8 @@ def create_app(
                             generation=connection.generation,
                             store_slots=store_slots,
                         )
+                    if startup_inputs is not None:
+                        await startup_inputs.deliver_pending(app, conv.id)
                 except Exception as exc:
                     if tunnel_registry.get(runner_id) is not connection:
                         _logger.info(

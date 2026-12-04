@@ -1,0 +1,286 @@
+"""Stop a finished scheduled run's runner once its session settles.
+
+A run's session keeps its runner, harness and helper processes after its turn
+ends, until the runner's own idle timeout. Automations that fire often, and role
+automations that open a new side chat on every run, would otherwise pile those
+processes up on the host. Only sessions the scheduler created are released, and
+not one that someone starts using once the run has settled. A later message or
+the next run starts the runner again, as after a host restart.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import logging
+import os
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    runner_seen_is_fresh,
+)
+
+if TYPE_CHECKING:
+    from omnigent.entities import Conversation
+    from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+
+_logger = logging.getLogger(__name__)
+
+RELEASE_SECONDS_ENV = "OMNIGENT_SCHEDULED_RUN_RELEASE_SECONDS"
+DEFAULT_RELEASE_SECONDS = 120.0
+# Seconds between settle checks, and how many settled checks in a row a release needs.
+POLL_SECONDS = 15.0
+SETTLED_POLLS = 2
+# A run still busy after this long is left to the runner's own idle timeout.
+WAIT_SECONDS = 6 * 60 * 60
+_RUNNER_PAGE = 200
+
+
+def release_seconds() -> float:
+    """Seconds a finished run's session must stay settled first; ``0`` turns releasing off."""
+    raw = os.environ.get(RELEASE_SECONDS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_RELEASE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning(
+            "%s=%r is not a number; using %s", RELEASE_SECONDS_ENV, raw, DEFAULT_RELEASE_SECONDS
+        )
+        return DEFAULT_RELEASE_SECONDS
+    return max(value, 0.0)
+
+
+def created_by_scheduler(conv: Conversation) -> bool:
+    """Whether the scheduler created *conv* for a run, rather than a person picking it."""
+    return SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in (conv.labels or {})
+
+
+class RunnerRelease:
+    """Waits for each finished run's session to settle, then stops its runner.
+
+    :param conversations: Conversation store.
+    :param scheduled_tasks: Scheduled-task store, to tell whether a new run started.
+    :param settled: Whether a session and every session on its runner are idle.
+    :param owns_runner: Whether stopping the session's host runner affects only it.
+    :param stop: Stops the session's harness and its host runner.
+    """
+
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        scheduled_tasks: ScheduledTaskStore,
+        *,
+        settled: Callable[[Conversation], Awaitable[bool]],
+        owns_runner: Callable[[Conversation], Awaitable[bool]],
+        stop: Callable[[Conversation], Awaitable[bool]],
+        poll_seconds: float = POLL_SECONDS,
+    ) -> None:
+        self._conversations = conversations
+        self._scheduled_tasks = scheduled_tasks
+        self._settled = settled
+        self._owns_runner = owns_runner
+        self._stop = stop
+        self._poll_seconds = poll_seconds
+        self._pending: WorkspaceScopedCache[str, asyncio.Task[bool]] = WorkspaceScopedCache()
+
+    def schedule(self, conversation_id: str, *, delay: float | None = None) -> None:
+        """Release *conversation_id*'s runner once it settles; a repeat request keeps the first."""
+        configured = release_seconds()
+        if configured <= 0:
+            return
+        current = self._pending.get(conversation_id)
+        if current is not None and not current.done():
+            return
+        task = asyncio.create_task(
+            self.release_when_settled(
+                conversation_id, delay=configured if delay is None else delay
+            ),
+            name=f"scheduled-run-release:{conversation_id}",
+        )
+        self._pending[conversation_id] = task
+
+        def _done(finished: asyncio.Task[bool]) -> None:
+            if self._pending.get(conversation_id) is finished:
+                del self._pending[conversation_id]
+            if not finished.cancelled() and finished.exception() is not None:
+                _logger.warning(
+                    "Releasing the runner of scheduled run session %s failed",
+                    conversation_id,
+                    exc_info=finished.exception(),
+                    extra={"session_id": conversation_id},
+                )
+
+        task.add_done_callback(_done)
+
+    def cancel_all(self) -> None:
+        """Drop every waiting release, as on server shutdown."""
+        for task in self._pending.all_values():
+            task.cancel()
+
+    def pending(self, conversation_id: str) -> bool:
+        """Whether a release is waiting for *conversation_id* to settle."""
+        task = self._pending.get(conversation_id)
+        return task is not None and not task.done()
+
+    async def release_when_settled(self, conversation_id: str, *, delay: float) -> bool:
+        """Wait *delay*, then stop the runner once the session stays settled.
+
+        :returns: ``True`` when the runner was stopped.
+        """
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(delay)
+        deadline = loop.time() + WAIT_SECONDS
+        settled_polls = 0
+        while True:
+            conv = await asyncio.to_thread(self._conversations.get_conversation, conversation_id)
+            if not self.releasable(conv):
+                return False
+            assert conv is not None
+            if await self._run_open(conversation_id):
+                settled_polls = 0
+            elif not await self._settled(conv):
+                if settled_polls:
+                    # Busy again after the run settled: someone is using the session.
+                    return False
+            else:
+                settled_polls += 1
+            if settled_polls >= SETTLED_POLLS:
+                break
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(self._poll_seconds)
+        if not await self._owns_runner(conv) or not await self._runner_is_its_own(conv):
+            return False
+        # A run can start between the checks above and the stop, so check right before it.
+        if await self._run_open(conversation_id):
+            return False
+        stopped = await self._stop(conv)
+        _logger.info(
+            "Released runner %s of finished scheduled run session %s (confirmed=%s)",
+            conv.runner_id,
+            conversation_id,
+            stopped,
+            extra={"session_id": conversation_id},
+        )
+        return True
+
+    @staticmethod
+    def releasable(conv: Conversation | None) -> bool:
+        """Whether *conv* is a live, scheduler-created session nobody is answering a prompt in."""
+        return (
+            conv is not None
+            and not conv.archived
+            and bool(conv.host_id)
+            and bool(conv.runner_id)
+            and created_by_scheduler(conv)
+            and runner_seen_is_fresh(conv.runner_last_seen)
+            and not conv.pending_elicitation_count
+        )
+
+    async def _run_open(self, conversation_id: str) -> bool:
+        store = self._scheduled_tasks
+        if await asyncio.to_thread(store.get_running_run_by_conversation, conversation_id):
+            return True
+        return await asyncio.to_thread(store.has_starting_run_for_conversation, conversation_id)
+
+    async def _runner_is_its_own(self, conv: Conversation) -> bool:
+        """Whether only *conv* and its own sub-agents use its runner."""
+        assert conv.runner_id is not None
+        after: str | None = None
+        while True:
+            page = await asyncio.to_thread(
+                self._conversations.list_runner_session_statuses,
+                conv.runner_id,
+                after=after,
+                limit=_RUNNER_PAGE,
+            )
+            for session_id, _status in page:
+                if session_id == conv.id:
+                    continue
+                other = await asyncio.to_thread(self._conversations.get_conversation, session_id)
+                if other is not None and other.parent_conversation_id != conv.id:
+                    return False
+            if len(page) < _RUNNER_PAGE:
+                return True
+            after = page[-1][0]
+
+
+_release: RunnerRelease | None = None
+_loop: asyncio.AbstractEventLoop | None = None
+
+
+def configure(release: RunnerRelease | None) -> None:
+    """Install (or clear) the server's releaser; call it on the server's event loop."""
+    global _release, _loop
+    if _release is not None and _release is not release:
+        _release.cancel_all()
+    _release = release
+    _loop = asyncio.get_running_loop() if release is not None else None
+
+
+def schedule(conversation_id: str, *, delay: float | None = None) -> None:
+    """Release *conversation_id*'s runner once it settles; a no-op until configured."""
+    if _release is not None:
+        _release.schedule(conversation_id, delay=delay)
+
+
+def pending(conversation_id: str) -> bool:
+    """Whether a release is already waiting for *conversation_id*."""
+    return _release is not None and _release.pending(conversation_id)
+
+
+def schedule_from_thread(conversation_id: str) -> None:
+    """:func:`schedule` from a worker thread, keeping the caller's workspace scope."""
+    loop = _loop
+    if _release is None or loop is None or loop.is_closed():
+        return
+    context = contextvars.copy_context()
+    loop.call_soon_threadsafe(schedule, conversation_id, context=context)
+
+
+def for_app(
+    app: Any, conversations: ConversationStore, scheduled_tasks: ScheduledTaskStore
+) -> RunnerRelease:
+    """Build the releaser a server app uses, stopping runners through its host tunnels."""
+    from omnigent.server.routes import sessions as facade
+    from omnigent.server.routes._sessions.helpers import _owns_host_runner
+    from omnigent.server.routes._sessions.orchestration import _stop_host_runner_intentionally
+    from omnigent.server.routes._sessions.tool_reload import _runner_settled
+
+    state = app.state
+
+    async def settled(conv: Conversation) -> bool:
+        return await _runner_settled(conv, conversations)
+
+    async def owns_runner(conv: Conversation) -> bool:
+        return await _owns_host_runner(conv, conversations)
+
+    async def stop(conv: Conversation) -> bool:
+        assert conv.host_id is not None and conv.runner_id is not None
+        # Ends the native pane first; the transcript stays with the harness for a resume.
+        try:
+            await facade._stop_session_via_runner(conv.id, getattr(state, "runner_router", None))
+        except Exception:  # Stopping the runner below ends the pane too.
+            _logger.debug(
+                "Could not end the pane of %s before releasing its runner",
+                conv.id,
+                exc_info=True,
+                extra={"session_id": conv.id},
+            )
+        return await _stop_host_runner_intentionally(
+            conv.id,
+            conv.host_id,
+            conv.runner_id,
+            getattr(state, "host_registry", None),
+            conversations,
+            host_session_recoverer=getattr(state, "host_session_recoverer", None),
+        )
+
+    return RunnerRelease(
+        conversations, scheduled_tasks, settled=settled, owns_runner=owns_runner, stop=stop
+    )

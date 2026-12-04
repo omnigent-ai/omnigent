@@ -29,7 +29,8 @@ class SysSessionMessageTool(Tool):
             "use sys_session_send. The receiver sees it as a user message from your "
             "session ID, so make it self-contained. Replies are not forwarded; read them "
             "with sys_session_get_history. `queued` means accepted, not run. Never resend "
-            "an uncertain delivery automatically."
+            "an uncertain delivery automatically. Messages to a project's former "
+            "lead reach its current one."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -41,7 +42,13 @@ class SysSessionMessageTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "session_id": {"type": "string", "description": "Destination session ID."},
+                        "session_id": {
+                            "type": "string",
+                            "description": (
+                                "Destination session ID, or `lead` (also "
+                                "`orchestrator`) for your project's lead or router."
+                            ),
+                        },
                         "message": {
                             "type": "string",
                             "minLength": 1,
@@ -49,6 +56,46 @@ class SysSessionMessageTool(Tool):
                         },
                     },
                     "required": ["session_id", "message"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class SysSessionMessageStatusTool(Tool):
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_message_status"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Check whether a message you sent with sys_session_message reached the other "
+            "session's agent. Pass the session_id it went to (the one in the send's result "
+            "when it was redirected) and the pending_id the send returned. The status is "
+            "queued, delivered, not_delivered or unknown; unknown means the server has no "
+            "record of it, for example after a restart. Resend only a not_delivered message."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "description": "The session the message was sent to.",
+                        },
+                        "pending_id": {
+                            "type": "string",
+                            "description": "The pending_id sys_session_message returned.",
+                        },
+                    },
+                    "required": ["session_id", "pending_id"],
                     "additionalProperties": False,
                 },
             },

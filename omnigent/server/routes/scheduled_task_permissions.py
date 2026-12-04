@@ -52,6 +52,7 @@ from omnigent.server.session_sharing import (
     SCHEDULED_TASK_GRANT_LEVELS,
     is_reserved_grantee,
     require_sharing_mode_allows_grant,
+    resolve_share_grantee,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
@@ -81,12 +82,15 @@ class ScheduledTaskPermissionObject(BaseModel):
     :param level: Numeric permission level; automations grant ``1`` (read) only.
     :param display_name: The grantee's name for display; the ID when the server
         has no other name.
+    :param new_account: Set on a new share when nobody uses the server under
+        ``user_id`` yet (no session or project owned, no sign-in recorded).
     """
 
     user_id: str
     scheduled_task_id: str
     level: int
     display_name: str
+    new_account: bool = False
 
 
 class ScheduledTaskPermissionList(BaseModel):
@@ -102,6 +106,19 @@ def request_from_agent(request: HTTPConnection) -> bool:
         header in request.headers
         for header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER)
     )
+
+
+def refuse_agent_without_source(request: Request, action: str) -> None:
+    """Refuse an agent's request that doesn't name its calling session.
+
+    A runner token marks an agent. Without the source header, the request would
+    otherwise pass as the person the agent runs for.
+
+    :param action: What is refused, for the message, e.g. ``"Ticket tools"``.
+    :raises OmnigentError: 403 for a runner token sent without a source header.
+    """
+    if request_from_agent(request) and ORCHESTRATION_SOURCE_HEADER not in request.headers:
+        raise OmnigentError(f"{action} require the calling session", code=ErrorCode.FORBIDDEN)
 
 
 def owns_scheduled_task(task: ScheduledTask, owner_id: str | None) -> bool:
@@ -472,8 +489,9 @@ def register_scheduled_task_permissions_routes(
         """Share one of the caller's automations with a user or group.
 
         Read is the only level, and an automation is never public. A
-        continue-session automation's session is shared with them too. Auto-creates
-        the grantee user if they don't exist yet.
+        continue-session automation's session is shared with them too. An ID typed
+        in other letter case goes to the account someone uses. Auto-creates the
+        grantee user if they don't exist yet.
 
         :param scheduled_task_id: The automation.
         :param body: The grant request with ``user_id`` and ``level``.
@@ -519,6 +537,7 @@ def register_scheduled_task_permissions_routes(
             grantee = canonical_grantee_id(auth_provider, grantee)
         [(grantee, level)] = await asyncio.to_thread(validate_grants, [(grantee, body.level)])
         require_grantee_id_fits(grantee)
+        grantee, grantee_in_use = await asyncio.to_thread(resolve_share_grantee, store, grantee)
         # On the canonical ID, which is how the store names the owner and the public.
         if grantee == (task.user_id or RESERVED_USER_LOCAL):
             raise OmnigentError(
@@ -555,6 +574,8 @@ def register_scheduled_task_permissions_routes(
             scheduled_task_id=perm.scheduled_task_id,
             level=perm.level,
             display_name=names.get(perm.user_id, perm.user_id),
+            # Nobody uses the app under this ID: someone new, or a mistyped address.
+            new_account=not grantee_in_use,
         )
 
     @router.delete(

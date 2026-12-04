@@ -673,10 +673,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     request=httpx.Request("GET", url),
                 )
             assert url == f"/v1/sessions/{session_id}", kwargs
-            assert not use_envelope, "Codex init must use the supplied launch metadata"
+            # Startup also reads the session for its project instructions, through the same
+            # request. With an envelope that read must not supply launch config, so serve
+            # values the launch assertions would reject if they came from here.
+            served = (
+                {
+                    **launch_snapshot,
+                    "terminal_launch_args": ["--server-read"],
+                    "model_override": "server-read-model",
+                }
+                if use_envelope
+                else launch_snapshot
+            )
             return httpx.Response(
                 200,
-                json=launch_snapshot,
+                json=served,
                 request=httpx.Request("GET", url),
             )
 
@@ -1218,7 +1229,10 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             """
             del timeout
             assert url == f"/v1/sessions/{session_id}"
-            assert params == {
+            # The project-instructions read adds its own flag to the same request.
+            assert {
+                key: value for key, value in params.items() if key != "include_project_mandate"
+            } == {
                 "include_items": "false",
                 "include_liveness": "false",
                 "include_usage": "false",
@@ -1506,7 +1520,10 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
             """
             del timeout
             if url == f"/v1/sessions/{session_id}":
-                assert params == {
+                # The project-instructions read adds its own flag to the same request.
+                assert {
+                    key: value for key, value in params.items() if key != "include_project_mandate"
+                } == {
                     "include_items": "false",
                     "include_liveness": "false",
                     "include_usage": "false",
@@ -2359,6 +2376,9 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
             tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
             assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
+            advertised = claude_native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+            assert "sys_slack_reply" in {tool["name"] for tool in advertised["tools"]}
+
         async def close(self) -> None:
             """:returns: None."""
 
@@ -2448,6 +2468,11 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
 
         relay_calls.append({"session_id": sid, **kwargs})
+
+        bridge_dir.mkdir(parents=True, exist_ok=True)
+        (bridge_dir / "tool_relay.json").write_text(
+            json.dumps({"tools": build_native_relay_tool_schemas(None)})
+        )
         relays.append(
             claude_native_bridge.start_tool_relay(
                 bridge_dir=kwargs["explicit_bridge_dir"],

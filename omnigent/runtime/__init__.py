@@ -290,6 +290,23 @@ def get_resource_registry() -> SessionResourceRegistry | None:
     return _globals._resource_registry
 
 
+def get_policy_tool_facts() -> Any:
+    """Return the server's tool-call fact provider for policies, or ``None``.
+
+    :returns: A callable ``(conversation_id, tool_name, arguments) -> dict | None``.
+    """
+    return _globals._policy_tool_facts
+
+
+def set_policy_tool_facts(provider: Any) -> None:
+    """Set the tool-call fact provider policies read as ``event["context"]["tool_facts"]``.
+
+    :param provider: ``(conversation_id, tool_name, arguments) -> dict | None``, or
+        ``None`` to clear.
+    """
+    _globals._policy_tool_facts = provider
+
+
 def set_resource_registry(registry: SessionResourceRegistry | None) -> None:
     """Set the session resource registry.
 

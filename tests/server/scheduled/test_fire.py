@@ -139,6 +139,9 @@ class FakeAgentStore:
     def get(self, agent_id: str) -> _FakeAgent | None:
         return self.agents.get(agent_id)
 
+    def get_for_factory(self, agent_id: str) -> _FakeAgent | None:
+        return self.get(agent_id)
+
 
 class _FakeExecutor:
     def __init__(
@@ -1007,6 +1010,92 @@ async def test_fired_session_is_filed_into_the_task_project(
     assert [run["status"] for run in store.runs] == ["running"]
     cleared = [u for u in store.updates if u.get("project_id", "unset") is None]
     assert len(cleared) == (0 if filed_into else 1)
+
+
+class FakeRoleProjectStore:
+    """One project owned by alice, with the roles in *identities*."""
+
+    def __init__(self, identities: dict[str, SimpleNamespace]) -> None:
+        self.identities = identities
+
+    def get(self, project_id: str, *, user_id: str | None) -> SimpleNamespace | None:
+        if (project_id, user_id) != ("proj_1", "alice@example.com"):
+            return None
+        return SimpleNamespace(id=project_id, user_id="alice@example.com")
+
+    def get_identity(
+        self, project_id: str, identity_id: str, *, user_id: str | None
+    ) -> SimpleNamespace | None:
+        return self.identities.get(identity_id)
+
+
+class _RoleSessions(FakeConversationStore):
+    def __init__(self, sessions: dict[str, SimpleNamespace]) -> None:
+        super().__init__()
+        self.sessions = sessions
+
+    def get_conversation(self, conversation_id: str) -> SimpleNamespace | None:
+        return self.sessions.get(conversation_id)
+
+
+@pytest.mark.asyncio
+async def test_a_role_automation_runs_in_a_fresh_side_chat_of_the_role_session() -> None:
+    """Each run takes the role's persona in a new side chat, never the role's own chat."""
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+
+    role_session = SimpleNamespace(
+        id="role_sess", agent_id="ag_1", archived=False, project_id="proj_1"
+    )
+    conversations = _RoleSessions({"role_sess": role_session})
+    projects = FakeRoleProjectStore(
+        {"role_1": SimpleNamespace(id="role_1", name="Monitor", active_session_id="role_sess")}
+    )
+    # The shape a bound task is saved in: it also continues the role's session.
+    task = _task(
+        user_id="alice@example.com",
+        project_id="proj_1",
+        project_identity_id="role_1",
+        session_mode="continue",
+        session_id="role_sess",
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    on_fire = build_on_fire(
+        _deps(store, conversation_store=conversations, project_store=projects),
+        launch_dispatch=_launch,
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    created = conversations.created[0]
+    assert created["side_chat_parent_id"] == "role_sess"
+    assert created["agent_id"] == "ag_1"
+    assert created["project_id"] == "proj_1"
+    assert created["labels"][SIDE_CHAT_LABEL_KEY] == "1"
+    assert created["labels"][SIDE_CHAT_SOURCE_LABEL_KEY] == "role_sess"
+    assert [run["status"] for run in store.runs] == ["running"]
+
+
+@pytest.mark.asyncio
+async def test_a_role_automation_fails_clearly_when_its_role_is_gone() -> None:
+    conversations = _RoleSessions({})
+    projects = FakeRoleProjectStore({})
+    task = _task(user_id="alice@example.com", project_id="proj_1", project_identity_id="role_1")
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+    on_fire = build_on_fire(
+        _deps(store, conversation_store=conversations, project_store=projects),
+        launch_dispatch=AsyncMock(),
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert conversations.created == []
+    assert [(run["status"], run.get("error_code")) for run in store.runs] == [
+        ("failed", "role_unavailable")
+    ]
 
 
 @pytest.mark.asyncio
@@ -3127,6 +3216,30 @@ async def test_continue_accepts_prompt_text_that_looks_like_a_bypass_flag() -> N
 
 
 @pytest.mark.asyncio
+async def test_continue_sends_one_prompt_per_busy_turn() -> None:
+    """While the session is busy with the last prompt, the next fire is skipped loudly."""
+    from omnigent.server import session_queue_stats
+
+    session = _continued_session()
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    deps = _deps(store, conversation_store=conv_store, permission_store=FakePermissionStore())
+    session_queue_stats.record_status(session.id, "running")
+    try:
+        assert [conv.id for conv in await _fire_once(deps)] == [session.id]
+        assert await _fire_once(deps) == []
+        session_queue_stats.record_status(session.id, "idle")
+        assert [conv.id for conv in await _fire_once(deps)] == [session.id]
+    finally:
+        session_queue_stats.forget(session.id)
+    assert [(run["status"], run.get("error_code")) for run in store.runs] == [
+        ("succeeded", None),
+        ("skipped", "previous_prompt_waiting"),
+        ("succeeded", None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})
@@ -3969,8 +4082,17 @@ def _running_run(fired_at: int) -> ScheduledTaskRun:
 
 
 @pytest.mark.asyncio
-async def test_continue_records_the_run_once_the_prompt_is_delivered() -> None:
-    """The run does not wait for the turn, so a failed send leaves no run claiming success."""
+async def test_continue_records_the_run_once_the_prompt_is_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run does not wait for the turn, so a failed send leaves no run claiming success.
+
+    The session's runner is released only after the turn the prompt starts settles.
+    """
+    from omnigent.server.scheduled import run_release
+
+    released: list[str] = []
+    monkeypatch.setattr(run_release, "schedule", released.append)
     conv_store = _ExistingConversationStore(_continued_session())
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
     runs_at_dispatch: list[tuple[str, str]] = []
@@ -3987,6 +4109,7 @@ async def test_continue_records_the_run_once_the_prompt_is_delivered() -> None:
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    assert released == ["conv_prev"]
 
 
 @pytest.mark.asyncio
@@ -5910,6 +6033,18 @@ async def test_a_continued_session_is_busy_while_it_works_or_waits_on_its_owner(
         next_run_at=now,
     )
     assert await check(task) is busy
+
+
+async def test_a_role_automation_is_never_held_back_by_the_role_chat_being_busy() -> None:
+    due = 1_800_003_600
+    check = _busy_until_check("running", due - 2 * 60)
+    task = _task(
+        session_mode="continue",
+        session_id="sess_busy_check",
+        project_identity_id="role_1",
+        next_run_at=due,
+    )
+    assert await check(task, due) is None
 
 
 async def test_a_trigger_without_a_session_yet_polls_now() -> None:

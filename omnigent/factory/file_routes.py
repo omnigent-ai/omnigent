@@ -89,11 +89,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
     editor_in_person = Annotated[
         FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT, human_only=True))
     ]
-    files_path = "/projects/{project_id}/files"
+    files_path = "/projects/{project_id}/factory/files"
     folders_path = files_path + "/folders"
     file_path = files_path + "/{file_id}"
     comments_path = file_path + "/comments"
-    attachments_path = "/projects/{project_id}/tickets/{ticket_id}/attachments"
+    attachments_path = "/projects/{project_id}/factory/tickets/{ticket_id}/attachments"
 
     async def run(
         request: Request,

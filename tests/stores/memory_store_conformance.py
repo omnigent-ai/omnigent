@@ -75,6 +75,18 @@ class MemoryStoreConformance:
         assert store.delete(ALICE, "/a") is False
         assert store.get(ALICE, "/a") is None
 
+    def test_existing_paths_names_only_the_actors_entries_that_exist(
+        self, store: MemoryStore
+    ) -> None:
+        store.write(ALICE, "/a", "x")
+        store.write(ALICE, "/b/c", "y")
+        store.write(BOB, "/d", "z")
+
+        asked = ["/a", "/b/c", "/d", "/missing", "/a"]
+        assert store.existing_paths(ALICE, asked) == {"/a", "/b/c"}
+        assert store.existing_paths(BOB, asked) == {"/d"}
+        assert store.existing_paths(ALICE, []) == set()
+
     def test_actors_are_isolated(self, store: MemoryStore) -> None:
         store.write(ALICE, "/shared/path", "alice secret")
 
@@ -84,6 +96,17 @@ class MemoryStoreConformance:
         loaded = store.get(ALICE, "/shared/path")
         assert loaded is not None
         assert loaded.content == "alice secret"
+
+    def test_a_project_and_a_user_with_the_same_id_are_isolated(self, store: MemoryStore) -> None:
+        project = MemoryActor("project", "alice")
+        store.write(project, "/project/stack", "project fact")
+
+        assert store.get(ALICE, "/project/stack") is None
+        assert store.list(ALICE).entries == []
+        loaded = store.get(project, "/project/stack")
+        assert loaded is not None
+        assert (loaded.actor, loaded.content) == (project, "project fact")
+        assert [entry.path for entry in store.list(project).entries] == ["/project/stack"]
 
     def test_workspaces_are_isolated(self, store: MemoryStore) -> None:
         with workspace_scope(1):

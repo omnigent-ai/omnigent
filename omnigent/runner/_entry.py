@@ -1635,8 +1635,10 @@ def _load_agent_spec_bundle(
     from omnigent.memory_availability import (
         MEMORY_HEADER,
         MEMORY_SEARCH_HEADER,
+        PROJECT_MEMORY_HEADER,
         without_memory_search,
         without_memory_tools,
+        without_project_memory_tools,
     )
     from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
     from omnigent.runner.native import ResolvedSpec
@@ -1680,6 +1682,8 @@ def _load_agent_spec_bundle(
             spec = without_memory_tools(spec)
         elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
             spec = without_memory_search(spec)
+        if resp.headers.get(PROJECT_MEMORY_HEADER) == "0":
+            spec = without_project_memory_tools(spec)
         _apply_host_interactive_shells(spec)
         # After the shells hook so replaced native-wrapper terminals get the grants too.
         _apply_host_sandbox_grants(spec)

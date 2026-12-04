@@ -311,3 +311,22 @@ class AgentStore(ABC):
         """
         del owner, limit, after
         return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+
+    def list_personal_agents(
+        self,
+        owner: str | None,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> PagedList[Agent]:
+        """
+        List *owner*'s personal agents, newest first, leaving out project role agents.
+
+        Pages as :meth:`list_user_agents` does.
+
+        :param owner: Owning user id, or ``None`` on an auth-less server.
+        :param limit: Maximum agents to return, e.g. ``50``.
+        :param after: ``last_id`` of the previous page.
+        :returns: The page; empty when the store doesn't support user agents.
+        """
+        del owner, limit, after
+        return PagedList(data=[], first_id=None, last_id=None, has_more=False)

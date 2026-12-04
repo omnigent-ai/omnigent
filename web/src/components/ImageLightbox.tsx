@@ -138,6 +138,8 @@ export interface ZoomableImageProps extends React.ComponentProps<"img"> {
   downloadPath?: string;
   /** The image's bytes, so a save survives its owner revoking `src`. */
   downloadBlob?: Blob;
+  /** Opens the image somewhere other than the lightbox, such as a file viewer. */
+  onOpen?: () => void;
 }
 
 /**
@@ -156,10 +158,12 @@ export function ZoomableImage({
   downloadName,
   downloadPath,
   downloadBlob,
+  onOpen,
   ...imgProps
 }: ZoomableImageProps) {
   const { open } = useLightbox();
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const verb = onOpen ? "Open" : "Zoom";
 
   // The native shells lock page zoom, so a pinch over the image opens the
   // preview, which keeps zooming with the same fingers.
@@ -179,7 +183,8 @@ export function ZoomableImage({
       } else if (gap >= startGap * PINCH_OPEN_RATIO) {
         // Open once per pinch, and mount the preview before the next move arrives.
         startGap = Infinity;
-        flushSync(() => open({ src, alt, downloadName, downloadPath, downloadBlob }));
+        if (onOpen) onOpen();
+        else flushSync(() => open({ src, alt, downloadName, downloadPath, downloadBlob }));
       }
     };
     button.addEventListener("touchstart", onTouch, { passive: false });
@@ -192,19 +197,21 @@ export function ZoomableImage({
       button.removeEventListener("touchend", onTouch);
       button.removeEventListener("touchcancel", onTouch);
     };
-  }, [open, src, alt, downloadName, downloadPath, downloadBlob]);
+  }, [open, src, alt, downloadName, downloadPath, downloadBlob, onOpen]);
 
   const zoom = (
     <button
       ref={buttonRef}
       type="button"
-      aria-label={alt ? `Zoom image: ${alt}` : "Zoom image"}
+      aria-label={alt ? `${verb} image: ${alt}` : `${verb} image`}
       className={cn(
         "m-0 inline-flex max-w-full cursor-zoom-in appearance-none border-0 bg-transparent p-0 leading-none",
         buttonClassName,
       )}
       onClick={() => {
-        if (src) open({ src, alt, downloadName, downloadPath, downloadBlob });
+        if (!src) return;
+        if (onOpen) onOpen();
+        else open({ src, alt, downloadName, downloadPath, downloadBlob });
       }}
     >
       <img {...imgProps} src={src} alt={alt} className={className} />

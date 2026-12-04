@@ -171,7 +171,7 @@ class BetaRoute(APIRoute):
 
 def memory_routes(router: APIRouter, gate: BetaGate) -> None:
     """Project memory: readers browse it, and editors write and delete entries."""
-    base = "/v1/projects/{project_id}/memory"
+    base = "/v1/projects/{project_id}/factory/memory"
     reader = Annotated[BetaCaller, Depends(gate.project())]
     editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
 
@@ -228,7 +228,7 @@ def telemetry_routes(router: APIRouter, gate: BetaGate) -> None:
     """Let project readers inspect approximate usage totals."""
     reader = Annotated[BetaCaller, Depends(gate.project())]
 
-    @router.get("/v1/projects/{project_id}/telemetry")
+    @router.get("/v1/projects/{project_id}/factory/telemetry")
     async def project_telemetry(
         request: Request,
         caller: reader,

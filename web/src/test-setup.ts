@@ -78,6 +78,10 @@ if (typeof Range !== "undefined") {
   if (typeof Range.prototype.getClientRects !== "function") {
     Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
   }
+  // Selection popups measure the range when no client rects exist, as in an empty list above.
+  if (typeof Range.prototype.getBoundingClientRect !== "function") {
+    Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+  }
 }
 
 // jsdom doesn't implement IntersectionObserver (used by the sidebar's

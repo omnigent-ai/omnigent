@@ -285,6 +285,7 @@ _FRAMEWORK_SKILL_GROUPS = {
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
+    "orchestrator": "projects",
 }
 # These also need the server's workflows feature; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).

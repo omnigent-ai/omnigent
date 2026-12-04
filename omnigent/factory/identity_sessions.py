@@ -117,7 +117,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
     # The start checks the project's owner itself, by id rather than by level.
     owner = Annotated[FactoryCaller, Depends(gate(access))]
 
-    @router.post("/projects/{project_id}/identities/{identity_id}/session")
+    @router.post("/projects/{project_id}/factory/identities/{identity_id}/session")
     async def start_session(
         request: Request,
         identity_id: Annotated[str, Path(max_length=_ID_MAX_CHARS)],

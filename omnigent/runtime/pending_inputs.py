@@ -108,14 +108,16 @@ lease still expires. Failure, rejection, or cancellation retires its shell input
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
@@ -395,8 +397,16 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         for pid, entry in entries.items()
         if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
     ]
+    if stale:
+        logging.getLogger(__name__).warning(
+            "Stopped tracking %d waiting message(s) for session %s after %.0f s",
+            len(stale),
+            conversation_id,
+            _TTL_S,
+        )
     for pid in stale:
         entries.pop(pid, None)
+        _note_drop_locked(conversation_id, pid, "expired")
     if not entries:
         _pending.pop(conversation_id, None)
 
@@ -411,6 +421,89 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
+# Per conversation, how many entries expiry or the cap dropped since they were last
+# reported, by (from a peer, why); reported outside the lock.
+_dropped: WorkspaceScopedCache[str, Counter[tuple[bool, str]]] = WorkspaceScopedCache()
+DropListener = Callable[[str, bool, str], None]
+_drop_listener: DropListener | None = None
+
+
+def set_drop_listener(listener: DropListener | None) -> None:
+    """Install (or clear) the callback told of each dropped entry: (session, from peer, why)."""
+    global _drop_listener
+    _drop_listener = listener
+
+
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
+DepthListener = Callable[[str, int], None]
+_depth_listener: DepthListener | None = None
+
+
+def set_depth_listener(listener: DepthListener | None) -> None:
+    """Install (or clear) the callback told how many messages wait after each change."""
+    global _depth_listener
+    _depth_listener = listener
+
+
+def _note_drop_locked(conversation_id: str, pending_id: str, reason: str) -> None:
+    """Count one dropped entry for its conversation. Caller must hold :data:`_lock`."""
+    from_peer = _senders.get((conversation_id, pending_id)) is not None
+    _dropped.setdefault(conversation_id, Counter())[(from_peer, reason)] += 1
+
+
+def _report_drops(conversation_id: str) -> None:
+    """Tell the drop listener about this conversation's entries dropped since last time."""
+    with _lock:
+        counts = _dropped.pop(conversation_id, None)
+    listener = _drop_listener
+    if not counts or listener is None:
+        return
+    for (from_peer, reason), count in counts.items():
+        for _ in range(count):
+            try:
+                listener(conversation_id, from_peer, reason)
+            except Exception:
+                logging.getLogger(__name__).debug("Drop listener failed", exc_info=True)
+
+
+def _reports_drops(
+    function: Callable[Concatenate[str, _Params], _Result],
+) -> Callable[Concatenate[str, _Params], _Result]:
+    """Report the entries a reading function's expiry sweep dropped, after it returns."""
+
+    @functools.wraps(function)
+    def wrapper(conversation_id: str, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        try:
+            return function(conversation_id, *args, **kwargs)
+        finally:
+            _report_drops(conversation_id)
+
+    return wrapper
+
+
+def _reports_depth(
+    function: Callable[Concatenate[str, _Params], _Result],
+) -> Callable[Concatenate[str, _Params], _Result]:
+    """Tell the depth listener how many messages wait for the session after ``function``."""
+
+    @functools.wraps(function)
+    def wrapper(conversation_id: str, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        try:
+            return function(conversation_id, *args, **kwargs)
+        finally:
+            _report_drops(conversation_id)
+            listener = _depth_listener
+            if listener is not None:
+                try:
+                    listener(conversation_id, len(outstanding(conversation_id)))
+                except Exception:
+                    logging.getLogger(__name__).debug("Depth listener failed", exc_info=True)
+
+    return wrapper
+
+
+@_reports_depth
 def record(
     conversation_id: str,
     content: list[dict[str, Any]],
@@ -473,11 +566,11 @@ def record(
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
-        _evict_beyond_cap(entries)
+        _evict_beyond_cap(entries, conversation_id)
     return pending_id
 
 
-def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
+def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     """
     Drop the oldest unheld entries until at most the cap remain unheld.
 
@@ -489,13 +582,21 @@ def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
     persist's drain, so the queue never exceeds twice the cap.
 
     :param entries: One conversation's ``{pending_id: entry}`` map.
+    :param conversation_id: Its conversation, for the log and the drop report.
     """
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
+    logging.getLogger(__name__).warning(
+        "Dropped %d waiting message record(s) for session %s past the cap of %d",
+        excess,
+        conversation_id,
+        _MAX_ENTRIES_PER_CONVERSATION,
+    )
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
+        _note_drop_locked(conversation_id, pending_id, "over_cap")
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
@@ -674,6 +775,7 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
+@_reports_depth
 def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
@@ -699,7 +801,10 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         return _drained_input(entry) if entry is not None else None
 
 
-def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
+@_reports_depth
+def resolve_oldest(
+    conversation_id: str, *, hold: bool = False, only_if_alone: bool = False
+) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
 
@@ -727,6 +832,10 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
     :param hold: Keep the entry in place, marked held, instead of removing it;
         the caller settles it with :func:`release` once the persist landed or
         :func:`restore` if it did not. Entries already held are skipped.
+    :param only_if_alone: Guess only when exactly one live entry is queued. With
+        several saved inputs awaiting their echoes, an echo that matches none of
+        them by text can't be placed by position: echoes may come late, early or
+        never, so any guess settles the wrong input in some ordering.
     :returns: The drained :class:`DrainedInput`, or ``None`` when no
         entry was pending, or only held or interrupted ones remain.
     """
@@ -737,16 +846,14 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         if entries is None:
             return None
         # Insertion order = FIFO; the first live, unheld key is the oldest entry.
-        oldest_id = next(
-            (
-                pid
-                for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
-            ),
-            None,
-        )
-        if oldest_id is None:
+        live = [
+            pid
+            for pid, entry in _active_entries(entries, now)
+            if not entry.held and not entry.interrupted
+        ]
+        if not live or (only_if_alone and len(live) > 1):
             return None
+        oldest_id = live[0]
         entry = entries[oldest_id]
         if hold:
             entry.held = True
@@ -775,6 +882,7 @@ def mark_uncertain(conversation_id: str) -> None:
                 entry.uncertain = True
 
 
+@_reports_drops
 def pending_ids(conversation_id: str) -> list[str]:
     """
     Return the ids of the session's queued, unheld entries, oldest first.
@@ -796,6 +904,7 @@ def pending_ids(conversation_id: str) -> list[str]:
         ]
 
 
+@_reports_depth
 def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
     """
     Flag entries the person cancelled by interrupting the session's turn.
@@ -819,6 +928,7 @@ def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
                 entry.interrupted = True
 
 
+@_reports_depth
 def restore(conversation_id: str, drained: DrainedInput) -> None:
     """
     Put a drained entry back into the pending queue.
@@ -871,6 +981,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         _pending[conversation_id] = {drained.pending_id: entry, **entries}
 
 
+@_reports_depth
 def release(conversation_id: str, drained: DrainedInput) -> None:
     """
     Drop a held entry whose persist landed.
@@ -891,6 +1002,28 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             _pending.pop(conversation_id, None)
 
 
+def mirror_matches_content(text: str, content: list[dict[str, Any]]) -> bool:
+    """
+    Whether a transcript mirror ``text`` is the message ``content`` was sent as.
+
+    Uses the same rules as :func:`resolve_matching_text`: whitespace collapsed,
+    and the executor's generated attachment marker lines ignored.
+
+    :param text: The mirrored user message text.
+    :param content: A saved input's content blocks.
+    """
+    expected = _collapse_whitespace(_content_text(content))
+    if not expected:
+        return False
+    if _collapse_whitespace(text) == expected:
+        return True
+    attachments = _attachment_count(content)
+    return bool(attachments) and (
+        _collapse_whitespace(_strip_generated_markers(text, attachments)) == expected
+    )
+
+
+@_reports_depth
 def resolve_matching_text(
     conversation_id: str,
     text: str,
@@ -1019,6 +1152,7 @@ def resolve_matching_text(
         )
 
 
+@_reports_drops
 def has_pending(conversation_id: str) -> bool:
     """
     Report whether a session still holds an un-consumed message.
@@ -1039,6 +1173,7 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+@_reports_drops
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.
@@ -1083,6 +1218,45 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
             }
             for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted
+        ]
+
+
+@dataclass(frozen=True)
+class Outstanding:
+    """A message handed on for a session that the agent hasn't taken in yet."""
+
+    pending_id: str
+    created_by: str | None
+    from_peer: bool
+    created_at: float
+
+
+@_reports_drops
+def outstanding(conversation_id: str) -> list[Outstanding]:
+    """
+    The session's messages still waiting for its agent, oldest first.
+
+    Peer messages are the ones whose sender session was noted with
+    :func:`note_sender`; held and interrupted entries are left out.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    """
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        entries = _pending.get(conversation_id)
+        if entries is None:
+            return []
+        # Entries keep a monotonic clock; callers compare wall-clock times.
+        offset = time.time() - _now()
+        return [
+            Outstanding(
+                pending_id=entry.pending_id,
+                created_by=entry.created_by,
+                from_peer=_senders.get((conversation_id, entry.pending_id)) is not None,
+                created_at=entry.created_at + offset,
+            )
+            for entry in entries.values()
+            if not entry.interrupted and not entry.held
         ]
 
 
@@ -1227,6 +1401,7 @@ def _shell_command_text(content: list[dict[str, Any]]) -> str:
     return text[1:].lstrip() if text.startswith("!") else ""
 
 
+@_reports_depth
 def resolve_shell_command(
     conversation_id: str, command: str, *, hold: bool = False
 ) -> DrainedInput | None:
@@ -1244,6 +1419,176 @@ def resolve_shell_command(
     return resolve_matching_text(conversation_id, command, hold=hold, shell_command=True).matched
 
 
+# What became of recently queued messages, and who sent the peer messages among them,
+# so a sender can check a ``pending_id`` and hear when a message never arrived. In
+# memory like the queue: a server restart forgets them, and a lookup then says unknown.
+DELIVERED = "delivered"
+NOT_DELIVERED = "not_delivered"
+_OUTCOME_TTL_S = 6 * 60 * 60
+_OUTCOMES_MAX = 4096
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    status: str
+    at: float
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class UndeliveredMessage:
+    """A peer message settled as not delivered, for telling its sender."""
+
+    conversation_id: str
+    pending_id: str
+    sender_session_id: str
+    sender_user_id: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class _Sender:
+    session_id: str
+    user_id: str | None
+    at: float
+
+
+_outcomes: WorkspaceScopedCache[tuple[str, str], _Outcome] = WorkspaceScopedCache()
+_senders: WorkspaceScopedCache[tuple[str, str], _Sender] = WorkspaceScopedCache()
+# Called when a message a session sent is settled as not delivered. Set by the server.
+UndeliveredListener = Callable[[UndeliveredMessage], None]
+_undelivered_listener: UndeliveredListener | None = None
+
+
+def set_undelivered_listener(listener: UndeliveredListener | None) -> None:
+    """Install (or clear) the callback that tells a sender its message never arrived."""
+    global _undelivered_listener
+    _undelivered_listener = listener
+
+
+def _trim_locked(cache: WorkspaceScopedCache[tuple[str, str], Any], now: float) -> None:
+    """Drop expired records, then the oldest ones beyond the cap."""
+    # Oldest first, so the scan stops at the first record still fresh.
+    snapshot = cache.keys()
+    for key in snapshot:
+        value = cache.get(key)
+        if value is not None and now - value.at <= _OUTCOME_TTL_S:
+            break
+        cache.pop(key, None)
+    keys = cache.keys()
+    for key in keys[: max(len(keys) - _OUTCOMES_MAX, 0)]:
+        cache.pop(key, None)
+
+
+def note_sender(
+    conversation_id: str,
+    pending_id: str,
+    sender_session_id: str,
+    sender_user_id: str | None,
+) -> None:
+    """
+    Remember the session the server verified as a queued peer message's sender.
+
+    When the message was already settled as not delivered, the sender hears now.
+
+    :param conversation_id: The receiving session, e.g. ``"conv_abc123"``.
+    :param pending_id: The id the send returned, e.g. ``"pending_a1b2c3"``.
+    :param sender_session_id: The sending session, e.g. ``"conv_def456"``.
+    :param sender_user_id: The sessions' owner, who the notice is sent as.
+    """
+    key = (conversation_id, pending_id)
+    now = _now()
+    sender = _Sender(session_id=sender_session_id, user_id=sender_user_id, at=now)
+    with _lock:
+        outcome = _outcomes.get(key)
+        if outcome is None or outcome.status != NOT_DELIVERED:
+            # Re-inserted, so the records stay in age order for trimming.
+            _senders.pop(key, None)
+            _senders[key] = sender
+            _trim_locked(_senders, now)
+            return
+    _tell_sender(conversation_id, pending_id, sender, outcome.reason)
+
+
+def record_outcome(
+    conversation_id: str, pending_id: str, status: str, reason: str | None = None
+) -> None:
+    """
+    Record that a queued message reached its harness, or never will.
+
+    A not-delivered peer message tells its sender once.
+
+    :param conversation_id: The receiving session.
+    :param pending_id: The settled message's id.
+    :param status: :data:`DELIVERED` or :data:`NOT_DELIVERED`.
+    :param reason: Short cause code for a message that was not delivered.
+    """
+    key = (conversation_id, pending_id)
+    now = _now()
+    sender: _Sender | None = None
+    with _lock:
+        _outcomes.pop(key, None)
+        _outcomes[key] = _Outcome(status=status, at=now, reason=reason)
+        _trim_locked(_outcomes, now)
+        if status == NOT_DELIVERED:
+            sender = _senders.pop(key, None)
+    if sender is not None:
+        _tell_sender(conversation_id, pending_id, sender, reason)
+
+
+def _tell_sender(
+    conversation_id: str, pending_id: str, sender: _Sender, reason: str | None
+) -> None:
+    listener = _undelivered_listener
+    if listener is None:
+        return
+    message = UndeliveredMessage(
+        conversation_id=conversation_id,
+        pending_id=pending_id,
+        sender_session_id=sender.session_id,
+        sender_user_id=sender.user_id,
+        reason=reason,
+    )
+    try:
+        listener(message)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Could not tell session %s that its message %s was not delivered",
+            sender.session_id,
+            pending_id,
+            extra={"session_id": conversation_id},
+        )
+
+
+def delivery_status(conversation_id: str, pending_id: str) -> dict[str, Any]:
+    """
+    What became of a queued message, as far as this server process knows.
+
+    :param conversation_id: The receiving session.
+    :param pending_id: The id the send returned.
+    :returns: ``{"status": "queued", "stage": ...}`` while it waits,
+        ``{"status": "delivered" | "not_delivered", ...}`` once settled, or
+        ``{"status": "unknown"}`` when this process has no record of it (too old,
+        another server process, or a restart since).
+    """
+    now = _now()
+    with _lock:
+        _evict_stale_locked(conversation_id, now)
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is not None:
+            return {"status": "queued", "stage": entry.last_delivery_stage}
+        outcome = _outcomes.get((conversation_id, pending_id))
+    if outcome is None or now - outcome.at > _OUTCOME_TTL_S:
+        return {"status": "unknown"}
+    result: dict[str, Any] = {
+        "status": outcome.status,
+        "settled_seconds_ago": int(now - outcome.at),
+    }
+    if outcome.reason:
+        result["reason"] = outcome.reason
+    return result
+
+
 def reset_for_tests() -> None:
     """
     Clear the entire index. For test isolation only.
@@ -1254,3 +1599,6 @@ def reset_for_tests() -> None:
     """
     with _lock:
         _pending.clear()
+        _outcomes.clear()
+        _senders.clear()
+        _dropped.clear()

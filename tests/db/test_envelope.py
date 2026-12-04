@@ -271,6 +271,19 @@ def test_text_that_compresses_well_is_still_bounded_so_it_stays_readable(limit: 
         column.process_bind_param("x" * (limit + 1), sqlite.dialect())
 
 
+def test_a_text_bound_above_the_column_admits_compressible_text() -> None:
+    column = EnvelopedText(2_000, max_text_bytes=8_000)
+
+    stored = column.process_bind_param("x" * 8_000, sqlite.dialect())
+    assert stored is not None and len(stored) <= 2_000
+    assert column.process_result_value(stored, sqlite.dialect()) == "x" * 8_000
+    with pytest.raises(ValueError, match="text exceeds 8000"):
+        column.process_bind_param("x" * 8_001, sqlite.dialect())
+    noise = "".join(random.Random(2).choices(string.printable, k=4_000))
+    with pytest.raises(ValueError, match="stored value exceeds 2000"):
+        column.process_bind_param(noise, sqlite.dialect())
+
+
 def test_text_none_round_trips_as_null() -> None:
     column = EnvelopedText(100)
 
@@ -497,7 +510,7 @@ class _OverheadCipher:
 
 
 def _factory_capacity_cases() -> dict[tuple[str, str], Any]:
-    from omnigent.db import beta_factory_models
+    from omnigent.db import beta_factory_models, db_models
     from omnigent.factory import identity_store, tickets
 
     rng = random.Random(1)
@@ -524,6 +537,18 @@ def _factory_capacity_cases() -> dict[tuple[str, str], Any]:
             identity_store.IDENTITY_INSTRUCTIONS_MAX_BYTES // 4
         ),
     }
+    # The feature board's summaries and plan, and the identity scope, are bounded like the rest.
+    ticket_table = db_models.SqlProjectTicket.__table__
+    for column_name in ("completion_summary", "plan", "review_summary"):
+        budget = (
+            ticket_table.c[column_name].type.max_stored_bytes
+            - envelope.ENVELOPE_CIPHER_OVERHEAD_MAX
+            - 32
+        )
+        values[ticket_table.name, column_name] = text(budget // 4)
+    scope_column = db_models.SqlProjectIdentity.__table__.c.scope.type
+    scope_budget = scope_column.max_stored_bytes - envelope.ENVELOPE_CIPHER_OVERHEAD_MAX - 32
+    values["project_identities", "scope"] = {"owns": [text(scope_budget // 4)]}
     for model in (
         beta_factory_models.SqlBetaFactoryDoc,
         beta_factory_models.SqlBetaFactoryEvent,

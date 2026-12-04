@@ -22,7 +22,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketSession,
     workspace_scope,
 )
-from omnigent.db.utils import _build_alembic_config, _run_migrations
+from omnigent.db.utils import _build_alembic_config
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 
@@ -371,8 +371,9 @@ def test_downgrade_in_caller_owned_transaction(postgres_revision_engine: sa.Engi
 
 
 def test_model_defers_unset_filter_columns() -> None:
+    # The board's ticket store reads owner_id on ordinary loads, so only the other two defer.
     mapper = sa.inspect(SqlProjectTicket)
-    for name in _COLUMNS:
+    for name in ("assignee_id", "kind"):
         prop = mapper.attrs[name]
         assert prop.deferred and prop.raiseload
         column = SqlProjectTicket.__table__.c[name]
@@ -574,7 +575,7 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
                 conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
                 == expected
             )
-        _run_migrations(engine, engine.url.render_as_string(hide_password=False))
+        _migrate(engine, "upgrade", _REVISION)
         assert _ticket_schema_and_rows(engine) == upgraded
         _migrate(engine, "downgrade", _PREVIOUS)
     finally:

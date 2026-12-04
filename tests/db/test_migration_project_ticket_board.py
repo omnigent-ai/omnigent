@@ -71,6 +71,11 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("owner_id", "VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin", True),
         ("assignee_id", "BINARY(16)", True),
         ("kind", "VARCHAR(64)", True),
+        ("status", "SMALLINT", False),
+        ("completion_summary", "VARBINARY(8192)", True),
+        ("plan", "VARBINARY(16383)", True),
+        ("review_summary", "VARBINARY(8192)", True),
+        ("number", "BIGINT", True),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -106,6 +111,10 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", True),
         ("agent_id", "BINARY(16)", True),
+        ("model", "VARCHAR(256)", True),
+        ("effort", "VARCHAR(64)", True),
+        ("scope", "VARBINARY(16383)", True),
+        ("project_agent_id", "BINARY(16)", True),
     ],
     "project_shares": [
         ("workspace_id", "BIGINT", False),
@@ -114,6 +123,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("level", "SMALLINT", False),
         ("created_at", "BIGINT", False),
         ("created_by", "VARCHAR(128)", True),
+        ("role", "VARCHAR(16)", False),
     ],
 }
 _PRIMARY_KEYS = {
@@ -152,6 +162,14 @@ _INDEXES = {
             "created_at",
             "id",
         ],
+        "ix_project_tickets_status": [
+            "workspace_id",
+            "project_id",
+            "status",
+            "created_at",
+            "id",
+        ],
+        "ux_project_tickets_number": ["workspace_id", "number"],
     },
     "project_ticket_events": {
         "ix_project_ticket_events_position": [
@@ -196,6 +214,22 @@ _INDEXES = {
 }
 
 
+# Columns the feature board added with ALTER ... ADD COLUMN carry their server defaults and the
+# one unique index; every other column in these tables has no SQL default.
+_SERVER_DEFAULTS: dict[str, set[str]] = {"project_tickets": {"status"}, "project_shares": {"role"}}
+_UNIQUE_INDEXES: dict[str, set[str]] = {"project_tickets": {"ux_project_tickets_number"}}
+# SQLite typeof CHECKs on the columns added by ADD COLUMN exist only on metadata-created tables.
+# The feature board's summary text is size-checked by its envelope type, not a SQLite CHECK.
+_UNBOUNDED_IN_SQLITE: dict[str, set[str]] = {
+    "project_tickets": {"status", "number", "completion_summary", "plan", "review_summary"},
+    "project_identities": {"model", "effort", "scope", "project_agent_id"},
+    "project_shares": {"role"},
+}
+_CHECKS_ABSENT_AFTER_UPGRADE: dict[str, set[str]] = {
+    "project_tickets": {"ck_project_tickets_status_integer", "ck_project_tickets_number_integer"}
+}
+
+
 @pytest.fixture
 def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
     """A migrated database, or just the five tables from ORM metadata."""
@@ -226,11 +260,15 @@ def test_columns_keys_and_indexes(db_engine: Engine, table: str) -> None:
     assert [(column["name"], column["nullable"]) for column in columns] == [
         (name, nullable) for name, _, nullable in _COLUMNS[table]
     ]
-    assert all(column["default"] is None for column in columns)
+    assert {column["name"] for column in columns if column["default"] is not None} == (
+        _SERVER_DEFAULTS.get(table, set())
+    )
     assert inspector.get_pk_constraint(table)["constrained_columns"] == _PRIMARY_KEYS[table]
     indexes = {index["name"]: index for index in inspector.get_indexes(table)}
     assert {name: index["column_names"] for name, index in indexes.items()} == _INDEXES[table]
-    assert not any(index["unique"] for index in indexes.values())
+    assert {name for name, index in indexes.items() if index["unique"]} == (
+        _UNIQUE_INDEXES.get(table, set())
+    )
     assert inspector.get_foreign_keys(table) == []
 
 
@@ -268,14 +306,24 @@ def test_sqlite_bounds_match_between_migration_and_metadata(tmp_path: Path) -> N
         model.__table__.create(created)
     try:
         migrated_checks = _check_constraints(migrated)
-        assert migrated_checks == _check_constraints(created)
+        expected = {
+            table: {
+                check
+                for check in checks
+                if check[0] not in _CHECKS_ABSENT_AFTER_UPGRADE.get(table, set())
+            }
+            for table, checks in _check_constraints(created).items()
+        }
+        assert migrated_checks == expected
         # Every column of every table carries at least one bound.
         for table, columns in _COLUMNS.items():
             bounded = {
                 name.removeprefix(f"ck_{table}_").rsplit("_", 1)[0]
                 for name, _ in migrated_checks[table]
             }
-            assert bounded == {name for name, _, _ in columns}
+            assert bounded == {name for name, _, _ in columns} - _UNBOUNDED_IN_SQLITE.get(
+                table, set()
+            )
     finally:
         created.dispose()
         migrated.dispose()

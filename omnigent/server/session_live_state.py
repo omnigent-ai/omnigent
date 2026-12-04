@@ -143,16 +143,25 @@ def record_recovery_turn(
     response_id: str | None,
     *,
     finished: bool,
+    delivery_frame: bool = False,
 ) -> None:
-    """Persist lifecycle fences only for an explicitly configured recovery integration."""
+    """Persist lifecycle fences only for an explicitly configured recovery integration.
+
+    :param delivery_frame: The edge is a ``response.*`` frame, which for a native
+        terminal session only acknowledges that its input was delivered.
+    """
     if _host_session_recoverer is not None and _host_session_recoverer.store is store:
         from omnigent.server.routes.sessions import _is_native_terminal_session
 
         conv = store.get_conversation(session_id)
-        # Native response frames acknowledge delivery; external status owns the turn.
-        if conv is not None and _is_native_terminal_session(conv):
+        native = conv is not None and _is_native_terminal_session(conv)
+        # A native session's response frames acknowledge delivery: that starts its
+        # turn, but only its status edges (a wait, a block, a completion) finish it.
+        if native and finished and delivery_frame:
             return
-        _host_session_recoverer.record_turn(session_id, runner_id, response_id, finished=finished)
+        _host_session_recoverer.record_turn(
+            session_id, runner_id, response_id, finished=finished, native_terminal=native
+        )
 
 
 def _remove_active_child(session_id: str) -> None:
@@ -397,13 +406,17 @@ def persist_scheduled_run_completion(
         ):
             # The agent hasn't started on the run's prompt, so this idle isn't its end.
             return
-        store.update_run(
+        finished = store.update_run(
             run.id,
             status=run_status,
             finished_at=int(time.time()),
             error=error,
             error_code=error_code,
         )
+        if finished is not None:
+            from omnigent.server.scheduled import run_release
+
+            run_release.schedule_from_thread(conversation_id)
 
     submit("scheduled_run_completion", _transition)
 
@@ -710,6 +723,38 @@ def persist_blocked_on(session_id: str, blocked_on: str | None) -> None:
         value or None,
         on_failure=_evict,
     )
+
+
+def mark_attention_pending(session_id: str) -> None:
+    """
+    Record that a person wrote to the session, so its next turn end needs their eyes.
+
+    Runs on the ordered worker, so it lands before that turn's settle.
+
+    :param session_id: Session/conversation identifier.
+    """
+    if _store is not None:
+        submit("attention_pending", _store.mark_attention_pending, session_id)
+
+
+def settle_attention(session_id: str) -> None:
+    """
+    Stamp ``attention_at`` if the turn that just ended was person-started.
+
+    :param session_id: Session/conversation identifier.
+    """
+    if _store is not None:
+        submit("attention_settle", _store.settle_attention, session_id, int(time.time()))
+
+
+def raise_attention(session_id: str) -> None:
+    """
+    Stamp ``attention_at`` now, e.g. when the session asks for human input.
+
+    :param session_id: Session/conversation identifier.
+    """
+    if _store is not None:
+        submit("attention_raise", _store.set_attention_at, session_id, int(time.time()))
 
 
 def touch_runner_liveness(runner_ids: list[str]) -> None:

@@ -189,6 +189,8 @@ export interface ShareGrant {
   level: number;
   /** The grantee's name; automations' grants carry it, sessions' do not. */
   display_name?: string;
+  /** On a new session share: nobody had used the server under this ID before. */
+  new_account?: boolean;
 }
 
 export interface Permission extends ShareGrant {

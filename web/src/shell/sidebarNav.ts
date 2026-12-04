@@ -14,6 +14,26 @@ import { isIndentedSibling, isSessionPinned, orderSessionFamilies } from "@/lib/
 
 export const PINNED_CONVERSATION_IDS_STORAGE_KEY = "omnigent:pinned-conversation-ids";
 
+/** Creation provenance: the session that created this one through orchestration. */
+export const CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id";
+/** The project identity a session was started for; such sessions are chats. */
+export const PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id";
+
+/**
+ * A ticket worker: created by another session and not an automation run or a
+ * project identity. Project folders hide these by default; the ticket links them.
+ * Mirrors the server's `exclude_agent_created` list filter.
+ */
+export function isAgentCreatedWorker(conversation: Conversation): boolean {
+  const labels = conversation.labels ?? {};
+  return Boolean(
+    labels[CREATED_BY_SESSION_LABEL_KEY] &&
+    !labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] &&
+    !labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] &&
+    !labels[PROJECT_IDENTITY_LABEL_KEY],
+  );
+}
+
 // ── Legacy localStorage pin helpers ───────────────────────────────────────
 //
 // Pins are server-authoritative now, but two paths still touch the legacy
@@ -225,7 +245,29 @@ export function isSharedAutomationRun(
 }
 
 /**
- * Sidebar folder membership: {@link sessionBelongsToProject}, and with
+ * Another member's Lead or persona session filed in this project. Project
+ * members share these, so they list in the folder like the viewer's own.
+ */
+export function isSharedProjectPersona(
+  conversation: Conversation,
+  projectId: string | null,
+  viewerId: string | null,
+  mainSessionIds: ReadonlySet<string>,
+): boolean {
+  return (
+    projectId !== null &&
+    conversation.project_id === projectId &&
+    !isOwnedByViewer(conversation, viewerId) &&
+    (mainSessionIds.has(conversation.id) ||
+      Boolean(conversation.labels?.[PROJECT_IDENTITY_LABEL_KEY]))
+  );
+}
+
+const NO_SESSION_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * Sidebar folder membership: {@link sessionBelongsToProject}, other members'
+ * persona sessions ({@link isSharedProjectPersona}), and with
  * `includeSharedRuns` other users' automation runs shared with the viewer go
  * in the default automation folder, wherever their owner filed them.
  */
@@ -234,9 +276,12 @@ export function sessionInSidebarFolder(
   project: { id: string | null; name: string },
   viewerId: string | null,
   includeSharedRuns: boolean,
+  /** Every accessible project's Lead session. */
+  mainSessionIds: ReadonlySet<string> = NO_SESSION_IDS,
 ): boolean {
   return (
     sessionBelongsToProject(conversation, project, viewerId) ||
+    isSharedProjectPersona(conversation, project.id, viewerId, mainSessionIds) ||
     (includeSharedRuns &&
       project.name === DEFAULT_AUTOMATION_PROJECT &&
       isSharedAutomationRun(conversation, viewerId))

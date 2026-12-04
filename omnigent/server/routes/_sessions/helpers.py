@@ -96,6 +96,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
     inherited_permission_mode,
@@ -124,6 +125,7 @@ from omnigent.server import (
     presence,
     session_live_state,
     session_pull_requests,
+    session_queue_stats,
     shutdown_state,
 )
 from omnigent.server._elicitation_registry import (
@@ -155,6 +157,10 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+)
+from omnigent.server.role_session_modes import (
+    disallowed_role_launch_arg,
+    with_auto_mode_default,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
@@ -273,6 +279,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_tasks_cache,
     _session_blocked_on_cache,
     _session_mcp_startup_cache,
+    _session_running_since,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
@@ -315,6 +322,7 @@ from omnigent.server.schemas import (
     SessionGitOptions,
     SessionInputConsumedEvent,
     SessionInputConsumedPayload,
+    SessionInputsFailedEvent,
     SessionInterruptedEvent,
     SessionInterruptedPayload,
     SessionListItem,
@@ -1770,11 +1778,16 @@ class SessionLiveness:
         on this replica (the version lives in the in-memory host
         registry, not the hosts table, so a host connected to another
         replica reads ``None`` here).
+    :param host_project_tools: Whether the bound host relays the project
+        board and team tools (``CAP_PROJECT_TOOLS``). ``False`` means its
+        sessions can't write to the board as themselves; ``None`` when
+        there's no host binding or the host isn't connected to this replica.
     """
 
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+    host_project_tools: bool | None = None
 
 
 async def _apply_liveness_to_items(
@@ -2524,6 +2537,20 @@ def _record_daily_cost(
     """
     if conv is None or delta_usd <= 0:
         return
+    from omnigent.db.utils import now_epoch
+
+    conversation_store.add_session_daily_cost(conv.id, _utc_day(now_epoch()), delta_usd)
+    from omnigent.server.project_status_spend import usd_to_micros
+    from omnigent.server.usage_events import record_turn_cost
+
+    # The turn's own cost event lets per-ticket spend be split by when it happened.
+    record_turn_cost(
+        conversation_store,
+        conv.id,
+        conv.root_conversation_id or conv.id,
+        conv.project_id,
+        usd_to_micros(delta_usd),
+    )
     owner = conversation_store.get_session_owner_authority(conv.id)
     if owner is None and conv.root_conversation_id != conv.id:
         # Sub-agent: no direct owner grant — fall back to the root session's
@@ -2536,7 +2563,6 @@ def _record_daily_cost(
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
-    from omnigent.db.utils import now_epoch
 
     with target_account_scope(owner.user_id, owner.generation):
         conversation_store.add_daily_cost(owner.user_id, _utc_day(now_epoch()), delta_usd)
@@ -3107,6 +3133,8 @@ async def _persist_external_permission_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    *,
+    role_session: bool = False,
 ) -> None:
     """
     Persist a pane-observed claude-native permission mode as a session label.
@@ -3120,6 +3148,8 @@ async def _persist_external_permission_mode_change(
     :param body: Event body; ``data.permission_mode`` must be a mode the pane
         footer can report (the switchable modes plus ``bypassPermissions``).
     :param conversation_store: Store used to upsert the mode label.
+    :param role_session: Whether the session is a project's Lead or a role session,
+        which never keeps a mode that skips approvals for its next launch.
     :returns: None.
     :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported.
     """
@@ -3143,7 +3173,8 @@ async def _persist_external_permission_mode_change(
         role_requires_approval,
     )
 
-    if role_requires_approval(conv.labels):
+    # Factory's role rules yield to the Lead and role session path below.
+    if role_requires_approval(conv.labels) and not role_session:
         role_permission_args("claude-native", mode)
         role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
 
@@ -3155,17 +3186,36 @@ async def _persist_external_permission_mode_change(
             "external_permission_mode_change requires data.initial_observation to be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
-    merged_args = _merge_claude_permission_launch_args(
-        conv.terminal_launch_args,
-        mode,
-        add_if_missing=not initial_observation,
-    )
-    if conv.terminal_launch_args != merged_args:
-        await asyncio.to_thread(
-            conversation_store.update_conversation,
+    if role_session and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # The label still shows the live mode; the next launch keeps the saved one.
+        _logger.warning(
+            "Session %s: not keeping the reported mode %r for the next launch of a "
+            "Lead or role session",
             session_id,
-            terminal_launch_args=merged_args,
+            mode,
         )
+        # Args saved before roles had to name a mode get the auto mode added.
+        saved = conv.terminal_launch_args
+        if disallowed_role_launch_arg(saved or []) is None:
+            pinned = with_auto_mode_default("claude-native", saved)
+            if pinned != saved:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=pinned,
+                )
+    else:
+        merged_args = _merge_claude_permission_launch_args(
+            conv.terminal_launch_args,
+            mode,
+            add_if_missing=not initial_observation,
+        )
+        if conv.terminal_launch_args != merged_args:
+            await asyncio.to_thread(
+                conversation_store.update_conversation,
+                session_id,
+                terminal_launch_args=merged_args,
+            )
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == mode:
         return
     await asyncio.to_thread(
@@ -3181,6 +3231,8 @@ async def _persist_external_codex_approval_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    *,
+    role_session: bool = False,
 ) -> None:
     """Persist a Codex-observed approval change (from a TUI ``/permissions`` switch).
 
@@ -3189,6 +3241,9 @@ async def _persist_external_codex_approval_mode_change(
     row) and ``approval_mode`` (the runtime ``/permissions`` preset, stamped on
     the read-back label + published live so the web picker tracks the TUI). Both
     are optional but at least one must be present.
+
+    A Lead or role session (*role_session*) saves only a reported preset that keeps
+    approvals, as that preset's own args (see :func:`_keep_role_codex_preset`).
     """
     raw_args = body.data.get("terminal_launch_args")
     raw_mode = body.data.get("approval_mode")
@@ -3205,7 +3260,8 @@ async def _persist_external_codex_approval_mode_change(
         role_requires_approval,
     )
 
-    is_role = role_requires_approval(conv.labels)
+    # Factory's role rules yield to the Lead and role session path below.
+    is_role = role_requires_approval(conv.labels) and not role_session
     if is_role and raw_mode is not None:
         role_permission_args("codex-native", raw_mode)
 
@@ -3234,12 +3290,14 @@ async def _persist_external_codex_approval_mode_change(
             terminal_launch_args = role_relaunch_args(
                 "codex-native", conv.labels, terminal_launch_args
             )
-        if conv.terminal_launch_args != terminal_launch_args:
+        if not role_session and conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,
                 session_id,
                 terminal_launch_args=terminal_launch_args,
             )
+    if role_session:
+        await _keep_role_codex_preset(session_id, conv, raw_mode, conversation_store)
     if raw_mode is None:
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
@@ -3256,6 +3314,56 @@ async def _persist_external_codex_approval_mode_change(
         {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode},
     )
     _publish_codex_approval_mode(session_id, raw_mode)
+
+
+async def _keep_role_codex_preset(
+    session_id: str,
+    conv: Conversation,
+    raw_mode: object,
+    conversation_store: ConversationStore,
+) -> None:
+    """Save a Lead or role session's reported Codex preset for its next launch.
+
+    The forwarder spells a mode in Codex's own flags, which the role allowlist
+    refuses, so the reported preset decides instead. A preset that keeps approvals
+    is saved as that preset's own launch args; any other report, full access
+    included, leaves the saved args as they are.
+
+    :param raw_mode: The reported ``approval_mode``, e.g. ``"read-only"``, or ``None``.
+    """
+    if raw_mode is not None and raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
+        return  # The caller refuses an unknown preset.
+    preset_args = (
+        PERMISSION_LAUNCH_ARGS["codex-native"].get(raw_mode)
+        if isinstance(raw_mode, str) and raw_mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+        else None
+    )
+    if preset_args is None:
+        _logger.warning(
+            "Session %s: not keeping the reported Codex mode %r for the next launch of a "
+            "Lead or role session",
+            session_id,
+            raw_mode,
+        )
+        return
+    try:
+        launch_args = _validate_terminal_launch_args(
+            with_auto_mode_default(
+                "codex-native",
+                _merge_codex_permission_launch_args(conv.terminal_launch_args, preset_args),
+            )
+        )
+    except ValueError as exc:
+        raise OmnigentError(
+            f"invalid terminal_launch_args: {exc}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    if conv.terminal_launch_args != launch_args:
+        await asyncio.to_thread(
+            conversation_store.update_conversation,
+            session_id,
+            terminal_launch_args=launch_args,
+        )
 
 
 def _merge_codex_permission_launch_args(
@@ -5504,6 +5612,11 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    session_queue_stats.record_status(session_id, status)
+    if status != "running":
+        _session_running_since.pop(session_id, None)
+    elif previous_status != "running":
+        _session_running_since[session_id] = time.time()
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)
@@ -5529,6 +5642,11 @@ def _publish_status(
     # runner tunnel serve the same sidebar status.
     if persist_live_status:
         session_live_state.persist_live_status(session_id, status)
+        # Only the end of a person-started turn puts the session in the Inbox.
+        if status in ("idle", "failed") and (
+            previous_status in ("running", "waiting") or turn_completed
+        ):
+            session_live_state.settle_attention(session_id)
     # Event-driven scheduled-run completion. A terminal edge (idle = the turn
     # completed; failed = it errored/disconnected) flips the conversation's
     # still-``running`` scheduled_task_run to succeeded/failed. This is the
@@ -5595,6 +5713,8 @@ def _publish_status(
     # turn opens it; any idle/failed edge closes it.
     if status in ("running", "waiting"):
         if response_id is not None:
+            if _session_active_response_cache.get(session_id) != response_id:
+                session_queue_stats.turn_started(session_id)
             _session_active_response_cache[session_id] = response_id
     else:
         _session_active_response_cache.pop(session_id, None)
@@ -5908,6 +6028,16 @@ def _publish_terminal_pending(session_id: str, pending: bool) -> None:
         conversation_id=session_id,
         pending=pending,
     )
+    session_stream.publish(session_id, event.model_dump())
+
+
+def _publish_inputs_failed(session_id: str) -> None:
+    """
+    Tell connected clients that some of the session's queued inputs failed.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    """
+    event = SessionInputsFailedEvent(type="session.inputs.failed", conversation_id=session_id)
     session_stream.publish(session_id, event.model_dump())
 
 
@@ -11842,10 +11972,17 @@ def _reject_server_reserved_label_seed(
             "MCP selection must be changed through the session MCP endpoint",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.server.project_branches import BRANCH_LABEL_PREFIX
+
+    # They decide whether the server archives a branch and deletes its memory.
+    if any(key.startswith(BRANCH_LABEL_PREFIX) for key in labels):
+        raise OmnigentError("Branch labels are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        LEAD_PREDECESSOR_LABEL_KEY,
+        LEAD_SUCCESSOR_LABEL_KEY,
         LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -11856,6 +11993,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SLACK_RESPONDER_LABEL_KEY,
+        SLACK_RESPONDER_ROLE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -11900,6 +12039,15 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        # Selects a persona that the project owner wrote for a role.
+        PROJECT_IDENTITY_LABEL_KEY,
+        # Lets a session reply in one Slack thread.
+        SLACK_RESPONDER_LABEL_KEY,
+        # Picks which role's memory a Slack responder may read.
+        SLACK_RESPONDER_ROLE_LABEL_KEY,
+        # Make a session read-only, linking to another, as a rolled-over Lead.
+        LEAD_SUCCESSOR_LABEL_KEY,
+        LEAD_PREDECESSOR_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(
@@ -12060,6 +12208,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    conversation_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -12092,6 +12241,7 @@ def _persist_stored_session_bundle(
         inference_kwargs["model_override"] = inference_model
     try:
         created = conversation_store.create_session_with_agent(
+            conversation_id=conversation_id,
             agent_id=agent_id,
             agent_name=agent_name,
             agent_bundle_location=agent_bundle_location,
@@ -12160,6 +12310,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    conversation_id: str | None = None,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -12177,6 +12328,7 @@ def _persist_session_for_uploaded_agent(
     """
     try:
         conversation = conversation_store.create_conversation(
+            conversation_id=conversation_id,
             agent_id=agent.id,
             title=metadata.title,
             runner_id=runner_id,

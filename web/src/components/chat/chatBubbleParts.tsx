@@ -18,6 +18,7 @@ import {
 import {
   ArrowUpIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
   ChevronUpIcon,
   CopyIcon,
@@ -37,6 +38,8 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
+import { personTitle } from "@/projectHome/TicketActor";
+import { personDisplayName } from "@/projectHome/personaMentions";
 import {
   Message,
   MessageActions,
@@ -67,6 +70,8 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
+import { TicketUpdateCards } from "@/components/chat/TicketUpdateCards";
+import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
@@ -101,6 +106,7 @@ import {
 import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
+import { AssistantPresentationContext } from "./assistantPresentation";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -146,8 +152,10 @@ function sliceByCodePoint(str: string, limit: number): string {
   return str.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
-// Author labels render only in a shared session; ChatPage provides the
-// value and UserBubble reads it, so the gate lives in one place.
+/** The session's owner: the identity its agents, and their messages, run as. */
+export const SessionOwnerContext = createContext<string | null>(null);
+
+// Kept for pages that gate author badges on whether the session is shared.
 export const SessionSharedContext = createContext(false);
 
 /** A user message's raw text, minus runtime context and any sender prefix. */
@@ -178,7 +186,7 @@ function userMarkdownText(content: MessageContentBlock[]): string {
   return replaceSentMentions(userMessageBody(content), mentionPillMarkdown).trimEnd();
 }
 
-/** "From @<sender>" above a message another session sent with ``sys_session_message``. */
+/** "From <team member>" above a message another session sent with ``sys_session_message``. */
 function SessionMessageOriginLine({
   sourceId,
   currentSessionId,
@@ -631,13 +639,13 @@ export function stripGatedSubagentRoutingChips(
   return shown.length === bubbles.length ? bubbles : shown;
 }
 
-// Whether a user bubble should carry the author's avatar badge (and the
-// author-tinted background): only in a shared session, only when a human
-// author is attached, and NEVER on the viewer's own messages.
+// Whether a user bubble carries its author's avatar: when a person other than the
+// viewer wrote it, which only happens in a session others can reach (a share, or a
+// project's sessions). Never on the viewer's own messages.
 export function shouldShowAuthorBadge(
   author: string | undefined,
   viewerId: string | null,
-  isSessionShared: boolean,
+  isSessionShared = true,
 ): boolean {
   return isSessionShared && author !== undefined && author !== viewerId;
 }
@@ -656,6 +664,7 @@ export function bubbleKey(bubble: Bubble): string {
   if (bubble.kind === "compaction") return `compaction:${bubble.itemId}`;
   if (bubble.kind === "routing_decision") return `routing_decision:${bubble.itemId}`;
   if (bubble.kind === "subagent_activity") return `subagent_activity:${bubble.itemId}`;
+  if (bubble.kind === "background_updates") return `background_updates:${bubble.itemId}`;
   return `assistant:${bubble.stableId}`;
 }
 
@@ -988,6 +997,54 @@ function formatBubbleTimestamp(epochSeconds: number | undefined): string | null 
   return formatMessageTimestamp(epochSeconds);
 }
 
+// Background-update rows the reader opened, by row key; survives virtualized remounts.
+const expandedBackgroundRows = new Set<string>();
+
+/** One folded run of automatic turns: a quiet expandable strip in the transcript. */
+function BackgroundUpdatesRow({
+  bubble,
+}: {
+  bubble: Extract<Bubble, { kind: "background_updates" }>;
+}) {
+  const rowKey = bubbleKey(bubble);
+  const [expanded, setExpanded] = useState(() => expandedBackgroundRows.has(rowKey));
+  const toggle = () => {
+    if (expanded) expandedBackgroundRows.delete(rowKey);
+    else expandedBackgroundRows.add(rowKey);
+    setExpanded(!expanded);
+  };
+  const updates = `${bubble.updateCount} background update${bubble.updateCount === 1 ? "" : "s"}`;
+  const tickets =
+    bubble.ticketCount > 0
+      ? ` · ${bubble.ticketCount} ticket${bubble.ticketCount === 1 ? "" : "s"}`
+      : "";
+  const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
+  return (
+    <div data-testid="background-updates" data-expanded={expanded} className="flex flex-col gap-4">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-expanded={expanded}
+        className="flex w-fit items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+      >
+        <Chevron className="size-3.5 shrink-0" />
+        <span>
+          {expanded ? "Hide " : ""}
+          {updates}
+          {tickets}
+        </span>
+      </button>
+      {expanded && (
+        <div className="flex flex-col gap-4 border-l-2 border-muted pl-3">
+          {bubble.bubbles.map((inner) => (
+            <BubbleView key={bubbleKey(inner)} bubble={inner} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Memoized so a streaming delta (which rebuilds the whole bubble array) only
 // re-renders the bubble that actually changed, not every prior message's
 // markdown/syntax-highlighting subtree. See `bubblesEqual`.
@@ -1011,6 +1068,7 @@ export const BubbleView = memo(
       return <CompactionLoadingIndicator createdAtS={bubble.createdAtS} />;
     }
     if (bubble.kind === "compaction") return <CompactionMarker />;
+    if (bubble.kind === "background_updates") return <BackgroundUpdatesRow bubble={bubble} />;
     if (bubble.kind === "subagent_activity") {
       return <ActivityNotice data={bubble.data} />;
     }
@@ -1218,8 +1276,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
-  // Author labels only matter once the session is shared with someone else.
-  const isSessionShared = useContext(SessionSharedContext);
+  const sessionOwner = useContext(SessionOwnerContext);
   const editSentMessage = useContext(EditSentMessageContext);
   // - input_image: `imagePreview` picks the variant — an uploaded file, an
   //   imported inline data URI, an in-flight upload chip, or a placeholder
@@ -1282,7 +1339,43 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   // Another session's message is never one: it keeps its sender attribution.
   if (!origin && images.length === 0 && fileChips.length === 0) {
     const parsed = parseSystemMessage(text);
-    if (parsed) return <SystemMessageView message={parsed} />;
+    // A `[System: <label>]` note the server posts carries no author or the session
+    // owner, so a teammate who types one keeps their badge. Runtime notes (a sub-agent
+    // wake, a timer) carry whoever started the turn, and stay notes.
+    const fromServer =
+      parsed?.kind !== "generic" ||
+      bubble.createdBy === undefined ||
+      sessionOwner === null ||
+      bubble.createdBy === sessionOwner;
+    if (parsed && fromServer) return <SystemMessageView message={parsed} />;
+    // The server's automatic ticket notifications read as ticket cards, including
+    // one still queued or not delivered: nobody typed it, so it isn't their message.
+    if (!isShellCommand) {
+      const systemText = stripAutomationContext(joinTextBlocks(bubble.content));
+      const ticketUpdate = parseTicketUpdateMessage(systemText);
+      if (ticketUpdate)
+        return (
+          <div data-message-id={bubble.itemId} className="flex w-full flex-col items-start">
+            <TicketUpdateCards message={ticketUpdate} systemText={systemText} />
+            {bubble.pending && !bubble.undelivered && (
+              <span
+                className="pt-1 pl-1 text-xs text-muted-foreground"
+                data-testid="ticket-update-queued"
+              >
+                Queued for the agent
+              </span>
+            )}
+            {bubble.undelivered && (
+              <UndeliveredMessageNotice
+                sessionId={sessionId}
+                pendingId={bubble.itemId}
+                text={text}
+                content={bubble.content}
+              />
+            )}
+          </div>
+        );
+    }
   }
   // Parsed from the rendered text, so its words keep their mention pills.
   const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
@@ -1299,7 +1392,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   }
   // Badge OTHER contributors' messages only (never your own).
   const author = bubble.createdBy;
-  const showAuthorBadge = shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
+  // An agent's message runs as the session owner, so its From line names the sender
+  // instead. The prefix is only text: anyone else who types it keeps their badge.
+  const sentByAgent = origin !== null && (author === undefined || author === sessionOwner);
+  const showAuthorBadge = !sentByAgent && shouldShowAuthorBadge(author, getCurrentAuthorId());
   // Edit copies the text of a message you sent, shared session or not; single-user
   // messages carry no author. A pending message counts once the server has it.
   const canEdit =
@@ -1347,7 +1443,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                 <Avatar
                   size="sm"
                   data-testid="message-author"
-                  aria-label={author}
+                  aria-label={personDisplayName(author)}
                   className="shrink-0"
                 >
                   <AvatarFallback
@@ -1358,7 +1454,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                   </AvatarFallback>
                 </Avatar>
               </TooltipTrigger>
-              <TooltipContent>{author}</TooltipContent>
+              <TooltipContent>{personTitle(author)}</TooltipContent>
             </Tooltip>
           )}
           <div className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
@@ -1532,7 +1628,12 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
           </div>
         )}
         {bubble.undelivered && (
-          <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
+          <UndeliveredMessageNotice
+            sessionId={sessionId}
+            pendingId={bubble.itemId}
+            text={text}
+            content={bubble.content}
+          />
         )}
         {bubble.pending && bubble.stillSending && (
           <div
@@ -1627,6 +1728,7 @@ function AssistantBubble({
   actionsPersistent?: boolean;
   recoveryDisabled?: boolean;
 }) {
+  const presentation = useContext(AssistantPresentationContext);
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
     useMessageActionVisibility(isLastAssistant, actionsPersistent);
   // The walker only emits an assistant bubble when at least one assistant-side
@@ -1802,6 +1904,7 @@ function AssistantBubble({
             foldNarration={foldNarration}
             onRetryError={recoveryDisabled ? undefined : handleRetryError}
           />
+          {presentation.extras?.get(bubble.stableId)}
         </MessageContent>
         {bubble.lifecycle === "cancelled" && (
           <p
@@ -2067,10 +2170,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export const HistoryAutoLoader = memo(function HistoryAutoLoader({
-  scrollElement,
-  rowCount,
-}: {
+interface HistoryAutoLoaderProps {
   scrollElement?: HTMLElement | null;
   /**
    * Rows the transcript renders. A page that adds none folded into a turn
@@ -2078,17 +2178,46 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    * seek one page early; the reader's next flick resumes it.
    */
   rowCount: number;
-}) {
+}
+
+export function HistoryAutoLoader(props: HistoryAutoLoaderProps) {
   // useStickToBottomContext exposes scrollRef in the runtime context even though
   // the public TS types only declare isAtBottom and scrollToBottom. Cast to it.
   const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
     scrollRef: React.RefObject<HTMLElement>;
   };
-  const historyGeneration = useChatStore((s) => s.historyGeneration);
-  const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
+  return <ConversationHistoryAutoLoader {...props} scrollRef={ctx.scrollRef} />;
+}
+
+function conversationHistoryState(conversationId: string | null) {
+  return conversationId === null
+    ? useChatStore.getState()
+    : conversationRegistry.peek(conversationId)?.getState();
+}
+
+/** Shared history gestures for the main transcript and session-scoped panes. */
+export function ConversationHistoryAutoLoader({
+  scrollElement,
+  scrollRef,
+  rowCount,
+  onLoad,
+}: HistoryAutoLoaderProps & {
+  scrollRef?: React.RefObject<HTMLElement | null>;
+  /** Release a pane's follow-tail lock before prepending history. */
+  onLoad?: () => void;
+}) {
+  const scopedConversationId = useContext(ConversationScopeContext);
+  const scopedState = useConversationEntryState(scopedConversationId);
+  const rootGeneration = useChatStore((s) => s.historyGeneration);
+  const rootLoading = useChatStore((s) => s.loadingMoreHistory);
   // A successful page updates this cursor in the same store transaction that
   // prepends its items and clears loadingMoreHistory.
-  const oldestItemId = useChatStore((s) => s.oldestItemId);
+  const rootOldestItemId = useChatStore((s) => s.oldestItemId);
+  const historyGeneration =
+    scopedConversationId === null ? rootGeneration : scopedState.historyGeneration;
+  const loadingMoreHistory =
+    scopedConversationId === null ? rootLoading : scopedState.loadingMoreHistory;
+  const oldestItemId = scopedConversationId === null ? rootOldestItemId : scopedState.oldestItemId;
   const generationRef = useRef(historyGeneration);
   const [scrollRevision, setScrollRevision] = useState(0);
   const handledScrollRevisionRef = useRef(scrollRevision);
@@ -2129,7 +2258,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   // by this component. Writing scrollTop here instead used to interrupt the
   // reader's gesture.
   useLayoutEffect(() => {
-    const el = scrollElement ?? ctx.scrollRef?.current;
+    const el = scrollElement ?? scrollRef?.current;
     if (!el) return;
     const noteUpwardGesture = (seekPages: number, viaTouch = false) => {
       touchArmedRef.current = viaTouch;
@@ -2256,12 +2385,12 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       doc.removeEventListener("focusin", handleFocusIn);
       doc.removeEventListener("keydown", handleKeyDown);
     };
-  }, [ctx.scrollRef, scrollElement]);
+  }, [scrollRef, scrollElement]);
 
   // The single paging effect. Re-evaluated on reader input, scroll movement, and
   // a changed oldest item (a settled prepend, even a height-neutral one).
   useLayoutEffect(() => {
-    const el = scrollElement ?? ctx.scrollRef?.current;
+    const el = scrollElement ?? scrollRef?.current;
     if (!el) return;
 
     const generationChanged = generationRef.current !== historyGeneration;
@@ -2281,9 +2410,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       lastUpwardTickAtRef.current = Number.NEGATIVE_INFINITY;
     }
 
-    const state = useChatStore.getState();
+    const state = conversationHistoryState(scopedConversationId);
     if (
-      !state.oldestItemId ||
+      !state?.oldestItemId ||
       !state.hasMoreHistory ||
       state.loadingMoreHistory ||
       !(itemsChanged || scrollPositionChanged)
@@ -2320,7 +2449,8 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       }
       gestureFetchedRef.current = true;
       seekBaseRowsRef.current ??= rowCount;
-      void state.loadMoreHistory();
+      onLoad?.();
+      void useChatStore.getState().loadMoreHistory(scopedConversationId ?? undefined);
       return;
     }
     // No open request: a settled page chains only while the gesture is still
@@ -2331,20 +2461,23 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       return;
     }
     seekPagesLeftRef.current -= 1;
-    void state.loadMoreHistory();
+    onLoad?.();
+    void useChatStore.getState().loadMoreHistory(scopedConversationId ?? undefined);
   }, [
-    ctx.scrollRef,
+    scrollRef,
     historyGeneration,
     loadingMoreHistory,
     oldestItemId,
+    onLoad,
     rowCount,
+    scopedConversationId,
     scrollElement,
     scrollRevision,
   ]);
 
   // No visible control — history loads purely on reader input.
   return null;
-});
+}
 
 /** Top inset for a pinned anchor: 16px beyond the fade's fully opaque edge. */
 const PINNED_ANCHOR_TOP_GAP_PX = 96;
@@ -2647,7 +2780,7 @@ export function LatestTurnSpacer({
  */
 export interface ConversationScroller {
   el: HTMLElement;
-  state: { isAtBottom: boolean; escapedFromLock: boolean };
+  state?: { isAtBottom: boolean; escapedFromLock: boolean };
   stopScroll: () => void;
 }
 
@@ -2690,11 +2823,15 @@ export const JumpToTopButton = memo(function JumpToTopButton({
   containerEl,
   scroller,
   hasMoreHistory,
+  topOffset = "calc(50px + var(--omnigent-inset-top))",
 }: {
   containerEl: HTMLElement | null;
   scroller: ConversationScroller | null;
   hasMoreHistory: boolean;
+  /** Panes below a pinned header need only their content inset. */
+  topOffset?: string;
 }) {
+  const scopedConversationId = useContext(ConversationScopeContext);
   const [atTop, setAtTop] = useState(true);
   const [hovering, setHovering] = useState(false);
   const [jumping, setJumping] = useState(false);
@@ -2762,6 +2899,13 @@ export const JumpToTopButton = memo(function JumpToTopButton({
   const jumpToTop = useCallback(async () => {
     if (!scroller) return;
     const { el, state, stopScroll } = scroller;
+    const releaseBottomLock = () => {
+      stopScroll();
+      if (state) {
+        state.isAtBottom = false;
+        state.escapedFromLock = true;
+      }
+    };
     const nextFrame = () =>
       new Promise<void>((resolve) => {
         requestAnimationFrame(() => resolve());
@@ -2770,21 +2914,22 @@ export const JumpToTopButton = memo(function JumpToTopButton({
     try {
       // Release StickToBottom's bottom-lock so prepend-driven scrolls bail
       // instead of yanking the view back to the bottom.
-      stopScroll();
-      state.isAtBottom = false;
-      state.escapedFromLock = true;
+      releaseBottomLock();
 
       // Page in every older block before scrolling. loadMoreHistory serializes
       // via its own guard; the rAF wait yields a frame for the prepend to
       // commit. The iteration cap is a backstop against a server that never
       // reports done.
       /* oxlint-disable no-await-in-loop */
-      for (let i = 0; i < 1000 && useChatStore.getState().hasMoreHistory; i++) {
-        await useChatStore.getState().loadMoreHistory();
+      for (
+        let i = 0;
+        i < 1000 && conversationHistoryState(scopedConversationId)?.hasMoreHistory;
+        i++
+      ) {
+        await useChatStore.getState().loadMoreHistory(scopedConversationId ?? undefined);
         // Keep the lock released — a prepend that briefly lands us near the
         // bottom can otherwise re-arm it via the library's scroll handler.
-        state.isAtBottom = false;
-        state.escapedFromLock = true;
+        releaseBottomLock();
         await nextFrame();
       }
       // Pin to the very top, re-asserting across frames until it holds.
@@ -2800,14 +2945,14 @@ export const JumpToTopButton = memo(function JumpToTopButton({
     } finally {
       setJumping(false);
     }
-  }, [scroller]);
+  }, [scroller, scopedConversationId]);
 
   return (
     <div
       // top 50px centers the pill on the chat-scroll-fade border, just below the
       // h-14 ChatHeader. z-40 > header z-30. On iOS the header/fade shift down by
       // the safe-area inset, so add --omnigent-inset-top (0px off-shell).
-      style={{ top: "calc(50px + var(--omnigent-inset-top))" }}
+      style={{ top: topOffset }}
       className={cn(
         "pointer-events-none absolute inset-x-0 z-40 flex justify-center transition-opacity duration-150 max-md:hidden",
         visible ? "opacity-100" : "opacity-0",

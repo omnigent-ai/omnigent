@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -56,6 +57,7 @@ from omnigent.stores.conversation_store import (
     SPAWN_TREE_READ_CAP,
     ConversationStore,
     DailyCostState,
+    SpawnTreeUsage,
 )
 from omnigent.stores.policy_store import PolicyStore
 
@@ -93,7 +95,7 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
 # session whose harness doesn't ask a person (see _required_approval_specs).
-# Listing and deleting tasks stay ungated.
+# Routine edits to its own project's tasks, and listing and deleting tasks, stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
     on=None,
@@ -968,6 +970,8 @@ def build_policy_engine(
     # Fall back to the server's gateway connection for prompt-policy
     # classifiers (else they default to api.openai.com).
     effective_connection_override = connection_override or server_connection
+    from omnigent.runtime import get_policy_tool_facts
+
     return PolicyEngine(
         policies=[
             _instantiate_policy(
@@ -997,6 +1001,7 @@ def build_policy_engine(
         conversation_store=conversation_store,
         root_conversation_id=root_conversation_id,
         llm_client=llm_client,
+        tool_facts=get_policy_tool_facts(),
     )
 
 
@@ -1307,6 +1312,10 @@ def _load_session_state(
 # Bigger trees still page, so none is silently truncated.
 _SUBTREE_USAGE_PAGE_SIZE = SPAWN_TREE_READ_CAP + 1
 
+# A usage total reads only ids, parents and usage for trees up to this size; a
+# larger tree pages full rows instead, so it is never truncated.
+_USAGE_TREE_READ_LIMIT = 50_000
+
 # Usage counters summed across a conversation subtree. Restricted to the
 # known numeric keys the PolicyEngine reads so an unexpected key in one
 # conversation's persisted usage can't leak into the aggregate.
@@ -1398,8 +1407,46 @@ def load_session_usage(
         the policy seed (:func:`_policy_usage_seed`) reads
         ``policy_cost_usd`` (both unaffected by ``by_model``).
     """
-    tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
+    tree = _load_verified_usage_tree(conversation_id, conversation_store, root_conversation_id)
     return _sum_subtree_usage(tree, conversation_id)
+
+
+def _usage_tree(
+    root_conversation_id: str, conversation_store: ConversationStore
+) -> Sequence[SpawnTreeUsage | Conversation]:
+    # Stores without the narrow read, such as test doubles, page full rows as before.
+    read_usage = getattr(conversation_store, "list_spawn_tree_usage", None)
+    page = (
+        None
+        if read_usage is None
+        else read_usage(root_conversation_id, limit=_USAGE_TREE_READ_LIMIT)
+    )
+    if page is None or page.has_more:
+        return _load_tree_pages(root_conversation_id, conversation_store)[0]
+    return page.data
+
+
+def _load_verified_usage_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    root_conversation_id: str | None,
+) -> Sequence[SpawnTreeUsage | Conversation]:
+    """The tree :func:`load_session_usage` sums, with the root checked as in
+    :func:`load_verified_session_tree`, read without labels or other row data."""
+    if root_conversation_id is None:
+        conv = conversation_store.get_conversation(conversation_id)
+        if conv is None:
+            return []
+        return _usage_tree(conv.root_conversation_id, conversation_store)
+    rows = _usage_tree(root_conversation_id, conversation_store)
+    if any(row.id == conversation_id for row in rows):
+        return rows
+    conv = conversation_store.get_conversation(conversation_id)
+    if conv is None:
+        return []
+    if conv.root_conversation_id == root_conversation_id:
+        return rows
+    return _usage_tree(conv.root_conversation_id, conversation_store)
 
 
 def load_session_usage_and_tree(
@@ -1524,7 +1571,7 @@ def load_verified_session_tree(
 
 
 def _sum_subtree_usage(
-    tree: list[Conversation],
+    tree: Sequence[SpawnTreeUsage | Conversation],
     conversation_id: str,
 ) -> dict[str, Any]:
     """
@@ -1551,7 +1598,8 @@ def _sum_subtree_usage(
     # policy seed can pick it without a second tree pass.
     policy_cost_total = 0.0
     any_policy_cost = False
-    for tree_conv in tree:
+    # Summed in id order, so the floating-point total doesn't depend on how the rows were read.
+    for tree_conv in sorted(tree, key=lambda row: row.id):
         if tree_conv.id not in subtree_ids:
             continue
         session_usage = tree_conv.session_usage
@@ -1718,7 +1766,7 @@ def _load_tree_pages(
 
 
 def _subtree_conversation_ids(
-    tree: list[Conversation],
+    tree: Sequence[SpawnTreeUsage | Conversation],
     conversation_id: str,
 ) -> set[str]:
     """

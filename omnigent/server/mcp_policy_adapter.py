@@ -11,6 +11,12 @@ from fastapi import HTTPException, Request, Response
 from omnigent.entities import Conversation
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
+from omnigent.server.board_mcp import (
+    BOARD_SERVICE_ID,
+    board_tool_schemas,
+    bound_runner_token,
+    execute_board_tool,
+)
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
@@ -29,7 +35,8 @@ from omnigent.stores.permission_store import PermissionStore
 class McpPolicyContext:
     conversation: Conversation
     config: MCPServerConfig
-    #: Registry service for remote execution; ``None`` for server-run Factory tools.
+    #: Registry service for remote execution; ``None`` for the server-run Factory tools
+    #: and the server-run project board.
     service: McpService | None
     credential_user: str
     policy_actor: dict[str, str] | None
@@ -63,6 +70,8 @@ class McpPolicyAdapter:
         if service_id == FACTORY_MCP_SERVICE:
             return await self._authorize_factory(request, conv, caller)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)
+        if service_id == BOARD_SERVICE_ID:
+            return await self._authorize_board(request, conv, spec, caller)
         config = (
             next(
                 (
@@ -115,10 +124,36 @@ class McpPolicyAdapter:
             mcp_policy_actor(request, conv, caller),
         )
 
+    async def _authorize_board(
+        self, request: Request, conv: Conversation, spec: Any, caller: str | None
+    ) -> McpPolicyContext:
+        """Only the session's own runner may use the board, in a project where Factory is off."""
+        if conv.project_id is None or spec is None or not spec.tool_groups.projects:
+            raise HTTPException(403, "The project board isn't available to this session")
+        if bound_runner_token(request, conv) is None:
+            raise HTTPException(403, "The project board requires the session's bound runner")
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None:
+            owner = await asyncio.to_thread(
+                session_owner_id, self.conversation_store, self.permission_store, conv
+            )
+            if await asyncio.to_thread(factory.session_active, conv, owner):
+                raise HTTPException(403, "The project board isn't available while Factory is on")
+        user = registry_user(_build_actor(caller))
+        return McpPolicyContext(
+            conv,
+            MCPServerConfig(name=BOARD_SERVICE_ID, transport="registry"),
+            None,
+            user,
+            mcp_policy_actor(request, conv, caller),
+        )
+
     async def list_tools(
         self, request: Request, context: McpPolicyContext
     ) -> list[dict[str, Any]]:
         if context.service is None:
+            if context.config.name == BOARD_SERVICE_ID:
+                return board_tool_schemas()
             return request.app.state.factory.tool_schemas()
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
         tools = await backend.list_tools(context.service, context.credential_user)
@@ -140,6 +175,10 @@ class McpPolicyAdapter:
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
             if context.service is None:
+                if context.config.name == BOARD_SERVICE_ID:
+                    return await execute_board_tool(
+                        request, context.conversation, params["name"], arguments
+                    )
                 return await request.app.state.factory.call_tool(
                     context.conversation,
                     params["name"],

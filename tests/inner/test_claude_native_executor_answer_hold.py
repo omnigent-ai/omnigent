@@ -3,8 +3,9 @@ A refusal before a web message was typed holds the message instead of failing it
 
 Questions, permission prompts and answerable terminal dialogs hold the message
 until the person answers them. An uncleared input box waits until clear; shell
-mode and history search wait until chat input is available. Refusals after typing
-and expired holds still fail as before.
+mode and history search wait until chat input is available. An input box that
+didn't render in time, as on a busy terminal, waits until it renders, and the
+terminal keeps running. Refusals after typing and expired holds still fail as before.
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
+    ClaudePromptTimeout,
     ClaudeTerminalDialog,
+    ClaudeTerminalExited,
     ClaudeUserPromptPending,
 )
 from omnigent.inner import claude_native_executor
@@ -40,6 +43,10 @@ _INSTALL_QUESTION = (
 _SHELL_MODE = (
     "Claude Code's input box is occupied by shell mode, so the message was not "
     "delivered. Open the terminal, dismiss it, then resend your message."
+)
+_PROMPT_TIMEOUT = (
+    "Claude Code terminal did not become ready within 30.0s (input prompt never rendered "
+    "in 195 polls, 0 empty captures, 2 repaint requests). The message was not delivered."
 )
 
 
@@ -134,6 +141,7 @@ def pane(monkeypatch: pytest.MonkeyPatch) -> _Pane:
     )
     monkeypatch.setattr(claude_native_executor, "kill_session", fake.kill_session)
     monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_POLL_S", 0.0, raising=False)
+    monkeypatch.setattr(claude_native_executor, "_PROMPT_RETRY_PAUSE_S", 0.0, raising=False)
     return fake
 
 
@@ -497,3 +505,75 @@ async def test_a_terminal_dialog_that_awaits_no_answer_is_reported_at_once(
     assert events[0].undelivered is True
     assert pane.deliveries == 1
     assert pane.polls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_busy_terminal_that_misses_the_delivery_window_gets_the_message_later(
+    pane: _Pane, tmp_path: Path
+) -> None:
+    """
+    A message whose input box didn't render in time waits, then goes once it does.
+
+    The terminal keeps running throughout, with Claude's own work and any background
+    jobs in it. On main the timeout closed the terminal and failed the session.
+    """
+    pane.refusals = [ClaudePromptTimeout(_PROMPT_TIMEOUT)]
+
+    events = await _run(tmp_path)
+
+    assert events == [TurnComplete(response=None)]
+    assert pane.delivered == ["hello from the web"]
+    assert pane.deliveries == 2
+    assert pane.polls == 3, "The hold ends on the first poll that sees the input box."
+    assert pane.kills == 0, "A delivery timeout must not close the terminal."
+
+
+@pytest.mark.asyncio
+async def test_a_retry_waits_a_pause_before_looking_for_the_input_box(
+    pane: _Pane, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A box that times out again isn't pasted into in a tight loop."""
+    monkeypatch.setattr(claude_native_executor, "_PROMPT_RETRY_PAUSE_S", 0.2, raising=False)
+    pane.refusals = [ClaudePromptTimeout(_PROMPT_TIMEOUT)]
+    pane.pending_polls = 0
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    events = await _run(tmp_path)
+
+    assert events == [TurnComplete(response=None)]
+    assert loop.time() - started >= 0.2
+    assert pane.deliveries == 2
+
+
+@pytest.mark.asyncio
+async def test_an_input_box_that_never_renders_reports_the_message_and_keeps_the_terminal(
+    pane: _Pane, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the hold the message is reported as not delivered; the terminal stays."""
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 0.05, raising=False)
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_POLL_S", 0.01, raising=False)
+    pane.refusals = [ClaudePromptTimeout(_PROMPT_TIMEOUT)]
+    pane.pending_polls = 10**6
+
+    events = await _run(tmp_path)
+
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].message == _PROMPT_TIMEOUT
+    assert events[0].undelivered is True
+    assert pane.deliveries == 1
+    assert pane.kills == 0, "A delivery timeout must not close the terminal."
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_that_exited_is_not_held(pane: _Pane, tmp_path: Path) -> None:
+    """A real exit still fails the turn at once and cleans up the pane."""
+    pane.refusals = [ClaudeTerminalExited("Claude Code exited.", exit_status="1")]
+
+    events = await _run(tmp_path)
+
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is True
+    assert pane.deliveries == 1
+    assert pane.polls == 0
+    assert pane.kills == 1

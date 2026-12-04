@@ -59,6 +59,7 @@ from omnigent.tools.builtins import (
     any_skill_has_resources,
     get_builtin_tool,
 )
+from omnigent.tools.builtins.project_tickets import TICKET_TOOL_CLASSES
 from omnigent.tools.client_specified import ClientSideTool, ClientSideToolSpec
 from omnigent.tools.local import load_local_python_tools
 
@@ -525,12 +526,24 @@ class ToolManager:
         is via inbox auto-delivery.)
         """
         from omnigent.tools.builtins.session_message import (
+            SysSessionMessageStatusTool,
             SysSessionMessageTool,
             peer_session_messaging_enabled,
         )
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+            self._tools[SysSessionMessageStatusTool.name()] = SysSessionMessageStatusTool()
+        from omnigent.tools.builtins.session_reload import SysSessionReloadToolsTool
+
+        self._tools[SysSessionReloadToolsTool.name()] = SysSessionReloadToolsTool()
+        from omnigent.tools.builtins.orchestrator_rollover import (
+            SysProjectOrchestratorRolloverTool,
+        )
+
+        self._tools[SysProjectOrchestratorRolloverTool.name()] = (
+            SysProjectOrchestratorRolloverTool()
+        )
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -612,7 +625,7 @@ class ToolManager:
 
         They proxy the owner-gated projects and session PATCH endpoints the
         sidebar uses, so they grant no access the caller lacks;
-        ``tool_groups.projects: false`` drops the pair.
+        ``tool_groups.projects: false`` drops these tools, including ticket tools.
         """
         if not self._spec.tool_groups.projects:
             return
@@ -620,6 +633,11 @@ class ToolManager:
         self._tools[SysSessionLinkPrTool.name()] = SysSessionLinkPrTool()
         self._tools[SysSessionUpdateTool.name()] = SysSessionUpdateTool()
         self._tools[SysProjectUpdateTool.name()] = SysProjectUpdateTool()
+        from omnigent.memory_availability import PROJECT_MEMORY_TOOL_NAMES
+
+        for tool in TICKET_TOOL_CLASSES:
+            if self._spec.project_memory_tools or tool.name() not in PROJECT_MEMORY_TOOL_NAMES:
+                self._tools[tool.name()] = tool()
 
     def _register_task_lifecycle_tools(self) -> None:
         """

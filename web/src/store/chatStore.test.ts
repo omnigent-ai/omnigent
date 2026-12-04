@@ -1354,6 +1354,36 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       });
     });
 
+    it("shows a queued input the server gave up on as failed without a reload", async () => {
+      // A native receipt that never came fails the input with no status change.
+      const lost = { type: "input_text" as const, text: "Sent just before a restart" };
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({
+          id: "conv_abc",
+          agent_id: "agent_xyz",
+          status: "idle",
+          created_at: 0,
+          items: [],
+          labels: { "omnigent.startup": "ready" },
+          pending_elicitations: [],
+          pending_inputs: [],
+          failed_inputs: [{ pending_id: "pending_lost", content: [lost] }],
+        }),
+      );
+      useChatStore.setState({
+        pendingUserMessages: [{ tempId: "tmp_lost", content: [lost], posted: true }],
+      });
+
+      handleSessionEvent({ type: "session_inputs_failed", conversationId: "conv_abc" });
+
+      await vi.waitFor(() => expect(useChatStore.getState().failedInputs).toHaveLength(1));
+      expect(useChatStore.getState()).toMatchObject({
+        failedInputs: [{ pendingId: "pending_lost", content: [lost] }],
+        pendingUserMessages: [],
+        sandboxStatus: null,
+      });
+    });
+
     describe("failed-launch re-reads", () => {
       const lost = { type: "input_text" as const, text: "Summarize the open PRs" };
       const failedEntry = { pending_id: "pending_first", content: [lost] };

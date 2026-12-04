@@ -2,7 +2,7 @@
 
 A workspace with no OTel collector and no UC OTel tables cannot deploy Omnigent
 to Databricks Apps cleanly: the app runs under ``opentelemetry-instrument`` with
-``OTEL_TRACES_SAMPLER=always_on``, so every span export fails
+the tracer on, so every sampled span export fails
 ``DEADLINE_EXCEEDED`` against ``localhost:4317``, and the platform export block
 targets UC tables that do not exist.
 
@@ -10,9 +10,8 @@ targets UC tables that do not exist.
 three OTel variables. Two things must hold, and both are asserted here from the
 bundle file itself rather than from a live workspace:
 
-1. the default ``prod`` target's **resolved** app spec is exactly what `main`
-   hardcoded before the variables were introduced — no silent telemetry change
-   for existing deploys;
+1. the default ``prod`` target's **resolved** app spec is pinned exactly, so
+   telemetry for existing deploys changes only on purpose;
 2. ``prod-no-otel`` really turns the tracer off: no ``opentelemetry-instrument``
    entrypoint, no ``OTEL_TRACES_SAMPLER``, and an empty export list.
 
@@ -46,14 +45,22 @@ _REQUIRED_ARGS = [
     "main.omnigent.artifacts",
 ]
 
-# The app spec `main` hardcoded before app_command / app_env /
-# otel_export_destinations existed. `prod` must still resolve to exactly this.
+# The app spec `prod` resolves to: instrumented, tracing 1 in 10 requests and
+# at most 5 traces a second.
 _PROD_COMMAND_BEFORE = ["opentelemetry-instrument", "python", "app.py"]
+_SAMPLER_ENV_NAMES = {
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    "OMNIGENT_TRACES_PER_SECOND",
+}
 _PROD_ENV_BEFORE = [
     {"name": "AP_LAKEBASE_ENDPOINT", "value_from": "postgres"},
     {"name": "AP_ARTIFACT_VOLUME_PATH", "value_from": "artifact_volume"},
-    {"name": "OTEL_TRACES_SAMPLER", "value": "always_on"},
+    {"name": "OTEL_TRACES_SAMPLER", "value": "parentbased_traceidratio_capped"},
+    {"name": "OTEL_TRACES_SAMPLER_ARG", "value": "0.1"},
+    {"name": "OMNIGENT_TRACES_PER_SECOND", "value": "5"},
     {"name": "OMNIGENT_FEATURES", "value": "${var.features}"},
+    {"name": "OMNIGENT_SLACK_AUTOMATION_API_URL", "value": "${var.slack_automation_api_url}"},
 ]
 _PROD_TELEMETRY_BEFORE = [
     {
@@ -138,12 +145,12 @@ def _resolved_app_spec(bundle: dict[str, Any], target: str) -> dict[str, Any]:
             _PROD_COMMAND_BEFORE,
             _PROD_ENV_BEFORE,
             _PROD_TELEMETRY_BEFORE,
-            id="prod-unchanged-from-before-the-variables",
+            id="prod-instrumented-and-sampled",
         ),
         pytest.param(
             "prod-no-otel",
             ["python", "app.py"],
-            [entry for entry in _PROD_ENV_BEFORE if entry["name"] != "OTEL_TRACES_SAMPLER"],
+            [entry for entry in _PROD_ENV_BEFORE if entry["name"] not in _SAMPLER_ENV_NAMES],
             [],
             id="prod-no-otel-drops-instrumentation-sampler-and-export",
         ),
@@ -172,6 +179,7 @@ def test_no_otel_target_overrides_are_direct_values(bundle: dict[str, Any]) -> N
         "AP_LAKEBASE_ENDPOINT",
         "AP_ARTIFACT_VOLUME_PATH",
         "OMNIGENT_FEATURES",
+        "OMNIGENT_SLACK_AUTOMATION_API_URL",
     }
 
 

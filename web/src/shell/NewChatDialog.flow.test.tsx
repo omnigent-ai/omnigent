@@ -3147,8 +3147,8 @@ describe("NewChatLandingScreen create flow", () => {
   });
 
   it("does not leak one harness's mode onto another harness", async () => {
-    // Codex has a pick on record; selecting Claude Code (no pick) must stay on
-    // its default — modes are keyed per harness, not shared.
+    // Codex has a pick on record; selecting Claude Code (no pick) must start in
+    // its own initial mode — modes are keyed per harness, not shared.
     localStorage.setItem(
       "omnigent:last-mode-by-harness",
       JSON.stringify({ "codex-native": { mode: "full-access" } }),
@@ -3157,9 +3157,9 @@ describe("NewChatLandingScreen create flow", () => {
 
     renderLanding();
     await waitForWorkspaceSeed();
-    // Claude's hand menu stays on Manual and never offers Codex approval presets.
+    // Claude's hand menu starts on Auto and never offers Codex approval presets.
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-      "Permission mode: Manual",
+      "Permission mode: Auto",
     );
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-permission-chip"), { button: 0 });
     expect(screen.getByTestId("new-chat-landing-permission-option-default")).toHaveTextContent(
@@ -3249,7 +3249,7 @@ describe("NewChatLandingScreen create flow", () => {
     expect(localStorage.getItem("omnigent:recent-harnesses")).toBeNull();
   });
 
-  it("omits terminal_launch_args when permission mode is left at default for claude-native", async () => {
+  it("starts claude-native in Auto when no permission mode was picked", async () => {
     setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
       ok: true,
@@ -3258,8 +3258,7 @@ describe("NewChatLandingScreen create flow", () => {
 
     renderLanding();
     await waitForWorkspaceSeed();
-    // Untouched default mode → the pill reads as just the agent name, with
-    // no "(Default)" suffix.
+    // Untouched mode → the pill reads as just the agent name, with no suffix.
     expect(screen.getByTestId("new-chat-landing-agent-select").textContent).not.toContain("(");
     typeMessage("go");
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
@@ -3267,12 +3266,9 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
-    // Anchor on the wrapper label so the absence check below isn't vacuous
-    // against a malformed body.
     expect(body.labels?.["omnigent.wrapper"]).toBe("claude-code-native-ui");
-    // "Default" → no flag persisted (undefined is dropped by JSON.stringify),
-    // so the runner launches claude with its own default.
-    expect(body.terminal_launch_args).toBeUndefined();
+    // With nothing picked, a new session starts in Auto.
+    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
   });
 
   it("posts --dangerously-skip-permissions when the bypass is picked for antigravity-native", async () => {
@@ -3643,7 +3639,7 @@ describe("NewChatLandingScreen create flow", () => {
     ).toBe("full-access");
   });
 
-  it("omits terminal_launch_args when approval mode is left at default for codex-native", async () => {
+  it("starts codex-native in Approve for me when no approval mode was picked", async () => {
     setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
       ok: true,
@@ -3660,7 +3656,15 @@ describe("NewChatLandingScreen create flow", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
     expect(body.labels?.["omnigent.wrapper"]).toBe("codex-native-ui");
-    expect(body.terminal_launch_args).toBeUndefined();
+    // With nothing picked, a new session starts in Codex's auto preset.
+    expect(body.terminal_launch_args).toEqual([
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request",
+      "-c",
+      'approvals_reviewer="auto_review"',
+    ]);
   });
 
   it("posts harness_override when a brain harness is picked from the harness menu", async () => {

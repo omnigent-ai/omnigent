@@ -1760,6 +1760,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     assert response.status_code == 200, response.text
     entries = {entry["path"]: entry for entry in response.json()["data"]}
     assert set(entries) == {"alpha/new.txt", "alpha/same.txt", "beta/same.txt", "hello.txt"}
+    assert "skipped_repositories" not in response.json()
     assert "repository_root" not in entries["hello.txt"]
     for name in ("alpha", "beta"):
         assert entries[f"{name}/same.txt"]["repository_root"] == name
@@ -1797,6 +1798,30 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
         )
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
+
+    # A repository whose Git runs past its limit is named as skipped, and the others answer.
+    def slow_beta(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((argv[0], cwd))
+        if cwd.name == "beta":
+            raise subprocess.TimeoutExpired(["git", *argv], timeout)
+        return run_git(argv, cwd, timeout)
+
+    monkeypatch.setattr(environment, "run_git", slow_beta)
+    for reason in ("Took over 2 s to scan", "Too slow to scan"):
+        calls.clear()
+        response = await client.get(f"{base}/changes")
+        assert response.status_code == 200, response.text
+        assert {entry["path"] for entry in response.json()["data"]} == {
+            "alpha/new.txt",
+            "alpha/same.txt",
+            "hello.txt",
+        }
+        [skipped] = response.json()["skipped_repositories"]
+        assert skipped["name"] == "beta" and skipped["reason"].startswith(reason)
+    # The second request left beta out without running Git in it.
+    assert all(cwd.name != "beta" for _, cwd in calls)
 
     (workspace / "broken" / ".git").mkdir(parents=True)
     response = await client.get(f"{base}/changes")

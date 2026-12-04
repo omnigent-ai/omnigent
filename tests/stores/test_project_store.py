@@ -65,6 +65,75 @@ def test_get_scoped_to_owner(store: SqlAlchemyProjectStore) -> None:
     assert store.get(_uid("p1"), user_id="bob@example.com") is None
 
 
+def test_main_session_assignment_is_owner_scoped_and_compares_effective_legacy_pointer(store):
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlProject
+
+    project = store.create(_uid("main-project"), "Main", "alice@example.com")
+    old_id, first_id, next_id = [_uid(value) for value in ("old", "first", "next")]
+    with store._session("seed_legacy_main") as session:
+        session.execute(
+            update(SqlProject)
+            .where(SqlProject.id == project.id)
+            .values(legacy_orchestrator_session_id=old_id)
+        )
+    assert store.get(project.id, user_id=project.user_id).main_session_id == old_id
+    with pytest.raises(OmnigentError) as stale:
+        store.set_main_session(project.id, first_id, user_id=project.user_id)
+    assert stale.value.code == ErrorCode.CONFLICT
+    assert (
+        store.update(
+            project.id,
+            user_id="bob@example.com",
+            main_session_id=first_id,
+            expected_main_session_id=old_id,
+        )
+        is None
+    )
+    result = store.set_main_session(
+        project.id, first_id, user_id=project.user_id, expected_main_session_id=old_id
+    )
+    assert result.main_session_id == first_id
+    with pytest.raises(OmnigentError) as changed:
+        store.update(
+            project.id,
+            user_id=project.user_id,
+            name="Must roll back",
+            main_session_id=next_id,
+            expected_main_session_id=old_id,
+        )
+    assert changed.value.code == ErrorCode.CONFLICT
+    assert store.get(project.id, user_id=project.user_id).name == "Main"
+    assert store.delete(project.id, user_id=project.user_id, require_no_main=True) is False
+    with store._session("read_legacy_main") as session:
+        row = session.get(SqlProject, (0, project.id))
+        assert row.main_session_id == first_id and row.legacy_orchestrator_session_id == old_id
+
+
+def test_replaced_main_sessions_are_retired_and_survive_config_replace(store):
+    project = store.create(_uid("rollover"), "Rollover", "alice@example.com", {"model": "m"})
+    first, second, third = (_uid(value) for value in ("main-1", "main-2", "main-3"))
+    store.set_main_session(project.id, first, user_id=project.user_id)
+    assert store.get(project.id, user_id=project.user_id).retired_main_session_ids == []
+    store.set_main_session(
+        project.id, second, user_id=project.user_id, expected_main_session_id=first
+    )
+    # A client replacing config can neither drop nor forge the retired list.
+    store.update(
+        project.id,
+        user_id=project.user_id,
+        config={"model": "n", "_omnigent_retired_main_sessions": ["forged"]},
+    )
+    store.set_main_session(
+        project.id, third, user_id=project.user_id, expected_main_session_id=second
+    )
+    current = store.get(project.id, user_id=project.user_id)
+    assert current.retired_main_session_ids == [first, second]
+    assert current.config == {"model": "n"}
+    assert (project.id, project.user_id, third) in store.list_main_sessions()
+
+
 # ── list ──────────────────────────────────────────────────────────────────
 
 
@@ -673,3 +742,306 @@ def test_apply_order_deduplicates_and_appends_unranked_projects() -> None:
     assert apply_project_order(
         ["b", "c", "a"], ["a", "deleted", "a"], project_id=str, project_name=str
     ) == ["a", "b", "c"]
+
+
+# ── shares ────────────────────────────────────────────────────────────────
+
+
+def test_share_grants_member_access_until_revoked(store: SqlAlchemyProjectStore) -> None:
+    """A member reads and edits a shared project; only the owner manages shares or deletes."""
+    store.create(_uid("shared"), "Shared", "alice@example.com")
+    assert store.get(_uid("shared"), user_id="bob@example.com") is None
+
+    store.add_share(_uid("shared"), "bob@example.com", user_id="alice@example.com")
+    assert [p.id for p in store.list(user_id="bob@example.com")] == [_uid("shared")]
+    renamed = store.update(_uid("shared"), user_id="bob@example.com", name="Renamed")
+    assert renamed is not None and renamed.user_id == "alice@example.com"
+    with pytest.raises(OmnigentError) as denied:
+        store.add_share(_uid("shared"), "carol@example.com", user_id="bob@example.com")
+    assert denied.value.code == ErrorCode.FORBIDDEN
+    assert store.delete(_uid("shared"), user_id="bob@example.com") is False
+    assert store.get(_uid("shared"), user_id="carol@example.com") is None
+
+    assert store.remove_share(_uid("shared"), "bob@example.com", user_id="alice@example.com")
+    assert store.get(_uid("shared"), user_id="bob@example.com") is None
+    assert store.list_shares(_uid("shared"), user_id="alice@example.com") == []
+
+
+def test_a_share_matches_its_member_in_any_letter_case(store: SqlAlchemyProjectStore) -> None:
+    """A sign-in that differs from the typed address only in letter case is the same member."""
+    pid = _uid("cased")
+    store.create(pid, "Cased", "alice@example.com")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    signed_in = "Bob@Example.com"
+    assert store.get(pid, user_id=signed_in) is not None
+    assert [p.id for p in store.list(user_id=signed_in)] == [pid]
+
+    # Re-adding under another case updates the one share instead of adding a second.
+    store.add_share(pid, "BOB@example.com", user_id="alice@example.com", role="manager")
+    shares = store.list_shares(pid, user_id=signed_in)
+    assert [(share.user_id, share.role) for share in shares] == [("bob@example.com", "manager")]
+    invited = store.add_share(pid, "carol@example.com", user_id=signed_in)
+    assert invited.created_by == signed_in
+    demoted = store.set_share_role(pid, "Bob@example.com", "member", user_id="alice@example.com")
+    assert demoted.role == "member"
+
+    # The owner isn't a member under any case, and owner rights stay with the exact ID.
+    with pytest.raises(OmnigentError) as owner_again:
+        store.add_share(pid, "Alice@example.com", user_id="alice@example.com")
+    assert owner_again.value.code == ErrorCode.INVALID_INPUT
+    assert store.get(pid, user_id="Alice@example.com") is None
+    assert store.get(pid, user_id="bobby@example.com") is None
+
+    assert store.remove_share(pid, "BOB@EXAMPLE.COM", user_id="alice@example.com")
+    assert store.get(pid, user_id=signed_in) is None
+
+
+def test_older_shares_in_two_letter_cases_change_and_go_together(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """Shares saved before case-insensitive matching may name one person twice; both move."""
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    pid = _uid("twice")
+    store.create(pid, "Twice", "alice@example.com")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    with store._session("seed_case_variant_share") as session:
+        session.add(
+            SqlProjectShare(
+                workspace_id=current_workspace_id(),
+                project_id=pid,
+                user_id="Bob@example.com",
+                created_at=1,
+                created_by="alice@example.com",
+                role="member",
+            )
+        )
+        session.commit()
+
+    store.add_share(pid, "BOB@example.com", user_id="alice@example.com", role="manager")
+    roles = {
+        share.user_id: share.role for share in store.list_shares(pid, user_id="alice@example.com")
+    }
+    assert roles == {"bob@example.com": "manager", "Bob@example.com": "manager"}
+    store.set_share_role(pid, "bob@example.com", "member", user_id="alice@example.com")
+    roles = {
+        share.user_id: share.role for share in store.list_shares(pid, user_id="alice@example.com")
+    }
+    assert roles == {"bob@example.com": "member", "Bob@example.com": "member"}
+
+    assert store.remove_share(pid, "bob@example.com", user_id="alice@example.com")
+    assert store.list_shares(pid, user_id="alice@example.com") == []
+    for signed_in in ("bob@example.com", "Bob@example.com"):
+        assert store.get(pid, user_id=signed_in) is None
+
+
+def test_manager_invites_and_removes_members_but_not_managers(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """A Manager adds and removes ordinary members; roles and Managers stay owner-only."""
+    pid = _uid("managed")
+    store.create(pid, "Managed", "alice@example.com")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    assert store.list_shares(pid, user_id="bob@example.com")[0].role == "member"
+    # A member can't promote themselves, by re-invite or by role change.
+    for attempt in (
+        lambda: store.add_share(pid, "bob@example.com", user_id="bob@example.com", role="manager"),
+        lambda: store.set_share_role(pid, "bob@example.com", "manager", user_id="bob@example.com"),
+    ):
+        with pytest.raises(OmnigentError) as denied:
+            attempt()
+        assert denied.value.code == ErrorCode.FORBIDDEN
+
+    promoted = store.set_share_role(pid, "bob@example.com", "manager", user_id="alice@example.com")
+    assert promoted.role == "manager"
+    carol = store.add_share(pid, "carol@example.com", user_id="bob@example.com")
+    assert (carol.role, carol.created_by) == ("member", "bob@example.com")
+    assert store.get(pid, user_id="carol@example.com") is not None
+
+    for attempt in (
+        lambda: store.add_share(pid, "dan@example.com", user_id="bob@example.com", role="manager"),
+        lambda: store.set_share_role(
+            pid, "carol@example.com", "manager", user_id="bob@example.com"
+        ),
+        lambda: store.set_lead_charter(pid, user_id="bob@example.com", charter="Mine."),
+    ):
+        with pytest.raises(OmnigentError) as denied:
+            attempt()
+        assert denied.value.code == ErrorCode.FORBIDDEN
+    assert store.delete(pid, user_id="bob@example.com") is False
+
+    # A second Manager can't be removed by the first; members can.
+    store.add_share(pid, "erin@example.com", user_id="alice@example.com", role="manager")
+    with pytest.raises(OmnigentError) as denied:
+        store.remove_share(pid, "erin@example.com", user_id="bob@example.com")
+    assert denied.value.code == ErrorCode.FORBIDDEN
+    # Re-inviting a Manager as a member through a Manager changes nothing.
+    assert store.add_share(pid, "erin@example.com", user_id="bob@example.com").role == "manager"
+    assert store.remove_share(pid, "carol@example.com", user_id="bob@example.com")
+    assert store.get(pid, user_id="carol@example.com") is None
+
+    demoted = store.set_share_role(pid, "bob@example.com", "member", user_id="alice@example.com")
+    assert demoted.role == "member"
+    with pytest.raises(OmnigentError) as denied:
+        store.add_share(pid, "carol@example.com", user_id="bob@example.com")
+    assert denied.value.code == ErrorCode.FORBIDDEN
+
+
+def test_only_the_owner_changes_the_mandate(store: SqlAlchemyProjectStore) -> None:
+    """A member reads the mandate and may resend it unchanged, but never changes it."""
+    pid = _uid("mandated")
+    store.create(pid, "Mandated", "alice@example.com", mandate="Owner rules.")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    for attempt in ("Bob's rules.", ""):
+        with pytest.raises(OmnigentError) as denied:
+            store.update(pid, user_id="bob@example.com", mandate=attempt)
+        assert denied.value.code == ErrorCode.FORBIDDEN
+    kept = store.update(pid, user_id="bob@example.com", name="Renamed", mandate=" Owner rules. ")
+    assert kept is not None and (kept.name, kept.mandate) == ("Renamed", "Owner rules.")
+    owned = store.update(pid, user_id="alice@example.com", mandate="New rules.")
+    assert owned is not None and owned.mandate == "New rules."
+    # A product approver edits it and resolves proposals; other members can't resolve them.
+    store.add_share(pid, "carol@example.com", user_id="alice@example.com")
+    store.update(
+        pid, user_id="alice@example.com", config={"product_approvers": ["carol@example.com"]}
+    )
+    edited = store.update(pid, user_id="carol@example.com", mandate="Carol's rules.")
+    assert edited is not None and edited.mandate == "Carol's rules."
+    _, proposal = store.propose_mandate_addition(pid, "Add this.", user_id="alice@example.com")
+    with pytest.raises(OmnigentError) as denied:
+        store.resolve_mandate_proposal(pid, proposal.id, user_id="bob@example.com", accept=True)
+    assert denied.value.code == ErrorCode.FORBIDDEN
+    accepted = store.resolve_mandate_proposal(
+        pid, proposal.id, user_id="carol@example.com", accept=True
+    )
+    assert accepted is not None and "Add this." in (accepted.mandate or "")
+
+
+def test_members_edit_the_leads_session_defaults_but_only_the_owner_its_charter(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """The Lead's agent, model and effort are project defaults any person with access edits."""
+    store.create(_uid("lead"), "Lead project", "alice@example.com", config={"model": "old"})
+    store.add_share(_uid("lead"), "bob@example.com", user_id="alice@example.com")
+    edited = store.set_lead_session_defaults(
+        _uid("lead"), user_id="bob@example.com", values={"model": " m2 ", "effort": "high"}
+    )
+    assert edited is not None and (edited.config["model"], edited.config["effort"]) == (
+        "m2",
+        "high",
+    )
+    cleared = store.set_lead_session_defaults(
+        _uid("lead"), user_id="alice@example.com", values={"effort": None, "agent_id": ""}
+    )
+    assert (
+        cleared is not None and "effort" not in cleared.config and cleared.config["model"] == "m2"
+    )
+    assert (
+        store.set_lead_session_defaults(_uid("lead"), user_id="carol@example.com", values={})
+        is None
+    )
+    with pytest.raises(OmnigentError) as denied:
+        store.set_lead_charter(_uid("lead"), user_id="bob@example.com", charter="Mine.")
+    assert denied.value.code == ErrorCode.FORBIDDEN
+
+
+def test_deleting_a_role_or_its_project_removes_its_kpi_revisions(db_uri: str) -> None:
+    """Role KPI revisions go with their role and with their project."""
+    from omnigent.entities.project_kpi import ProjectKpi
+    from omnigent.stores.project_kpi_store import ProjectKpiStore
+
+    store = SqlAlchemyProjectStore(db_uri)
+    kpis = ProjectKpiStore(db_uri)
+    owner = "alice@example.com"
+    project = store.create(_uid("p1"), "Roles", owner)
+    kpi = ProjectKpi(name="N", metric="none", why="w", not_measured_reason="Survey.")
+    roles = [
+        store.create_identity(project.id, uuid.uuid4().hex, user_id=owner, name=name)
+        for name in ("PM", "Designer")
+    ]
+    for role in roles:
+        kpis.append(project.id, [kpi], user_id=owner, identity_id=role.id)
+
+    assert store.delete_identity(project.id, roles[0].id, user_id=owner)
+    assert kpis.current(project.id, user_id=owner, identity_id=roles[0].id) is None
+    assert kpis.current(project.id, user_id=owner, identity_id=roles[1].id) is not None
+    assert store.delete(project.id, user_id=owner)
+    recreated = store.create(project.id, "Roles", owner)
+    assert kpis.current(recreated.id, user_id=owner, identity_id=roles[1].id) is None
+
+
+def test_a_retired_roles_snapshot_survives_a_concurrent_config_save(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """Retiring saves the snapshot and drops the role in one write, and a config save
+    made from an earlier read keeps it, because the snapshot is server-owned."""
+    owner = "alice@example.com"
+    project = store.create(_uid("p1"), "Team", owner)
+    role_id = uuid.uuid4().hex
+    store.create_identity(project.id, role_id, user_id=owner, name="zz Designer")
+    stale = store.get(project.id, user_id=owner)
+    assert stale is not None
+
+    assert store.retire_identity(
+        project.id, role_id, {"id": role_id, "name": "zz Designer"}, user_id=owner
+    )
+    store.update(project.id, user_id=owner, config={**stale.config, "theme": "dark"})
+
+    saved = store.get(project.id, user_id=owner)
+    assert saved is not None
+    assert saved.retired_roles == {role_id: {"id": role_id, "name": "zz Designer"}}
+    assert saved.config == {"theme": "dark"}
+    assert [identity.id for identity in store.list_identities(project.id, user_id=owner)] == []
+
+    # A config save can't forge or clear it either.
+    store.update(project.id, user_id=owner, config={"_omnigent_retired_roles": {}})
+    assert store.get(project.id, user_id=owner).retired_roles != {}
+    assert store.drop_retired_role(project.id, role_id, user_id=owner)
+    assert store.get(project.id, user_id=owner).retired_roles == {}
+    assert not store.drop_retired_role(project.id, role_id, user_id=owner)
+
+
+def test_role_and_lead_changes_clear_the_kept_role_names(store: SqlAlchemyProjectStore) -> None:
+    """Ticket cards keep a project's role names until a role or the Lead changes.
+
+    Each such write clears them once it commits; a share change leaves them kept.
+    """
+    from omnigent.server.project_status_cache import project_status_cache
+
+    project = store.create(_uid("role-names"), "Role names", "alice@example.com")
+    owner = project.user_id
+
+    def kept_then_cleared(write) -> bool:
+        project_status_cache.invalidate(project.id, ("roles",))
+        project_status_cache.get_or_compute(project.id, "roles", None, lambda: "kept")
+        write()
+        return (
+            project_status_cache.get_or_compute(project.id, "roles", None, lambda: "read again")
+            != "kept"
+        )
+
+    role_id = uuid.uuid4().hex
+    assert kept_then_cleared(
+        lambda: store.create_identity(project.id, role_id, user_id=owner, name="Builder")
+    )
+    assert kept_then_cleared(
+        lambda: store.update_identity(project.id, role_id, user_id=owner, name="Shipper")
+    )
+    assert kept_then_cleared(
+        lambda: store.set_main_session(project.id, _uid("lead-1"), user_id=owner)
+    )
+    assert kept_then_cleared(
+        lambda: store.set_main_session(
+            project.id, _uid("lead-2"), user_id=owner, expected_main_session_id=_uid("lead-1")
+        )
+    )
+    assert kept_then_cleared(lambda: store.delete_identity(project.id, role_id, user_id=owner))
+    # A dashed id still names the same project.
+    dashed = str(uuid.UUID(project.id))
+    assert kept_then_cleared(
+        lambda: store.create_identity(dashed, uuid.uuid4().hex, user_id=owner, name="Reviewer")
+    )
+    assert not kept_then_cleared(
+        lambda: store.add_share(project.id, "bob@example.com", user_id=owner)
+    )
+    project_status_cache.invalidate(project.id, ("roles",))

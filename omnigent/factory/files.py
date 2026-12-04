@@ -97,7 +97,7 @@ def files_scope(project_id: str) -> str:
 
 def content_path(project_id: str, file_id: str) -> str:
     """The relative URL of a project file's bytes."""
-    return f"/v1/projects/{project_id}/files/{file_id}/content"
+    return f"/v1/projects/{project_id}/factory/files/{file_id}/content"
 
 
 def upload_type(filename: str, declared: str | None) -> tuple[str, int]:

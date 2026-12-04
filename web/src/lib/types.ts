@@ -204,6 +204,8 @@ export type SessionEventInput =
   | { type: "interrupt"; data?: Record<string, unknown> }
   | { type: "stop_session"; data?: Record<string, unknown> }
   | { type: "retry_session"; data?: Record<string, unknown> }
+  | { type: "reload_tools"; data?: Record<string, unknown> }
+  | { type: "rollover_orchestrator"; data?: { notes?: string } }
   | { type: "slash_command"; data: { kind: "skill"; name: string; arguments: string } }
   | { type: string; data: Record<string, unknown> };
 
@@ -297,6 +299,8 @@ export interface Session {
   family?: SessionFamily | null;
   sandboxProfile?: SandboxProfile | null;
   projectId?: string | null;
+  /** Whether this session is its project's Lead. */
+  projectMainSession?: boolean;
   /**
    * The session whose Workspace rail lists this one as a side chat; `null` for
    * anything else, including side chats from before the rail was server-listed.

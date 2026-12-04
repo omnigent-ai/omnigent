@@ -133,6 +133,11 @@ export function useRunnerHealth(
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
+      if (scheduled && document.visibilityState === "hidden") {
+        // A hidden tab doesn't poll; it checks again on its next turn once shown.
+        timer = setTimeout(() => void poll(true), nextDelayMs);
+        return;
+      }
       let success = false;
       try {
         const param = ids.join(",");

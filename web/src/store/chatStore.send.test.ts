@@ -4,7 +4,9 @@ import type { ErrorBlock, UserMessageBlock } from "@/lib/blocks";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { latestActivityErrorState } from "@/lib/sessionError";
+import { SERVER_RESTART_MESSAGE } from "@/lib/serverRestart";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
+import { toast } from "sonner";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   committedItemProvesDelivery,
@@ -1829,7 +1831,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     const stableId = draft?.stableId;
     expect(stableId).toBeTruthy();
     expect(errorCards()).toEqual([
-      expect.objectContaining({ message: "Failed to fetch", unansweredSend: { stableId } }),
+      expect.objectContaining({ message: SERVER_RESTART_MESSAGE, unansweredSend: { stableId } }),
     ]);
 
     handleSessionEvent({
@@ -1881,7 +1883,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     await useChatStore.getState().send("file a single PR", "agent_xyz");
     expect(errorCards()).toEqual([
       expect.objectContaining({
-        message: "Load failed",
+        message: SERVER_RESTART_MESSAGE,
         unansweredSend: { stableId: expect.any(String), text: "file a single PR" },
       }),
     ]);
@@ -2420,5 +2422,45 @@ describe("chatStore — stop", () => {
   it("no-op when no session is bound", () => {
     useChatStore.getState().stop();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("chatStore — queue full", () => {
+  it("says at the composer that a session's queue is full", async () => {
+    // The card lands above up to 100 queued bubbles, where the sender can't see it.
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      status: "idle",
+      sessionStatus: "running",
+      blocks: [],
+      pendingUserMessages: [],
+    });
+    const full =
+      "This session's queue is full: 100 messages are already waiting to be delivered. " +
+      "Wait for it to catch up, or press Stop to clear the queue, then send again.";
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+        return mockResponse(
+          { error: { code: "queue_full", message: full } },
+          { ok: false, status: 409 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const toastError = vi.spyOn(toast, "error");
+    onTestFinished(() => toastError.mockRestore());
+
+    await useChatStore.getState().send("hi", "agent_xyz");
+
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(full, { duration: 10_000 });
+    expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toMatchObject([
+      { code: "queue_full", message: full },
+    ]);
+    // Refused, so the typed text goes back to the composer.
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({
+      conversationId: "conv_existing",
+      text: "hi",
+    });
   });
 });

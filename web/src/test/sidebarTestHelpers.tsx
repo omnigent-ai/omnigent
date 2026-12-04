@@ -25,6 +25,8 @@ export function renderSidebar(
     routing?: RoutingApi;
     /** Match `route` against this path, as the app's routes do, so the sidebar reads its params. */
     routePattern?: string;
+    /** Alias of `routePattern`, for callers that name the route pattern `path`. */
+    path?: string;
     dragProgress?: number | null;
     features?: Record<string, boolean>;
     info?: ServerInfo;
@@ -37,6 +39,7 @@ export function renderSidebar(
     props.info ??
     (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");
   const onClose = props.onClose ?? vi.fn();
+  const routePattern = props.routePattern ?? props.path;
   const Router = props.browserHistory ? BrowserRouter : MemoryRouter;
   const routerProps = props.browserHistory
     ? { basename: getBasePath() || undefined }
@@ -47,10 +50,10 @@ export function renderSidebar(
         <SidebarDataProvider>
           <TooltipProvider>
             <Router {...routerProps}>
-              {props.routePattern ? (
+              {routePattern ? (
                 <Routes>
                   <Route
-                    path={props.routePattern}
+                    path={routePattern}
                     element={
                       <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
                     }

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Sequence
 
 from fastapi import Request
 
@@ -35,6 +36,7 @@ from omnigent.server.auth import (
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
+    acts_as_admin,
     check_session_access,
     project_level,
     resolved_allows,
@@ -217,6 +219,72 @@ async def require_access(
         permission_store,
         conversation_store,
     )
+
+
+def can_access_loaded_session(
+    user_id: str | None,
+    conversation: Conversation,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    *,
+    user_is_admin: bool | None = None,
+) -> bool:
+    """Whether :func:`require_access` would pass, for a session row already loaded.
+
+    Synchronous, so a caller checking many sessions runs them in one worker thread.
+    """
+    if permission_store is None:
+        return True
+    if user_id is None:
+        return False
+    return check_session_access(
+        user_id,
+        conversation.id,
+        required_level,
+        permission_store,
+        conversation_store,
+        conversation=conversation,
+        user_is_admin=user_is_admin,
+    )
+
+
+def accessible_loaded_sessions(
+    user_id: str | None,
+    conversations: Sequence[Conversation],
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    *,
+    user_is_admin: bool | None = None,
+) -> set[str]:
+    """IDs of the loaded *conversations* :func:`can_access_loaded_session` allows.
+
+    The same decision per session, with the grants of every top-level session
+    read in one batch. A sub-agent is still checked through its parent.
+    """
+    if permission_store is None:
+        return {conversation.id for conversation in conversations}
+    if user_id is None:
+        return set()
+    if user_is_admin is None:
+        user_is_admin = acts_as_admin(user_id, permission_store)
+    if user_is_admin:
+        return {conversation.id for conversation in conversations}
+    top_level = [c.id for c in conversations if c.parent_conversation_id is None]
+    allowed = permission_store.accessible_sessions(user_id, top_level, required_level)
+    for conversation in conversations:
+        if conversation.parent_conversation_id is not None and check_session_access(
+            user_id,
+            conversation.id,
+            required_level,
+            permission_store,
+            conversation_store,
+            conversation=conversation,
+            user_is_admin=user_is_admin,
+        ):
+            allowed.add(conversation.id)
+    return allowed
 
 
 def _get_permission_level_sync(

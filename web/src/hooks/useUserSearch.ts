@@ -13,6 +13,8 @@ import { useQuery } from "@tanstack/react-query";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 
 const DEBOUNCE_MS = 300;
+// One empty list, so a field without results keeps the same suggestions between renders.
+const NO_SUGGESTIONS: UserSuggestion[] = [];
 
 interface UseUserSearchResult {
   suggestions: UserSuggestion[];
@@ -41,7 +43,7 @@ export function useUserSearch(query: string): UseUserSearchResult {
   });
 
   return {
-    suggestions: data ?? [],
+    suggestions: data ?? NO_SUGGESTIONS,
     isLoading: enabled && isFetching,
     enabled: !!searchUsers,
   };

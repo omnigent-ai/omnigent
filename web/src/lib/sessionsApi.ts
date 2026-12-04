@@ -23,6 +23,7 @@ import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentT
 import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
+import { isGatewayStatus, notifyServerRestart, serverRestartMessage } from "@/lib/serverRestart";
 import type {
   BackgroundTaskInfo,
   ModelUsage,
@@ -180,6 +181,8 @@ interface SessionResponseWire {
   title?: string | null;
   labels?: Record<string, string>;
   project_id?: string | null;
+  /** Whether this session is its project's Lead. */
+  project_main_session?: boolean;
   /** The session whose Workspace rail lists this one as a side chat. */
   side_chat_parent_id?: string | null;
   /** Whether the viewer may start side chats here; absent from older servers. */
@@ -403,6 +406,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     title: wire.title ?? null,
     labels: wire.labels,
     projectId: wire.project_id ?? null,
+    projectMainSession: wire.project_main_session ?? false,
     sideChatParentId: wire.side_chat_parent_id ?? null,
     sideChatAllowed: wire.side_chat_allowed ?? null,
     workspace: wire.workspace ?? null,
@@ -524,6 +528,7 @@ export function parseRetryAfterMs(value: string | null, now: number = Date.now()
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
+  let appMessage = false;
   try {
     const body = (await res.json()) as {
       error?: { code?: string; message?: string };
@@ -536,10 +541,16 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     if (body.error?.message) message = body.error.message;
     else if (typeof body.detail === "string" && body.detail) message = body.detail;
     else if (typeof body.message === "string" && body.message) message = body.message;
+    appMessage = message !== `${res.status} ${res.statusText}`.trim();
     if (body.error?.code) code = body.error.code;
     else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
   } catch {
     // Non-JSON / empty body — keep the status-line fallback.
+  }
+  // A gateway error with no message of the app's own means the app is restarting.
+  if (isGatewayStatus(res.status) && !appMessage && code === null) {
+    message = serverRestartMessage(res.status);
+    notifyServerRestart();
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
@@ -957,6 +968,11 @@ export async function createBundledSession(
     sandbox_profile_revision?: string;
     project_id?: string;
     sibling_source_id?: string;
+    project_main_session?: boolean;
+    expected_main_session_id?: string | null;
+    title?: string;
+    model_override?: string;
+    reasoning_effort?: string;
     labels?: Record<string, string>;
     initial_input?: SessionEventInput;
     terminal_launch_args?: string[];
@@ -964,6 +980,7 @@ export async function createBundledSession(
     mcp_registry_services?: string[];
   } = {},
   initialFiles: File[] = [],
+  options: { idempotencyKey?: string } = {},
 ): Promise<{ id: string; agentId?: string }> {
   const form = new FormData();
   form.append("metadata", JSON.stringify(metadata));
@@ -975,12 +992,12 @@ export async function createBundledSession(
       "X-Omnigent-Client": getClientSurface(),
       ...backgroundSessionTitlesRequestHeaders(),
       ...timezoneRequestHeaders(),
+      ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
     },
     body: form,
   });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Failed to create bundled session: ${res.status} ${text}`);
+    throw await apiErrorFromResponse(res);
   }
   // The multipart response uses `session_id` (CreatedSessionResponse),
   // while the JSON path uses `id` (SessionResponse). Normalize to `id`
@@ -1844,6 +1861,8 @@ function isNestedSessionItem(item: SessionItem): item is NestedSessionItem {
 
 /** The server's ErrorCode.HOST_OFFLINE: a held send whose host is offline. */
 export const HOST_OFFLINE_CODE = "host_offline";
+/** The server's ErrorCode.QUEUE_FULL: the session already holds the most queued messages. */
+export const QUEUE_FULL_CODE = "queue_full";
 /** A request answered by a sign-in page instead of the API. */
 export const SIGN_IN_EXPIRED_CODE = "sign_in_expired";
 
@@ -1950,6 +1969,22 @@ export function stopSession(sessionId: string): Promise<PostEventResponse> {
   return postEvent(sessionId, { type: "stop_session", data: {} });
 }
 
+/**
+ * Restart the session's runner once it is idle so it loads the current tools.
+ * The server waits for a running turn and queued input; the conversation is kept.
+ */
+export function reloadSessionTools(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "reload_tools", data: {} });
+}
+
+/**
+ * Hand a project orchestrator over to a fresh session once it is idle. The old
+ * session is archived as read-only history and messages to it are forwarded.
+ */
+export function rolloverOrchestrator(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "rollover_orchestrator", data: {} });
+}
+
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
 export function sendUserMessage(
   sessionId: string,
@@ -1961,6 +1996,34 @@ export function sendUserMessage(
     data: { role: "user", content: [{ type: "input_text", text }] },
     ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}),
   });
+}
+
+function failedInputPath(sessionId: string, pendingId: string): string {
+  return `/v1/sessions/${encodeURIComponent(sessionId)}/failed-inputs/${encodeURIComponent(pendingId)}`;
+}
+
+/**
+ * Send one undelivered message again, behind anything still queued.
+ *
+ * @returns `false` when it was no longer undelivered (another client acted on it).
+ */
+export async function retryFailedInput(sessionId: string, pendingId: string): Promise<boolean> {
+  const res = await authenticatedFetch(`${failedInputPath(sessionId, pendingId)}/retry`, {
+    method: "POST",
+  });
+  return (await readJsonOrThrow<{ changed: boolean }>(res)).changed;
+}
+
+/**
+ * Remove one undelivered message without sending it.
+ *
+ * @returns `false` when it was no longer undelivered (another client acted on it).
+ */
+export async function dismissFailedInput(sessionId: string, pendingId: string): Promise<boolean> {
+  const res = await authenticatedFetch(failedInputPath(sessionId, pendingId), {
+    method: "DELETE",
+  });
+  return (await readJsonOrThrow<{ changed: boolean }>(res)).changed;
 }
 
 /** Reconnect or relaunch the existing runner without replaying user input. */

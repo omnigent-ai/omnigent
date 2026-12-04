@@ -22,6 +22,8 @@ from omnigent.process_logging import data_dir
 
 LAUNCHD_LABEL = "ai.omnigent.host"
 SYSTEMD_UNIT = "omnigent-host.service"
+# A user's ``systemd --user`` manager starts at boot only while this marks them lingering.
+SYSTEMD_LINGER_DIR = Path("/var/lib/systemd/linger")
 # launchctl bootout returns before the job is gone; poll for the unload to land.
 _LAUNCHD_UNLOAD_TIMEOUT = 10.0
 _LAUNCHD_UNLOAD_POLL_INTERVAL = 0.2
@@ -320,6 +322,30 @@ def _forget_service(service: HostService) -> None:
         raise HostServiceError(
             f"The service was disabled, but its uninstall record could not be updated: {exc}"
         ) from exc
+
+
+def starts_at_boot() -> bool | None:
+    """Whether a per-user service starts this host without anyone logging in.
+
+    On Linux that is an enabled ``systemd --user`` unit (``omni host enable``)
+    plus linger for the user (``loginctl enable-linger``); without linger the
+    user manager, and so the host, starts only at login. On macOS a launch agent
+    starts it at login, not at boot, which counts as ``True`` here: the machine
+    is one someone logs into. ``None`` on other platforms or when it can't be read.
+    """
+    try:
+        service = _service_for_current_platform()
+    except HostServiceError:
+        return None
+    try:
+        if service.kind == "launchd":
+            return service.path.exists()
+        wants = service.path.parent / "default.target.wants" / SYSTEMD_UNIT
+        user = os.environ.get("USER") or Path.home().name
+        linger = SYSTEMD_LINGER_DIR / user
+        return service.path.exists() and wants.exists() and linger.exists()
+    except OSError:
+        return None
 
 
 def validate_user_host_service(

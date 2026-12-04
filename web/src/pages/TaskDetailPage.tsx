@@ -105,6 +105,7 @@ import { DEFAULT_RUN_HISTORY_DAYS } from "@/lib/runHistory";
 import { groupRunsBySession } from "@/lib/runSessionGroups";
 import {
   describeRunFailure,
+  describeCatchUp,
   describeSchedule,
   formatNextRunAt,
   formatRunDuration,
@@ -778,6 +779,13 @@ function TaskDetail({ taskId }: { taskId: string }) {
                 testId="task-detail-overlap"
               />
             )}
+            {task.executionTarget === "connected_host" && (
+              <ConfigField
+                label="Missed runs"
+                value={describeCatchUp(task.catchUpWindowSeconds)}
+                testId="task-detail-catch-up"
+              />
+            )}
           </dl>
           {task.sessionMode === "continue" && task.sessionId && (
             <p className="mt-3 text-xs text-muted-foreground">
@@ -1041,6 +1049,8 @@ function RunRow({
   pullRequests?: readonly ScheduledTaskRunPullRequest[];
 }) {
   const timestamp = formatRunTimestamp(run.firedAt ?? run.scheduledAt, now);
+  // When the firing a catch-up run stands in for was due.
+  const caughtUp = formatRunTimestamp(run.caughtUpScheduledAt, now);
   // A workflow run's tasks, as the workflow's page shows them.
   const working = useSessionWorking(
     steps?.isCurrent === true ? run.conversationId : null,
@@ -1141,6 +1151,11 @@ function RunRow({
             <span className="text-xs text-muted-foreground" data-testid="run-cost">
               {formatSessionCostUsd(run.sessionCostUsd)}
               {inFlightLabel !== undefined && " so far"}
+            </span>
+          )}
+          {run.trigger === "catch_up" && (
+            <span className="text-xs text-muted-foreground" data-testid="run-catch-up">
+              {caughtUp ? `Catch-up for the run due ${caughtUp}` : "Catch-up"}
             </span>
           )}
           {inFlightLabel && !(run.conversationPendingApprovals ?? 0) && (

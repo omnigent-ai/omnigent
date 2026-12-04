@@ -488,3 +488,27 @@ def test_service_entry_local_mode_does_not_wait(monkeypatch: pytest.MonkeyPatch)
 
     assert service_entry.main() == 0
     assert hosts == [["host", "--server", "", "--non-interactive"]]
+
+
+def test_starts_at_boot_needs_an_enabled_unit_and_linger_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("USER", "dev")
+    monkeypatch.setattr(service, "SYSTEMD_LINGER_DIR", tmp_path / "linger")
+    unit_dir = tmp_path / "config" / "systemd" / "user"
+    assert service.starts_at_boot() is False  # no unit at all
+    unit_dir.mkdir(parents=True)
+    (unit_dir / service.SYSTEMD_UNIT).write_text("[Unit]\n")
+    (unit_dir / "default.target.wants").mkdir()
+    (unit_dir / "default.target.wants" / service.SYSTEMD_UNIT).write_text("")
+    assert service.starts_at_boot() is False  # enabled, but starts only at login
+    (tmp_path / "linger").mkdir()
+    (tmp_path / "linger" / "dev").write_text("")
+    assert service.starts_at_boot() is True
+
+
+def test_starts_at_boot_is_unknown_off_macos_and_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(service.platform, "system", lambda: "Windows")
+    assert service.starts_at_boot() is None

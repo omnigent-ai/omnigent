@@ -14,6 +14,7 @@ Covers public utilities NOT already tested in test_utils.py:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -926,3 +927,105 @@ class TestTimestampHelpers:
     def test_utc_day_format(self) -> None:
         result = utc_day(now_epoch())
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", result)
+
+
+# ── slow statement log ────────────────────────────────
+
+
+class TestSlowStatementLog:
+    """Statements over the threshold are logged by query name, never with their values."""
+
+    @pytest.fixture
+    def slow_log(self, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Engine:
+        from omnigent.db import utils
+
+        # Every statement counts as slow, without making any statement slow.
+        monkeypatch.setattr(utils, "_slow_statement_s", 1e-9)
+        engine = get_or_create_engine(db_uri)
+        utils._install_slow_statement_log(engine)
+        monkeypatch.setattr(utils, "_slow_statement_reports", {})
+        return engine
+
+    def test_a_slow_statement_is_logged_by_query_name_without_its_values(
+        self, slow_log: Engine, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+        with caplog.at_level("WARNING", logger="omnigent.db.utils"):
+            with managed("find_user") as session:
+                session.execute(select(SqlUser).where(SqlUser.id == "secret-user-id-value")).all()
+                session.execute(select(SqlUser).where(SqlUser.id == "another")).all()
+
+        slow = [
+            r.getMessage() for r in caplog.records if "Slow database statement" in r.getMessage()
+        ]
+        assert slow, "a statement over the threshold is reported"
+        assert "omnigent.test.find_user" in slow[0] and "SELECT" in slow[0]
+        assert all("secret-user-id-value" not in line for line in slow)
+        # The same query name reports at most once per window.
+        assert len([line for line in slow if "omnigent.test.find_user" in line]) == 1
+
+    def test_a_failing_statement_is_reported_as_failed(
+        self, slow_log: Engine, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+        with caplog.at_level("WARNING", logger="omnigent.db.utils"):
+            with pytest.raises(OperationalError):
+                with managed("broken_query") as session:
+                    session.execute(text("SELECT * FROM no_such_table"))
+
+        assert any(
+            "Slow database statement (failed)" in r.getMessage()
+            and "omnigent.test.broken_query" in r.getMessage()
+            for r in caplog.records
+        )
+
+    async def test_a_tally_counts_statements_in_worker_threads_and_nothing_outside(
+        self, slow_log: Engine
+    ) -> None:
+        from omnigent.db.utils import tally_statements
+
+        managed = make_named_managed_session_maker(slow_log, query_name_prefix="omnigent.test")
+
+        def read() -> None:
+            with managed("find_user") as session:
+                session.execute(select(SqlUser).where(SqlUser.id == "someone")).all()
+
+        with tally_statements() as one:
+            read()
+        read()  # outside any tally
+        with tally_statements() as both:
+            read()
+            await asyncio.to_thread(read)
+        assert one is not None and both is not None and one.statements > 0
+        assert both.statements == 2 * one.statements and both.seconds > 0
+
+    def test_no_tally_when_statements_are_not_timed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from omnigent.db import utils
+
+        monkeypatch.setattr(utils, "_slow_statement_s", 0.0)
+        with utils.tally_statements() as tally:
+            assert tally is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [(None, 1.0), ("2.5", 2.5), ("0", 0.0), ("x", 1.0)]
+    )
+    def test_the_threshold_comes_from_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: float
+    ) -> None:
+        from omnigent.db import utils
+
+        if raw is None:
+            monkeypatch.delenv(utils.SLOW_STATEMENT_ENV, raising=False)
+        else:
+            monkeypatch.setenv(utils.SLOW_STATEMENT_ENV, raw)
+        assert utils._slow_statement_threshold_s() == expected
+
+    def test_a_zero_threshold_installs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from omnigent.db import utils
+
+        monkeypatch.setattr(utils, "_slow_statement_s", 0.0)
+        engine = create_plain_engine(f"sqlite:///{tmp_path / 'off.db'}")
+        utils._install_slow_statement_log(engine)
+        assert not event.contains(engine, "before_cursor_execute", utils._note_statement_start)

@@ -69,10 +69,11 @@ function actionId(
   return `inbox-${kind}:${JSON.stringify([entry.key, target, version])}`;
 }
 
-/** The card's ⌘K actions, as its buttons offer them; suggestions offer none here. */
+/** The card's ⌘K actions, as its buttons offer them; suggestions and tickets offer none here. */
 export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): InboxCardAction[] {
   switch (entry.kind) {
     case "suggestion":
+    case "ticket":
       return [];
     case "automation": {
       const { item } = entry;

@@ -524,3 +524,15 @@ def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         assert not factory_enabled(Failing())
     assert "factory gate failed" in caplog.text
+
+
+def test_a_feature_turned_off_by_name_is_told_apart_from_off_by_default() -> None:
+    from omnigent.server.feature_flags import Feature
+
+    default = resolve_feature_flags({})
+    killed = resolve_feature_flags({FEATURES_ENV_VAR: "-memory"})
+
+    assert not default.enabled(Feature.MEMORY) and not killed.enabled(Feature.MEMORY)
+    # A deployment can tell the two apart; project memory currently ignores both.
+    assert not default.explicitly_disabled(Feature.MEMORY)
+    assert killed.explicitly_disabled(Feature.MEMORY)

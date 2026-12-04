@@ -86,7 +86,7 @@ async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_sessi
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    identities = f"/v1/projects/{project_id}/identities"
+    identities = f"/v1/projects/{project_id}/factory/identities"
     for agent_id in (BYPASS_AGENT_ID, YOLO_AGENT_ID):
         overrides = {"agent_id": agent_id}
         patched = await client.patch(
@@ -167,7 +167,7 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
         assert runs(usable) == usable
     for unusable in (elsewhere, bobs, copy, uuid.uuid4().hex, "not-an-agent-id"):
         refused = await client.patch(
-            f"/v1/projects/{project_id}/identities/{identity_id}",
+            f"/v1/projects/{project_id}/factory/identities/{identity_id}",
             json={"agent_id": unusable},
             headers=HEADERS,
         )
@@ -183,7 +183,7 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     # A fresh role session runs the agent its identity names, not the project's, even
     # though other sessions already use that agent.
     made = await client.post(
-        f"/v1/projects/{project_id}/identities",
+        f"/v1/projects/{project_id}/factory/identities",
         json={"name": "Tester", "agent_id": used},
         headers=HEADERS,
     )
@@ -223,7 +223,7 @@ async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
     personal_list = SqlAlchemyAgentStore(db_uri).list_user_agents(ALICE).data
     assert {agent.id for agent in personal_list} == {personal, copy["id"]}
     used = await client.patch(
-        f"/v1/projects/{project_id}/identities/{identity_id}",
+        f"/v1/projects/{project_id}/factory/identities/{identity_id}",
         json={"agent_id": copy["id"]},
         headers=HEADERS,
     )

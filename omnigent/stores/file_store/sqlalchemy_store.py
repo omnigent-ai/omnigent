@@ -6,7 +6,7 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import and_, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
@@ -302,6 +302,108 @@ class SqlAlchemyFileStore(FileStore):
                 last_id=entities[-1].id if entities else None,
                 has_more=has_more,
             )
+
+    def list_by_metadata(
+        self,
+        key: str,
+        value: str,
+        limit: int = 200,
+        *,
+        containing: builtins.list[str] | None = None,
+        excluding: builtins.list[str] | None = None,
+        after: str | None = None,
+    ) -> builtins.list[StoredFile]:
+        """Return unscoped files whose ``source_metadata[key] == value``, newest first."""
+        # source_metadata is JSON text; narrow in SQL, then confirm exactly in Python.
+        needle = json.dumps(value)
+        with self._session("list_files_by_metadata") as session:
+            conditions = [
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.session_id.is_(None),
+                SqlFile.source_metadata.contains(needle),
+                *(SqlFile.source_metadata.contains(text) for text in containing or ()),
+                *(~SqlFile.source_metadata.contains(text) for text in excluding or ()),
+            ]
+            if after:
+                # Older than the cursor file, in the same newest-first order.
+                cursor_time = (
+                    select(SqlFile.created_at)
+                    .where(SqlFile.workspace_id == current_workspace_id(), SqlFile.id == after)
+                    .scalar_subquery()
+                )
+                conditions.append(
+                    or_(
+                        SqlFile.created_at < cursor_time,
+                        and_(SqlFile.created_at == cursor_time, SqlFile.id < after),
+                    )
+                )
+            stmt = (
+                select(SqlFile)
+                .where(*conditions)
+                .order_by(desc(SqlFile.created_at), desc(SqlFile.id))
+                .limit(limit * 2)
+            )
+            rows = [_to_entity(row) for row in session.execute(stmt).scalars().all()]
+        return [row for row in rows if (row.source_metadata or {}).get(key) == value][:limit]
+
+    def replace_content(
+        self,
+        file_id: str,
+        *,
+        blob_key: str,
+        bytes: int,
+        content_type: str | None,
+        filename: str,
+        source_metadata: dict[str, Any] | None,
+    ) -> StoredFile | None:
+        """
+        Point an existing file row at new bytes, keeping its id and created time.
+
+        :param file_id: The row to update.
+        :param blob_key: Artifact-store key already holding the new bytes.
+        :param bytes: New size in bytes.
+        :param content_type: New MIME type.
+        :param filename: New original filename.
+        :param source_metadata: Replacement metadata dict.
+        :returns: The updated file, or ``None`` when no such row exists.
+        """
+        encoded_metadata = json.dumps(source_metadata) if source_metadata is not None else None
+
+        def write(session: Session) -> StoredFile | None:
+            with query_name_scope("omnigent.file_store.select_file_by_id"):
+                row = session.get(SqlFile, (current_workspace_id(), file_id))
+            if not row:
+                return None
+            row.blob_key = blob_key
+            row.bytes = bytes
+            row.content_type = content_type
+            row.filename = filename
+            row.source_metadata = encoded_metadata
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "replace_file_content", write)
+
+    def update_metadata(
+        self,
+        file_id: str,
+        *,
+        source_metadata: dict[str, Any],
+        filename: str | None = None,
+    ) -> StoredFile | None:
+        """Replace a file row's metadata (and optionally its filename), keeping its bytes."""
+        encoded_metadata = json.dumps(source_metadata)
+
+        def write(session: Session) -> StoredFile | None:
+            with query_name_scope("omnigent.file_store.select_file_by_id"):
+                row = session.get(SqlFile, (current_workspace_id(), file_id))
+            if not row:
+                return None
+            row.source_metadata = encoded_metadata
+            if filename is not None:
+                row.filename = filename
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "update_file_metadata", write)
 
     def delete(
         self,

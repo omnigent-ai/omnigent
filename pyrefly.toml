@@ -15,7 +15,8 @@ python-version = "3.12"
 # check the same on a Mac.
 python-platform = "linux"
 
-search-path = ["."]
+# The SDK's own directory, so its modules resolve in any checkout or worktree.
+search-path = [".", "sdks/python-client"]
 
 disable-search-path-heuristics = true
 

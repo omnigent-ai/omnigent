@@ -388,6 +388,20 @@ describe("ErrorBanner", () => {
     useChatStore.setState({ conversationId: null });
   });
 
+  it("titles a full-queue refusal and shows what to do without expanding it", () => {
+    render(
+      <ErrorBanner
+        message="This session's queue is full: 100 messages are already waiting to be delivered. Wait for it to catch up, or press Stop to clear the queue, then send again."
+        source=""
+        code="queue_full"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent("This session's queue is full");
+    expect(screen.getByTestId("error-notice-body")).toHaveTextContent(
+      "press Stop to clear the queue",
+    );
+  });
+
   it("shows a completed sign-in notice's line without expanding it", () => {
     render(
       <ErrorBanner
@@ -524,6 +538,34 @@ describe("ErrorBanner", () => {
     expect(screen.getByTestId("error-headline")).toHaveTextContent(
       "Message not delivered. Try sending it again.",
     );
+  });
+
+  it("titles a message lost to a restart plainly instead of 'Something went wrong'", () => {
+    render(
+      <ErrorBanner
+        message="The runner did not confirm this message within 10 minutes."
+        source="execution"
+        code="startup_input_failed"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "This message wasn't delivered after a restart. Send it again.",
+    );
+    expect(screen.getByTestId("error-headline")).not.toHaveTextContent("Something went wrong");
+  });
+
+  it("titles a send lost to a restarting server with the restart message", () => {
+    render(
+      <ErrorBanner
+        message="Omnigent is restarting. Your session will resume shortly. (HTTP 502)"
+        source=""
+        code="server_restarting"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "Omnigent is restarting. Your session will resume shortly.",
+    );
+    expect(screen.getByTestId("error-headline")).not.toHaveTextContent("Something went wrong");
   });
 
   it("dismisses only the visible banner", () => {

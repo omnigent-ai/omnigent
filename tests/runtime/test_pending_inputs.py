@@ -279,6 +279,20 @@ def test_resolve_oldest_drains_fifo_and_returns_entry() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_resolve_oldest_only_if_alone_guesses_a_lone_entry_only() -> None:
+    """With several entries queued and ``only_if_alone``, no entry is guessed by position;
+    a lone entry still is, and the default keeps the oldest-first guess."""
+    first = pending_inputs.record("conv_a", [_text_block("first")])
+    second = pending_inputs.record("conv_a", [_text_block("second")])
+    assert pending_inputs.resolve_oldest("conv_a", only_if_alone=True) is None
+    assert {e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")} == {first, second}
+    pending_inputs.resolve("conv_a", second)
+    assert pending_inputs.resolve_oldest("conv_a", only_if_alone=True).pending_id == first  # type: ignore[union-attr]
+    third = pending_inputs.record("conv_a", [_text_block("third")])
+    pending_inputs.record("conv_a", [_text_block("fourth")])
+    assert pending_inputs.resolve_oldest("conv_a").pending_id == third  # type: ignore[union-attr]
+
+
 def test_resolve_oldest_returns_none_when_empty() -> None:
     """
     Draining with nothing pending returns ``None``.
@@ -1351,3 +1365,90 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+@pytest.fixture
+def told() -> Iterator[list[pending_inputs.UndeliveredMessage]]:
+    """Record the notices a sender would get, on a clean index."""
+    pending_inputs.reset_for_tests()
+    messages: list[pending_inputs.UndeliveredMessage] = []
+    pending_inputs.set_undelivered_listener(messages.append)
+    yield messages
+    pending_inputs.set_undelivered_listener(None)
+    pending_inputs.reset_for_tests()
+
+
+def test_a_sender_can_follow_its_message_from_queued_to_delivered(
+    told: list[pending_inputs.UndeliveredMessage],
+) -> None:
+    pending_id = pending_inputs.record("conv_target", [{"type": "input_text", "text": "hi"}])
+    pending_inputs.note_sender("conv_target", pending_id, "conv_sender", "owner@example.com")
+
+    assert pending_inputs.delivery_status("conv_target", pending_id) == {
+        "status": "queued",
+        "stage": "server_queued",
+    }
+    pending_inputs.resolve("conv_target", pending_id)
+    pending_inputs.record_outcome("conv_target", pending_id, pending_inputs.DELIVERED)
+
+    assert pending_inputs.delivery_status("conv_target", pending_id)["status"] == "delivered"
+    assert pending_inputs.delivery_status("conv_target", "pending_" + "0" * 32) == {
+        "status": "unknown"
+    }
+    assert told == []
+
+
+def test_a_lost_message_tells_its_sender_once(
+    told: list[pending_inputs.UndeliveredMessage],
+) -> None:
+    pending_inputs.note_sender("conv_target", "pending_a", "conv_sender", "owner@example.com")
+
+    pending_inputs.record_outcome("conv_target", "pending_a", pending_inputs.NOT_DELIVERED, "x")
+    pending_inputs.record_outcome("conv_target", "pending_a", pending_inputs.NOT_DELIVERED, "x")
+
+    assert told == [
+        pending_inputs.UndeliveredMessage(
+            conversation_id="conv_target",
+            pending_id="pending_a",
+            sender_session_id="conv_sender",
+            sender_user_id="owner@example.com",
+            reason="x",
+        )
+    ]
+    status = pending_inputs.delivery_status("conv_target", "pending_a")
+    assert (status["status"], status["reason"]) == ("not_delivered", "x")
+
+
+def test_a_loss_settled_before_the_send_returned_still_reaches_the_sender(
+    told: list[pending_inputs.UndeliveredMessage],
+) -> None:
+    """The failure can be reported before the route records who sent the message."""
+    pending_inputs.record_outcome("conv_target", "pending_a", pending_inputs.NOT_DELIVERED)
+
+    pending_inputs.note_sender("conv_target", "pending_a", "conv_sender", None)
+
+    assert [message.sender_session_id for message in told] == ["conv_sender"]
+
+
+def test_a_message_from_a_person_settles_without_a_notice(
+    told: list[pending_inputs.UndeliveredMessage],
+) -> None:
+    pending_inputs.record_outcome("conv_target", "pending_a", pending_inputs.NOT_DELIVERED)
+
+    assert told == []
+
+
+def test_old_outcomes_are_forgotten(
+    told: list[pending_inputs.UndeliveredMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
+    monkeypatch.setattr(pending_inputs, "_OUTCOMES_MAX", 2)
+    for name in ("pending_a", "pending_b", "pending_c"):
+        pending_inputs.record_outcome("conv_target", name, pending_inputs.DELIVERED)
+
+    # Beyond the cap the oldest record goes first.
+    assert pending_inputs.delivery_status("conv_target", "pending_a") == {"status": "unknown"}
+    assert pending_inputs.delivery_status("conv_target", "pending_c")["status"] == "delivered"
+    clock["t"] += pending_inputs._OUTCOME_TTL_S + 1
+    assert pending_inputs.delivery_status("conv_target", "pending_c") == {"status": "unknown"}

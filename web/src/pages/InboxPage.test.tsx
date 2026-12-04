@@ -16,8 +16,10 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { RETURN_ON_TICKET_CLOSE_STATE } from "@/projectHome/projectHomeNavigation";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
+import { useWhatsNewStore } from "@/components/WhatsNew";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
@@ -34,12 +36,12 @@ import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import type { Suggestion } from "@/lib/proactiveInbox";
 import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as ticketRequestsApi from "@/lib/ticketRequestsApi";
 import {
   type AskUserQuestionDraft,
   askUserQuestionSignature,
@@ -49,6 +51,8 @@ import {
 } from "@/lib/askUserQuestionDrafts";
 import type { CommentInbox } from "@/hooks/useCommentInbox";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { SERVER_RESTART_MESSAGE } from "@/lib/serverRestart";
+import { writePlayfulTouches } from "@/lib/playfulTouchesPreferences";
 import {
   isConversationUnseen,
   isExplicitlyUnread,
@@ -93,6 +97,12 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
 vi.mock("@/hooks/useConversations", async (importActual) => ({
   ...(await importActual<typeof conversationsHook>()),
   useConversations: vi.fn(),
+  useProjects: () => ({
+    data: [
+      { id: "proj_alpha", name: "Alpha" },
+      { id: "proj_beta", name: "Beta", icon: "🚀" },
+    ],
+  }),
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
 // Counts renders of the Inbox's ⌘K commands, which render nothing themselves.
@@ -107,6 +117,10 @@ vi.mock("./inboxPaletteCommands", async (importOriginal) => {
     },
   };
 });
+vi.mock("@/lib/ticketRequestsApi", async (importActual) => ({
+  ...(await importActual<typeof ticketRequestsApi>()),
+  listTicketRequests: vi.fn(),
+}));
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
@@ -225,12 +239,15 @@ function renderPage(
   return { ...result, rerenderPage: () => result.rerender(tree()) };
 }
 
-let lastLocation = { pathname: "", search: "" };
+let lastLocation: { pathname: string; search: string; state?: unknown } = {
+  pathname: "",
+  search: "",
+};
 
 /** Records where the page navigated, e.g. to the new-session composer. */
 function LocationProbe() {
   const location = useLocation();
-  lastLocation = { pathname: location.pathname, search: location.search };
+  lastLocation = { pathname: location.pathname, search: location.search, state: location.state };
   return null;
 }
 
@@ -270,6 +287,8 @@ beforeEach(() => {
   advisor.failed = false;
   advisor.refetch = vi.fn();
   window.localStorage.removeItem("omnigent:inbox-filter");
+  // Most tests check the plain empty state; the Otto tests turn Playful touches back on.
+  writePlayfulTouches(false);
   vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(automationInboxStub());
   vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub());
   vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
@@ -282,6 +301,11 @@ beforeEach(() => {
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
+  vi.mocked(ticketRequestsApi.listTicketRequests).mockResolvedValue({
+    data: [],
+    has_more: false,
+    is_complete: true,
+  });
 });
 
 afterEach(() => {
@@ -296,12 +320,16 @@ afterEach(() => {
 
 /** A finished session whose latest turn the viewer hasn't opened yet. */
 function unreadConversation(overrides: Partial<Conversation> = {}): Conversation {
+  const updatedAt = overrides.updated_at ?? 1_700_000_100;
   const row = conversation({
     id: "sess_unread",
     title: "Unread Session",
     status: "idle",
     pending_elicitations_count: 0,
-    updated_at: 1_700_000_100,
+    updated_at: updatedAt,
+    // The Inbox lists only the owner's sessions whose person-started turn ended.
+    attention_at: updatedAt,
+    permission_level: 4,
     ...overrides,
   });
   // Last seen before the turn finished — the sidebar dot's condition.
@@ -341,6 +369,42 @@ describe("InboxPage states", () => {
     // "Nothing waiting on you" empty state.
     renderPage();
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+  });
+
+  it("shows Otto at Inbox zero when Playful touches is on", async () => {
+    // WHY: with nothing waiting anywhere in this view, the plain tile becomes the tide pool,
+    // with copy scoped to the view rather than a global "you're done".
+    writePlayfulTouches(true);
+    renderPage();
+    expect(await screen.findByText("All caught up")).toBeInTheDocument();
+    expect(screen.getByText("Nothing in this view needs you right now.")).toBeInTheDocument();
+    expect(screen.getByTestId("tide-pool-scene")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing waiting on you")).toBeNull();
+  });
+
+  it("scopes Otto's headline on a narrower tab", async () => {
+    // WHY: "All caught up" on the Unread tab could read as global while other tabs have items.
+    writePlayfulTouches(true);
+    window.localStorage.setItem("omnigent:inbox-filter", "unread");
+    renderPage();
+    expect(await screen.findByText("Caught up here")).toBeInTheDocument();
+    expect(screen.queryByText("All caught up")).toBeNull();
+  });
+
+  it("keeps the plain empty state when Playful touches is off", async () => {
+    renderPage();
+    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(screen.queryByTestId("tide-pool-scene")).toBeNull();
+  });
+
+  it("never shows Otto while the inbox is loading", () => {
+    writePlayfulTouches(true);
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([], { isLoading: true }),
+    );
+    renderPage();
+    expect(screen.getByText("Loading inbox…")).toBeInTheDocument();
+    expect(screen.queryByTestId("tide-pool-scene")).toBeNull();
   });
 
   it("offers manual loading when older sessions remain", () => {
@@ -397,6 +461,20 @@ describe("InboxPage approval items", () => {
 
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
     expect(sessionsApi.getSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps room under the last card while the phone release notice shows", async () => {
+    // WHY: the notice floats at the Inbox's foot on phones and would otherwise cover the last card.
+    const before = useWhatsNewStore.getState();
+    onTestFinished(() =>
+      useWhatsNewStore.setState({ mounted: before.mounted, noticeVisible: before.noticeVisible }),
+    );
+    useWhatsNewStore.setState({ mounted: true, noticeVisible: true });
+    renderPage();
+    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-notice-clearance")).toHaveClass("md:hidden");
+    act(() => useWhatsNewStore.setState({ noticeVisible: false }));
+    expect(screen.queryByTestId("inbox-notice-clearance")).toBeNull();
   });
 
   it("collapses an item when its toggle is clicked and hides the card", async () => {
@@ -812,6 +890,17 @@ describe("InboxPage comments and errors", () => {
     // The error path also suppresses the empty state.
     expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
   });
+
+  it("never shows Otto when inbox items failed to load", async () => {
+    writePlayfulTouches(true);
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ failedCount: 1, retryFailed: vi.fn() }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-load-error");
+    expect(screen.queryByTestId("tide-pool-scene")).toBeNull();
+    expect(screen.queryByText("All caught up")).toBeNull();
+  });
 });
 
 describe("InboxPage unread sessions", () => {
@@ -921,8 +1010,10 @@ describe("InboxPage unread sessions", () => {
     fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
 
-    // A new reply lands after the read baseline (which is anchored at "now").
-    const replied = { ...row, updated_at: Math.floor(Date.now() / 1000) + 60 };
+    // A new reply lands after the read baseline (which is anchored at "now"); the
+    // server stamps attention_at when that person-started turn ends.
+    const repliedAt = Math.floor(Date.now() / 1000) + 60;
+    const replied = { ...row, updated_at: repliedAt, attention_at: repliedAt };
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([replied]));
     rerender(tree());
 
@@ -1506,7 +1597,7 @@ describe("InboxPage replies", () => {
     await screen.findByTestId("inbox-unread");
     const item = expandUnread();
     const box = await typeAndSend(item, "Ship it");
-    expect(await within(item).findByRole("alert")).toHaveTextContent("Failed to fetch");
+    expect(await within(item).findByRole("alert")).toHaveTextContent(SERVER_RESTART_MESSAGE);
     fireEvent.click(within(item).getByRole("button", { name: "Send" }));
     expect(await within(item).findByRole("alert")).toHaveTextContent(
       "The runner didn't come online",
@@ -1598,7 +1689,8 @@ describe("InboxPage replies", () => {
     fireEvent.click(within(item).getByRole(role, { name: new RegExp(name) }));
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
 
-    pushRows([{ ...row, updated_at: Math.floor(Date.now() / 1000) + 60 }]);
+    const repliedAt = Math.floor(Date.now() / 1000) + 60;
+    pushRows([{ ...row, updated_at: repliedAt, attention_at: repliedAt }]);
     await screen.findByTestId("inbox-unread");
     const resurfaced = expandUnread();
     expect(within(resurfaced).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
@@ -1639,7 +1731,39 @@ describe("InboxPage replies", () => {
 });
 
 describe("InboxPage recency groups", () => {
-  it("interleaves kinds newest first under recency headers", async () => {
+  it("groups what needs approval first, then everything else under recency headers", async () => {
+    // WHY: an older approval still outranks a fresh reply, and opens by default.
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const approvalRow = conversation({
+      id: "sess_approval",
+      title: "Approval Session",
+      updated_at: nowSeconds - 3 * 86_400,
+    });
+    const unreadRow = unreadConversation({ updated_at: nowSeconds - 30 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([approvalRow, unreadRow]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    await screen.findByTestId("inbox-item");
+    const regions = screen.getAllByRole("region");
+    expect(regions.map((r) => r.getAttribute("aria-label"))).toEqual([
+      "Needs your approval",
+      "Just now",
+    ]);
+    expect(regions[0]).toHaveAttribute("data-testid", "inbox-approval-group");
+    expect(within(regions[0]).getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
+    expect(within(regions[1]).getByTestId("inbox-unread")).toBeInTheDocument();
+    // The header pill totals every kind; its label spells out the breakdown.
+    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+  });
+
+  // reason= The merged inbox lists approvals under "Needs your approval" first, not interleaved by
+  // recency. The feature's recency-groups test asserts that order.
+  it.skip("interleaves kinds newest first under recency headers", async () => {
     // WHY: items of every kind share one timeline, so a fresh reply sits
     // above an older approval — the approval still opens by default.
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -1897,7 +2021,9 @@ describe("automation failures", () => {
 });
 
 describe("agent suggestions", () => {
-  function suggestion(overrides: Partial<Suggestion> = {}): Suggestion {
+  function suggestion(
+    overrides: Partial<proactiveInboxApi.Suggestion> = {},
+  ): proactiveInboxApi.Suggestion {
     return {
       id: "sug_1",
       kind: "followup",
@@ -2248,7 +2374,9 @@ describe("agent suggestions", () => {
 });
 
 describe("InboxPage mark all as read", () => {
-  function suggestionItem(overrides: Partial<Suggestion>): Suggestion {
+  function suggestionItem(
+    overrides: Partial<proactiveInboxApi.Suggestion>,
+  ): proactiveInboxApi.Suggestion {
     return {
       id: "sug_unread",
       kind: "followup",
@@ -2645,5 +2773,120 @@ describe("the Inbox in ⌘K", () => {
     await screen.findByTestId("inbox-unread");
     expect(command("Open “Unread Session”")).toBeDefined();
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
+  });
+});
+
+describe("InboxPage project filter", () => {
+  function openProjectFilter() {
+    fireEvent.pointerDown(screen.getByTestId("inbox-project-filter"), {
+      button: 0,
+      ctrlKey: false,
+    });
+  }
+
+  it("narrows the list to one project, in the URL and on this device", async () => {
+    // WHY: people in several projects focus on one board's asks at a time.
+    const alpha = unreadConversation({
+      id: "sess_a",
+      title: "Alpha work",
+      project_id: "proj_alpha",
+    });
+    const beta = unreadConversation({ id: "sess_b", title: "Beta work", project_id: "proj_beta" });
+    const loose = unreadConversation({ id: "sess_c", title: "Loose work" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([alpha, beta, loose]),
+    );
+    renderPage();
+    expect(await screen.findAllByTestId("inbox-unread")).toHaveLength(3);
+    expect(screen.getByTestId("inbox-project-filter")).toHaveTextContent("All projects");
+
+    openProjectFilter();
+    // Only projects with items are listed, with their counts.
+    const options = await screen.findAllByRole("menuitemradio");
+    expect(options.map((option) => option.textContent)).toEqual([
+      "All projects3",
+      "Alpha1",
+      "🚀Beta1",
+    ]);
+    fireEvent.click(options[1]!);
+
+    await waitFor(() => expect(screen.getAllByTestId("inbox-unread")).toHaveLength(1));
+    expect(screen.getByText("Alpha work")).toBeInTheDocument();
+    expect(lastLocation.search).toBe("?project=proj_alpha");
+    expect(localStorage.getItem("omnigent:inbox-project")).toBe("proj_alpha");
+  });
+
+  it("keeps Otto away from a project filter that hides waiting items", async () => {
+    // WHY: "All caught up" would be false when other projects still have items waiting.
+    writePlayfulTouches(true);
+    localStorage.setItem("omnigent:inbox-project", "proj_beta");
+    const alpha = unreadConversation({
+      id: "sess_a",
+      title: "Alpha work",
+      project_id: "proj_alpha",
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([alpha]));
+    renderPage();
+    expect(await screen.findByText("Nothing here from Beta")).toBeInTheDocument();
+    expect(screen.getByText("Other projects have items waiting.")).toBeInTheDocument();
+    expect(screen.queryByTestId("tide-pool-scene")).toBeNull();
+  });
+
+  it("restores the last pick and offers a way back from an empty project", async () => {
+    localStorage.setItem("omnigent:inbox-project", "proj_beta");
+    const alpha = unreadConversation({
+      id: "sess_a",
+      title: "Alpha work",
+      project_id: "proj_alpha",
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([alpha]));
+    renderPage();
+
+    expect(await screen.findByText("Nothing here from Beta")).toBeInTheDocument();
+    expect(lastLocation.search).toBe("?project=proj_beta");
+    fireEvent.click(screen.getByRole("button", { name: "Show all projects" }));
+    expect(await screen.findByText("Alpha work")).toBeInTheDocument();
+    expect(lastLocation.search).toBe("");
+    expect(localStorage.getItem("omnigent:inbox-project")).toBeNull();
+  });
+});
+
+describe("untriaged tickets", () => {
+  it("lists a ticket nobody picked up as Needs triage that opens the ticket", async () => {
+    vi.mocked(ticketRequestsApi.listTicketRequests).mockResolvedValue({
+      data: [
+        {
+          project_id: "proj_1",
+          project_name: "zz-triage (throwaway)",
+          ticket_id: "ticket_1",
+          title: "Sync banner never clears",
+          stage: { id: "open", name: "Pending" },
+          reason: "triage",
+          responders: ["owner@example.com"],
+          ask_position: 0,
+          raised_at: 1_700_000_000,
+          raised_by_session_id: null,
+          raised_by_user_id: "ann.lee@example.com",
+          question: "The banner stays after the sync finishes.",
+        },
+      ],
+      has_more: false,
+      is_complete: true,
+    });
+    renderPage();
+
+    const card = await screen.findByTestId("inbox-ticket-triage");
+    expect(card).toHaveTextContent("Needs triage");
+    expect(card).toHaveTextContent("zz-triage (throwaway) · no assignee yet");
+    expect(screen.getByText(/1 needs triage/)).toBeInTheDocument();
+    expect(screen.queryByText(/needs your response/)).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /Sync banner never clears/ }));
+    expect(card).toHaveTextContent("Filed by Ann. Nobody has picked it up");
+    expect(card).toHaveTextContent("The banner stays after the sync finishes.");
+    const open = within(card).getByRole("link", { name: /Open ticket/ });
+    expect(open.getAttribute("href")).toContain("ticket_1");
+    // The link marks the visit, so closing the ticket comes back to the Inbox.
+    fireEvent.click(open);
+    expect(lastLocation.state).toEqual(RETURN_ON_TICKET_CLOSE_STATE);
   });
 });

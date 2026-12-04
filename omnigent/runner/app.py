@@ -112,6 +112,7 @@ from omnigent.runner.background_titles import (
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.bounded_queue import EVENT_QUEUE_CAP, bounded_put
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
@@ -165,6 +166,10 @@ from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
+from omnigent.runner.project_orchestrator import (
+    append_project_instructions,
+    project_instructions_update,
+)
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
@@ -228,6 +233,11 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.project_instructions_notice import (
+    neutralize_person_text,
+    session_nonce,
+    with_instructions_update,
+)
 from omnigent.runtime.prompt import (
     build_instructions,
     build_instructions_nullable,
@@ -245,6 +255,8 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+# Warn each time one session's runner buffer reaches a multiple of this many messages.
+_BUFFER_WARN_DEPTH = 50
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
@@ -656,6 +668,15 @@ _INPUT_LIFECYCLE_EVENT_TYPES = frozenset(
         "response.incomplete",
     }
 )
+
+
+def _exception_cause(exc: BaseException) -> str:
+    """An exception's text, or its type when it has none.
+
+    httpx raises timeouts and transport errors with no message (``ReadTimeout()``),
+    which left error messages ending in a bare colon.
+    """
+    return str(exc).strip() or type(exc).__name__
 
 
 def _input_identity(source: Mapping[str, object]) -> dict[str, str | int]:
@@ -1709,6 +1730,18 @@ def create_runner_app(
     _model_dialog_watchers: set[asyncio.Task[None]] = set()
     _session_message_buffers: dict[str, list[dict[str, Any]]] = {}
     app.state.session_message_buffers = _session_message_buffers
+
+    def _warn_if_buffer_large(conversation_id: str) -> None:
+        # The server caps what it sends; a buffer this deep means messages it can't count.
+        depth = len(_session_message_buffers.get(conversation_id, ()))
+        if depth >= _BUFFER_WARN_DEPTH and depth % _BUFFER_WARN_DEPTH == 0:
+            _logger.warning(
+                "Session %s has %d messages buffered for its next turn",
+                conversation_id,
+                depth,
+                extra={"session_id": conversation_id},
+            )
+
     _claude_prompt_waiters: dict[str, asyncio.Task[None]] = {}
     app.state.claude_prompt_waiters = _claude_prompt_waiters
     # Sessions whose queued Claude message waits for a launcher sign-in.
@@ -2069,7 +2102,9 @@ def create_runner_app(
         if queue is None:
             queue = asyncio.Queue()
             _session_event_queues[session_id] = queue
-        queue.put_nowait(event_body)
+        bounded_put(
+            queue, event_body, cap=EVENT_QUEUE_CAP, what="event queue", session_id=session_id
+        )
         if event_body.get("type") == "session.status":
             _status_value = event_body.get("status")
             if isinstance(_status_value, str):
@@ -2449,12 +2484,7 @@ def create_runner_app(
         runner log) and attaches the live pane snapshot as a ``Last captured
         terminal output:`` block, which the web UI renders as diagnostics.
         """
-        # httpx raises several transport errors with no message at all
-        # (``ReadError()``), which left the whole diagnostic as the bare
-        # sentence. Fall back to the exception type so the message always names
-        # which transport failure ended the stream.
-        cause = str(exc).strip() or type(exc).__name__
-        message = f"Harness stream connection error: {cause}"
+        message = f"Harness stream connection error: {_exception_cause(exc)}"
         pane = _live_terminal_pane_snapshot(conv_id)
         if pane:
             message = f"{message}\n\nLast captured terminal output:\n{pane}"
@@ -6337,7 +6367,9 @@ def create_runner_app(
                     ),
                 )
                 if owns_active_turn:
-                    _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+                    _on_proxy_stream_end(
+                        conv, error={"message": f"turn setup failed: {_exception_cause(exc)}"}
+                    )
                 raise
             except Exception as exc:
                 owns_active_turn = owns_turn()
@@ -6345,7 +6377,7 @@ def create_runner_app(
                     logging.ERROR if owns_active_turn else logging.WARNING,
                     "turn setup failed for %s: %s",
                     conv,
-                    exc,
+                    _exception_cause(exc),
                     exc_info=True,
                     extra={"session_id": conv},
                 )
@@ -6549,6 +6581,9 @@ def create_runner_app(
                             extra={"session_id": conv},
                         )
 
+        instructions = await append_project_instructions(
+            instructions, server_client, conv, cached_spec
+        )
         ctx = TurnDispatch(
             agent_id=_dispatched_agent_id,
             harness=harness_name,
@@ -7299,6 +7334,7 @@ def create_runner_app(
             # background path pre-composes).
             _instr_body = body
             if dispatch is None:
+                _instr_spec_ds: AgentSpec | None = None
                 with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError, ValueError):
                     _instr_entry_ds = (
                         selected_spec_entry
@@ -7355,6 +7391,14 @@ def create_runner_app(
                                         _ds_delivery.value,
                                         extra={"session_id": conv_id},
                                     )
+                _role_instructions = await append_project_instructions(
+                    cast(str | None, _instr_body.get("instructions")),
+                    server_client,
+                    conv_id,
+                    _instr_spec_ds,
+                )
+                if _role_instructions is not None:
+                    _instr_body = {**_instr_body, "instructions": _role_instructions}
             # Re-warn on every turn when session-create established a miss.
             _ds_sa = _session_sub_agent_names.get(conv_id)
             if _ds_sa and _session_sub_agent_resolved.get(conv_id) is False:
@@ -8417,6 +8461,45 @@ def create_runner_app(
                         session_id=conversation_id,
                         server_client=server_client,
                     )
+                if (
+                    _is_native_harness(conversation_id)
+                    and message_body.get("role", "user") == "user"
+                ):
+                    # Only Omnigent may send an instructions block: defuse any a person typed.
+                    message_body["content"] = neutralize_person_text(message_body.get("content"))
+                    # Native harnesses read project text only at launch; carry an edit to the
+                    # next prompt. Claude takes it as hidden context, the rest in the prompt.
+                    _instructions_update = await project_instructions_update(
+                        server_client,
+                        conversation_id,
+                        _unwrap_spec_entry(_session_spec_cache.get(conversation_id)),
+                    )
+                    if _instructions_update:
+                        _logger.info(
+                            "post_session_events: carrying changed project instructions "
+                            "into the next prompt conv=%s harness=%s",
+                            conversation_id,
+                            _session_harness_name(conversation_id),
+                            extra={"session_id": conversation_id},
+                        )
+                    if _instructions_update and (
+                        _session_harness_name(conversation_id) == "claude-native"
+                    ):
+                        from omnigent.harnesses.claude_native.bridge import (
+                            write_instructions_update,
+                        )
+
+                        await asyncio.to_thread(
+                            write_instructions_update,
+                            await _claude_prompt_bridge_dir(conversation_id),
+                            _instructions_update,
+                        )
+                    elif _instructions_update:
+                        message_body["content"] = with_instructions_update(
+                            message_body.get("content"),
+                            _instructions_update,
+                            session_nonce(conversation_id),
+                        )
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
@@ -8440,6 +8523,7 @@ def create_runner_app(
                         conversation_id,
                         [],
                     ).append(message_body)
+                    _warn_if_buffer_large(conversation_id)
                     if _can_forward and process_manager is not None:
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
@@ -8497,6 +8581,7 @@ def create_runner_app(
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
+                        _warn_if_buffer_large(conversation_id)
                         _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
                         _logger.info(
                             "post_session_events: buffering message for pending Claude prompt "
@@ -8970,7 +9055,12 @@ def create_runner_app(
 
         if body_type == "compact":
             if _session_harness_name(conversation_id) == "claude-native":
-                return await _handle_claude_native_compact(conversation_id)
+                # Only Claude Code takes focus text; the other harnesses compact
+                # with their own summary prompt.
+                instructions = body.get("instructions") if isinstance(body, dict) else None
+                return await _handle_claude_native_compact(
+                    conversation_id, instructions if isinstance(instructions, str) else None
+                )
             if _session_harness_name(conversation_id) == "codex-native":
                 return await _handle_codex_native_compact(conversation_id)
             if _session_harness_name(conversation_id) == "opencode-native":

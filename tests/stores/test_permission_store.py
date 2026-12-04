@@ -14,11 +14,12 @@ import re
 import uuid
 
 import pytest
-from sqlalchemy import event, insert
+from sqlalchemy import create_engine, event, insert
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlWorkflowShare, workspace_scope
+from omnigent.db.db_models import SqlUser, SqlWorkflowShare, workspace_scope
 from omnigent.entities import ScheduledTaskPermission, SessionPermission, WorkflowPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
@@ -37,12 +38,14 @@ from omnigent.stores.permission_store import (
     MAX_GRANTS_PAGE_SIZE,
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
     MAX_SHARED_WORKFLOWS_PAGE_SIZE,
+    FoundAccount,
     PermissionStore,
 )
 from omnigent.stores.permission_store import sqlalchemy_store as permission_module
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
 
@@ -614,6 +617,74 @@ def test_ensure_user_with_admin_flag(store: SqlAlchemyPermissionStore) -> None:
     assert store.is_admin("admin@test.com") is True, (
         "Expected is_admin=True for a user created with is_admin=True"
     )
+
+
+def _owns_a_session(store: SqlAlchemyPermissionStore, db_uri: str, user_id: str) -> None:
+    """Make *user_id* an account someone uses: it owns a session."""
+    store.ensure_user(user_id)
+    store.grant(user_id, _create_conversation(db_uri), LEVEL_OWNER)
+
+
+def test_find_account_prefers_a_used_account_in_any_letter_case(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A share typed in other letter case reaches the account someone uses."""
+    _owns_a_session(store, db_uri, "ann@example.com")
+    assert store.find_account("ann@example.com") == FoundAccount("ann@example.com", True)
+    assert store.find_account("Ann@Example.COM") == FoundAccount("ann@example.com", True)
+    assert store.find_account("ann.lee@example.com") is None
+
+
+def test_find_account_ranks_a_placeholder_from_an_earlier_share_below_the_real_account(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A mis-share left an account row under its spelling; it never wins over the real one."""
+    store.ensure_user("Aaron@example.com")
+    # Before the real person has used the server, the placeholder is all there is.
+    assert store.find_account("Aaron@example.com") == FoundAccount("Aaron@example.com", False)
+    assert store.find_account("AARON@example.com") == FoundAccount("Aaron@example.com", False)
+
+    _owns_a_session(store, db_uri, "aaron@example.com")
+    for typed in ("Aaron@example.com", "AARON@example.com", "aaron@example.com"):
+        assert store.find_account(typed) == FoundAccount("aaron@example.com", True), typed
+
+
+def test_find_account_keeps_an_exact_match_when_several_used_accounts_differ_in_case(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Two used accounts differing only in case: the exact one wins, others are ambiguous."""
+    _owns_a_session(store, db_uri, "Bob@example.com")
+    _owns_a_session(store, db_uri, "bob@example.com")
+    assert store.find_account("bob@example.com") == FoundAccount("bob@example.com", True)
+    assert store.find_account("BOB@example.com") is None
+
+    # Unused accounts differing only in case are ambiguous too.
+    store.ensure_user("Dan@example.com")
+    store.ensure_user("dan@example.com")
+    assert store.find_account("DAN@example.com") is None
+
+
+def test_find_account_counts_projects_sign_ins_and_admins_as_use_and_skips_deleted(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Owning a project, a recorded sign-in or admin rights mark an account used."""
+    SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "zz-project", "eve@example.com")
+    store.ensure_user("eve@example.com")
+    store.ensure_user("fay@example.com")
+    store.ensure_user("gus@example.com", is_admin=True)
+    store.ensure_user("Cat@example.com")
+    with Session(create_engine(db_uri)) as session:
+        session.execute(
+            sa_update(SqlUser).where(SqlUser.id == "fay@example.com").values(last_login_at=1)
+        )
+        session.execute(
+            sa_update(SqlUser).where(SqlUser.id == "Cat@example.com").values(deleted_at=1)
+        )
+        session.commit()
+    assert store.find_account("EVE@example.com") == FoundAccount("eve@example.com", True)
+    assert store.find_account("FAY@example.com") == FoundAccount("fay@example.com", True)
+    assert store.find_account("GUS@example.com") == FoundAccount("gus@example.com", True)
+    assert store.find_account("cat@example.com") is None
 
 
 def test_ensure_user_does_not_overwrite_admin_flag(
@@ -2237,3 +2308,81 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
     assert store.grant_if_absent("alice@example.com", "conv", LEVEL_READ) is True
     assert store.revoke_if_level("alice@example.com", "conv", LEVEL_READ) is False
     assert writes == [("grant", "alice@example.com", "conv")]
+
+
+def _access_cases(db_uri: str, store: SqlAlchemyPermissionStore) -> dict[str, str]:
+    """One project's session kinds, by name; every session is a role's kind of session."""
+    conversations, projects = SqlAlchemyConversationStore(db_uri), SqlAlchemyProjectStore(db_uri)
+    for user in (_OWNER, _MEMBER, _OUTSIDER):
+        store.ensure_user(user)
+    project = projects.create(uuid.uuid4().hex, "zz-access (throwaway)", _OWNER)
+    projects.add_share(project.id, _MEMBER, user_id=_OWNER)
+
+    def session(*grants: tuple[str, int], in_project: bool = True) -> str:
+        made = conversations.create_conversation(project_id=project.id if in_project else None)
+        for user, level in grants:
+            store.grant(user, made.id, level)
+        return made.id
+
+    return {
+        "owner's": session((_OWNER, LEVEL_OWNER)),
+        "member's": session((_MEMBER, LEVEL_OWNER)),
+        "outsider's": session((_OUTSIDER, LEVEL_OWNER)),
+        "shared to read": session((_OWNER, LEVEL_OWNER), (_MEMBER, LEVEL_READ)),
+        "public": session((_OUTSIDER, LEVEL_OWNER), (RESERVED_USER_PUBLIC, LEVEL_READ)),
+        "ungranted": session(),
+        "outside the project": session((_OWNER, LEVEL_OWNER), in_project=False),
+        "missing": uuid.uuid4().hex,
+    }
+
+
+_OWNER, _MEMBER, _OUTSIDER = (
+    "zz-owner@example.com",
+    "zz-member@example.com",
+    "zz-outsider@example.com",
+)
+# Who may read which kind of session; the batched check must match it exactly.
+_READABLE = {
+    _OWNER: {"owner's", "member's", "shared to read", "public", "outside the project"},
+    _MEMBER: {"owner's", "member's", "shared to read", "public"},
+    _OUTSIDER: {"outsider's", "public"},
+    None: set(),
+}
+
+
+def test_batched_access_reads_as_the_one_session_check(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """Each actor against each kind of session, at every level, in one grant read."""
+    cases = _access_cases(db_uri, store)
+    names = {session_id: name for name, session_id in cases.items()}
+    session_ids = [*cases.values(), cases["owner's"]]
+    for actor, readable in _READABLE.items():
+        one_at_a_time = {
+            names[s] for s in cases.values() if store.check_access(actor, s, LEVEL_READ)
+        }
+        assert one_at_a_time == readable, actor
+        for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER):
+            expected = {s for s in cases.values() if store.check_access(actor, s, level)}
+            assert store.accessible_sessions(actor, session_ids, level) == expected, (
+                actor,
+                level,
+            )
+    assert store.accessible_sessions(_OWNER, [], LEVEL_READ) == set()
+
+
+def test_a_store_with_its_own_access_rule_keeps_its_per_session_check(
+    db_uri: str,
+) -> None:
+    class _ReadOnlyOwners(SqlAlchemyPermissionStore):
+        def check_access(self, user_id, conversation_id, required_level):  # type: ignore[no-untyped-def]
+            return required_level == LEVEL_READ and super().check_access(
+                user_id, conversation_id, required_level
+            )
+
+    store = _ReadOnlyOwners(db_uri)
+    cases = _access_cases(db_uri, store)
+    assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_EDIT) == set()
+    assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_READ) == {
+        cases[name] for name in _READABLE[_OWNER]
+    }

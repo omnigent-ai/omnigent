@@ -779,6 +779,49 @@ async def test_forward_session_cost_posts_status_when_no_subagents(
 
 
 @pytest.mark.asyncio
+async def test_forward_session_cost_sends_the_claude_process_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A display-cost post carries the process start, so a resumed process's total counts."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    parent.write_text("parent", encoding="utf-8")
+    monkeypatch.setattr(
+        forwarder,
+        "read_claude_context_state",
+        lambda _bridge: {"total_cost_usd": 0.25, "process_started_at": 1_800_000_000.5},
+    )
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("type") == "external_session_usage":
+            posted.append(body["data"])
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_parent",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=parent,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=forwarder._ForwardDedupeState(),
+            cost_cache={},
+        )
+    assert posted == [
+        {
+            "cumulative_cost_usd": pytest.approx(0.25),
+            "policy_cost_usd": pytest.approx(0.25),
+            "cost_process_started_at": 1_800_000_000.5,
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_forward_session_cost_backs_off_after_rate_limit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

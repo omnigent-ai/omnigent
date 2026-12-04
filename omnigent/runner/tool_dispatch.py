@@ -72,7 +72,11 @@ from omnigent.models.model_override import (
     validate_model_override,
 )
 from omnigent.native.native_coding_agents import public_agent_name
-from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.policies.builtins.safety import (
+    apply_scheduled_task_clear,
+    scheduled_task_review_error,
+)
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -97,6 +101,7 @@ from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.list_files import ListFilesTool
+from omnigent.tools.builtins.orchestrator_rollover import SysProjectOrchestratorRolloverTool
 from omnigent.tools.builtins.os_env import (
     OS_ENV_TOOL_TYPES,
     SysOsEditTool,
@@ -104,6 +109,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.project_tickets import TICKET_TOOL_CLASSES, TICKET_TOOLS
 from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
@@ -113,6 +119,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
+    SysSessionMessageStatusTool,
     SysSessionMessageTool,
     peer_session_messaging_enabled,
 )
@@ -122,6 +129,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionLinkPrTool,
     SysSessionUpdateTool,
 )
+from omnigent.tools.builtins.session_reload import SysSessionReloadToolsTool
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
 from omnigent.tools.builtins.spawn import (
     # Shared contract values with the in-process sys_session_* tools. Imported
@@ -379,6 +387,7 @@ _PROJECT_TOOLS = frozenset(
         SysSessionLinkPrTool.name(),
         SysSessionUpdateTool.name(),
         SysProjectUpdateTool.name(),
+        *TICKET_TOOLS,
     }
 )
 _UI_TOOLS = frozenset({UiOpenFileTool.name()})
@@ -562,7 +571,12 @@ _BROWSER_TIMEOUT_ERROR = (
 # shell and file tools, and a relayed copy would be a second route to the
 # workspace that a same-uid caller holding the relay token could use.
 _NATIVE_RELAY_BUILTIN_TOOLS = (
-    {SysSessionMessageTool.name()}
+    {
+        SysSessionMessageTool.name(),
+        SysSessionMessageStatusTool.name(),
+        SysSessionReloadToolsTool.name(),
+        SysProjectOrchestratorRolloverTool.name(),
+    }
     | _COMMENT_TOOLS
     | _SESSION_QUERY_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
@@ -719,10 +733,14 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionGetInfoTool,
             SysSessionRenameTool,
             SysSessionMessageTool,
+            SysSessionMessageStatusTool,
+            SysSessionReloadToolsTool,
+            SysProjectOrchestratorRolloverTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
             SysSessionUpdateTool,
             SysProjectUpdateTool,
+            *TICKET_TOOL_CLASSES,
             UiOpenFileTool,
             SysAgentGetTool,
             SysAgentListTool,
@@ -730,7 +748,10 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysAddPolicyTool,
             SysPolicyRegistryTool,
         ):
-            if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+            if (
+                _cls in (SysSessionMessageTool, SysSessionMessageStatusTool)
+                and not peer_session_messaging_enabled()
+            ):
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -1076,7 +1097,12 @@ async def _fitted_discovery_result(
 
 # Union of all locally-dispatched tools.
 _ALL_LOCAL_TOOLS = (
-    {SysSessionMessageTool.name()}
+    {
+        SysSessionMessageTool.name(),
+        SysSessionMessageStatusTool.name(),
+        SysSessionReloadToolsTool.name(),
+        SysProjectOrchestratorRolloverTool.name(),
+    }
     | _OS_ENV_TOOLS
     | _REST_TOOLS
     | _FILE_TOOLS
@@ -3607,7 +3633,7 @@ def _session_create_fields(args: Mapping[str, object]) -> _JsonObject:
 
 
 def _build_session_create_body(
-    agent_id: str,
+    agent_id: str | None,
     conversation_id: str,
     title: object,
     model: object = None,
@@ -3629,7 +3655,8 @@ def _build_session_create_body(
     harness's capabilities here. The server validates both against their
     vocabularies at create.
 
-    :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``.
+    :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``, or ``None``
+        for an independent session that takes its project's default agent.
     :param conversation_id: The caller's session id — the forced parent.
     :param title: Optional session label; included only when a non-empty
         string.
@@ -3642,7 +3669,7 @@ def _build_session_create_body(
     :returns: The JSON request body.
     """
     return {
-        "agent_id": agent_id,
+        **({"agent_id": agent_id} if agent_id is not None else {}),
         "parent_session_id": conversation_id,
         **_session_create_fields(
             {
@@ -3890,9 +3917,12 @@ async def _execute_session_create(
     config_path = args.get("config_path")
     has_agent_id = isinstance(agent_id, str) and bool(agent_id)
     has_config_path = isinstance(config_path, str) and bool(config_path)
-    if has_agent_id == has_config_path:
-        # Fail loud on both-or-neither: the two modes create different
-        # agents, so silently preferring one would mislaunch.
+    placement = args.get("placement", "child")
+    # An independent session may omit both and take its project's default agent.
+    project_agent = not has_agent_id and not has_config_path and placement != "child"
+    if has_agent_id == has_config_path and not project_agent:
+        # Fail loud on both: the two modes create different agents, so
+        # silently preferring one would mislaunch.
         return json.dumps(
             {
                 "error": (
@@ -3902,7 +3932,6 @@ async def _execute_session_create(
                 )
             }
         )
-    placement = args.get("placement", "child")
     if placement not in ("child", "same_host", "host", "managed"):
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
     if placement != "child" and has_config_path:
@@ -3979,7 +4008,7 @@ async def _execute_session_create(
             runner_workspace=runner_workspace,
         )
     body = _build_session_create_body(
-        str(agent_id),
+        str(agent_id) if has_agent_id else None,
         conversation_id,
         args.get("title"),
         model=args.get("model"),
@@ -4051,9 +4080,7 @@ async def _execute_session_create(
                         f"{server_max_chars} characters; no session was created"
                     }
                 )
-        if (placement == "host" or args.get("project_id") is not None) and info_data.get(
-            "scripted_sessions"
-        ) is not True:
+        if placement == "host" and info_data.get("scripted_sessions") is not True:
             return json.dumps(
                 {
                     "error": "Scripted session options are unavailable on this server; "
@@ -4218,7 +4245,7 @@ async def _execute_session_create(
     return await _finalize_created_session(
         data,
         conversation_id=conversation_id,
-        agent_id=str(agent_id),
+        agent_id=str(data.get("agent_id") or agent_id),
         title=args.get("title"),
         message=message,
         server_client=server_client,
@@ -5307,6 +5334,7 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    workspace: Path | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
@@ -5334,12 +5362,26 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param workspace: Session workspace that a screenshot ``save_path`` resolves in.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    save_target: Path | None = None
+    if tool_name == "browser_screenshot" and "save_path" in args:
+        # The renderer doesn't know save_path; the runner writes the file itself.
+        save_path = args["save_path"]
+        args = {key: value for key, value in args.items() if key != "save_path"}
+        if not isinstance(save_path, str) or not save_path.strip():
+            return json.dumps({"error": "save_path must be a non-empty workspace-relative path"})
+        if workspace is None:
+            return json.dumps({"error": "save_path needs a session workspace"})
+        try:
+            save_target = safe_resolve(save_path, workspace)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -5360,12 +5402,15 @@ async def _execute_browser_tool(
     if resp.status_code >= 400:
         return json.dumps({"error": f"{tool_name} returned {resp.status_code}: {resp.text[:200]}"})
     if tool_name == "browser_screenshot":
-        return _browser_screenshot_output(resp.text)
+        return _browser_screenshot_output(resp.text, save_target)
     return resp.text
 
 
-def _browser_screenshot_output(output: str) -> str:
-    """Carry a successful browser data URL through the shared image transport."""
+def _browser_screenshot_output(output: str, save_target: Path | None = None) -> str:
+    """Carry a successful browser data URL through the shared image transport.
+
+    With ``save_target``, also write the decoded image there and report its path.
+    """
     try:
         result = json.loads(output)
     except ValueError:
@@ -5387,6 +5432,13 @@ def _browser_screenshot_output(output: str) -> str:
     if canonical is None:
         return output
     metadata = {key: value for key, value in result.items() if key != "data_url"}
+    if save_target is not None:
+        try:
+            save_target.parent.mkdir(parents=True, exist_ok=True)
+            save_target.write_bytes(base64.b64decode(canonical))
+            metadata["saved_path"] = str(save_target)
+        except OSError as exc:
+            metadata["save_error"] = f"Couldn't save the screenshot: {exc}"
     return encode_mcp_image_result(
         [
             {"type": "text", "text": json.dumps(metadata)},
@@ -5539,6 +5591,8 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "project_id",
     "workflow_id",
     "workflow_details",
+    "run_as_role",
+    "catch_up_window_seconds",
 )
 # Fields the update tool forwards to PATCH /v1/scheduled-tasks/{id}.
 _SCHEDULED_TASK_UPDATE_FIELDS = (
@@ -5563,6 +5617,8 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "project_id",
     "workflow_id",
     "workflow_details",
+    "run_as_role",
+    "catch_up_window_seconds",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
@@ -5907,6 +5963,8 @@ async def _execute_scheduled_task_tool(
         error = scheduled_task_review_error(args, action=action)
         if error:
             return json.dumps({"error": f"{tool_name}: {error}"})
+        if tool_name == "sys_scheduled_task_update":
+            args, _ = apply_scheduled_task_clear(args)
     if "project_name" in args and "project_id" in args:
         return json.dumps({"error": f"{tool_name}: set project_id or project_name, not both"})
     raw_project_name = args.get("project_name")
@@ -6151,7 +6209,10 @@ _MEMORY_UNAVAILABLE = (
 
 async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
-    Whether the server advertises ``memory`` in ``/v1/info``.
+    Whether the server serves ``/v1/memory``: ``memory`` or ``project_memory`` in ``/v1/info``.
+
+    Which memory a session gets, and whether its project's is on, the server decides
+    per call; the bundle download already left the tools out where it's off.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :returns: ``True`` when ``/v1/memory`` is mounted and enabled.
@@ -6159,7 +6220,10 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     if server_client in _memory_capable_clients:
         return True
     info = await server_client.get("/v1/info", timeout=30.0)
-    if info.status_code >= 400 or info.json().get("memory") is not True:
+    if info.status_code >= 400:
+        return False
+    body = info.json()
+    if body.get("memory") is not True and body.get("project_memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
     return True
@@ -8624,6 +8688,11 @@ async def execute_tool(
         refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
         if refusal is not None:
             return json.dumps({"error": refusal})
+    from omnigent.runner.side_chat_guard import guard_role_side_chat_tool
+
+    side_chat_refusal = guard_role_side_chat_tool(tool_name, args, conversation_id)
+    if side_chat_refusal is not None:
+        return json.dumps({"error": side_chat_refusal})
     from omnigent.sandbox.copy_on_write import has_copy_on_write
 
     disposable = has_copy_on_write(getattr(agent_spec, "os_env", None)) or bool(
@@ -8738,10 +8807,37 @@ async def execute_tool(
             from omnigent.runner.session_message import execute_message_tool
 
             output = await execute_message_tool(args, server_client, conversation_id)
+        elif tool_name == SysSessionMessageStatusTool.name():
+            from omnigent.runner.session_message import execute_message_status_tool
+
+            output = await execute_message_status_tool(args, server_client)
+        elif tool_name == SysSessionReloadToolsTool.name():
+            from omnigent.runner.session_reload import execute_reload_tools_tool
+
+            output = await execute_reload_tools_tool(args, server_client, conversation_id)
+        elif tool_name == SysProjectOrchestratorRolloverTool.name():
+            from omnigent.runner.orchestrator_rollover import execute_orchestrator_rollover_tool
+
+            output = await execute_orchestrator_rollover_tool(args, server_client, conversation_id)
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
             output = await execute_link_pr_tool(args, server_client, conversation_id)
+        elif tool_name in TICKET_TOOLS:
+            from omnigent.runner.project_tickets import execute_ticket_tool
+
+            ticket_workspace = None
+            if conversation_id is not None and (
+                tool_name == "sys_project_artifact_save"
+                or (tool_name == "sys_project_file_view" and args.get("save_path"))
+            ):
+                os_spec = _effective_runner_os_env_spec(
+                    agent_spec, conversation_id, runner_workspace
+                )
+                ticket_workspace = Path(os_spec.cwd) if os_spec.cwd else None
+            output = await execute_ticket_tool(
+                tool_name, args, server_client, conversation_id, ticket_workspace
+            )
         elif tool_name in _PROJECT_TOOLS:
             from omnigent.runner.session_projects import (
                 execute_project_list,
@@ -8922,11 +9018,18 @@ async def execute_tool(
                 conversation_id=conversation_id,
             )
         elif tool_name in _BROWSER_TOOLS:
+            browser_workspace = None
+            if tool_name == "browser_screenshot" and args.get("save_path"):
+                os_spec = _effective_runner_os_env_spec(
+                    agent_spec, conversation_id, runner_workspace
+                )
+                browser_workspace = Path(os_spec.cwd) if os_spec.cwd else None
             output = await _execute_browser_tool(
                 tool_name,
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                workspace=browser_workspace,
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
@@ -10800,8 +10903,12 @@ def _spawn_async_tool(
     cancel_event = asyncio.Event()
 
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return

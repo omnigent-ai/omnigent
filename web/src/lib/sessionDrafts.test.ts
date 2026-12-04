@@ -12,6 +12,24 @@ describe("session drafts", () => {
   afterEach(() => sessionStorage.clear());
   afterEach(cleanup);
 
+  it("carries an unsent draft to another session, after the draft already there", async () => {
+    const { carrySessionDraft, getSessionDraft, setSessionDraft } = await import("./sessionDrafts");
+    const file = new File(["data"], "notes.txt", { type: "text/plain" });
+    setSessionDraft("old-lead", { text: "Ship the export first", files: [file] });
+    carrySessionDraft("old-lead", "new-lead");
+    expect(getSessionDraft("new-lead")).toEqual({ text: "Ship the export first", files: [file] });
+    expect(getSessionDraft("old-lead")).toBeUndefined();
+    // The old composer's late cleanup can't write the draft back.
+    setSessionDraft("old-lead", { text: "Ship the export first", files: [] });
+    expect(getSessionDraft("old-lead")).toBeUndefined();
+
+    setSessionDraft("older-lead", { text: "and check the theme", files: [] });
+    carrySessionDraft("older-lead", "new-lead");
+    expect(getSessionDraft("new-lead")?.text).toBe("Ship the export first\n\nand check the theme");
+    carrySessionDraft("no-draft", "new-lead");
+    expect(getSessionDraft("new-lead")?.files).toEqual([file]);
+  });
+
   it("loads legacy string drafts as plain text without inferring cards", async () => {
     const text = "\nintro\n> quote\nlazy continuation\n\n";
     sessionStorage.setItem(key, JSON.stringify({ conversation: text }));

@@ -225,6 +225,9 @@ class EvaluationContext:
         policies should skip only explicit ``False`` to preserve those
         callers. The relay skips empty and whitespace-only segments.
         Surfaced as ``event["context"]["turn_final"]``.
+    :param tool_facts: On ``TOOL_CALL``, facts the server looked up about the call,
+        such as the stored scheduled task an update would change. Set only by the
+        engine, never from the caller. Surfaced as ``event["context"]["tool_facts"]``.
     """
 
     phase: Phase
@@ -243,6 +246,7 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    tool_facts: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)

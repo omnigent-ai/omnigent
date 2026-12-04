@@ -479,6 +479,21 @@ describe("resolveIdentity base-path login redirect", () => {
 });
 
 describe("authenticatedFetch", () => {
+  it("reports a dropped connection as the server restarting", async () => {
+    const { authenticatedFetch } = await import("./identity");
+    const { SERVER_RESTART_EVENT, SERVER_RESTART_MESSAGE } = await import("./serverRestart");
+    const onRestart = vi.fn();
+    window.addEventListener(SERVER_RESTART_EVENT, onRestart);
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(authenticatedFetch("/v1/sessions")).rejects.toThrow(SERVER_RESTART_MESSAGE);
+    expect(onRestart).toHaveBeenCalledTimes(1);
+    // Other failures pass through unchanged.
+    fetchMock.mockRejectedValueOnce(new DOMException("Aborted", "AbortError"));
+    await expect(authenticatedFetch("/v1/sessions")).rejects.toThrow("Aborted");
+    expect(onRestart).toHaveBeenCalledTimes(1);
+    window.removeEventListener(SERVER_RESTART_EVENT, onRestart);
+  });
+
   it("injects X-Forwarded-Email header once the identity is resolved", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ user_id: "alice" }));
     const { resolveIdentity, authenticatedFetch } = await import("./identity");
@@ -1219,5 +1234,85 @@ describe("isSignInExpired", () => {
     const { isSignInExpired } = await import("./identity");
 
     await expect(isSignInExpired()).resolves.toBe(false);
+  });
+});
+
+describe("authenticatedFetch revalidates polled reads with their ETag", () => {
+  const etagged = (body: unknown, etag: string) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json", ETag: etag },
+    });
+  const sentTag = (call: number) =>
+    new Headers(fetchMock.mock.calls[call][1]?.headers).get("If-None-Match");
+  // The answer is kept in the background; let that finish before the next poll.
+  const settle = () =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+  it("serves the last answer again when the server says it's unchanged", async () => {
+    fetchMock.mockResolvedValueOnce(etagged({ data: [1] }, 'W/"one"'));
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 304, headers: { ETag: 'W/"one"' } }),
+    );
+    const { authenticatedFetch } = await import("./identity");
+    expect(await (await authenticatedFetch("/v1/sessions?limit=50")).json()).toEqual({ data: [1] });
+    await settle();
+    const again = await authenticatedFetch("/v1/sessions?limit=50");
+    expect(sentTag(0)).toBeNull();
+    expect(sentTag(1)).toBe('W/"one"');
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ data: [1] });
+  });
+
+  it("shows a changed answer and revalidates with its new ETag next time", async () => {
+    fetchMock.mockResolvedValueOnce(etagged({ n: 1 }, 'W/"one"'));
+    fetchMock.mockResolvedValueOnce(etagged({ n: 2 }, 'W/"two"'));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const { authenticatedFetch } = await import("./identity");
+    const path = "/v1/projects/p1/tickets?limit=50&stage_id=open";
+    await (await authenticatedFetch(path)).json();
+    await settle();
+    expect(await (await authenticatedFetch(path)).json()).toEqual({ n: 2 });
+    await settle();
+    expect(await (await authenticatedFetch(path)).json()).toEqual({ n: 2 });
+    expect([sentTag(1), sentTag(2)]).toEqual(['W/"one"', 'W/"two"']);
+  });
+
+  it("never revalidates other routes, writes, fresh reads or a caller's own condition", async () => {
+    fetchMock.mockImplementation(async () => etagged({}, 'W/"x"'));
+    const { authenticatedFetch } = await import("./identity");
+    const cases = [
+      ["/v1/hosts", undefined],
+      ["/v1/projects/p1", { method: "PATCH", body: "{}" }],
+      ["/v1/projects/p1", { cache: "no-store" }],
+      ["/v1/projects/p1", { headers: { "If-None-Match": 'W/"mine"' } }],
+    ] as const;
+    // Each read goes twice, one after another, so a kept answer would show on the second.
+    await cases.reduce(async (previous, [path, init]) => {
+      await previous;
+      await authenticatedFetch(path, init);
+      await settle();
+      await authenticatedFetch(path, init);
+      await settle();
+    }, Promise.resolve());
+    const conditions = fetchMock.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get("If-None-Match"),
+    );
+    expect(conditions).toEqual([null, null, null, null, null, null, 'W/"mine"', 'W/"mine"']);
+  });
+
+  it("stops revalidating once an answer comes back without an ETag", async () => {
+    fetchMock.mockResolvedValueOnce(etagged({ n: 1 }, 'W/"one"'));
+    fetchMock.mockResolvedValueOnce(new Response('{"n": 2}', { status: 200 }));
+    fetchMock.mockResolvedValueOnce(new Response('{"n": 3}', { status: 200 }));
+    const { authenticatedFetch } = await import("./identity");
+    await authenticatedFetch("/v1/projects/p1");
+    await settle();
+    await authenticatedFetch("/v1/projects/p1");
+    await settle();
+    await authenticatedFetch("/v1/projects/p1");
+    expect([sentTag(1), sentTag(2)]).toEqual(['W/"one"', null]);
   });
 });

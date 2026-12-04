@@ -16,6 +16,11 @@ import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
+  parseProjectFileScope,
+  projectFileApiPath,
+  type ProjectFileScope,
+} from "@/lib/projectFileScope";
+import {
   browseLocationBase,
   browseLocationSegment,
   useWorkspaceServeable,
@@ -78,6 +83,8 @@ function workspaceFileUrl(
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
+  // A project file has no session host; its bytes come through `fetchWorkspaceVideoBlob`.
+  if (parseProjectFileScope(conversationId)) return null;
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -94,10 +101,11 @@ export async function fetchWorkspaceVideoBlob(
   path: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true" }),
-    { signal },
-  );
+  const projectFile = parseProjectFileScope(conversationId);
+  const url = projectFile
+    ? `${projectFileApiPath(projectFile)}/content`
+    : workspaceFileUrl(conversationId, path, { download: "true" });
+  const res = await authenticatedFetch(url, { signal });
   if (!res.ok) {
     void res.body?.cancel().catch(() => {});
     throw new Error(`${res.status} ${res.statusText}`);
@@ -207,7 +215,10 @@ function clickDownloadLink(href: string, filename: string): void {
  * :param path: Workspace-relative file path, e.g. ``"src/main.py"``.
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
-  const url = workspaceFileUrl(conversationId, path, { download: "true" });
+  const projectFile = parseProjectFileScope(conversationId);
+  const url = projectFile
+    ? `${projectFileApiPath(projectFile)}/content`
+    : workspaceFileUrl(conversationId, path, { download: "true" });
   await downloadApiFile(url, path.split("/").pop() ?? path);
 }
 
@@ -329,6 +340,41 @@ export async function downloadImage(
   if (apiPath) await downloadApiFile(apiPath, filename, true);
 }
 
+const TEXT_CONTENT_TYPES = new Set(["application/json", "application/xml", "image/svg+xml"]);
+
+/** A project file's bytes in the viewer's file-content envelope. */
+export async function fetchProjectFileContent(
+  scope: ProjectFileScope,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FileContentResponse> {
+  const res = await authenticatedFetch(`${projectFileApiPath(scope)}/content`, { signal });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const contentType = res.headers.get("Content-Type")?.split(";", 1)[0].trim() || null;
+  const buffer = await res.arrayBuffer();
+  const isText =
+    !!contentType && (contentType.startsWith("text/") || TEXT_CONTENT_TYPES.has(contentType));
+  let content: string;
+  if (isText) {
+    content = new TextDecoder().decode(buffer);
+  } else {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    content = btoa(binary);
+  }
+  return {
+    object: "session.environment.filesystem.file_content",
+    path,
+    content_type: contentType,
+    encoding: isText ? "utf-8" : "base64",
+    content,
+    bytes: buffer.byteLength,
+  };
+}
+
 /** How often an on-screen text file is re-read to show other writers' edits. */
 export const FILE_CONTENT_POLL_MS = 2_000;
 
@@ -413,6 +459,7 @@ export function useFileContent(
   // asleep. `false` only when neither source can answer.
   const serveable = useWorkspaceServeable(serverId);
   const queryClient = useQueryClient();
+  const projectFile = parseProjectFileScope(conversationId);
 
   const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
     id: serverId,
@@ -433,13 +480,22 @@ export function useFileContent(
   }, [serverId, path, sessionActive, visible, queryClient]);
 
   return useQuery({
-    ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
-    enabled: !!serverId && !!path && serveable !== false,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    ...(projectFile
+      ? {
+          queryKey: ["file-content", conversationId, path],
+          // Project files are immutable uploads, so they skip the workspace's write and poll cycle.
+          queryFn: ({ signal }: { signal: AbortSignal }) =>
+            fetchProjectFileContent(projectFile, path!, signal),
+        }
+      : fileContentQuery(serverId ?? "", path ?? "", options.sshTarget)),
+    enabled: (!!projectFile || (!!serverId && serveable !== false)) && !!path,
+    staleTime: projectFile ? Infinity : 5_000,
+    refetchInterval:
+      visible && !projectFile
+        ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !projectFile ? "always" : false,
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
 }

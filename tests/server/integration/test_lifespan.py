@@ -174,3 +174,23 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
         assert len(watchdogs) == 1
     watchdogs[0].join(timeout=budget(3))
     assert not watchdogs[0].is_alive()
+
+
+@pytest.mark.parametrize("configured", ["3", None], ids=["configured", "default"])
+async def test_lifespan_sizes_the_pool_asyncio_to_thread_runs_on(
+    app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    """The app's startup installs the server thread pool, or keeps Python's on SQLite."""
+    from omnigent.server.thread_pool import SERVER_THREADS_ENV
+
+    if configured is None:
+        monkeypatch.delenv(SERVER_THREADS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SERVER_THREADS_ENV, configured)
+
+    async with app.router.lifespan_context(app):
+        thread_name = await asyncio.to_thread(lambda: threading.current_thread().name)
+
+    # Postgres and MySQL get the server's pool by default; SQLite keeps Python's.
+    expects_server_pool = configured is not None or not db_uri.startswith("sqlite")
+    assert thread_name.startswith("omnigent-io") == expects_server_pool, thread_name

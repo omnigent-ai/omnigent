@@ -643,6 +643,81 @@ async def test_header_mode_grant_keeps_the_grantee_case(
         assert resp.status_code == status, (identity, resp.text)
 
 
+async def test_share_reaches_the_person_whatever_letter_case_was_typed(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A share typed in other letter case reaches the existing account; a typo is flagged."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    # user-b has used the server before, so an account exists under its exact ID.
+    await _create_session_as(auth_client, agent["id"], "user-b@example.com")
+    shared = await _create_session_as(auth_client, agent["id"], "user-a@example.com")
+    session_id = shared["id"]
+
+    resp = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="user-a@example.com",
+        target_user="User-B@Example.com",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["user_id"] == "user-b@example.com"
+    assert resp.json()["new_account"] is False
+    opened = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": "user-b@example.com"}
+    )
+    assert opened.status_code == 200, opened.text
+    listed = await _list_sessions_as(auth_client, "user-b@example.com")
+    assert session_id in [row["id"] for row in listed]
+
+    # A placeholder an earlier mis-share left never catches a re-share in its spelling.
+    early = await _create_session_as(auth_client, agent["id"], "user-a@example.com")
+    placeholder = await _grant_permission(
+        auth_client,
+        early["id"],
+        granter="user-a@example.com",
+        target_user="New-C@Example.com",
+        level=LEVEL_READ,
+    )
+    assert placeholder.json()["user_id"] == "New-C@Example.com"
+    assert placeholder.json()["new_account"] is True
+    await _create_session_as(auth_client, agent["id"], "new-c@example.com")
+    reshared = await _grant_permission(
+        auth_client,
+        early["id"],
+        granter="user-a@example.com",
+        target_user="New-C@Example.com",
+        level=LEVEL_READ,
+    )
+    assert reshared.json()["user_id"] == "new-c@example.com"
+    assert reshared.json()["new_account"] is False
+    opened_early = await auth_client.get(
+        f"/v1/sessions/{early['id']}", headers={"X-Forwarded-Email": "new-c@example.com"}
+    )
+    assert opened_early.status_code == 200, opened_early.text
+
+    # An address nobody has used is stored as typed and flagged, so the dialog can warn.
+    typo = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="user-a@example.com",
+        target_user="user.b@example.com",
+        level=LEVEL_READ,
+    )
+    assert typo.status_code == 200, typo.text
+    assert typo.json()["user_id"] == "user.b@example.com"
+    assert typo.json()["new_account"] is True
+    # Sharing with yourself in other letter case is still refused.
+    self_share = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="user-a@example.com",
+        target_user="USER-A@example.com",
+        level=LEVEL_READ,
+    )
+    assert self_share.status_code == 403, self_share.text
+
+
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
     auth_client: httpx.AsyncClient,
 ) -> None:

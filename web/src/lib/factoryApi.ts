@@ -129,7 +129,7 @@ export interface TicketPullRequestStatus {
   url: string;
   state: "OPEN" | "CLOSED" | "MERGED";
   is_draft: boolean;
-  merge_state_status: string | null;
+  merge_state_status?: string | null;
   /** False when GitHub wouldn't show the head commit's checks. */
   checks_supported?: boolean;
   checks: { failing: number; pending: number; total: number; partial?: boolean };
@@ -216,7 +216,7 @@ function projectPath(projectId: string, rest = ""): string {
 }
 
 function ticketPath(projectId: string, ticketId: string, rest = ""): string {
-  return projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}${rest}`);
+  return projectPath(projectId, `/factory/tickets/${encodeURIComponent(ticketId)}${rest}`);
 }
 
 /** A query string; an empty value stays (`owner=`), and a list repeats its key. */
@@ -251,7 +251,7 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 }
 
 export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
-  return request(projectPath(projectId, "/tickets/summary"));
+  return request(projectPath(projectId, "/factory/tickets/summary"));
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -266,7 +266,7 @@ export function listTickets(
   after: string | null,
 ): Promise<Page<Ticket>> {
   return request(
-    projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
+    projectPath(projectId, `/factory/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
   );
 }
 
@@ -285,7 +285,7 @@ export function listCellTickets(
   signal?: AbortSignal,
 ): Promise<Page<Ticket>> {
   const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
-  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
+  return request(projectPath(projectId, `/factory/tickets${query(params)}`), { signal });
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -295,7 +295,9 @@ export function listTicketLanes(
   after: string | null,
   signal?: AbortSignal,
 ): Promise<TicketGroupLanePage> {
-  return request(projectPath(projectId, `/tickets/lanes${query({ group, after })}`), { signal });
+  return request(projectPath(projectId, `/factory/tickets/lanes${query({ group, after })}`), {
+    signal,
+  });
 }
 
 /** Most lanes one counts request takes. */
@@ -308,7 +310,7 @@ export function getTicketCounts(
   values: readonly string[],
   signal?: AbortSignal,
 ): Promise<TicketGroupCounts> {
-  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
+  const path = projectPath(projectId, `/factory/tickets/counts${query({ group, value: values })}`);
   return request(path, { signal });
 }
 
@@ -334,7 +336,7 @@ export function searchTickets(
   q: string,
   after: string | null,
 ): Promise<Page<Ticket>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`));
+  return request(projectPath(projectId, `/factory/tickets/search${query({ q, after })}`));
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
@@ -389,7 +391,7 @@ export function createTicket(
   projectId: string,
   ticket: { title: string; description: string },
 ): Promise<Ticket> {
-  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+  return send(projectPath(projectId, "/factory/tickets"), "POST", ticket);
 }
 
 /** Edit or move a ticket (Editor). */
@@ -543,13 +545,13 @@ export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<
 }
 
 function identityPath(projectId: string, identityId: string, rest = ""): string {
-  return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
+  return projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}${rest}`);
 }
 
 /** The project's identities, oldest first; one page holds them all. */
 export async function listIdentities(projectId: string): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    projectPath(projectId, `/factory/identities${query({ limit: IDENTITY_PAGE })}`),
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
@@ -576,7 +578,7 @@ export async function createIdentity(
   },
 ): Promise<ProjectIdentity> {
   return normalizeIdentity(
-    await send<ProjectIdentity>(projectPath(projectId, "/identities"), "POST", identity),
+    await send<ProjectIdentity>(projectPath(projectId, "/factory/identities"), "POST", identity),
   );
 }
 

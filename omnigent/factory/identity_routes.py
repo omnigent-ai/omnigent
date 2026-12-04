@@ -24,7 +24,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.server.auth import LEVEL_MANAGE
 
-#: Default page of ``GET /v1/projects/{project_id}/identities``.
+#: Default page of ``GET /v1/projects/{project_id}/factory/identities``.
 IDENTITY_PAGE = 50
 _NAME_MAX_CHARS = 200
 _ID_MAX_CHARS = 64
@@ -119,7 +119,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     manager_in_person = Annotated[
         FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
     ]
-    identities_path = "/projects/{project_id}/identities"
+    identities_path = "/projects/{project_id}/factory/identities"
     identity_path = identities_path + "/{identity_id}"
 
     async def run(

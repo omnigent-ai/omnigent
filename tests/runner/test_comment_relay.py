@@ -479,10 +479,29 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_session_get_info",
         "sys_session_rename",
         "sys_session_message",
+        "sys_session_message_status",
+        "sys_session_reload_tools",
+        "sys_project_orchestrator_rollover",
         "sys_project_list",
         "sys_session_update",
         "sys_project_update",
         "sys_session_link_pr",
+        "sys_ticket_list",
+        "sys_ticket_get",
+        "sys_ticket_create",
+        "sys_ticket_update",
+        "sys_ticket_stages_update",
+        "sys_ticket_comment",
+        "sys_ticket_land",
+        "sys_ticket_import_pr",
+        "sys_session_link_ticket",
+        "sys_ticket_link",
+        "sys_project_mandate_propose",
+        "sys_project_identity_list",
+        "sys_project_identity_create",
+        "sys_project_identity_update",
+        "sys_project_identity_session",
+        "sys_project_artifact_save",
         "ui_open_file",
         "sys_agent_list",
         "sys_agent_get",
@@ -504,6 +523,11 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "message",
     ]
     assert tools_by_name["sys_session_link_pr"]["parameters"]["required"] == ["url"]
+    assert tools_by_name["sys_ticket_stages_update"]["parameters"]["required"] == ["stages"]
+    for name in ("sys_ticket_create", "sys_ticket_update"):
+        parameters = tools_by_name[name]["parameters"]
+        assert "labels" in parameters["properties"] and "tags" not in parameters["properties"]
+        assert "TicketLabel" in parameters["$defs"] and "TicketTag" not in parameters["$defs"]
     assert tools_by_name["ui_open_file"]["parameters"]["required"] == ["path"]
     assert tools_by_name["ui_open_file"]["parameters"]["additionalProperties"] is False
     # A url + token prove the localhost relay HTTP server actually started

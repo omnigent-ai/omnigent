@@ -58,6 +58,7 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
+from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
@@ -107,8 +108,11 @@ from omnigent.server.scheduled.run_stats import (
     run_stats_days,
 )
 from omnigent.server.scheduled.schedule import (
+    CATCH_UP_WINDOW_MAX_SECONDS,
+    CATCH_UP_WINDOW_MIN_SECONDS,
     LOOP_MAX_INTERVAL_SECONDS,
     LOOP_TIMER_NAME,
+    caught_up_scheduled_at,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
     fits_reminder,
@@ -116,6 +120,7 @@ from omnigent.server.scheduled.schedule import (
     is_trigger_prompt,
     joins_session_sandbox,
     retry_attempt,
+    run_trigger,
     timer_origin,
     timer_rule,
 )
@@ -162,7 +167,7 @@ from omnigent.tools.browser_agent_tools import (
 )
 from omnigent.tools.builtins.timer import DURABLE_TIMER_MIN_SECONDS, validate_timer_set_args
 from omnigent.util.session_lifecycle import is_session_closed
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -174,6 +179,10 @@ _MANAGED_SANDBOX_WITH_HOST_MSG = (
     "a managed_sandbox task runs in a fresh sandbox each fire; do not set host_id"
 )
 _SESSION_ID_WITHOUT_CONTINUE_MSG = "session_id requires session_mode 'continue'"
+_CATCH_UP_ON_SANDBOX_MSG = (
+    "catch_up_window_seconds applies to a connected host; a managed_sandbox task never "
+    "misses a run for an offline host"
+)
 _SOURCE_SESSION_CONTINUE_MSG = (
     "an automation with source_session_id starts each run in a new session; "
     "session_mode must be 'new'"
@@ -297,6 +306,9 @@ class CreateScheduledTaskRequest(BaseModel):
     execution_target: str = "connected_host"
     # One of the caller's projects to file fired sessions into.
     project_id: str | None = None
+    # A role of that project, by name or ID: each run takes its persona in a fresh
+    # side chat of the role's session.
+    run_as_role: str | None = Field(default=None, min_length=1, max_length=256)
     # A session the caller owns. Create copies it, and every run starts a new
     # session from that copy; responses carry the copy's id here.
     source_session_id: str | None = Field(default=None, min_length=1)
@@ -309,6 +321,11 @@ class CreateScheduledTaskRequest(BaseModel):
     workflow_id: str | None = Field(default=None, min_length=1)
     # This run's specifics, sent after the workflow's run request; only with workflow_id.
     workflow_details: str | None = None
+    # How long after a firing missed while the pinned host was offline it still runs
+    # once, when the host is back. Omitted or null: a missed firing stays missed.
+    catch_up_window_seconds: int | None = Field(
+        default=None, ge=CATCH_UP_WINDOW_MIN_SECONDS, le=CATCH_UP_WINDOW_MAX_SECONDS
+    )
 
     @model_validator(mode="after")
     def _validate_create(self) -> CreateScheduledTaskRequest:
@@ -323,6 +340,8 @@ class CreateScheduledTaskRequest(BaseModel):
             raise ValueError("execution_target must be 'connected_host' or 'managed_sandbox'")
         if self.execution_target == "managed_sandbox" and self.host_id is not None:
             raise ValueError(_MANAGED_SANDBOX_WITH_HOST_MSG)
+        if self.execution_target == "managed_sandbox" and self.catch_up_window_seconds is not None:
+            raise ValueError(_CATCH_UP_ON_SANDBOX_MSG)
         if self.session_id is not None and self.session_mode != "continue":
             raise ValueError(_SESSION_ID_WITHOUT_CONTINUE_MSG)
         if self.source_session_id is not None and self.session_mode != "new":
@@ -384,6 +403,10 @@ class UpdateScheduledTaskRequest(BaseModel):
     workflow_id: str | None = Field(default=None, min_length=1)
     # The run's specifics for the task's saved workflow; null clears them.
     workflow_details: str | None = None
+    run_as_role: str | None = Field(default=None, min_length=1, max_length=256)  # null unbinds
+    catch_up_window_seconds: int | None = Field(  # null turns catch-up off
+        default=None, ge=CATCH_UP_WINDOW_MIN_SECONDS, le=CATCH_UP_WINDOW_MAX_SECONDS
+    )
 
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
@@ -473,6 +496,18 @@ def _validate_worktree_target(
         raise ValueError("random worktree requires a connected host and repository workspace")
 
 
+def _require_catch_up_supported(request: Request, window: int | None) -> None:
+    """Only the database scheduler catches up missed runs; refuse a window it would ignore."""
+    if window is not None and not getattr(
+        request.app.state, "scheduled_task_dispatch_enabled", False
+    ):
+        raise OmnigentError(
+            "Catching up missed runs needs the database scheduler (automations_v2), "
+            "which this server has turned off.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _next_run_at(task: ScheduledTask, request: Request) -> str | None:
     if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
         return (
@@ -508,6 +543,7 @@ def _to_response(
     shareable: bool,
     hide_trigger_rrule: bool,
     last_run_status: str | None = None,
+    last_run_error_code: str | None = None,
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
@@ -522,6 +558,8 @@ def _to_response(
         (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``),
         or ``None`` when the task has never run. Surfaced so the Tasks list can
         render a completion badge without an extra per-row ``/runs`` fetch.
+    :param last_run_error_code: Why that run failed or was skipped, e.g.
+        ``"host_offline"``, so the list can say why next to the badge.
     :param next_run_at: ISO-8601 timestamp of the task's next scheduled fire as
         computed by the live scheduler (the server's authoritative anchor), or
         ``None`` when the task is paused / not armed. Deliberately server-sourced
@@ -562,9 +600,12 @@ def _to_response(
         "host_id": task.host_id,
         "execution_target": task.execution_target,
         "project_id": task.project_id,
+        "project_identity_id": task.project_identity_id,
+        "catch_up_window_seconds": task.catch_up_window_seconds,
         "state": task.state,
         "last_run_at": task.last_run_at,
         "last_run_status": last_run_status,
+        "last_run_error_code": last_run_error_code,
         "last_run_conversation_id": task.last_run_conversation_id,
         "next_run_at": next_run_at,
         "updated_at": task.updated_at,
@@ -632,6 +673,10 @@ def _run_to_response(
         "error_detail": (
             run.error[:_RUN_ERROR_DETAIL_MAX_CHARS] if include_error_detail and run.error else None
         ),
+        # "catch_up" for a run standing in for the firing at caught_up_scheduled_at,
+        # which its host missed.
+        "trigger": run_trigger(run.trigger_key),
+        "caught_up_scheduled_at": caught_up_scheduled_at(run.trigger_key),
         "conversation_updated_at": conversation_updated_at,
         "conversation_status": conversation_status,
         "viewer_last_seen": viewer_last_seen,
@@ -971,6 +1016,56 @@ def create_scheduled_tasks_router(
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
 
+    async def _role_binding(
+        project_id: str | None, role: str, project_owner: str | None
+    ) -> tuple[str, str, str | None]:
+        """``(role id, role session, its agent)`` for an automation that runs as *role*.
+
+        The task also continues that session, so a server without role runs keeps
+        running it there, and the usual continued-session checks apply.
+        """
+        if project_id is None or project_store is None:
+            raise OmnigentError(
+                "An automation that runs as a project role needs its project",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        wanted = role.strip()
+        try:
+            wanted_id = normalize_uuid(wanted)
+        except (InvalidUuidError, ValueError):
+            wanted_id = None
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        identity = next(
+            (
+                item
+                for item in identities
+                if item.id == wanted_id or item.name.casefold() == wanted.casefold()
+            ),
+            None,
+        )
+        if identity is None:
+            raise OmnigentError(
+                f"This project has no role named {wanted!r}", code=ErrorCode.NOT_FOUND
+            )
+        conv = (
+            await asyncio.to_thread(
+                conversation_store.get_conversation, identity.active_session_id
+            )
+            if identity.active_session_id
+            else None
+        )
+        if conv is None or conv.archived:
+            raise OmnigentError(
+                f"{identity.name} has no session yet; open it once from the project's team",
+                code=ErrorCode.CONFLICT,
+            )
+        return identity.id, conv.id, conv.agent_id
+
     async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
         """Return *project_id* if it is one of the owner's projects, else a 404."""
         if project_store is None:
@@ -1157,6 +1252,39 @@ def create_scheduled_tasks_router(
         if _deployment_is_sharded() and not host_slice_key_enabled(conv.labels, conv.host_id):
             raise OmnigentError(_UNKEYED_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
         return conv.host_id
+
+    def _require_one_budget_per_session(
+        task_id: str, session_id: str | None, max_cost_usd: float | None, owner_id: str | None
+    ) -> None:
+        """Refuse a second automation's cost cap on a session it continues.
+
+        A session holds one automation's cap, and a fire never replaces another's, so a
+        second capped automation would fail every run without reaching the session.
+        A role's automations run in fresh side chats, so pass no session for one, and
+        they never count against another.
+        """
+        if session_id is None or max_cost_usd is None:
+            return
+        other = next(
+            (
+                task
+                for task in store.list(owner_user_id=owner_id)
+                if task.id != task_id
+                and task.session_mode == "continue"
+                and task.session_id == session_id
+                and task.max_cost_usd is not None
+                and task.project_identity_id is None
+            ),
+            None,
+        )
+        if other is not None:
+            raise OmnigentError(
+                f"The automation {other.name!r} already continues this session with its own "
+                "cost cap, and a session can carry only one automation's cap. Remove this "
+                "task's cost budget so it runs under that cap, or continue a different "
+                "session.",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
     def _require_mcp_services_fit_session(
         request: Request, session: Conversation, services: tuple[str, ...]
@@ -1666,6 +1794,26 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        refuse_role_side_chat(
+            request,
+            action="Creating scheduled tasks",
+            user_id=None if owner == RESERVED_USER_LOCAL else owner,
+            conversations=conversation_store,
+            projects=project_store,
+        )
+        _require_catch_up_supported(request, body.catch_up_window_seconds)
+        role_id: str | None = None
+        if body.run_as_role is not None:
+            role_id, role_session, role_agent = await _role_binding(
+                body.project_id, body.run_as_role, _project_owner(owner)
+            )
+            body = body.model_copy(
+                update={
+                    "session_mode": "continue",
+                    "session_id": role_session,
+                    "agent_id": role_agent,
+                }
+            )
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -1752,6 +1900,9 @@ def create_scheduled_tasks_router(
                     ),
                 )
                 _require_mcp_services_fit_session(request, picked, mcp_services)
+                _require_one_budget_per_session(
+                    task_id, None if role_id else body.session_id, body.max_cost_usd, owner_id
+                )
                 # The session cannot move, so the task routes every run to its host.
                 if host_id is None and execution_target != "managed_sandbox":
                     host_id = picked.host_id
@@ -1823,6 +1974,8 @@ def create_scheduled_tasks_router(
                     # An interval schedule's phase follows the creation time, so a
                     # clone keeps the original's to run on the same days.
                     schedule_anchor=cloned_from.created_at if cloned_from is not None else None,
+                    project_identity_id=role_id,
+                    catch_up_window_seconds=body.catch_up_window_seconds,
                 )
             except Exception as exc:
                 if source_copy is not None:
@@ -1934,6 +2087,7 @@ def create_scheduled_tasks_router(
         force_fail_stale_runs(store, running)
         latest_status = store.list_latest_run_status_for_tasks(task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
+        latest_errors = store.list_latest_run_error_codes_for_tasks(task_ids)
         return {
             "scheduled_tasks": [
                 _to_response(
@@ -1941,11 +2095,146 @@ def create_scheduled_tasks_router(
                     shareable=scheduled_task_shareable(permission_store, t.id),
                     hide_trigger_rrule=hide_trigger_rrule,
                     last_run_status=latest_status.get(t.id),
+                    last_run_error_code=latest_errors.get(t.id),
                     next_run_at=_next_run_at(t, request),
                 )
                 for t in tasks
             ]
         }
+
+    @router.get("/projects/{project_id}/automations")
+    async def list_project_automations(request: Request, project_id: str) -> dict[str, Any]:
+        """The project's automations, whoever owns them, with their health.
+
+        Anyone who can open the project may read it; an agent only for its own project.
+        Rows carry an explicit set of fields: no prompt, workspace, host, session or cost
+        cap, which stay with each task's owner. Only the owner may change a task.
+        """
+        from omnigent.server.agent_session_scope import agent_source, is_agent_connection
+        from omnigent.server.project_automations import (
+            failure_streak,
+            is_overdue,
+            spend_by_session,
+            utc_day,
+        )
+
+        caller = _owner(request)
+        caller_id = None if caller == RESERVED_USER_LOCAL else caller
+        try:
+            project_hex = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            project_hex = None
+        project = (
+            await asyncio.to_thread(project_store.get, project_hex, user_id=_project_owner(caller))
+            if project_store is not None and project_hex
+            else None
+        )
+        if project is not None and is_agent_connection(request):
+            source = await asyncio.to_thread(agent_source, request, conversation_store)
+            if source is None or project.id not in source[1]:
+                project = None
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        assert project_store is not None
+        tasks = [
+            task
+            for task in await asyncio.to_thread(
+                store.list, project_id=project.id, exclude_agent_ids=PROACTIVE_AGENT_IDS
+            )
+            if task.kind == "automation"
+        ]
+        ids = [task.id for task in tasks]
+        force_fail_stale_runs(
+            store, await asyncio.to_thread(store.list_running_runs_for_tasks, ids)
+        )
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_errors = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
+        runs = {
+            task.id: (await asyncio.to_thread(store.list_runs, task.id, limit=50))[0]
+            for task in tasks
+        }
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        role_names = {identity.id: identity.name for identity in identities}
+        roles = {
+            identity.active_session_id: identity.name
+            for identity in identities
+            if identity.active_session_id
+        }
+        if project.main_session_id:
+            roles.setdefault(project.main_session_id, "Lead")
+        week = await asyncio.to_thread(
+            conversation_store.list_project_root_daily_costs, project.id, utc_day(6)
+        )
+        outputs = await _latest_outputs(project.id, runs)
+        names = await _owner_display_names(tasks)
+        now = datetime.now(UTC)
+        rows = []
+        for task in tasks:
+            sessions = {run.conversation_id for run in runs[task.id] if run.conversation_id}
+            rows.append(
+                {
+                    "id": task.id,
+                    "name": task.name,
+                    "rrule": task.rrule,
+                    "timezone": task.timezone,
+                    "state": task.state,
+                    "session_mode": task.session_mode,
+                    "role": role_names.get(task.project_identity_id or "")
+                    or roles.get(task.session_id or ""),
+                    "runs_as_role": task.project_identity_id is not None,
+                    "owner_user_id": task.user_id,
+                    "owner_display_name": names.get(task.user_id or "", task.user_id),
+                    "can_manage": owns_scheduled_task(task, caller_id),
+                    "last_run_at": task.last_run_at,
+                    "last_run_status": latest_status.get(task.id),
+                    "last_run_error_code": latest_errors.get(task.id),
+                    "failure_streak": failure_streak(runs[task.id]),
+                    "overdue": is_overdue(task, runs[task.id], now),
+                    "next_run_at": _next_run_at(task, request),
+                    "spend_7d_usd": round(spend_by_session(week, sessions), 4),
+                    "latest_output": outputs.get(task.id),
+                }
+            )
+        return {"object": "list", "data": rows}
+
+    async def _latest_outputs(
+        project_hex: str, runs: dict[str, list[Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Each task's newest project artifact saved by one of its run sessions."""
+        if file_store is None or not hasattr(file_store, "list_by_metadata"):
+            return {}
+        from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
+
+        files = await asyncio.to_thread(
+            file_store.list_by_metadata, PROJECT_METADATA_KEY, project_hex
+        )
+        by_session: dict[str, Any] = {}
+        for stored in files:  # newest first
+            metadata = stored.source_metadata or {}
+            source = metadata.get("source_session_id")
+            if metadata.get("kind") == "artifact" and source and source not in by_session:
+                by_session[source] = stored
+        latest: dict[str, dict[str, Any]] = {}
+        for task_id, task_runs in runs.items():
+            found = next(
+                (
+                    by_session[run.conversation_id]
+                    for run in task_runs
+                    if run.conversation_id in by_session
+                ),
+                None,
+            )
+            if found is not None:
+                metadata = found.source_metadata or {}
+                latest[task_id] = {
+                    "id": found.id,
+                    "title": metadata.get("title") or found.filename,
+                    "created_at": found.created_at,
+                    "url": f"/v1/projects/{project_hex}/files/{found.id}/content",
+                }
+        return latest
 
     @router.get("/scheduled-tasks/inbox", response_model=AutomationFailurePage)
     async def list_automation_inbox(
@@ -2043,6 +2332,7 @@ def create_scheduled_tasks_router(
         ids = [task.id for task in tasks]
         # Reads one run per automation; a stale running run fails when its history is read.
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_errors = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         return {
@@ -2052,6 +2342,7 @@ def create_scheduled_tasks_router(
                     shareable=scheduled_task_shareable(permission_store, task.id),
                     hide_trigger_rrule=hide_trigger_rrule,
                     last_run_status=latest_status.get(task.id),
+                    last_run_error_code=latest_errors.get(task.id),
                     next_run_at=_next_run_at(task, request),
                     viewer_role="viewer",
                     owner_display_name=names.get(task.user_id or "", task.user_id),
@@ -2075,6 +2366,7 @@ def create_scheduled_tasks_router(
         running = store.list_running_runs_for_tasks([task.id])
         force_fail_stale_runs(store, running)
         latest_status = store.list_latest_run_status_for_tasks([task.id])
+        latest_errors = store.list_latest_run_error_codes_for_tasks([task.id])
         owner_name = None
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
@@ -2083,6 +2375,7 @@ def create_scheduled_tasks_router(
             shareable=scheduled_task_shareable(permission_store, task.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
             last_run_status=latest_status.get(task.id),
+            last_run_error_code=latest_errors.get(task.id),
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
@@ -2457,6 +2750,13 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        refuse_role_side_chat(
+            request,
+            action="Changing scheduled tasks",
+            user_id=None if owner == RESERVED_USER_LOCAL else owner,
+            conversations=conversation_store,
+            projects=project_store,
+        )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(
@@ -2474,6 +2774,21 @@ def create_scheduled_tasks_router(
                 fields.pop(name, None)
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
+        _require_catch_up_supported(request, fields.get("catch_up_window_seconds"))
+        if "run_as_role" in fields:
+            role = fields.pop("run_as_role")
+            if role is None:
+                fields["project_identity_id"] = None
+            else:
+                role_id, role_session, role_agent = await _role_binding(
+                    fields.get("project_id", existing.project_id), role, _project_owner(owner)
+                )
+                fields.update(
+                    project_identity_id=role_id,
+                    session_mode="continue",
+                    session_id=role_session,
+                    agent_id=role_agent,
+                )
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
         if await asyncio.to_thread(_align_stored_workflow, existing, fields):
             derives_workflow_prompt = True
@@ -2629,9 +2944,13 @@ def create_scheduled_tasks_router(
                 _MANAGED_SANDBOX_WITH_HOST_MSG,
                 code=ErrorCode.INVALID_INPUT,
             )
+        if switching_to_managed and fields.get("catch_up_window_seconds") is not None:
+            raise OmnigentError(_CATCH_UP_ON_SANDBOX_MSG, code=ErrorCode.INVALID_INPUT)
         target_changed = target_execution != existing.execution_target
         if switching_to_managed and fields.get("base_branch") is None:
             fields["base_branch"] = None
+        if switching_to_managed and existing.catch_up_window_seconds is not None:
+            fields["catch_up_window_seconds"] = None
         try:
             _validate_worktree_target(
                 fields.get("base_branch", existing.base_branch),
@@ -2698,6 +3017,19 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        # Unbinding a role makes its task continue the role's session itself, so it counts.
+        if {"session_id", "session_mode", "max_cost_usd", "project_identity_id"}.intersection(
+            fields
+        ):
+            runs_as_role = fields.get("project_identity_id", existing.project_identity_id)
+            _require_one_budget_per_session(
+                existing.id,
+                continuing.session_id
+                if continuing.session_mode == "continue" and runs_as_role is None
+                else None,
+                fields.get("max_cost_usd", existing.max_cost_usd),
+                owner_id,
+            )
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
             _require_mcp_services_fit_session(
@@ -2794,11 +3126,13 @@ def create_scheduled_tasks_router(
         if cancellation is not None:
             raise cancellation
         latest_status = store.list_latest_run_status_for_tasks([updated.id])
+        latest_errors = store.list_latest_run_error_codes_for_tasks([updated.id])
         return _to_response(
             updated,
             shareable=scheduled_task_shareable(permission_store, updated.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
             last_run_status=latest_status.get(updated.id),
+            last_run_error_code=latest_errors.get(updated.id),
             next_run_at=_next_run_at(updated, request),
         )
 

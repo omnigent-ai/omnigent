@@ -42,6 +42,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type Ref,
   type RefObject,
   createContext,
   type ContextType,
@@ -66,6 +67,7 @@ import {
   ArchiveRestoreIcon,
   BotIcon,
   CheckIcon as CheckMarkIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -100,6 +102,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  RefreshCwIcon,
   SearchIcon,
   Settings2Icon,
   ShareIcon,
@@ -217,17 +220,32 @@ import {
   useRenameConversation,
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
+import { PersonaAvatar } from "@/components/PersonaAvatar";
+import type { ProjectIdentityBranch } from "@/lib/projectsApi";
+import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
+import { SidebarBranchRows, branchSessionIds } from "./SidebarBranchRows";
+import {
+  sidebarPersonaName,
+  useOrchestratorSessionIds,
+  useSharedProjectPersonaRows,
+} from "@/projectHome/usePersonaSessions";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
+import {
+  attentionSupported,
+  isFeatureEnabled,
+  isSingleUserMode,
+  SHARING_OFF_REASON,
+} from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
+import { reloadSessionTools } from "@/lib/sessionsApi";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import {
   type ProjectExpansionCommand,
@@ -302,6 +320,7 @@ import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
+import { WhatsNewSidebarCard } from "@/components/WhatsNew";
 import {
   isSideBySideSidebarViewport,
   useIsSideBySideSidebarViewport,
@@ -383,6 +402,7 @@ import {
   isSharedAutomationRun,
   sessionBelongsToProject,
   sessionInSidebarFolder,
+  isAgentCreatedWorker,
   sessionsListAcceptsDrop,
   UNTITLED_CONVERSATION_LABEL,
   withAutomationFolder,
@@ -426,7 +446,14 @@ import {
   SIDEBAR_FAMILY_LINE,
 } from "./sidebarStyles";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
-import { projectHomePath, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  projectHomePath,
+  projectRefFromHomePath,
+  ticketPanelSearch,
+} from "@/projectHome/projectHomeNavigation";
+import { useFactoryFeature } from "@/projectHome/useFactoryProject";
+import { useProjectTicketsEnabled } from "@/projectHome/useProjectTickets";
+import { useNewTicketCount } from "@/projectHome/projectTicketsSeen";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -499,6 +526,8 @@ const ProjectNamesContext = createContext<Map<string, string>>(new Map());
 // have one), sharing the same list-level lookup as the names map so a row can
 // surface the real project glyph in the pinned flyout without its own query.
 const ProjectIconsContext = createContext<Map<string, string>>(new Map());
+// Project Orchestrator session ids, so their rows draw the persona avatar.
+const OrchestratorSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
 const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 // The filter menu's "Show" toggles: which optional metadata each row renders.
 const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
@@ -593,34 +622,37 @@ function SidebarRowDataProvider({
   nestMoves: ContextType<typeof NestMoveContext>;
   children: ReactNode;
 }) {
+  const orchestratorSessionIds = useOrchestratorSessionIds();
   return (
-    <ProjectNamesContext.Provider value={projectNamesById}>
-      <ProjectIconsContext.Provider value={projectIconsById}>
-        <HostsByIdContext.Provider value={hostsById}>
-          <SidebarShowContext.Provider value={show}>
-            <IsMobileContext.Provider value={isMobile}>
-              <ViewerIdContext.Provider value={viewerId}>
-                <ServerInfoContext.Provider value={serverInfo}>
-                  <RowActivationContext.Provider value={onActivate}>
-                    <SessionReorderContext.Provider value={onReorder}>
-                      <NestMoveContext.Provider value={nestMoves}>
-                        <ScopedStableNavigation>
-                          <SessionActionsProvider>
-                            <ResolvedViewerIdContext.Provider value={resolvedViewerId}>
-                              {children}
-                            </ResolvedViewerIdContext.Provider>
-                          </SessionActionsProvider>
-                        </ScopedStableNavigation>
-                      </NestMoveContext.Provider>
-                    </SessionReorderContext.Provider>
-                  </RowActivationContext.Provider>
-                </ServerInfoContext.Provider>
-              </ViewerIdContext.Provider>
-            </IsMobileContext.Provider>
-          </SidebarShowContext.Provider>
-        </HostsByIdContext.Provider>
-      </ProjectIconsContext.Provider>
-    </ProjectNamesContext.Provider>
+    <OrchestratorSessionIdsContext.Provider value={orchestratorSessionIds}>
+      <ProjectNamesContext.Provider value={projectNamesById}>
+        <ProjectIconsContext.Provider value={projectIconsById}>
+          <HostsByIdContext.Provider value={hostsById}>
+            <SidebarShowContext.Provider value={show}>
+              <IsMobileContext.Provider value={isMobile}>
+                <ViewerIdContext.Provider value={viewerId}>
+                  <ServerInfoContext.Provider value={serverInfo}>
+                    <RowActivationContext.Provider value={onActivate}>
+                      <SessionReorderContext.Provider value={onReorder}>
+                        <NestMoveContext.Provider value={nestMoves}>
+                          <ScopedStableNavigation>
+                            <SessionActionsProvider>
+                              <ResolvedViewerIdContext.Provider value={resolvedViewerId}>
+                                {children}
+                              </ResolvedViewerIdContext.Provider>
+                            </SessionActionsProvider>
+                          </ScopedStableNavigation>
+                        </NestMoveContext.Provider>
+                      </SessionReorderContext.Provider>
+                    </RowActivationContext.Provider>
+                  </ServerInfoContext.Provider>
+                </ViewerIdContext.Provider>
+              </IsMobileContext.Provider>
+            </SidebarShowContext.Provider>
+          </HostsByIdContext.Provider>
+        </ProjectIconsContext.Provider>
+      </ProjectNamesContext.Provider>
+    </OrchestratorSessionIdsContext.Provider>
   );
 }
 
@@ -674,6 +706,20 @@ interface SidebarProps {
   peek?: boolean;
 }
 
+/** No nav button or project row selected: a clicked session row's page is opening. */
+const NO_ROUTE_HIGHLIGHT: ReturnType<typeof useActiveNavItem> = {
+  isNewChatPage: false,
+  isInboxPage: false,
+  isCanvasPage: false,
+  isTasksPage: false,
+  isWorkflowsPage: false,
+  isSpacePage: false,
+  isUsagePage: false,
+  activeExtensionPageId: null,
+  newSessionProjectName: null,
+  projectHomeRef: null,
+};
+
 /**
  * Which top-level nav button (New session / Inbox / Automations) is active for
  * the current route.
@@ -698,7 +744,8 @@ function useActiveNavItem(): {
   isUsagePage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
-  projectHomeName: string | null;
+  /** The open project home's path segment: its ID, or a name in older links. */
+  projectHomeRef: string | null;
 } {
   const { conversationId: activeConversationId, gridId } = useParams<{
     conversationId: string;
@@ -723,14 +770,16 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  // A ticket's short link, /tickets/T-412, leads to its project; it isn't a new session.
+  const isTicketLink = !isExtensionRoute && segments.at(-2) === "tickets";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
-  const projectHomeName =
-    !isExtensionRoute && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+  const projectHomeRef =
+    !isExtensionRoute && projectKanban ? projectRefFromHomePath(location.pathname) : null;
   const isNewSessionRoute =
     activeConversationId == null &&
-    projectHomeName == null &&
+    projectHomeRef == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
     !isCanvasPage &&
@@ -738,6 +787,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isTicketLink &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
   const requestedProject = isNewSessionRoute ? searchParams.get("project") : null;
@@ -758,7 +808,7 @@ function useActiveNavItem(): {
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
-    projectHomeName,
+    projectHomeRef,
   };
 }
 
@@ -894,11 +944,8 @@ export function useMigrateLocalPinsToServer(
   }, [pinnedLoaded, filterHonored, ownedIds]);
 }
 
-function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): string {
-  const items = count === 1 ? "1 inbox item waiting" : `${count} inbox items waiting`;
-  // The server stops counting suggestions at its limit, so the total is a floor.
-  const label = capped ? `At least ${items}` : items;
-  return incomplete ? `${label}; more automations not yet checked` : label;
+function inboxBadgeLabel(count: number): string {
+  return count === 1 ? "1 item needs your approval" : `${count} items need your approval`;
 }
 
 const BROWSER_DETACH_WAIT_MS = 2000;
@@ -914,6 +961,8 @@ function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
     !event.altKey
   );
 }
+
+const INBOX_FYI_LABEL = "New in Inbox, nothing needs your approval";
 
 function SidebarImpl({
   open,
@@ -1039,11 +1088,16 @@ function SidebarImpl({
         (id, updatedAt, status) =>
           isConversationUnseen(id, updatedAt, status) &&
           (id !== activeConversationId || isExplicitlyUnread(id)),
+        isExplicitlyUnread,
+        attentionSupported(serverInfo),
       ).length,
   );
-  const inboxCount = sidebarData.inboxCount + unreadInboxCount;
-  const inboxCountIncomplete = sidebarData.inboxCountIncomplete;
-  const inboxCountCapped = sidebarData.inboxCountCapped;
+  // The number is only what needs the viewer's decision; anything else unread is a dot.
+  const inboxApprovalCount = sidebarData.inboxApprovalCount;
+  const inboxHasOther =
+    sidebarData.inboxCount + unreadInboxCount > inboxApprovalCount ||
+    sidebarData.inboxCountIncomplete ||
+    sidebarData.inboxCountCapped;
 
   // The scrollable list container — used as the IntersectionObserver root for
   // infinite scroll (auto-loading the next page as the sentinel nears view).
@@ -1179,7 +1233,16 @@ function SidebarImpl({
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
 
+  // A clicked session row shows as selected at once, before its page renders.
+  // Until that page renders, the route still describes the page being left, so
+  // its project row or nav button would show as selected as well. Keep the
+  // clicked row until the next navigation, and drop the route's own highlights
+  // while it waits, so only one row is selected at a time.
+  const [pendingRowId, setPendingRowId] = useState<string | null>(null);
+  const { key: locationKey } = useLocation();
+  useEffect(() => setPendingRowId(null), [locationKey]);
   // Which top-level nav button to highlight for the current route.
+  const routeNav = useActiveNavItem();
   const {
     isNewChatPage: isNewChatRoute,
     isInboxPage,
@@ -1190,15 +1253,15 @@ function SidebarImpl({
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
-    projectHomeName,
-  } = useActiveNavItem();
+    projectHomeRef,
+  } = pendingRowId === null ? routeNav : NO_ROUTE_HIGHLIGHT;
   // A space filling the screen beside New session is what the sidebar marks, not New session.
   const fullScreenSpaceId = useFullScreenSpaceId();
   const isNewChatPage = isNewChatRoute && fullScreenSpaceId === null;
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
-  const openProjectHome = useStableCallback((projectName: string) => {
-    if (projectName !== projectHomeName) navigate(projectHomePath(projectName));
+  const openProjectHome = useStableCallback((projectRef: string) => {
+    if (projectRef !== projectHomeRef) navigate(projectHomePath(projectRef));
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   const automationsEnabled = useAutomationsEnabled();
@@ -1782,16 +1845,10 @@ function SidebarImpl({
                     )}
                   />
                   Inbox
-                  {(inboxCount > 0 || inboxCountIncomplete) && (
+                  {inboxApprovalCount > 0 ? (
                     <span
-                      title={
-                        inboxCountIncomplete ? "Open Inbox to check older automations." : undefined
-                      }
-                      aria-label={inboxBadgeLabel(
-                        inboxCount,
-                        inboxCountIncomplete,
-                        inboxCountCapped,
-                      )}
+                      aria-label={inboxBadgeLabel(inboxApprovalCount)}
+                      title={inboxBadgeLabel(inboxApprovalCount)}
                       className={cn(
                         "ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[0.75em] font-medium text-[var(--sidebar-active-foreground)] tabular-nums",
                         // The active Inbox row already paints the --sidebar-active wash;
@@ -1799,9 +1856,18 @@ function SidebarImpl({
                         isInboxPage ? "bg-transparent" : "bg-[var(--sidebar-active)]",
                       )}
                     >
-                      {inboxCount > 0 ? inboxCount : ""}
-                      {inboxCountIncomplete || inboxCountCapped ? "+" : ""}
+                      {inboxApprovalCount}
                     </span>
+                  ) : (
+                    inboxHasOther && (
+                      <span
+                        role="img"
+                        aria-label={INBOX_FYI_LABEL}
+                        title={INBOX_FYI_LABEL}
+                        data-testid="inbox-fyi-dot"
+                        className="mr-1 ml-auto size-1.5 shrink-0 rounded-full bg-muted-foreground/60"
+                      />
+                    )
                   )}
                 </Link>
               </Button>
@@ -1851,6 +1917,7 @@ function SidebarImpl({
                 </Button>
               )}
             </div>
+            <WhatsNewSidebarCard />
 
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
@@ -1886,7 +1953,7 @@ function SidebarImpl({
                     onRowClick={onNavClick}
                     searchQuery=""
                     newSessionProjectName={newSessionProjectName}
-                    projectHomeName={projectHomeName}
+                    projectHomeRef={projectHomeRef}
                     onOpenProjectHome={projectKanban ? openProjectHome : undefined}
                     activeTab={availableTab}
                     onActiveTabChange={switchTab}
@@ -1903,6 +1970,8 @@ function SidebarImpl({
                     onDeselectAll={deselectAll}
                     onExitSelectionMode={exitSelectionMode}
                     getVisibleIdsRef={getVisibleIdsRef}
+                    pendingRowId={pendingRowId}
+                    onPendingRow={setPendingRowId}
                   />
                 ) : (
                   <p role="status" className="px-2 py-1 text-muted-foreground text-sm">
@@ -2042,8 +2111,24 @@ function ProjectFolder({
     visibleCount: number,
   ) => void;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
-  const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
+  const { registerFolder, sortBy, customOrder, applyLocalResolutions, view, viewerId } =
+    useSidebarData();
+  const hideWorkers = useHideTicketWorkers(view);
+  const ticketsEnabled = useProjectTicketBoardEnabled();
+  const newTicketCount = useNewTicketCount(projectId, ticketsEnabled && !placeholder);
+  const query = useProjectSessions(
+    name,
+    expanded && !placeholder,
+    sortBy,
+    archived,
+    hideWorkers && !archived,
+  );
+  const mainSessionIds = useOrchestratorSessionIds();
+  const sharedPersonaRows = useSharedProjectPersonaRows(
+    { id: projectId, name },
+    expanded && !archived && !placeholder,
+    viewerId,
+  );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
     [query.data],
@@ -2053,6 +2138,25 @@ function ProjectFolder({
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
+  // Each role's live branches, nested under its row in the Team group.
+  const identities = useProjectIdentities(expanded && !archived ? projectId : null);
+  const branchesByMainSession = useMemo(() => {
+    const byMain = new Map<string, { role: string; branches: ProjectIdentityBranch[] }>();
+    for (const identity of identities.data ?? []) {
+      if (identity.active_session_id && identity.branches?.length) {
+        byMain.set(identity.active_session_id, {
+          role: identity.builtin ? "Lead" : identity.name,
+          branches: identity.branches,
+        });
+      }
+    }
+    return byMain;
+  }, [identities.data]);
+  // An open branch is already listed under its role, not again as a session row.
+  const listedBranchIds = useMemo(
+    () => branchSessionIds(branchesByMainSession),
+    [branchesByMainSession],
+  );
   const conversations = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
@@ -2062,6 +2166,8 @@ function ProjectFolder({
     const byId = new Map<string, Conversation>();
     for (const row of applyLocalResolutions(query.data?.pages.flatMap((page) => page.data) ?? []))
       byId.set(row.id, row);
+    // Other members' persona sessions aren't in the viewer's own folder pages.
+    for (const row of sharedPersonaRows ?? []) byId.set(row.id, row);
     for (const c of windowConversations) byId.set(c.id, c);
     // Pins take precedence over live folders.
     return orderSessionFamilies(
@@ -2069,8 +2175,16 @@ function ProjectFolder({
         [...byId.values()].filter(
           (c) =>
             (c.archived === true) === archived &&
-            sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
-            (archived || !isSessionPinned(c, pinnedSet)),
+            sessionInSidebarFolder(
+              c,
+              { id: projectId, name },
+              viewerId,
+              includeSharedRuns,
+              mainSessionIds,
+            ) &&
+            (archived || !isSessionPinned(c, pinnedSet)) &&
+            !listedBranchIds.has(c.id) &&
+            (!hideWorkers || c.id === activeConversationId || !isAgentCreatedWorker(c)),
         ),
         activeOverride,
         frozenSortKeys,
@@ -2079,7 +2193,11 @@ function ProjectFolder({
       ),
     );
   }, [
+    hideWorkers,
+    activeConversationId,
+    listedBranchIds,
     query.data,
+    sharedPersonaRows,
     windowConversations,
     applyLocalResolutions,
     pinnedSet,
@@ -2092,19 +2210,37 @@ function ProjectFolder({
     name,
     viewerId,
     includeSharedRuns,
+    mainSessionIds,
   ]);
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
   const listScope = JSON.stringify([expanded, archived, sortBy]);
+  const agentRow = useCallback(
+    (row: Conversation) => isProjectAgentRow(row, mainSessionIds),
+    [mainSessionIds],
+  );
+  // A project with team roles lists them all first, under "Team"; paging
+  // ("Show more") only ever applies to its other sessions.
+  const split = useMemo(() => splitAgentRows(conversations, agentRow), [conversations, agentRow]);
+  const grouped = !archived && split.agents.length > 0 && split.sessions.length > 0;
+  const pagedRows = grouped ? split.sessions : conversations;
   const display = useSidebarDisplayPagination(
-    conversations,
+    pagedRows,
     listScope,
     pageSize,
     query.hasNextPage,
     query.fetchNextPage,
-    expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
+    expanded ? pagedRows.findIndex((c) => c.id === activeConversationId) : -1,
   );
-  const visibleCount = display.rows.length;
+  const shownRows = useMemo(
+    () => (grouped ? [...split.agents, ...display.rows] : display.rows),
+    [grouped, split.agents, display.rows],
+  );
+  const listedRows = useMemo(
+    () => (grouped ? [...split.agents, ...split.sessions] : conversations),
+    [grouped, split, conversations],
+  );
+  const visibleCount = shownRows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
   // nested-agent draft does under its parent, until the session is created.
   const draftRow = useMemo<Conversation | null>(() => {
@@ -2140,7 +2276,7 @@ function ProjectFolder({
     growFrom.current = { height: listRef.current?.offsetHeight ?? 0, count: visibleCount };
     return display.loadMore();
   };
-  const states = useSessionBadgeStates(conversations);
+  const states = useSessionBadgeStates(listedRows);
   const startingConversationId = useChatStore((s) =>
     s.status === "streaming" || s.terminalPending ? s.conversationId : null,
   );
@@ -2149,19 +2285,19 @@ function ProjectFolder({
   // summarizes only the rows it hides.
   const heldRows = expanded
     ? []
-    : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
+    : heldFolderRows(listedRows, activeConversationId, collapsedFamilies);
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
-  const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
+  const isHidden = (_row: unknown, index: number) => !heldIds.has(listedRows[index].id);
   const marker = projectMarkerState(
-    conversations.filter(isHidden),
+    listedRows.filter(isHidden),
     states.filter(isHidden),
     startingConversationId,
   );
   // "Show more" carries the badge of the rows it hides, as a collapsed header does.
   const hiddenMarker =
-    expanded && visibleCount < conversations.length
+    expanded && visibleCount < listedRows.length
       ? projectMarkerState(
-          conversations.slice(visibleCount),
+          listedRows.slice(visibleCount),
           states.slice(visibleCount),
           startingConversationId,
         )
@@ -2171,8 +2307,8 @@ function ProjectFolder({
   // resolves them (the parent sources its action set from these, not the global
   // paginated window), and the visible count for keyboard and range selection.
   useEffect(() => {
-    onConversationsLoaded?.(name, conversations, visibleCount);
-  }, [name, conversations, visibleCount, onConversationsLoaded]);
+    onConversationsLoaded?.(name, listedRows, visibleCount);
+  }, [name, listedRows, visibleCount, onConversationsLoaded]);
 
   // While the first page loads, show a "Loading…" footer instead of the "No
   // chats" empty state (which would otherwise flash before rows arrive).
@@ -2301,6 +2437,7 @@ function ProjectFolder({
       <EnclosingProjectFolderContext.Provider value={enclosingFolder}>
         <ConversationSection
           headerDrag={placeholder ? undefined : headerDrag}
+          roleBranches={branchesByMainSession}
           title={shownName}
           onRenameHeader={
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
@@ -2341,8 +2478,9 @@ function ProjectFolder({
           }
           active={headerActive}
           marker={marker}
+          titleBadge={newTicketCount > 0 ? <NewTicketBadge count={newTicketCount} /> : undefined}
           muted={menuActions.mute?.muted}
-          conversations={draftRow ? [draftRow, ...display.rows] : display.rows}
+          conversations={draftRow ? [draftRow, ...shownRows] : shownRows}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
@@ -2361,6 +2499,16 @@ function ProjectFolder({
           onToggleSelected={onToggleSelected}
           onProjectAssigned={onProjectAssigned}
           reorderGroup={reorderable ? `project:${name}` : undefined}
+          agentRow={grouped ? agentRow : undefined}
+          groupCounts={
+            grouped ? { agents: split.agents.length, sessions: split.sessions.length } : undefined
+          }
+          groupStorageKey={projectId ?? name}
+          sessionsAction={
+            placeholder || archived ? undefined : (
+              <ProjectNewSessionButton projectName={name} onNavigate={onRowClick} />
+            )
+          }
           emptyMessage={
             loadingFirstPage || query.isError ? undefined : archived ? (
               "No archived sessions"
@@ -2387,6 +2535,7 @@ function ProjectFolder({
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
+                projectRef={projectId ?? name}
                 projectName={name}
                 onNavigate={onRowClick}
                 actions={orderedMenuActions}
@@ -2439,6 +2588,21 @@ function slideOpenAppendedRows(list: HTMLElement, fromHeight: number, fromCount:
   for (const row of Array.from(list.children).slice(fromCount)) {
     row.animate([{ opacity: 0 }, { opacity: 1 }], SHOW_MORE_MOTION);
   }
+}
+
+/** Count of tickets added to a project's board since the viewer last opened it. */
+function NewTicketBadge({ count }: { count: number }) {
+  const label = `${count} new ${count === 1 ? "ticket" : "tickets"}`;
+  return (
+    <span
+      data-testid="project-new-tickets"
+      title={label}
+      aria-label={label}
+      className="ml-1.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary-cta px-1 text-xs text-primary-cta-foreground tabular-nums"
+    >
+      {count > 99 ? "99+" : count}
+    </span>
+  );
 }
 
 /**
@@ -2501,10 +2665,10 @@ interface ConversationListProps {
   searchQuery: string;
   /** Project selected on the new-session composer route, if any. */
   newSessionProjectName: string | null;
-  /** Project whose home page is open, if any. */
-  projectHomeName: string | null;
-  /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string) => void;
+  /** The open project home's path segment (its ID, or a name in older links), if any. */
+  projectHomeRef: string | null;
+  /** Opens a project's home by ID or name; when set, clicking a row opens it instead of toggling. */
+  onOpenProjectHome?: (projectRef: string) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
   /** Multi-user server; gates the "Shared" filter option. */
@@ -2525,6 +2689,9 @@ interface ConversationListProps {
   onDeselectAll: () => void;
   onExitSelectionMode: () => void;
   getVisibleIdsRef: RefObject<() => string[]>;
+  /** The session row just clicked, shown as selected until its page opens. */
+  pendingRowId: string | null;
+  onPendingRow: (conversationId: string) => void;
 }
 
 const ignoreChatStore = () => () => {};
@@ -2551,7 +2718,7 @@ function ConversationList({
   onRowClick,
   searchQuery,
   newSessionProjectName,
-  projectHomeName,
+  projectHomeRef,
   onOpenProjectHome,
   activeTab,
   onActiveTabChange,
@@ -2568,6 +2735,8 @@ function ConversationList({
   onDeselectAll,
   onExitSelectionMode,
   getVisibleIdsRef,
+  pendingRowId,
+  onPendingRow,
 }: ConversationListProps) {
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
@@ -2617,6 +2786,8 @@ function ConversationList({
     viewerId,
     resolvedViewerId,
   } = useSidebarData();
+  const ticketsEnabled = useProjectTicketBoardEnabled();
+  const hideWorkers = ticketsEnabled && !view.ticketWorkers;
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
     // selection the way a Display switch does.
@@ -2831,16 +3002,14 @@ function ConversationList({
     return map;
   }, [projects]);
 
-  const [optimisticActiveId, setOptimisticActiveId] = useState<string | null>(null);
-  useEffect(() => setOptimisticActiveId(null), [activeId]);
   const activateRow = useStableCallback(
     (id: string, event: MouseEvent<HTMLAnchorElement>, href: string) => {
       if (!isPlainPrimaryClick(event)) return;
-      setOptimisticActiveId(id);
+      onPendingRow(id);
       if (href === `/c/${id}`) switchSessionBeforeNavigate(id, rebasePath);
     },
   );
-  const displayedActiveId = optimisticActiveId ?? resolvedActiveId;
+  const displayedActiveId = pendingRowId ?? resolvedActiveId;
   // Freeze the open chat's sort key until you navigate away, so sending doesn't reorder it.
   const [activeOverride, setActiveOverride] = useState<ActiveChatOverride | null>(null);
   useEffect(() => {
@@ -2896,6 +3065,7 @@ function ConversationList({
   // Other users' automation runs join the default automation folder. My sessions
   // takes them from the shared rows already loaded, so none show when those aren't.
   const includeSharedRuns = activeTab !== "mine" || sharedActive;
+  const mainSessionIds = useOrchestratorSessionIds();
   const mineSharedRuns = useMemo(
     () =>
       activeTab === "mine" && includeSharedRuns
@@ -2978,17 +3148,21 @@ function ConversationList({
       // and (filing being owner-only) the viewer owns it.
       const inProject = folderCandidates.filter(
         (c) =>
-          sessionInSidebarFolder(c, { id, name }, viewerId, includeSharedRuns) &&
+          sessionInSidebarFolder(c, { id, name }, viewerId, includeSharedRuns, mainSessionIds) &&
           !pinnedIdSet.has(c.id),
       );
+      // Hidden workers stay filed, so they never fall through to the flat list.
       inProject.forEach((c) => filedIds.add(c.id));
+      const listedInProject = hideWorkers
+        ? inProject.filter((c) => c.id === activeRootSessionId || !isAgentCreatedWorker(c))
+        : inProject;
       return {
         id,
         name,
         icon: "placeholder" in folder ? null : folder.icon,
         placeholder: "placeholder" in folder,
         conversations: orderSessionFamilies(
-          sortConversations(inProject, activeOverride, frozenKeys, sortBy, customOrder),
+          sortConversations(listedInProject, activeOverride, frozenKeys, sortBy, customOrder),
         ),
       };
     });
@@ -3082,6 +3256,7 @@ function ConversationList({
     // status buckets read.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    hideWorkers,
     allConversations,
     activeRootSessionId,
     pinnedConversations,
@@ -3094,6 +3269,7 @@ function ConversationList({
     activeTab,
     includeSharedRuns,
     mineSharedRuns,
+    mainSessionIds,
     viewerId,
     splitShared,
     grouped,
@@ -3254,13 +3430,13 @@ function ConversationList({
       return next;
     });
   }, []);
-  // The project home is addressed by name, so follow its project to the new name,
-  // keeping the query (an open session panel).
+  // A project home addressed by name follows its project to the new name, keeping the
+  // query (an open session panel). One addressed by ID is unaffected by a rename.
   const navigate = useNavigate();
   const location = useLocation();
   const handleProjectRenamed = useStableCallback((oldName: string, newName: string) => {
     renameExpandedProject(oldName, newName);
-    if (projectHomeName !== oldName) return;
+    if (projectHomeRef !== oldName) return;
     navigate({ pathname: projectHomePath(newName), search: location.search }, { replace: true });
   });
   // A rename from ⌘K carries the expansion over too, once.
@@ -4003,6 +4179,7 @@ function ConversationList({
       multiUser={multiUser}
       view={groupingUi ? view : null}
       onViewChange={updateView}
+      ticketWorkers={ticketsEnabled ? Boolean(view.ticketWorkers) : null}
     />
   );
 
@@ -4271,7 +4448,7 @@ function ConversationList({
                           const index = projects.findIndex((p) => p.name === group.name);
                           return (
                             <ProjectFolder
-                              key={group.name}
+                              key={group.id ?? group.name}
                               placeholder={group.placeholder}
                               includeSharedRuns={includeSharedRuns}
                               ordering={{
@@ -4303,11 +4480,13 @@ function ConversationList({
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
-                              homeActive={projectHomeName === group.name}
+                              homeActive={
+                                projectHomeRef === group.id || projectHomeRef === group.name
+                              }
                               onToggleCollapsed={() => toggleProjectExpanded(group.name)}
                               onActivate={
                                 onOpenProjectHome && !group.placeholder
-                                  ? () => onOpenProjectHome(group.name)
+                                  ? () => onOpenProjectHome(group.id ?? group.name)
                                   : undefined
                               }
                               collapsedFamilies={collapsedFamilies}
@@ -4608,6 +4787,7 @@ function SectionHeader({
   icon,
   marker,
   muted,
+  titleBadge,
   active = false,
   hasAction,
   hasPersistentAction,
@@ -4626,6 +4806,7 @@ function SectionHeader({
   marker?: SessionState | null;
   /** Shows the muted bell in the trailing badge slot. */
   muted?: boolean;
+  titleBadge?: ReactNode;
   /** Whether this header represents the current page context. */
   active?: boolean;
   /** Whether the section also renders header controls overlaid at the right
@@ -4775,6 +4956,7 @@ function SectionHeader({
       ) : null}
       {/* Project folder names sit heavier than their session rows. */}
       <span className={cn("min-w-0 truncate", icon && "font-medium")}>{title}</span>
+      {titleBadge}
       {/* Trailing chevron, rotating on expand. Headers without a leading icon
             reveal it on desktop hover/focus; icon headers show it only on mobile
             (no hover) since desktop swaps the folder for the chevron above. */}
@@ -4920,6 +5102,20 @@ function FilterMenuSub({
   );
 }
 
+/**
+ * Whether the project ticket board drives the sidebar's ticket items. Factory runs a
+ * project's board when it's on, so the server-level Factory check hands those items back.
+ */
+function useProjectTicketBoardEnabled(): boolean {
+  const factoryOn = useFactoryFeature();
+  return useProjectTicketsEnabled() && !factoryOn;
+}
+
+/** Whether project folders hide ticket workers: the board lists them, unless the viewer opts in. */
+function useHideTicketWorkers(view: SidebarViewPreferences): boolean {
+  return useProjectTicketBoardEnabled() && !view.ticketWorkers;
+}
+
 // Memoized: the list owner re-renders on every row update, which never changes the menu.
 const SessionFilterMenu = memo(function SessionFilterMenu({
   value,
@@ -4927,6 +5123,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   multiUser,
   view,
   onViewChange,
+  ticketWorkers,
 }: {
   value: SidebarTab;
   onChange: (value: SidebarTab) => void;
@@ -4934,6 +5131,8 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   /** Null while the sidebar_grouping_ui release flag is off: only Display is offered. */
   view: SidebarViewPreferences | null;
   onViewChange: (patch: Partial<SidebarViewPreferences>) => void;
+  /** Whether project folders list ticket workers; null where there's no ticket board. */
+  ticketWorkers: boolean | null;
 }) {
   const triggerLabel = view === null ? "Filter sessions" : "Group, sort, and filter sessions";
   const [menuOpen, setMenuOpen] = useState(false);
@@ -4955,6 +5154,19 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
         </DropdownMenuRadioItem>
       ))}
     </DropdownMenuRadioGroup>
+  );
+  const ticketWorkersOption = ticketWorkers !== null && (
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuCheckboxItem
+        className="mobile-touch-target"
+        checked={ticketWorkers}
+        data-testid="session-show-ticket-workers"
+        onCheckedChange={(checked) => onViewChange({ ticketWorkers: checked })}
+      >
+        Show ticket workers
+      </DropdownMenuCheckboxItem>
+    </>
   );
   return (
     <DropdownMenu
@@ -4991,6 +5203,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
         <DropdownMenuContent align="end" className="min-w-44 [&_[role=menuitemradio]]:text-ui">
           <DropdownMenuLabel className="text-muted-foreground text-sm">Display</DropdownMenuLabel>
           {displayOptions}
+          {ticketWorkersOption}
         </DropdownMenuContent>
       ) : (
         <DropdownMenuContent align="end" className="min-w-56">
@@ -5068,6 +5281,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
               </DropdownMenuCheckboxItem>
             ))}
           </FilterMenuSub>
+          {ticketWorkersOption}
         </DropdownMenuContent>
       )}
     </DropdownMenu>
@@ -5250,12 +5464,155 @@ function SectionGroup({
   );
 }
 
+/** A project's team role session (the Lead or a persona), listed under "Team". */
+function isProjectAgentRow(row: Conversation, mainSessionIds: ReadonlySet<string>): boolean {
+  return sidebarPersonaName(row, mainSessionIds) !== null;
+}
+
+const COLLAPSED_ROW_GROUPS_STORAGE_KEY = "sidebar.collapsedRowGroups";
+
+function readCollapsedRowGroups(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const parsed: unknown = JSON.parse(
+      window.localStorage.getItem(COLLAPSED_ROW_GROUPS_STORAGE_KEY) ?? "[]",
+    );
+    return Array.isArray(parsed)
+      ? parsed.filter((key): key is string => typeof key === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCollapsedRowGroups(keys: string[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(COLLAPSED_ROW_GROUPS_STORAGE_KEY, JSON.stringify(keys));
+  } catch {
+    // A lost local preference is harmless.
+  }
+}
+
+/** Splits rows into agents and other sessions, keeping each session family with its head. */
+export function splitAgentRows(
+  rows: Conversation[],
+  agentRow: (conversation: Conversation) => boolean,
+): { agents: Conversation[]; sessions: Conversation[] } {
+  const agents: Conversation[] = [];
+  const sessions: Conversation[] = [];
+  const familyIsAgent = new Map<string, boolean>();
+  for (const row of rows) {
+    const familyId = row.family?.id;
+    let isAgent = familyId !== undefined ? familyIsAgent.get(familyId) : undefined;
+    if (isAgent === undefined) {
+      isAgent = agentRow(row);
+      if (familyId !== undefined) familyIsAgent.set(familyId, isAgent);
+    }
+    (isAgent ? agents : sessions).push(row);
+  }
+  return { agents, sessions };
+}
+
+/** A project's rows, as one list or as "Team" and "Sessions" folders when it has both. */
+export function SidebarRowGroups({
+  rows,
+  agentRow,
+  storageKey,
+  footer,
+  renderList,
+  listRef,
+  counts,
+  activeConversationId,
+  sessionsAction,
+}: {
+  /** Shown at the end of the "Sessions" folder header, e.g. a new-session button. */
+  sessionsAction?: ReactNode;
+  /** A collapsed folder keeps listing the open session, as a collapsed project does. */
+  activeConversationId?: string | null;
+  rows: Conversation[];
+  agentRow?: (conversation: Conversation) => boolean;
+  /** Whole-folder counts, which decide the split when paging hides some rows. */
+  counts?: { agents: number; sessions: number };
+  storageKey?: string;
+  footer: ReactNode;
+  renderList: (rows: Conversation[], ref?: Ref<HTMLUListElement>) => ReactNode;
+  listRef?: Ref<HTMLUListElement>;
+}) {
+  const [collapsedGroups, setCollapsedGroups] = useState(readCollapsedRowGroups);
+  const split = agentRow ? splitAgentRows(rows, agentRow) : null;
+  const agentCount = counts?.agents ?? split?.agents.length ?? 0;
+  const sessionCount = counts?.sessions ?? split?.sessions.length ?? 0;
+  if (!split || agentCount === 0 || sessionCount === 0)
+    return (
+      <>
+        {renderList(rows, listRef)}
+        {footer}
+      </>
+    );
+  const groupKey = (group: string) => `${storageKey ?? ""}:${group}`;
+  const toggle = (group: string) => {
+    const key = groupKey(group);
+    const next = collapsedGroups.includes(key)
+      ? collapsedGroups.filter((entry) => entry !== key)
+      : [...collapsedGroups, key];
+    setCollapsedGroups(next);
+    writeCollapsedRowGroups(next);
+  };
+  const group = (
+    id: string,
+    label: string,
+    groupRows: Conversation[],
+    last: boolean,
+    action?: ReactNode,
+  ) => {
+    const collapsed = collapsedGroups.includes(groupKey(id));
+    return (
+      <div key={id} data-testid={`sidebar-row-group-${id}`}>
+        <div className="group/row-group relative flex items-center">
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            onClick={() => toggle(id)}
+            className="flex h-6 w-full items-center gap-1 rounded-[var(--radius-otto-button)] pl-6 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {collapsed ? (
+              <ChevronRightIcon aria-hidden className="size-3" />
+            ) : (
+              <ChevronDownIcon aria-hidden className="size-3" />
+            )}
+            <span>{label}</span>
+          </button>
+          {action && (
+            // Always shown on touch; on desktop it appears on hover or keyboard focus.
+            <div className="absolute top-1/2 right-1 flex -translate-y-1/2 items-center transition-opacity md:opacity-0 md:group-hover/row-group:opacity-100 md:has-[:focus-visible]:opacity-100">
+              {action}
+            </div>
+          )}
+        </div>
+        {collapsed
+          ? groupRows.some((row) => row.id === activeConversationId) &&
+            renderList(groupRows.filter((row) => row.id === activeConversationId))
+          : renderList(groupRows, last ? listRef : undefined)}
+        {last && !collapsed && footer}
+      </div>
+    );
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      {group("agents", "Team", split.agents, false)}
+      {group("sessions", "Sessions", split.sessions, true, sessionsAction)}
+    </div>
+  );
+}
+
 function ConversationSection({
   headerDrag,
   title,
   icon,
   marker,
   muted,
+  titleBadge,
   active,
   conversations,
   heldConversations,
@@ -5275,6 +5632,7 @@ function ConversationSection({
   onToggleSelected,
   emptyMessage,
   indentRows,
+  roleBranches,
   headerAction,
   headerStatus,
   headerContextMenu,
@@ -5285,7 +5643,22 @@ function ConversationSection({
   onProjectAssigned,
   reorderGroup,
   listRef,
+  agentRow,
+  groupStorageKey,
+  groupCounts,
+  sessionsAction,
 }: {
+  /** Shown on the "Sessions" folder header when the rows split into folders. */
+  sessionsAction?: ReactNode;
+  /** Whole-folder counts for the group headers, when paging hides some sessions. */
+  groupCounts?: { agents: number; sessions: number };
+  /**
+   * Splits the rows into a "Team" and a "Sessions" folder when both kinds
+   * are present, e.g. a project's team roles apart from its other sessions.
+   */
+  agentRow?: (conversation: Conversation) => boolean;
+  /** Remembers each folder's collapsed state under this key, e.g. the project name. */
+  groupStorageKey?: string;
   headerDrag?: ProjectHeaderDrag;
   title?: string;
   /** Optional icon rendered before the title (e.g. project folder icon). */
@@ -5294,6 +5667,8 @@ function ConversationSection({
   marker?: SessionState | null;
   /** Whether the header's project is muted (bell pinned to the trailing slot). */
   muted?: boolean;
+  /** Shown right after the title, collapsed or not (e.g. a project's new tickets). */
+  titleBadge?: ReactNode;
   /** Whether this section header represents the current page context. */
   active?: boolean;
   conversations: Conversation[];
@@ -5326,6 +5701,8 @@ function ConversationSection({
   emptyMessage?: ReactNode;
   /** Indent the rows one extra step (used to nest a project's chats). */
   indentRows?: boolean;
+  /** Team roles' live branches by main session id, nested under each role's row. */
+  roleBranches?: ReadonlyMap<string, { role: string; branches: ProjectIdentityBranch[] }>;
   /** Optional control overlaid at the header's right edge. */
   headerAction?: ReactNode;
   /** Progress displayed beside the title, including while collapsed. */
@@ -5387,7 +5764,6 @@ function ConversationSection({
       ? !collapsedFamilies.has(row.family.id)
       : undefined;
   const visibleFamilyRows = orderSessionFamilies(rows, collapsedFamilies);
-  const reorderRows = visibleFamilyRows.filter((row) => !isNestedFamilyRow(row));
 
   const groupingEmptyState = isFeatureEnabled(useContext(ServerInfoContext), "sidebar_grouping_ui");
   const grids = useGridSessions();
@@ -5417,6 +5793,7 @@ function ConversationSection({
             icon={icon}
             marker={marker}
             muted={muted}
+            titleBadge={titleBadge}
             active={active}
             hasAction={headerAction != null}
             hasPersistentAction={persistentHeaderAction != null}
@@ -5502,43 +5879,71 @@ function ConversationSection({
               <p className="px-2 py-1 text-ui text-muted-foreground">{emptyMessage}</p>
             )
           ) : (
-            // Indent project chats a step under the project-folder name above.
-            <ul ref={listRef} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
-              {visibleFamilyRows.map((conv) => (
-                <ConversationRow
-                  key={nestedSessionSidebarKey(conv.id)}
-                  conversation={conv}
-                  familyIndented={isNestedFamilyRow(conv)}
-                  familyNestedCount={familyNestedCount(conv)}
-                  familyParentTitle={familyParentTitle(conv)}
-                  familyParentId={familyParentId(conv)}
-                  familyExpanded={familyExpandedState(conv)}
-                  onToggleFamily={() => onToggleFamily(conv.family!.id)}
-                  isActive={
-                    conv.id === activeConversationId ||
-                    conv.nested_draft_source_id === activeDraftSourceId ||
-                    conv.project_draft_name !== undefined
-                  }
-                  inActiveGrid={gridMembers.has(conv.id)}
-                  gridSelected={conv.id === grids?.selectedSessionId}
-                  gridsEnabled={grids?.enabled ?? false}
-                  isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
-                  shortcutSlot={sessionShortcutSlots?.get(conv.id)}
-                  onClick={onRowClick}
-                  onTogglePinned={onTogglePinned}
-                  selectionMode={selectionMode}
-                  isSelected={selectedIds.has(conv.id)}
-                  onToggleSelected={onToggleSelected}
-                  onProjectAssigned={onProjectAssigned}
-                  reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
-                  previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
-                  nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
-                  reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
-                />
-              ))}
-            </ul>
+            <SidebarRowGroups
+              rows={visibleFamilyRows}
+              agentRow={isCollapsed ? undefined : agentRow}
+              storageKey={groupStorageKey}
+              counts={groupCounts}
+              activeConversationId={activeConversationId}
+              sessionsAction={sessionsAction}
+              footer={isCollapsed ? null : footer}
+              renderList={(groupRows, ref) => {
+                const groupReorderRows = groupRows.filter((row) => !isNestedFamilyRow(row));
+                return (
+                  // Indent project chats a step under the project-folder name above.
+                  <ul ref={ref} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
+                    {groupRows.map((conv) => (
+                      <Fragment key={nestedSessionSidebarKey(conv.id)}>
+                        <ConversationRow
+                          conversation={conv}
+                          familyIndented={isNestedFamilyRow(conv)}
+                          familyNestedCount={familyNestedCount(conv)}
+                          familyParentTitle={familyParentTitle(conv)}
+                          familyParentId={familyParentId(conv)}
+                          familyExpanded={familyExpandedState(conv)}
+                          onToggleFamily={() => onToggleFamily(conv.family!.id)}
+                          isActive={
+                            conv.id === activeConversationId ||
+                            conv.nested_draft_source_id === activeDraftSourceId ||
+                            conv.project_draft_name !== undefined
+                          }
+                          inActiveGrid={gridMembers.has(conv.id)}
+                          gridSelected={conv.id === grids?.selectedSessionId}
+                          gridsEnabled={grids?.enabled ?? false}
+                          isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+                          shortcutSlot={sessionShortcutSlots?.get(conv.id)}
+                          onClick={onRowClick}
+                          onTogglePinned={onTogglePinned}
+                          selectionMode={selectionMode}
+                          isSelected={selectedIds.has(conv.id)}
+                          onToggleSelected={onToggleSelected}
+                          onProjectAssigned={onProjectAssigned}
+                          reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
+                          previousId={reorderNeighbour(
+                            groupReorderRows[groupReorderRows.indexOf(conv) - 1],
+                          )}
+                          nextId={reorderNeighbour(
+                            groupReorderRows[groupReorderRows.indexOf(conv) + 1],
+                          )}
+                          reorderIndex={reorderGroup ? groupReorderRows.indexOf(conv) : undefined}
+                        />
+                        {roleBranches?.has(conv.id) && (
+                          <SidebarBranchRows
+                            role={roleBranches.get(conv.id)!.role}
+                            branches={roleBranches.get(conv.id)!.branches}
+                            activeConversationId={activeConversationId}
+                            onClick={onRowClick}
+                          />
+                        )}
+                      </Fragment>
+                    ))}
+                  </ul>
+                );
+              }}
+              listRef={listRef}
+            />
           )}
-          {!isCollapsed && footer}
+          {rows.length === 0 && emptyMessage && !isCollapsed && footer}
         </div>
       )}
     </section>
@@ -6037,6 +6442,30 @@ export function ConversationMenuItems({
           divider: lifecycle-ending actions separated from the everyday
           ones above. */}
       <C.Separator />
+      {/* Reload tools restarts the runner between turns; the conversation is kept. */}
+      {canStop && isOwner && conversation.host_id && (
+        <C.Item
+          className="mobile-touch-target"
+          data-testid="reload-session-tools"
+          onSelect={() => {
+            reloadSessionTools(conversation.id).then(
+              () =>
+                showToast(
+                  conversation.status === "idle"
+                    ? "Reloading tools…"
+                    : "Tools will reload when the current turn ends",
+                ),
+              (err: unknown) => {
+                const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
+                showToast(`Couldn't reload tools${detail}`);
+              },
+            );
+          }}
+        >
+          <RefreshCwIcon className="size-3.5" />
+          Reload tools
+        </C.Item>
+      )}
       {/* Stop session — only on stoppable sessions whose runner isn't
         already known-offline (canStop). Owner-gated like Delete:
         non-owners see it disabled with an explanatory tooltip. */}
@@ -6778,6 +7207,8 @@ function ConversationRowImpl({
     show.includes("project") && !inOwnProjectFolder && currentProject !== null
       ? { name: currentProject, icon: projectFlyoutIcon }
       : null;
+  const orchestratorSessionIds = useContext(OrchestratorSessionIdsContext);
+  const personaName = sidebarPersonaName(conversation, orchestratorSessionIds);
   const metaEnvironment = show.includes("environment") ? (
     <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
   ) : null;
@@ -7034,7 +7465,7 @@ function ConversationRowImpl({
           "relative flex text-left text-foreground transition-colors",
           // With the harness icon the row takes a project row's shape: a leading
           // icon centered against the title and meta column.
-          showHarness ? "items-center" : "flex-col justify-center",
+          showHarness || personaName ? "items-center" : "flex-col justify-center",
           SIDEBAR_HOVER_HIGHLIGHT,
           // Full width (not 100%+1rem) so the highlight stays inset from the
           // right edge, aligning with the project/folder rows above.
@@ -7096,14 +7527,18 @@ function ConversationRowImpl({
         }}
         title={isMobile ? (conversation.title ?? conversation.id) : undefined}
       >
-        {showHarness ? (
+        {showHarness || personaName ? (
           <>
             <span className="flex size-4 shrink-0 items-center justify-center">
-              <SessionHarnessIcon
-                conversation={conversation}
-                testId="session-row-harness"
-                withFallback
-              />
+              {personaName ? (
+                <PersonaAvatar name={personaName} size="xs" />
+              ) : (
+                <SessionHarnessIcon
+                  conversation={conversation}
+                  testId="session-row-harness"
+                  withFallback
+                />
+              )}
             </span>
             <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
           </>
@@ -7675,15 +8110,55 @@ function PinnedProjectFlyoutContent({
   );
 }
 
+/** Starts a new session filed in the project, with its default agent. */
+export function ProjectNewSessionButton({
+  projectName,
+  onNavigate,
+}: {
+  projectName: string;
+  onNavigate: (e: MouseEvent<HTMLAnchorElement>) => void;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          asChild
+          variant="ghost"
+          size="icon-xs"
+          aria-label={`New session in ${projectName}`}
+          data-testid="project-sessions-new-session"
+          className="size-5 text-muted-foreground"
+        >
+          <Link
+            to={`/?project=${encodeURIComponent(projectName)}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onNavigate(e);
+            }}
+          >
+            <PlusIcon className="size-3.5" data-icon-size="14" />
+          </Link>
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">New session in project</TooltipContent>
+    </Tooltip>
+  );
+}
+
 function ProjectFolderActions({
   projectName,
+  projectRef,
   onNavigate,
   actions,
 }: {
   projectName: string;
+  /** The project's ID, or a label-only project's name. */
+  projectRef: string;
   onNavigate: (e: MouseEvent<HTMLAnchorElement>) => void;
   actions: ProjectFolderMenuActions;
 }) {
+  // With ticket boards, the row's quick action files a ticket; New session stays in its menu.
+  const tickets = useProjectTicketBoardEnabled();
   return (
     <div className="flex items-center gap-0.5">
       <Tooltip>
@@ -7692,24 +8167,39 @@ function ProjectFolderActions({
             asChild
             variant="ghost"
             size="icon-xs"
-            aria-label={`New session in ${projectName}`}
-            data-testid="project-new-session"
+            aria-label={tickets ? `New ticket in ${projectName}` : `New session in ${projectName}`}
+            data-testid={tickets ? "project-new-ticket" : "project-new-session"}
             className="hidden text-muted-foreground md:flex"
           >
             <Link
-              to={`/?project=${encodeURIComponent(projectName)}`}
+              to={
+                tickets
+                  ? `${projectHomePath(projectRef)}${ticketPanelSearch("new")}`
+                  : `/?project=${encodeURIComponent(projectName)}`
+              }
               onClick={(e) => {
                 e.stopPropagation();
                 onNavigate(e);
               }}
             >
-              <MessageCirclePlusIcon className="size-3.5" data-icon-size="14" />
+              {tickets ? (
+                <PlusIcon className="size-3.5" data-icon-size="14" />
+              ) : (
+                <MessageCirclePlusIcon className="size-3.5" data-icon-size="14" />
+              )}
             </Link>
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom">New session in project</TooltipContent>
+        <TooltipContent side="bottom">
+          {tickets ? "New ticket in project" : "New session in project"}
+        </TooltipContent>
       </Tooltip>
-      <ProjectFolderMenu projectName={projectName} onNavigate={onNavigate} actions={actions} />
+      <ProjectFolderMenu
+        projectName={projectName}
+        onNavigate={onNavigate}
+        actions={actions}
+        showNewSessionOnDesktop={tickets}
+      />
     </div>
   );
 }
@@ -8267,10 +8757,13 @@ function ProjectFolderMenu({
   projectName,
   onNavigate,
   actions,
+  showNewSessionOnDesktop = false,
 }: {
   projectName: string;
   onNavigate: (e: MouseEvent<HTMLAnchorElement>) => void;
   actions: ProjectFolderMenuActions;
+  /** The row's quick action no longer starts a session, so the menu offers it on desktop too. */
+  showNewSessionOnDesktop?: boolean;
 }) {
   return (
     <DropdownMenu>
@@ -8294,7 +8787,7 @@ function ProjectFolderMenu({
       >
         <ProjectFolderMenuItems
           components={dropdownBundle}
-          hideNewSessionOnDesktop
+          hideNewSessionOnDesktop={!showNewSessionOnDesktop}
           projectName={projectName}
           onNavigate={onNavigate}
           actions={actions}

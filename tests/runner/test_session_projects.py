@@ -354,16 +354,21 @@ def _project_server(
     pages: list[list[dict]] | None = None,
     config: dict | None = None,
     patch_status: int = 200,
+    files: dict[str, dict] | None = None,
 ):
-    """Project Q3 exists with *config*; its sessions are served across cursor *pages*."""
+    """Project Q3 exists with *config* and *files*; its sessions are served across *pages*."""
     project = {"id": PROJECT_ID, "name": "Q3", "config": config or {}}
     pages = pages or [[]]
+    files_prefix = f"/v1/projects/{PROJECT_ID}/files/"
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         path = request.url.path
         if path == "/v1/info":
             return httpx.Response(200, json=ORGANIZE_INFO)
+        if path.startswith(files_prefix):
+            described = (files or {}).get(path.removeprefix(files_prefix))
+            return httpx.Response(200 if described else 404, json=described or {})
         if path == "/v1/projects":
             if request.method == "POST":
                 return httpx.Response(200, json=project)
@@ -393,8 +398,13 @@ def _project_server(
             {"project": "Q3", "status": "updated", "icon": None},
             {"config": {"model": "fast"}},
         ),
+        (
+            {"project": "Q3", "description": "Mission: launch Q3."},
+            {"project": "Q3", "status": "updated", "description_updated": True},
+            {"description": "Mission: launch Q3."},
+        ),
     ],
-    ids=["rename-and-replace-icon", "clear-icon"],
+    ids=["rename-and-replace-icon", "clear-icon", "write-description"],
 )
 async def test_project_update_keeps_other_config_when_changing_the_icon(args, expected, body):
     requests: list[httpx.Request] = []
@@ -410,6 +420,40 @@ async def test_project_update_keeps_other_config_when_changing_the_icon(args, ex
     assert len(swept) == (1 if "name" in args else 0)
 
 
+PAGE_ID = "b" * 32
+
+
+@pytest.mark.parametrize(
+    ("home_page", "described", "outcome"),
+    [
+        (PAGE_ID, {"filename": "status.html", "content_type": "text/html"}, PAGE_ID),
+        (PAGE_ID.upper(), {"filename": "status.htm", "content_type": None}, PAGE_ID),
+        ("", None, None),
+        (PAGE_ID, {"filename": "notes.md", "content_type": "text/markdown"}, "an HTML file"),
+        (PAGE_ID, None, "names no file in this project"),
+    ],
+    ids=["html", "htm-suffix-and-uppercase-id", "remove", "not-html", "missing"],
+)
+async def test_project_update_sets_the_home_page_to_an_html_project_file(
+    home_page, described, outcome
+):
+    requests: list[httpx.Request] = []
+    config = {**ICON_CONFIG, "home_page": "c" * 32}
+    files = {PAGE_ID: described} if described else {}
+    async with _client(_project_server(requests, config=config, files=files)) as client:
+        result = json.loads(
+            await execute_project_update({"project": "Q3", "home_page": home_page}, client, SOURCE)
+        )
+    patches = [r for r in requests if r.method == "PATCH"]
+    if outcome is None or outcome == PAGE_ID:
+        assert result == {"project": "Q3", "status": "updated", "home_page": outcome}
+        expected = {**ICON_CONFIG, **({"home_page": outcome} if outcome else {})}
+        assert [json.loads(r.content) for r in patches] == [{"config": expected}]
+    else:
+        assert outcome in result["error"]
+        assert patches == []
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
@@ -418,6 +462,8 @@ async def test_project_update_keeps_other_config_when_changing_the_icon(args, ex
         ({"project": "Q3"}, "nothing to update"),
         ({"project": "Q3", "name": ""}, "name must be non-blank"),
         ({"project": "Q3", "icon": "x" * 17}, "icon must be one emoji"),
+        ({"project": "Q3", "description": "x" * 8_001}, "description must be text"),
+        ({"project": "Q3", "home_page": "status.html"}, "home_page must be a project file"),
     ],
 )
 async def test_project_update_rejects_invalid_arguments_before_any_request(args, message):

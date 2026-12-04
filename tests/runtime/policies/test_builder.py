@@ -35,7 +35,11 @@ from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.runtime.policies.builder import (
+    build_policy_engine,
+    load_session_usage,
+    load_verified_session_tree,
+)
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -1437,6 +1441,27 @@ def _count_sql(store: SqlAlchemyConversationStore) -> Iterator[list[str]]:
             sa_event.remove(engine, "before_cursor_execute", _on)
 
 
+def test_session_usage_reads_the_same_statements_however_big_the_tree(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A usage total reads only ids, parents and usage, so a bigger tree costs no more queries."""
+    root = conversation_store.create_conversation()
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    counts, totals = [], []
+    for _ in range(2):
+        for _ in range(30):
+            child = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+            )
+            conversation_store.set_session_usage(child.id, {"total_cost_usd": 0.5})
+        with _count_sql(conversation_store) as statements:
+            usage = load_session_usage(root.id, conversation_store, root_conversation_id=root.id)
+        counts.append(len([q for q in statements if not q.startswith("PRAGMA")]))
+        totals.append(usage["total_cost_usd"])
+    assert counts[0] == counts[1] <= 2, counts
+    assert totals == [pytest.approx(16.0), pytest.approx(31.0)]
+
+
 @pytest.mark.parametrize("preloaded", [False, True], ids=["no-preload", "preload"])
 def test_build_issues_one_read_and_one_tree_scan(
     conversation_store: SqlAlchemyConversationStore,
@@ -1491,8 +1516,8 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
+    # The tree scan is one paged listing; the conversation read (its row joined with
+    # its metadata, then its labels) disappears entirely with a preload.
     # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
     # work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
@@ -1500,9 +1525,9 @@ def test_build_issues_one_read_and_one_tree_scan(
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # A conversation read is a pair (row joined with metadata, then labels); the tree
+    # scan is a triplet (rows, labels, metadata). The preload removes the pair.
+    assert len(executed) == (3 if preloaded else 5), [q[:80] for q in executed]
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
@@ -1973,9 +1998,10 @@ def test_supplied_root_is_a_hint_that_gets_verified(
     with _count_sql(conversation_store) as supplied_sql:
         supplied = load_session_usage(child.id, conversation_store, root_conversation_id=parent.id)
     assert supplied == resolved
-    # The saved read is the point of the argument: a triplet fewer.
+    # The saved read is the point of the argument: one conversation read fewer, a
+    # pair (row joined with metadata, then labels).
     executed = lambda caught: [q for q in caught if not q.startswith("PRAGMA")]  # noqa: E731
-    assert len(executed(supplied_sql)) == len(executed(self_resolved_sql)) - 3, (
+    assert len(executed(supplied_sql)) == len(executed(self_resolved_sql)) - 2, (
         executed(supplied_sql),
         executed(self_resolved_sql),
     )
@@ -2053,6 +2079,52 @@ class _MutateOnTreeLoad:
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
+
+
+def test_a_tree_of_hundreds_of_sessions_is_read_in_one_page(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A spawn tree of a few hundred sessions is listed in one page, and every row is summed.
+
+    A long-lived Lead's tree holds thousands of sessions, and each page costs
+    several queries and pool checkouts, so 100-row pages made the cost badge's
+    read take seconds on a remote database.
+    """
+    from omnigent.runtime.policies.builder import load_session_tree, load_session_usage
+
+    root = conversation_store.create_conversation(title="root")
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    children = []
+    for _ in range(150):
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
+        children.append(child.id)
+    conversation_store.set_session_usage(children[-1], {"total_cost_usd": 0.5})
+
+    class _CountPages:
+        """Counts the tree listing's pages."""
+
+        def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+            self._inner = inner
+            self.pages = 0
+
+        def list_conversations(self, *args: object, **kwargs: object):
+            self.pages += 1
+            return self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    counting = _CountPages(conversation_store)
+    tree = load_session_tree(root.id, counting, root.root_conversation_id)  # type: ignore[arg-type]
+    assert sorted(row.id for row in tree) == sorted([root.id, *children])
+    assert counting.pages == 1, f"a 151-session tree took {counting.pages} pages"
+    usage = load_session_usage(
+        root.id, conversation_store, root_conversation_id=root.root_conversation_id
+    )
+    assert usage["total_cost_usd"] == pytest.approx(1.5)
 
 
 @pytest.mark.parametrize("preloaded", [True, False], ids=["preload", "no-preload"])

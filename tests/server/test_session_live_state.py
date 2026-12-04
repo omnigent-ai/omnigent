@@ -821,8 +821,14 @@ class _FakeScheduledTaskStore:
 
 
 @pytest.mark.parametrize("legacy_run", [False, True])
-def test_scheduled_run_completion_idle_transitions_to_succeeded(legacy_run: bool) -> None:
-    """A terminal ``idle`` edge flips the conversation's running run to succeeded."""
+def test_scheduled_run_completion_idle_transitions_to_succeeded(
+    legacy_run: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A terminal ``idle`` edge flips the conversation's running run to succeeded.
+
+    The finished run's session is then handed over to release its runner.
+    """
+    released = _record_releases(monkeypatch)
     sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
     conversations = _RecordingStore()
     conversations.labels["conv_1"] = (
@@ -844,6 +850,16 @@ def test_scheduled_run_completion_idle_transitions_to_succeeded(legacy_run: bool
     run_id, status, error, error_code = sched.update_calls[0]
     assert (run_id, status) == ("run_1", "succeeded")
     assert error is None and error_code is None
+    assert released == ["conv_1"]
+
+
+def _record_releases(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the sessions handed to the runner release instead of releasing them."""
+    from omnigent.server.scheduled import run_release
+
+    released: list[str] = []
+    monkeypatch.setattr(run_release, "schedule_from_thread", released.append)
+    return released
 
 
 @pytest.mark.parametrize(
@@ -981,13 +997,16 @@ def test_scheduled_run_completion_failed_carries_error_code() -> None:
     assert sched.update_calls == [("run_1", "failed", "dropped", "runner_disconnected")]
 
 
-def test_scheduled_run_completion_noop_for_non_scheduled_conversation() -> None:
+def test_scheduled_run_completion_noop_for_non_scheduled_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An interactive conversation has no running run → lookup only, no update.
 
     This is the common case: the hook fires on every terminal edge, and the
     cheap reverse lookup returning ``None`` keeps it a no-op for the vast
-    majority of (non-scheduled) conversations.
+    majority of (non-scheduled) conversations. Nothing is released either.
     """
+    released = _record_releases(monkeypatch)
     sched = _FakeScheduledTaskStore({})  # no running runs
     session_live_state.configure(_RecordingStore(), sched)  # type: ignore[arg-type]
     try:
@@ -997,6 +1016,7 @@ def test_scheduled_run_completion_noop_for_non_scheduled_conversation() -> None:
         session_live_state.configure(None)
     assert sched.lookup_calls == ["conv_x"]
     assert sched.update_calls == []
+    assert released == []
 
 
 def test_scheduled_run_completion_noop_without_scheduled_store() -> None:

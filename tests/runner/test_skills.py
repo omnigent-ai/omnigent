@@ -38,6 +38,45 @@ def _skill_md(name: str, description: str) -> str:
     return f"---\nname: {name}\ndescription: {description}\n---\n\nbody for {name}\n"
 
 
+class _ExecutorStub:
+    """Minimal ``ExecutorSpec`` stand-in exposing ``harness_kind``."""
+
+    def __init__(self, harness: str) -> None:
+        """:param harness: The session's harness, e.g. ``"claude-sdk"``."""
+        self.harness_kind = harness
+
+
+class _SpecStub:
+    """
+    Minimal stand-in for an ``AgentSpec`` exposing only what skill
+    discovery reads: the bundled ``skills`` list, ``skills_filter``,
+    ``executor.harness_kind`` (so the runner can dispatch to the right
+    per-harness skill source), and ``tool_groups``, with the journal group
+    off so Omnigent's own skills stay out of these lists.
+
+    :param skills: Bundled skills the agent ships.
+    :param skills_filter: Host-skill filter (``"all"`` / ``"none"`` /
+        list of names).
+    :param harness: The session's harness; defaults to ``"claude-sdk"``.
+    """
+
+    def __init__(
+        self,
+        skills: list[SkillSpec],
+        skills_filter: str | list[str],
+        harness: str = "claude-sdk",
+    ) -> None:
+        """
+        :param skills: Bundled skills the agent ships.
+        :param skills_filter: Host-skill filter from the agent spec.
+        :param harness: Harness id driving per-harness skill discovery.
+        """
+        self.skills = skills
+        self.skills_filter = skills_filter
+        self.executor = _ExecutorStub(harness)
+        self.tool_groups = ToolGroupsConfig(journal=False, projects=False)
+
+
 class _ServerClient:
     """
     Fake Omnigent server client whose session snapshot carries an agent_id and
@@ -197,7 +236,7 @@ async def test_invocation_available_skills_returns_bundled_skills(tmp_path: Path
         resp = await c.post("/v1/sessions/conv_s/skills/resolve", json={"name": "missing-skill"})
 
     assert resp.status_code == 404, resp.text
-    assert resp.json()["available"] == ["code-review", "grill-me"]
+    assert resp.json()["available"] == ["code-review", "grill-me", "orchestrator"]
 
 
 @pytest.mark.asyncio
@@ -243,7 +282,7 @@ async def test_invocation_available_skills_unions_workspace_and_bundle_host_skil
 
     assert resp.status_code == 404, resp.text
     names = resp.json()["available"]
-    assert set(names) == {"grill-me", "workspace-host", "bundle-host"}
+    assert set(names) == {"grill-me", "workspace-host", "bundle-host", "orchestrator"}
 
 
 @pytest.mark.asyncio
@@ -278,7 +317,7 @@ async def test_invocation_available_skills_native_shape_finds_workspace_skill(
         )
 
     assert resp.status_code == 404, resp.text
-    assert resp.json()["available"] == ["project-skill"]
+    assert resp.json()["available"] == ["orchestrator", "project-skill"]
 
 
 @pytest.mark.asyncio
@@ -382,7 +421,7 @@ async def test_resolve_session_skill_unknown_returns_404_with_available(tmp_path
     assert resp.status_code == 404, resp.text
     body = resp.json()
     assert body["error"] == "skill_not_found"
-    assert body["available"] == ["code-review", "grill-me"]
+    assert body["available"] == ["code-review", "grill-me", "orchestrator"]
 
 
 @pytest.mark.asyncio
@@ -508,9 +547,9 @@ async def test_session_skills_cache_ttl_expiry_rediscovers(
 
     assert first.status_code == 404
     assert second.status_code == 404
-    assert set(first.json()["available"]) == {"first"}
+    assert set(first.json()["available"]) == {"first", "orchestrator"}
     # TTL=0 ⇒ the second request re-walked and discovered the new skill.
-    assert set(second.json()["available"]) == {"first", "second"}
+    assert set(second.json()["available"]) == {"first", "orchestrator", "second"}
 
 
 def _seed_claude_plugin(home: Path) -> None:

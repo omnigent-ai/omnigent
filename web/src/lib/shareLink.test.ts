@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as host from "@/lib/host";
 import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
-import { getShareableSessionLink } from "./shareLink";
+import {
+  getShareableProjectLink,
+  getShareableSessionLink,
+  getShareableTicketLink,
+  getShareableTicketNumberLink,
+} from "./shareLink";
 
 vi.mock("@/lib/host", async (importOriginal) => ({
   ...(await importOriginal<typeof host>()),
@@ -110,6 +115,56 @@ describe("getShareableSessionLink", () => {
     );
     expect(getShareableSessionLink("conv_1", embedded)).toBe(
       "https://host.example.com/embed#/ml/omnigent-embed/c/conv_1?o=42",
+    );
+  });
+});
+
+describe("getShareableProjectLink", () => {
+  it("builds an encoded absolute project URL under the deployment base path", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    expect(getShareableProjectLink("My project #1", standalone)).toBe(
+      `${window.location.origin}/proxy/6767/projects/My%20project%20%231`,
+    );
+  });
+
+  it("lets an embedding host produce the URL", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(
+      (path: string) => `https://host.example.com${path}?o=42`,
+    );
+    expect(getShareableProjectLink("demo", embedded)).toBe(
+      "https://host.example.com/ml/omnigent-embed/projects/demo?o=42",
+    );
+  });
+});
+
+describe("getShareableTicketLink", () => {
+  it("opens the ticket's panel on the project board under the base path", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    expect(getShareableTicketLink("My project", "tkt 1", standalone)).toBe(
+      `${window.location.origin}/proxy/6767/projects/My%20project?ticket=tkt+1`,
+    );
+  });
+
+  it("keeps host query parameters and puts the ticket inside a hash route", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(
+      (path: string) => `https://host.example.com/app?o=42#${path}`,
+    );
+    const url = new URL(getShareableTicketLink("demo", "tkt_1", embedded));
+
+    expect(url.searchParams.get("o")).toBe("42");
+    expect(url.hash).toBe("#/ml/omnigent-embed/projects/demo?ticket=tkt_1");
+  });
+});
+
+describe("getShareableTicketNumberLink", () => {
+  it("builds the short ticket link under the deployment base path and an embed's mount", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    expect(getShareableTicketNumberLink(412, standalone)).toBe(
+      `${window.location.origin}/proxy/6767/tickets/T-412`,
+    );
+    delete window.__OMNIGENT_BASE_PATH__;
+    expect(getShareableTicketNumberLink(412, embedded)).toBe(
+      `${window.location.origin}/ml/omnigent-embed/tickets/T-412`,
     );
   });
 });

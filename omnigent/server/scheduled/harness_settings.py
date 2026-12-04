@@ -82,13 +82,12 @@ def validate_scheduled_permission_mode(mode: str | None) -> str | None:
     return mode
 
 
-async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
-    """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
+def load_scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
+    """Load the saved agent's harness and executor; ``(None, None)`` when it can't be loaded."""
     if agent is None or agent_cache is None or getattr(agent, "bundle_location", None) is None:
         return None, None
     try:
-        loaded = await asyncio.to_thread(
-            agent_cache.load,
+        loaded = agent_cache.load(
             agent.id,
             agent.bundle_location,
             expand_env=agent.operator_authored,
@@ -99,6 +98,35 @@ async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str |
     except Exception:
         _logger.exception("Could not resolve harness for scheduled agent %s", agent.id)
         return None, None
+
+
+async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
+    """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
+    if agent is None or agent_cache is None or getattr(agent, "bundle_location", None) is None:
+        return None, None
+    return await asyncio.to_thread(load_scheduled_agent_executor, agent, agent_cache)
+
+
+def resolved_default_permission_mode(agent: Any, agent_cache: Any) -> tuple[str | None, bool]:
+    """The mode a fresh run with no task override starts in, as far as the server can tell.
+
+    The agent's own configured mode wins, and an SDK harness without one runs in ``auto``.
+    A native harness without one launches with no mode, so the host's own CLI settings
+    pick it, which the server can't see.
+
+    :returns: ``(mode, set_by_host)``: the mode, or ``None`` when unknown, and whether
+        the host's CLI settings decide it. Callers treat an unknown mode as no person
+        approving.
+    """
+    harness, executor = load_scheduled_agent_executor(agent, agent_cache)
+    if harness is None or executor is None:
+        return None, False
+    configured = executor.config.get("permission_mode")
+    if configured is not None:
+        return str(configured), False
+    if not is_native_harness(harness):
+        return "auto", False
+    return None, True
 
 
 async def scheduled_agent_harness(agent: Any, agent_cache: Any) -> str | None:

@@ -275,6 +275,37 @@ describe("PermissionsModal", () => {
     });
   });
 
+  it("warns when a share went to an address nobody has used, and not otherwise", async () => {
+    listMock.mockResolvedValue(grantList([]));
+    grantMock.mockResolvedValueOnce({
+      user_id: "carol.lee@example.com",
+      conversation_id: "conv_abc",
+      level: 1,
+      new_account: true,
+    });
+
+    render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(listMock).toHaveBeenCalled());
+
+    const input = screen.getByPlaceholderText("alice@example.com");
+    fireEvent.change(input, { target: { value: "carol.lee@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+    const warning = await screen.findByTestId("share-unknown-grantee");
+    expect(warning.textContent).toContain("carol.lee@example.com");
+
+    // A share to someone who has used the app clears it.
+    grantMock.mockResolvedValueOnce({
+      user_id: "carol@example.com",
+      conversation_id: "conv_abc",
+      level: 1,
+    });
+    fireEvent.change(input, { target: { value: "Carol@Example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+    await waitFor(() => expect(screen.queryByTestId("share-unknown-grantee")).toBeNull());
+  });
+
   it("calls revokePermission when the revoke button is clicked", async () => {
     listMock.mockResolvedValue(
       grantList([{ user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 }]),
@@ -2115,6 +2146,22 @@ describe("PermissionsModal", () => {
       expect(screen.queryByRole("button", { name: /copy link/i })).toBeNull();
       expect(screen.queryByRole("button", { name: /open in mobile app/i })).toBeNull();
       expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+    });
+
+    it("warns when an automation share went to an address nobody has used", async () => {
+      listAutomationMock.mockResolvedValue(grantList([]));
+      grantShareMock.mockResolvedValue({ ...grantee("carol.lee@example.com"), new_account: true });
+
+      renderAutomationDialog();
+
+      await screen.findByText("No grants yet.");
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol.lee@example.com" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+      const warning = await screen.findByTestId("share-unknown-grantee");
+      expect(warning.textContent).toContain("carol.lee@example.com");
+      expect(warning.textContent).toContain("this automation's runs");
     });
 
     it("adds and removes grantees through the automation's endpoints", async () => {

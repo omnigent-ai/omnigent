@@ -1,6 +1,7 @@
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
+import { AssistantPresentationContext, type ChatPresentation } from "./assistantPresentation";
 import {
   useCallback,
   useEffect,
@@ -11,7 +12,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
+import { CornerUpLeftIcon, MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
@@ -22,6 +23,7 @@ import type {
   ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
 import { cn } from "@/lib/utils";
+import { foldBackgroundTurns } from "@/lib/backgroundTurns";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
   type Bubble,
@@ -32,8 +34,12 @@ import {
 } from "@/lib/renderItems";
 import {
   BubbleView,
+  ConversationHistoryAutoLoader,
+  HistoryLoadingIndicator,
+  JumpToTopButton,
   WorkingIndicatorRow,
   bubbleKey,
+  collectBubbleMarkdown,
   computeIsWorking,
   computeIsTurnActive,
   reorderCommittedRequestElicitations,
@@ -164,6 +170,50 @@ interface CopiedBlock {
 /** Leading side-chat id characters on items it copied; the server's `SIDE_CHAT_COPY_ID_PREFIX_LEN`. */
 const SIDE_CHAT_COPY_ID_PREFIX_LEN = 12;
 
+/** Prefix marking a reply the user sent back from a side chat to its main session. */
+export const SEND_TO_MAIN_PREFIX = "[From my side chat]";
+
+/** Send a side chat's latest reply to its main session, queued behind any running turn. */
+function SendToMainButton({ childId, bubble }: { childId: string; bubble: Bubble | undefined }) {
+  const { session } = useSession(isPendingSideChat(childId) ? null : childId);
+  const parentId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels) ?? null;
+  const { session: parent } = useSession(parentId);
+  const [sentText, setSentText] = useState<string | null>(null);
+  const text = bubble?.kind === "assistant" ? collectBubbleMarkdown(bubble.items).trim() : "";
+  if (!parentId || !parent?.agentId || !text) return null;
+  const sent = sentText === text;
+  return (
+    <div className="flex justify-start">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        disabled={sent}
+        data-testid="side-chat-send-to-main"
+        title="Send this reply to the main chat. It waits until the main chat's current turn ends."
+        onClick={() => {
+          setSentText(text);
+          useChatStore
+            .getState()
+            .send(`${SEND_TO_MAIN_PREFIX}\n${text}`, parent.agentId, [], {
+              pinnedConversationId: parentId,
+            })
+            .then(
+              () => toast("Sent to the main chat. It will read it after its current turn."),
+              () => {
+                setSentText(null);
+                toast("Couldn't send to the main chat. Try again.");
+              },
+            );
+        }}
+      >
+        <CornerUpLeftIcon />
+        {sent ? "Sent to main" : "Send to main"}
+      </Button>
+    </div>
+  );
+}
+
 /** A `pending:` tab has no child session yet; its first send creates the fork. */
 function isPendingSideChat(id: string): boolean {
   return id.startsWith("pending:");
@@ -279,6 +329,9 @@ function writeInheritedBoundary(childId: string, ids: Set<string>): void {
 
 /** A grid cell's extra composer controls, and its Shift+Tab permission cycle. */
 interface GridComposerSlots {
+  workspace?: ReactNode;
+  placeholder?: string;
+  sendDisabledReason?: string;
   leading?: ReactNode;
   trailing?: ReactNode;
   /** Steps the cell's permission mode; returns whether it took the key. */
@@ -319,6 +372,7 @@ export function SideChatPane({
   evenComposerPadding = false,
   transcriptTopInset,
   gridComposer,
+  presentation,
 }: {
   childId: string;
   selectionParentId?: string;
@@ -338,6 +392,7 @@ export function SideChatPane({
    * the session's shared draft (tags, review comments) as the full-screen composer does.
    */
   gridComposer?: GridComposerSlots;
+  presentation?: ChatPresentation;
 }) {
   const pending = isPendingSideChat(childId);
   // A grid cell edits its own composer entry, apart from a sub-agent tab of the same id.
@@ -526,7 +581,9 @@ export function SideChatPane({
     sessionStatus,
   ]);
 
-  const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  // Rows as drawn: an orchestrator's automatic turns fold into background-update strips.
+  const rows = useMemo(() => foldBackgroundTurns(bubbles), [bubbles]);
+  const lastAssistantIndex = liveCandidateAssistantIndex(rows);
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
@@ -549,11 +606,24 @@ export function SideChatPane({
   // Keep the newest content in view until the reader scrolls up; sending
   // follows the tail again. A side chat is short and non-virtualized, so a
   // bottom sentinel scrolled on each change is enough.
-  const transcriptRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const [transcriptElement, setTranscriptElement] = useState<HTMLDivElement | null>(null);
+  const [transcriptContainer, setTranscriptContainer] = useState<HTMLDivElement | null>(null);
+  const attachTranscript = useCallback((element: HTMLDivElement | null) => {
+    transcriptRef.current = element;
+    setTranscriptElement(element);
+  }, []);
   const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
+  const stopFollowing = useCallback(() => {
+    followTail.current = false;
+  }, []);
+  const scroller = useMemo(
+    () => (transcriptElement ? { el: transcriptElement, stopScroll: stopFollowing } : null),
+    [transcriptElement, stopFollowing],
+  );
   useEffect(() => {
     if (followTail.current) bottomRef.current?.scrollIntoView({ block: "end" });
   }, [bubbles.length, activeResponse]);
@@ -603,157 +673,193 @@ export function SideChatPane({
     }
   };
 
+  const assistantPresentation = useMemo(
+    () => ({
+      identity: presentation?.assistant,
+      extras: presentation?.responseExtras?.(bubbles),
+    }),
+    [presentation, bubbles],
+  );
+
   return (
     <ConversationScopeContext.Provider value={childId}>
-      {/* Keys pressed in here belong to the side chat, not the parent's question. */}
-      {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
-      <div
-        ref={paneRef}
-        tabIndex={fullSession ? undefined : -1}
-        className={cn(
-          "side-chat-backdrop flex h-full min-h-0 flex-col",
-          !fullSession && "outline-none",
-        )}
-        data-side-chat-pane=""
-      >
-        {replaceDraftDialog}
+      <AssistantPresentationContext.Provider value={assistantPresentation}>
+        {/* Keys pressed in here belong to the side chat, not the parent's question. */}
+        {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
         <div
-          ref={transcriptRef}
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-4"
-          style={
-            transcriptTopInset ? { paddingTop: `calc(1rem + ${transcriptTopInset})` } : undefined
-          }
-          onScroll={(event) => {
-            const node = event.currentTarget;
-            followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
-          }}
+          ref={paneRef}
+          tabIndex={fullSession ? undefined : -1}
+          className={cn(
+            "side-chat-backdrop flex h-full min-h-0 flex-col",
+            !fullSession && "outline-none",
+          )}
+          data-side-chat-pane=""
         >
-          {fullSession && state.hasMoreHistory && (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={state.loadingMoreHistory}
-              onClick={() => {
-                followTail.current = false;
-                void useChatStore.getState().loadMoreHistory(childId);
+          {replaceDraftDialog}
+          {presentation?.header && (
+            <div
+              className="shrink-0"
+              style={transcriptTopInset ? { paddingTop: transcriptTopInset } : undefined}
+            >
+              {presentation.header(isEmpty)}
+            </div>
+          )}
+          <div ref={setTranscriptContainer} className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              ref={attachTranscript}
+              className="side-chat-transcript flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-4"
+              style={
+                transcriptTopInset && !presentation?.header
+                  ? { paddingTop: `calc(1rem + ${transcriptTopInset})` }
+                  : undefined
+              }
+              onScroll={(event) => {
+                const node = event.currentTarget;
+                followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
               }}
             >
-              {state.loadingMoreHistory ? "Loading…" : "Load earlier messages"}
-            </Button>
+              {fullSession && state.loadingMoreHistory && <HistoryLoadingIndicator />}
+              {loadFailed ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                  <TriangleAlertIcon className="size-6 text-muted-foreground" />
+                  <p className="text-ui font-medium text-foreground">
+                    {fullSession ? "Couldn’t load this session" : "Couldn’t load this side chat"}
+                  </p>
+                  <p className="max-w-[36ch] text-sm text-muted-foreground">
+                    {conversationLoadError?.message ?? "Please try again."}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-1"
+                    onClick={() => void ensureConversationStreamed(childId)}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : fullSession && loadingConversation && bubbles.length === 0 ? (
+                <p role="status" className="m-auto text-sm text-muted-foreground">
+                  Loading session…
+                </p>
+              ) : isEmpty && launch !== null ? (
+                <RunnerStartingIndicator variant="hero" status={launch} />
+              ) : isEmpty && presentation?.header ? (
+                <div className="flex-1" />
+              ) : isEmpty ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                  <MessagesSquareIcon className="size-6 text-muted-foreground" />
+                  <p className="text-ui font-medium text-foreground">
+                    {fullSession ? "No messages yet" : "Side chat"}
+                  </p>
+                  {!fullSession && (
+                    <p className="max-w-[36ch] text-sm text-muted-foreground">{EMPTY_STATE_BODY}</p>
+                  )}
+                </div>
+              ) : (
+                <div ref={listRef} className="flex flex-col gap-4">
+                  <EditSentMessageContext.Provider
+                    value={readOnly || starting ? null : editSentMessage}
+                  >
+                    {rows.map((bubble, index) => (
+                      <BubbleView
+                        key={bubbleKey(bubble)}
+                        bubble={bubble}
+                        isLastAssistant={index === lastAssistantIndex}
+                        showsWorking={showsWorking}
+                        recoveryDisabled={readOnly}
+                      />
+                    ))}
+                  </EditSentMessageContext.Provider>
+                  <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
+                  {!fullSession && !readOnly && !showsWorking && (
+                    <SendToMainButton childId={childId} bubble={rows[lastAssistantIndex]} />
+                  )}
+                  {!showsWorkingRow && launch !== null && (
+                    <RunnerStartingIndicator variant="row" status={launch} />
+                  )}
+                  <div ref={bottomRef} />
+                </div>
+              )}
+            </div>
+            {fullSession && (
+              <>
+                <ConversationHistoryAutoLoader
+                  key={`history:${childId}`}
+                  scrollElement={transcriptElement}
+                  rowCount={bubbles.length}
+                  onLoad={stopFollowing}
+                />
+                <JumpToTopButton
+                  key={`jump:${childId}`}
+                  containerEl={transcriptContainer}
+                  scroller={scroller}
+                  hasMoreHistory={state.hasMoreHistory}
+                  topOffset={
+                    transcriptTopInset && !presentation?.header
+                      ? `calc(0.5rem + ${transcriptTopInset})`
+                      : "0.5rem"
+                  }
+                />
+              </>
+            )}
+          </div>
+          {launch !== null && (
+            // A full session's composer is hidden when read-only, so the banner keeps its own gap.
+            <SandboxActionBanner
+              conversationId={childId}
+              className={cn("mx-3 shrink-0", readOnly && "mb-3")}
+            />
           )}
-          {loadFailed ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-              <TriangleAlertIcon className="size-6 text-muted-foreground" />
-              <p className="text-ui font-medium text-foreground">
-                {fullSession ? "Couldn’t load this session" : "Couldn’t load this side chat"}
-              </p>
-              <p className="max-w-[36ch] text-sm text-muted-foreground">
-                {conversationLoadError?.message ?? "Please try again."}
-              </p>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="mt-1"
-                onClick={() => void ensureConversationStreamed(childId)}
-              >
-                Retry
-              </Button>
-            </div>
-          ) : fullSession && loadingConversation && bubbles.length === 0 ? (
-            <p role="status" className="m-auto text-sm text-muted-foreground">
-              Loading session…
-            </p>
-          ) : isEmpty && launch !== null ? (
-            <RunnerStartingIndicator variant="hero" status={launch} />
-          ) : isEmpty ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-              <MessagesSquareIcon className="size-6 text-muted-foreground" />
-              <p className="text-ui font-medium text-foreground">
-                {fullSession ? "No messages yet" : "Side chat"}
-              </p>
-              {!fullSession && (
-                <p className="max-w-[36ch] text-sm text-muted-foreground">{EMPTY_STATE_BODY}</p>
+          {!readOnly && !starting && (
+            <SelectionPopup
+              containerRef={transcriptRef}
+              onReply={(text) => {
+                useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
+                  ...current,
+                  ...appendReplyQuote(current, text),
+                }));
+              }}
+            />
+          )}
+          {readOnly && !pending && (
+            <SideChatCommandsPublisher
+              childId={childId}
+              harness={sessionHarness}
+              session={session}
+              fullSession={fullSession}
+            />
+          )}
+          {(!fullSession || !readOnly) && (
+            <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
+              {readOnly ? (
+                <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
+                  This side chat has ended and can’t be continued.
+                </p>
+              ) : (
+                <SideChatComposer
+                  paneRef={paneRef}
+                  fullSession={fullSession}
+                  childId={childId}
+                  harness={sessionHarness}
+                  pendingHarness={pendingHarness}
+                  session={session}
+                  settingsSession={pending ? draftSource : session}
+                  agentId={boundAgentId}
+                  responseId={activeResponse?.responseId}
+                  interruptReady={interruptReady}
+                  busy={showsWorking}
+                  pending={pending}
+                  starting={starting}
+                  onStart={onStart ? startSideChat : undefined}
+                  onSend={followSentMessage}
+                  gridComposer={gridComposer}
+                />
               )}
-            </div>
-          ) : (
-            <div ref={listRef} className="flex flex-col gap-4">
-              <EditSentMessageContext.Provider
-                value={readOnly || starting ? null : editSentMessage}
-              >
-                {bubbles.map((bubble, index) => (
-                  <BubbleView
-                    key={bubbleKey(bubble)}
-                    bubble={bubble}
-                    isLastAssistant={index === lastAssistantIndex}
-                    showsWorking={showsWorking}
-                    recoveryDisabled={readOnly}
-                  />
-                ))}
-              </EditSentMessageContext.Provider>
-              <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
-              {!showsWorkingRow && launch !== null && (
-                <RunnerStartingIndicator variant="row" status={launch} />
-              )}
-              <div ref={bottomRef} />
             </div>
           )}
         </div>
-        {launch !== null && (
-          // A full session's composer is hidden when read-only, so the banner keeps its own gap.
-          <SandboxActionBanner
-            conversationId={childId}
-            className={cn("mx-3 shrink-0", readOnly && "mb-3")}
-          />
-        )}
-        {!readOnly && !starting && (
-          <SelectionPopup
-            containerRef={transcriptRef}
-            onReply={(text) => {
-              useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
-                ...current,
-                ...appendReplyQuote(current, text),
-              }));
-            }}
-          />
-        )}
-        {readOnly && !pending && (
-          <SideChatCommandsPublisher
-            childId={childId}
-            harness={sessionHarness}
-            session={session}
-            fullSession={fullSession}
-          />
-        )}
-        {(!fullSession || !readOnly) && (
-          <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
-            {readOnly ? (
-              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
-                This side chat has ended and can’t be continued.
-              </p>
-            ) : (
-              <SideChatComposer
-                paneRef={paneRef}
-                fullSession={fullSession}
-                childId={childId}
-                harness={sessionHarness}
-                pendingHarness={pendingHarness}
-                session={session}
-                settingsSession={pending ? draftSource : session}
-                agentId={boundAgentId}
-                responseId={activeResponse?.responseId}
-                interruptReady={interruptReady}
-                busy={showsWorking}
-                pending={pending}
-                starting={starting}
-                onStart={onStart ? startSideChat : undefined}
-                onSend={followSentMessage}
-                gridComposer={gridComposer}
-              />
-            )}
-          </div>
-        )}
-      </div>
+      </AssistantPresentationContext.Provider>
     </ConversationScopeContext.Provider>
   );
 }
@@ -1195,9 +1301,10 @@ function SideChatComposer({
     return () => document.removeEventListener("focusin", cancelOnOtherInput);
   }, [autoFocus, ready, dropFocusRequest]);
   const canSend =
-    serializeReplyDraft({ quotes, text }).trim().length > 0 ||
-    (!pending && files.length > 0) ||
-    reviewComments.length > 0;
+    !gridComposer?.sendDisabledReason &&
+    (serializeReplyDraft({ quotes, text }).trim().length > 0 ||
+      (!pending && files.length > 0) ||
+      reviewComments.length > 0);
   // The tags and review comments a send carries. A grid cell's come from its session draft.
   const sharedTags = presentTaggedMentions(sessionMentions, [
     text,
@@ -1594,6 +1701,7 @@ function SideChatComposer({
           />
         </TooltipProvider>
       )}
+      {gridComposer?.workspace}
       <ChatComposer
         engine={composerEngine}
         dictating={dictation.hasInterim}
@@ -1630,7 +1738,11 @@ function SideChatComposer({
             setInputFocused(false);
             dismissMention();
           },
-          placeholder: fullSession ? "Reply to this session..." : "Ask a side question...",
+          placeholder:
+            gridComposer?.sendDisabledReason ??
+            gridComposer?.placeholder ??
+            (fullSession ? "Reply to this session..." : "Ask a side question..."),
+          "aria-label": fullSession ? "Message the agent" : "Ask a side question",
           rows: gridComposer ? 1 : undefined,
           heightMode: quotes.length ? "unbounded" : "compact",
           disabled: !ready,

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -122,6 +123,12 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+# Changed project instructions the runner leaves for the next injected prompt.
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "pending_instructions_update.txt"
+CLAUDE_APPEND_SYSTEM_PROMPT_FILE = "append_system_prompt.md"
+# Inline prompts above this size move to a file; tmux caps a whole launch
+# command near 16 KiB, and the other args and env share that budget.
+_INLINE_APPEND_SYSTEM_PROMPT_MAX_BYTES = 6 * 1024
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -232,6 +239,10 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
+# Claude Code timeout for the policy-evaluate hook: a day, like the hook's read
+# budget, so a parked ASK or a restart retry is never killed into "no opinion".
+_EVALUATE_POLICY_HOOK_TIMEOUT_S = 86400.0
+
 _TRUSTED_PARENT = Path(tempfile.gettempdir())
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
@@ -321,6 +332,11 @@ _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
 )
+# Claude Code ends an MCP call after MCP_TOOL_TIMEOUT ms (often set by managed
+# settings). Omnigent answers this long before that so the agent gets a reason.
+_CLIENT_TOOL_TIMEOUT_ENV = "MCP_TOOL_TIMEOUT"
+_CLIENT_TOOL_TIMEOUT_MARGIN_S = 20.0
+_CLIENT_TOOL_ANSWER_FLOOR_S = 30.0
 # Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
 # the relay separately enforces active execution time and cancels disconnected calls.
 _TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
@@ -399,6 +415,12 @@ _COMPOSER_KILL_TO_LINE_END = "\x1b[107;5u"
 _COMPOSER_KILL_TO_LINE_START = "\x1b[117;5u"
 # Retry rounds when the capture cannot show the whole box.
 _COMPOSER_CLEAR_MAX_ROUNDS = 3
+# Deleting a paste the input box may hold unseen: the narrowest row it could wrap
+# to, the most rows to delete, and how many rows each tmux call deletes, which
+# keeps one call well under tmux's command size limit.
+_UNSEEN_PASTE_ROW_CHARS = 20
+_UNSEEN_PASTE_MAX_ROWS = 800
+_UNSEEN_PASTE_ROWS_PER_CALL = 100
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
@@ -2892,6 +2914,10 @@ def build_hook_settings(
             "command": policy_allow_cache.guarded_hook_command(
                 bridge_dir, evaluate_policy_command
             ),
+            # Claude's default hook timeout would kill a parked policy ASK, or
+            # a retry riding out a server restart, and run the tool unchecked.
+            # Match the hook's own day-long read budget instead.
+            "timeout": int(_EVALUATE_POLICY_HOOK_TIMEOUT_S),
         }
 
         # AskUserQuestion needs no PreToolUse forwarder: Claude Code raises its
@@ -3421,6 +3447,26 @@ def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
 _CLAUDE_RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--from-pr", "--teleport"})
 
 
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Leave changed project instructions for the executor's next injected prompt."""
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def read_instructions_update(bridge_dir: Path) -> str | None:
+    """Changed project instructions waiting for the next prompt, else ``None``."""
+    try:
+        text = (bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return text.strip() or None
+
+
+def clear_instructions_update(bridge_dir: Path) -> None:
+    """Drop delivered project instructions so they ride only one prompt."""
+    (bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE).unlink(missing_ok=True)
+
+
 def _merge_append_system_prompt(
     args: list[str], extra: str | None, *, bridge_dir: Path
 ) -> list[str]:
@@ -3432,12 +3478,13 @@ def _merge_append_system_prompt(
     ``extra`` through SessionStart so older CLIs do not receive a second flag.
     A resumed conversation can replay the system prompt recorded when it began
     and ignore the flag, so resuming launches also use SessionStart.
+    A merged prompt too large for a tmux command moves to a private file flag.
 
     :param args: Claude CLI argument list to mutate-and-return.
     :param extra: Instructions Omnigent appends, e.g. the agent's instructions.
     :param bridge_dir: Owner-only directory for generated startup context.
-    :returns: ``args`` with inline instructions merged, or the caller's
-        prompt flags intact when SessionStart carries ``extra``.
+    :returns: ``args`` with instructions merged inline or into a file flag, or
+        the caller's prompt flags intact when SessionStart carries ``extra``.
     """
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
     if not extra:
@@ -3467,12 +3514,27 @@ def _merge_append_system_prompt(
         _write_private_file(startup_context, extra)
         return args
     startup_context.unlink(missing_ok=True)
-    if location is None:
-        args.extend([flag, extra])
+    prompt_file = bridge_dir / CLAUDE_APPEND_SYSTEM_PROMPT_FILE
+    existing = "" if location is None else args[location[0]][location[1] :]
+    merged = f"{extra}\n\n{existing}" if existing else extra
+    if len(merged.encode("utf-8")) <= _INLINE_APPEND_SYSTEM_PROMPT_MAX_BYTES:
+        prompt_file.unlink(missing_ok=True)
+        if location is None:
+            args.extend([flag, merged])
+        else:
+            value_idx, offset = location
+            args[value_idx] = args[value_idx][:offset] + merged
         return args
-    value_idx, offset = location
-    existing = args[value_idx][offset:]
-    args[value_idx] = args[value_idx][:offset] + (f"{extra}\n\n{existing}" if existing else extra)
+    # tmux rejects a launch command over ~16 KiB ("command too long"), so a
+    # large prompt travels as a file and the inline flag is dropped.
+    _write_private_file(prompt_file, merged)
+    if location is not None:
+        value_idx, offset = location
+        if offset:
+            del args[value_idx]
+        else:
+            del args[value_idx - 1 : value_idx + 1]
+    args.extend([file_flag, str(prompt_file)])
     return args
 
 
@@ -5266,13 +5328,21 @@ def _paste_and_submit(
         # A resuming TUI can drop the paste, then remount an empty composer
         # before the draft wait ends. Recover once before sending any Enter.
         delivery_diagnostics.set_stage("waiting_for_composer")
-        _wait_for_claude_prompt_ready(
-            socket_path,
-            tmux_target,
-            timeout_s=_TMUX_READY_TIMEOUT_S,
-            bridge_dir=bridge_dir,
-            extend_for_slow_boot=False,
-        )
+        try:
+            _wait_for_claude_prompt_ready(
+                socket_path,
+                tmux_target,
+                timeout_s=_TMUX_READY_TIMEOUT_S,
+                bridge_dir=bridge_dir,
+                extend_for_slow_boot=False,
+            )
+        except ClaudeTerminalExited:
+            raise
+        except ClaudePromptTimeout:
+            # The paste may sit in an input box this bridge couldn't read. Delete it,
+            # so the terminal is as it was and a later delivery isn't stuck behind it.
+            _delete_unseen_paste(socket_path, tmux_target, payload=payload, bridge_dir=bridge_dir)
+            raise
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
             bridge_dir,
@@ -7775,6 +7845,38 @@ def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> 
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
 
 
+def _delete_unseen_paste(
+    socket_path: str, tmux_target: str, *, payload: bytes, bridge_dir: Path
+) -> None:
+    """
+    Delete a paste the input box may still hold after a delivery gave up on seeing it.
+
+    The box read clear just before the paste, so deleting as many rows as the
+    paste could fill removes only the paste; presses beyond it do nothing. While
+    a question or permission prompt is open the keys would go to it, so nothing
+    is sent then. A tmux failure here is logged and doesn't replace the timeout.
+
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string, e.g. ``"main"``.
+    :param payload: The bytes that were pasted.
+    :param bridge_dir: Bridge directory of the Claude session in the pane.
+    """
+    if has_pending_user_prompt(bridge_dir):
+        return
+    rows = min(
+        payload.count(b"\r") + 1 + len(payload) // _UNSEEN_PASTE_ROW_CHARS,
+        _UNSEEN_PASTE_MAX_ROWS,
+    )
+    delivery_diagnostics.record_details(unseen_paste_rows_deleted=rows)
+    try:
+        while rows > 0:
+            batch = min(rows, _UNSEEN_PASTE_ROWS_PER_CALL)
+            _send_composer_clear_keys(socket_path, tmux_target, rows=batch)
+            rows -= batch
+    except RuntimeError:
+        _logger.warning("claude-native: couldn't delete an unseen paste", exc_info=True)
+
+
 def _send_composer_clear_keys(socket_path: str, tmux_target: str, *, rows: int) -> None:
     """
     Send the Ctrl+K and Ctrl+U presses that empty *rows* rows of a draft.
@@ -8051,6 +8153,7 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
         tail = "\n".join([first_row[len(_SHELL_MODE_GLYPH) :], *rows[1:]])
         needle = needle.removeprefix(_SHELL_MODE_GLYPH)
     elif (scrolled := _scrolled_box_rows(pane)) is not None:
+        # A draft taller than the box: only its last rows, with the tail marker, show.
         tail = "\n".join(scrolled)
     else:
         glyph_lines = [line for line in pane.splitlines() if _CLAUDE_PROMPT_GLYPH in line]
@@ -9117,7 +9220,18 @@ def _tool_relay_handler_factory(
             with mutation, selectors.DefaultSelector() as connection_monitor:
                 connection_monitor.register(self.connection, selectors.EVENT_READ)
                 result = _run_relay_tool(
-                    tool_executor, loop, name, arguments, keep_alive=keep_alive
+                    tool_executor,
+                    loop,
+                    name,
+                    arguments,
+                    keep_alive=keep_alive,
+                    on_detach=(
+                        functools.partial(
+                            _report_detached_tool_call, loop, policy_client, session_id
+                        )
+                        if policy_client is not None and session_id is not None
+                        else None
+                    ),
                 )
             with contextlib.suppress(OSError):
                 self.wfile.write(json.dumps(result).encode("utf-8") + b"\n")
@@ -9172,12 +9286,13 @@ def _tool_relay_handler_factory(
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
-
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
@@ -9220,7 +9335,9 @@ def _tool_relay_handler_factory(
             last_error: str | None = None
             attempts = 0
             non_connect_failures = 0
-            deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+            # The wait budget runs from the first failure of the current outage,
+            # so an approval the server held for a long time still gets all of it.
+            deadline: float | None = None
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             retry_delay = 0.4
             while non_connect_failures < 3:
@@ -9228,6 +9345,7 @@ def _tool_relay_handler_factory(
                     time.sleep(retry_delay)
                 attempts += 1
                 retry_delay = 0.4
+                attempt_started = time.monotonic()
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
@@ -9235,24 +9353,38 @@ def _tool_relay_handler_factory(
                     resp = future.result(timeout=86400.0)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    # An unreachable server, or a connection a restart or network
+                    # blip tore down, is waited out instead of asking the user.
+                    transient = isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS)
+                    severed = isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                else:
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
+                    # A restarting or overloaded server is waited out the same way.
+                    transient = (
+                        resp.status_code == HTTPStatus.TOO_MANY_REQUESTS or resp.status_code >= 500
+                    )
+                    severed = resp.status_code >= 500
+                if not transient:
                     non_connect_failures += 1
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                now = time.monotonic()
+                if deadline is None or (
+                    severed and now - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                ):
+                    # A new outage, or a held approval poll a gateway cut off:
+                    # re-POST the same id soon, with the whole budget ahead.
+                    deadline = now + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+                if now + backoff_s >= deadline:
+                    break
+                retry_delay = backoff_s
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "
@@ -9402,6 +9534,46 @@ def _tool_relay_handler_factory(
     return _ToolRelayHandler
 
 
+@functools.lru_cache(maxsize=1)
+def _client_tool_timeout_s() -> float | None:
+    """Claude Code's MCP tool-call limit in seconds, or ``None`` when it isn't set.
+
+    Managed settings win over the process environment, as they do in Claude Code.
+    """
+    from omnigent.harnesses.claude_native.main import _managed_settings_paths
+
+    values: list[object] = []
+    for path in _managed_settings_paths():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        env = payload.get("env") if isinstance(payload, dict) else None
+        if isinstance(env, dict) and _CLIENT_TOOL_TIMEOUT_ENV in env:
+            values.append(env[_CLIENT_TOOL_TIMEOUT_ENV])
+            break
+    values.append(os.environ.get(_CLIENT_TOOL_TIMEOUT_ENV))
+    for value in values:
+        try:
+            milliseconds = float(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if milliseconds > 0:
+            return milliseconds / 1000.0
+    return None
+
+
+def _waits_past_client_limit(name: str) -> bool:
+    """Whether an approval wait for *name* stays open after Claude Code's tool limit.
+
+    Scheduled-task changes are made for later, so their approval can come after
+    the call that asked has returned; anything else is cancelled at the limit.
+    """
+    from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+
+    return name.removeprefix(f"mcp__{_MCP_SERVER_NAME}__") in SCHEDULED_TASK_APPROVAL_TOOLS
+
+
 def _run_relay_tool(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
@@ -9409,6 +9581,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    on_detach: Callable[[str, concurrent.futures.Future[object], str | None], None] | None = None,
 ) -> _JsonObject:
     """
     Execute one relay tool call on the harness event loop.
@@ -9419,9 +9592,20 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param on_detach: Takes over a scheduled-task call still waiting on approval at
+        Claude Code's limit (tool name, its future, the approval id), which then keeps
+        waiting and reports its outcome later.
     :returns: MCP tool-call response.
     """
+    client_limit = _client_tool_timeout_s()
+    detached = False
     deadline = ToolCallDeadline(_TOOL_CALL_TIMEOUT_S)
+    answer_by = (
+        time.monotonic()
+        + max(_CLIENT_TOOL_ANSWER_FLOOR_S, client_limit - _CLIENT_TOOL_TIMEOUT_MARGIN_S)
+        if client_limit is not None
+        else None
+    )
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
@@ -9430,6 +9614,42 @@ def _run_relay_tool(
     future = asyncio.run_coroutine_threadsafe(execute(), loop)
     try:
         while not future.done():
+            if answer_by is not None and time.monotonic() >= answer_by:
+                minutes = (client_limit or 0) / 60
+                if (
+                    deadline.is_paused()
+                    and on_detach is not None
+                    and _waits_past_client_limit(name)
+                ):
+                    on_detach(name, future, deadline.approval_id())
+                    detached = True
+                    return {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"{name} is waiting for a person's approval. The request "
+                                    "stays open for up to a day: they can approve it in the "
+                                    "Inbox or on the ticket you're working on. Once they "
+                                    "answer, it runs (or doesn't) and you'll get the outcome "
+                                    "as a message in this session. Don't call it again; "
+                                    "carry on with other work."
+                                ),
+                            }
+                        ]
+                    }
+                if deadline.is_paused():
+                    return _mcp_error(
+                        f"{name} needs a person's approval, and no one approved it within "
+                        f"Claude Code's {minutes:.0f}-minute tool limit, so it was cancelled "
+                        "and not applied. Ask a person to watch for the approval prompt "
+                        "and retry, or to make the change themselves."
+                    )
+                return _mcp_error(
+                    f"{name} was still running at Claude Code's {minutes:.0f}-minute tool "
+                    "limit. Cancellation requested; completion is unknown. Check the "
+                    "affected state before retrying."
+                )
             remaining = deadline.remaining()
             if remaining <= 0:
                 return _mcp_error(
@@ -9452,9 +9672,53 @@ def _run_relay_tool(
         detail = str(exc).strip() or type(exc).__name__
         return _mcp_error(f"Omnigent tool dispatch failed: {detail}. Completion is unknown.")
     finally:
-        if not future.done():
+        if not future.done() and not detached:
             future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+def _report_detached_tool_call(
+    loop: asyncio.AbstractEventLoop,
+    server_client: httpx.AsyncClient,
+    session_id: str,
+    name: str,
+    future: concurrent.futures.Future[object],
+    approval_id: str | None,
+) -> None:
+    """Let a call that outlived Claude Code's limit finish, then tell its session how.
+
+    Its approval keeps waiting; the session is no longer held as awaiting one, so
+    people's messages reach it meanwhile.
+    """
+
+    async def report() -> None:
+        from omnigent.runner import pending_approvals
+        from omnigent.runner.subagent_work import _deliver_subagent_wake_post
+
+        if approval_id is not None:
+            pending_approvals.detach(approval_id, session_id)
+        try:
+            outcome = _mcp_response_from_tool_result(await asyncio.wrap_future(future))
+        except Exception as exc:  # noqa: BLE001 - reported to the agent, not raised.
+            outcome = _mcp_error(f"it failed: {str(exc).strip() or type(exc).__name__}")
+        content = outcome.get("content")
+        text = "\n".join(
+            str(part.get("text", ""))
+            for part in (content if isinstance(content, list) else [])
+            if isinstance(part, dict) and part.get("type") == "text"
+        ).strip()
+        notice = (
+            f"Your earlier {name} request, which was waiting for a person's approval, has "
+            f"been answered. Outcome:\n{text or '(no output)'}"
+        )
+        if not await _deliver_subagent_wake_post(server_client, session_id, notice):
+            _logger.warning(
+                "could not report the outcome of a detached %s call",
+                name,
+                extra={"session_id": session_id},
+            )
+
+    asyncio.run_coroutine_threadsafe(report(), loop)
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:

@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest";
 
 import { CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES } from "./claudePermissionMode";
 import { CODEX_NATIVE_RUNTIME_APPROVAL_PRESETS } from "./codexApprovalMode";
-import { DEVIN_NATIVE_PERMISSION_MODES } from "./nativeHarnessModes";
+import {
+  APPROVAL_SKIPPING_PERMISSION_MODES,
+  DEVIN_NATIVE_PERMISSION_MODES,
+} from "./nativeHarnessModes";
 import {
   isPermissionModeCycleKey,
   nextCycledPermissionMode,
@@ -129,6 +132,21 @@ describe("nextPermissionModePress", () => {
 
 describe("permissionChipKind", () => {
   it.each([
+    ["claude-native", "claude"],
+    ["codex-native", "codex"],
+    ["devin-native", "devin"],
+    ["cursor-native", null],
+    ["pi-native", null],
+    ["claude-sdk", null],
+  ])("uses a custom agent's %s harness for live permission controls", (harness, kind) => {
+    expect(permissionChipKind({ labels: {}, harness })).toBe(kind);
+    expect(permissionChipKind({ labels: {}, harness, parentSessionId: "parent" })).toBeNull();
+    expect(
+      permissionChipKind({ labels: { "omnigent.wrapper": "codex-native-ui-subagent" }, harness }),
+    ).toBeNull();
+  });
+
+  it.each([
     ["claude-code-native-ui", "claude"],
     ["devin-native-ui", "devin"],
     ["codex-native-ui", "codex"],
@@ -137,7 +155,7 @@ describe("permissionChipKind", () => {
     expect(permissionChipKind({ labels: { "omnigent.wrapper": wrapper } })).toBe(kind);
   });
 
-  it("has no chip without a wrapper", () => {
+  it("has no chip without a known wrapper or harness", () => {
     expect(permissionChipKind({ labels: {} })).toBeNull();
   });
 });
@@ -163,4 +181,21 @@ describe("permissionChip", () => {
   it("shows an unknown Devin mode as its raw value", () => {
     expect(permissionChip("devin", "custom", "").label).toBe("custom");
   });
+
+  it.each(["claude", "codex", "devin"] as const)(
+    "offers a %s Lead or role session no mode that skips approvals, but keeps auto",
+    (kind) => {
+      const all = permissionChip(kind, "bypassPermissions", "full-access");
+      const role = permissionChip(kind, "bypassPermissions", "full-access", true);
+      const values = role.options.map((option) => option.value);
+      expect(values.some((value) => APPROVAL_SKIPPING_PERMISSION_MODES.has(value))).toBe(false);
+      expect(values).toEqual(
+        all.options
+          .map((option) => option.value)
+          .filter((value) => !APPROVAL_SKIPPING_PERMISSION_MODES.has(value)),
+      );
+      // A session already running in a skip mode keeps showing it until it restarts.
+      expect(role.value).toBe(all.value);
+    },
+  );
 });

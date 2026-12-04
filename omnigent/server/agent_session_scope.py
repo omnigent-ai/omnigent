@@ -1,9 +1,13 @@
-"""Restrict agent session operations to their projects while Factory is enabled.
+"""Keep an agent's session reach inside its own project.
 
-Named calls act as their verified source session. Token-only calls are runner
-infrastructure: a runner may operate on its caller-owned, bound sessions without
-an origin-list lookup. Other targets must satisfy every verified filed origin.
-The scope only removes reach; each route still enforces its ordinary permissions.
+While Factory is enabled, named calls act as their verified source session. Token-only
+calls are runner infrastructure: a runner may operate on its caller-owned, bound sessions
+without an origin-list lookup. Other targets must satisfy every verified filed origin.
+With Factory off, an agent call that reaches a session filed in another project, and
+didn't start it, gets the same 404 as a session the person can't see. Sessions outside
+any project, agents outside any project, and session messages (which keep their own
+same-owner rule) are unaffected. The scope only removes reach; each route still enforces
+its ordinary permissions.
 """
 
 from __future__ import annotations
@@ -18,7 +22,11 @@ from starlette.requests import HTTPConnection, Request
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.permissions import check_session_access
@@ -51,6 +59,105 @@ class AgentSource:
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
     return is_agent_connection(connection) and factory_enabled(connection.app.state.feature_flags)
+
+
+def _conversation(conversations: ConversationStore, session_id: str | None) -> Any | None:
+    normalized = normalize_uuid(session_id) if session_id else None
+    return conversations.get_conversation(normalized) if normalized else None
+
+
+def _lineage(conversations: ConversationStore, conversation: Any) -> list[Any]:
+    """The session and its ancestors, nearest first."""
+    chain = [conversation]
+    while len(chain) < _MAX_LINEAGE and chain[-1].parent_conversation_id:
+        parent = conversations.get_conversation(chain[-1].parent_conversation_id)
+        if parent is None or any(parent.id == seen.id for seen in chain):
+            break
+        chain.append(parent)
+    return chain
+
+
+def _project_of(lineage: list[Any]) -> str | None:
+    return next((item.project_id for item in lineage if item.project_id), None)
+
+
+def _calling_sessions(connection: HTTPConnection, conversations: ConversationStore) -> list[Any]:
+    """The agent session a call names, else the sessions bound to its runner token."""
+    named = _conversation(conversations, connection.headers.get(ORCHESTRATION_SOURCE_HEADER))
+    if named is not None:
+        return [named]
+    token = connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+    if not token:
+        return []
+    return list(conversations.list_conversations_by_runner_id(token_bound_runner_id(token)))
+
+
+def agent_source(
+    connection: HTTPConnection, conversations: ConversationStore
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """The calling agent's sessions and their projects; ``None`` for a person or non-project agent.
+
+    A call without a source header that carries a runner token counts as every session
+    bound to that runner, so leaving the header off reaches no further.
+    """
+    sessions = _calling_sessions(connection, conversations)
+    projects = {
+        project
+        for session in sessions
+        if (project := _project_of(_lineage(conversations, session)))
+    }
+    if not projects:
+        return None
+    return frozenset(session.id for session in sessions), frozenset(projects)
+
+
+def hidden_from_agent(
+    conversations: ConversationStore,
+    target: Any,
+    source: tuple[frozenset[str], frozenset[str]],
+) -> bool:
+    """Whether *target* is filed in another project and wasn't started by the calling agent."""
+    source_ids, source_projects = source
+    if target.project_id in source_projects:
+        return False
+    lineage = _lineage(conversations, target)
+    project = target.project_id or _project_of(lineage)
+    if not project or project in source_projects:
+        return False
+    started_by_source = any(
+        item.id in source_ids
+        or (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) in source_ids
+        for item in lineage
+    )
+    return not started_by_source
+
+
+def agent_session_scope(conversations: ConversationStore):
+    """Refuse an agent's reach into another project's session while Factory is off."""
+
+    def refused(connection: HTTPConnection, session_id: str) -> bool:
+        source = agent_source(connection, conversations)
+        if source is None:
+            return False
+        target = _conversation(conversations, session_id)
+        return target is not None and hidden_from_agent(conversations, target, source)
+
+    async def refuse_other_project_session(connection: HTTPConnection) -> None:
+        # ``source_id`` is the session a fork copies.
+        session_id = connection.path_params.get("session_id") or connection.path_params.get(
+            "source_id"
+        )
+        if not isinstance(session_id, str):
+            return
+        if not is_agent_connection(connection):
+            return
+        if connection.scope.get("method") == "POST" and connection.url.path.endswith("/events"):
+            # Session messages keep their own same-owner rule.
+            return
+        if await asyncio.to_thread(refused, connection, session_id):
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+
+    return refuse_other_project_session
 
 
 class AgentSessionScope:
@@ -274,7 +381,17 @@ class AgentSessionScope:
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
-            return set()
+            # With Factory off, a project agent still lists only its project and unfiled sessions.
+            if not is_agent_connection(connection):
+                return set()
+            board_source = agent_source(connection, self._conversations)
+            if board_source is None:
+                return set()
+            return {
+                conv.id
+                for conv in conversations
+                if hidden_from_agent(self._conversations, conv, board_source)
+            }
         cache: dict[str, Any] = {}
         source = self.source(connection, cache)
         if source is None:
@@ -348,8 +465,11 @@ class AgentSessionScope:
                     checked.add((target, operation))
 
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
+        refuse_while_factory_off = agent_session_scope(self._conversations)
+
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             if not agent_scope_enabled(connection):
+                await refuse_while_factory_off(connection)
                 return
             if self._auth_provider is not None and self._owner(connection) is None:
                 return  # Preserve the route's authentication response before scope lookup.

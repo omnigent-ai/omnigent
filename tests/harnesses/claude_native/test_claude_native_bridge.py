@@ -4650,6 +4650,27 @@ def test_session_start_hook_preserves_generated_startup_context(
 
 
 @pytest.mark.parametrize(
+    "resume_args", (("--resume", "claude-session"), ("--resume=claude-session",))
+)
+def test_resumed_launch_also_delivers_its_prompt_through_session_start(
+    tmp_path: Path, resume_args: tuple[str, ...]
+) -> None:
+    """`--resume` keeps the transcript's first system prompt, so the hook carries this launch's."""
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    args = augment_claude_args(
+        resume_args, bridge_dir=tmp_path, append_system_prompt="## Side chat\nYou are a fork."
+    )
+    # Resuming replays the recorded prompt, so the flag is left out and SessionStart carries it.
+    assert "--append-system-prompt" not in args
+    assert startup_context.read_text(encoding="utf-8") == "## Side chat\nYou are a fork."
+    # A bare `--` ends Claude's own args, and a fresh launch clears the stale context.
+    augment_claude_args(
+        ("--", "--resume", "x"), bridge_dir=tmp_path, append_system_prompt="Fresh."
+    )
+    assert not startup_context.exists()
+
+
+@pytest.mark.parametrize(
     "api_key_helper",
     (
         "printf %s sk-sentinel-do-not-use",
@@ -5103,6 +5124,36 @@ def test_augment_claude_args_appends_caller_system_prompt(
 
 @pytest.mark.parametrize(
     "user_args",
+    [(), ("--append-system-prompt", "Caller."), ("--append-system-prompt=Caller.",)],
+    ids=["no-user-prompt", "user-prompt-separate-value", "user-prompt-joined-value"],
+)
+def test_augment_claude_args_moves_large_system_prompt_to_file(
+    tmp_path: Path, user_args: tuple[str, ...]
+) -> None:
+    """A prompt too large for a tmux launch command is passed as a private file."""
+    large_prompt = "x" * 20_000
+    args = augment_claude_args(
+        user_args,
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=large_prompt,
+    )
+
+    assert not any(arg.startswith("--append-system-prompt") and "-file" not in arg for arg in args)
+    prompt_file = Path(args[args.index("--append-system-prompt-file") + 1])
+    expected = f"{large_prompt}\n\nCaller." if user_args else large_prompt
+    assert prompt_file.read_text(encoding="utf-8") == expected
+    assert prompt_file.stat().st_mode & 0o077 == 0
+
+    # A later small prompt goes inline again and removes the stale file.
+    augment_claude_args(
+        (), bridge_dir=tmp_path, python_executable="/venv/bin/python", append_system_prompt="Hi."
+    )
+    assert not prompt_file.exists()
+
+
+@pytest.mark.parametrize(
+    "user_args",
     [
         ("--resume", "session-id"),
         ("--resume=session-id",),
@@ -5433,6 +5484,30 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
     assert any("evaluate-policy" not in command for command in commands), (
         "The transcript forwarder's UserPromptSubmit hook must not be replaced."
     )
+
+
+def test_policy_hook_timeout_outlasts_the_evaluate_retry_budget(tmp_path: Path) -> None:
+    """Claude must not kill the policy hook mid-retry and run the tool unchecked."""
+    from omnigent.native.native_policy_hook import _EVALUATE_POLICY_RETRY_BUDGET_S
+
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        ap_server_url="http://127.0.0.1:8787/",
+        ap_auth_headers={"Authorization": "Bearer xyz"},
+    )
+    hooks = _load_invocation_settings(args)["hooks"]
+    for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit"):
+        policy_hooks = [
+            hook
+            for entry in hooks[event]
+            for hook in entry["hooks"]
+            if "evaluate-policy" in hook["command"]
+        ]
+        assert policy_hooks, event
+        for hook in policy_hooks:
+            assert hook["timeout"] > _EVALUATE_POLICY_RETRY_BUDGET_S, (event, hook)
 
 
 def test_augment_claude_args_registers_policy_hook_for_failed_tool_calls(
@@ -6637,6 +6712,129 @@ def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
     )
     assert tui["pastes"] == 2, "The message should be pasted again once the composer is back."
     assert tui["pane"] == _composer_pane(), "The message was left unsent in the input box."
+
+
+def test_a_message_pasted_while_claude_works_is_queued_with_one_enter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message arriving mid-turn lands in the busy TUI's box, scrolled past its first rows.
+
+    Delivery has to recognise that box, press Enter once and see Claude queue the
+    message. Missing the box, it waited for a prompt the busy TUI never showed,
+    reported the message undelivered, and killed the pane Claude was working in.
+    """
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._CLAUDE_READY_POLL_INTERVAL_S", 0.01
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._SUBMIT_RETRY_INTERVAL_S", 0.02)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    working = "✻ Working… (12s · esc to interrupt)\n"
+    tui: dict[str, Any] = {"pane": working + _composer_pane(), "enters": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """
+        Simulate Claude Code mid-turn: a pasted draft scrolls in its box, Enter queues it.
+
+        :param cmd: Argv list passed to subprocess.run.
+        :param kwargs: Subprocess kwargs (ignored).
+        :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
+        """
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = _BUSY_SCROLLED_DRAFT_PANE + "\n"
+        if cmd[-1] == "Enter":
+            tui["enters"] += 1
+            tui["pane"] = working + _composer_pane(claude_native_bridge._QUEUED_MESSAGE_HINT)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message(
+        bridge_dir,
+        content="step 1 of the plan\nstep 2 of the plan\nstep 3 of the plan\n"
+        "step 4 of the plan\nand then run the tests.",
+    )
+
+    assert tui["enters"] == 1, "Claude queues the message on the first Enter."
+    assert claude_native_bridge._QUEUED_MESSAGE_HINT in tui["pane"]
+
+
+def test_a_paste_the_busy_box_hides_is_deleted_when_delivery_gives_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A paste lands in an input box the bridge can't read, and the wait for it times out.
+
+    Delivery gives up without pressing Enter, as before, but first deletes the paste
+    it couldn't see: the terminal keeps running, so a draft left behind would sit in
+    the box and block every later delivery. The person's own work in the terminal
+    is untouched.
+    """
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._CLAUDE_READY_POLL_INTERVAL_S", 0.01
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    # The status line of the failing sessions; Claude Code 2.1.333 printed no Esc hint.
+    working = "· Isaacing… (13m 19s · ↓ 42.5k tokens)\n"
+    # Busy output drawn over where the box was: no input box frame to read.
+    unreadable = working + "".join(f"  progress line {row}\n" for row in range(20))
+    tui: dict[str, Any] = {"pane": working + _composer_pane(), "pasted": False}
+    keys_after_paste: list[str] = []
+    enters: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """
+        Simulate a busy TUI whose box can't be read once the paste is in it.
+
+        :param cmd: Argv list passed to subprocess.run.
+        :param kwargs: Subprocess kwargs (ignored).
+        :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
+        """
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pasted"] = True
+            tui["pane"] = unreadable
+        elif tui["pasted"] and "-l" in cmd:
+            keys_after_paste.append(cmd[-1])
+            if claude_native_bridge._COMPOSER_KILL_TO_LINE_START in cmd[-1]:
+                tui["pane"] = working + _composer_pane()
+        if cmd[-1] == "Enter":
+            enters.append(tui["pane"])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    content = "I've finished the review and dropped my worktree. " * 10 + "\nReply RECEIVED."
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout) as raised:
+        inject_user_message(bridge_dir, content=content)
+
+    assert not isinstance(raised.value, claude_native_bridge.ClaudeTerminalExited)
+    assert enters == [], "Nothing may be submitted when the draft was never seen."
+    deleted = "".join(keys_after_paste)
+    rows = deleted.count(claude_native_bridge._COMPOSER_KILL_TO_LINE_START) // 2
+    assert rows >= content.count("\n") + 1 + len(content) // 80, (
+        "Enough rows must be deleted to clear the paste at any pane width."
+    )
+    assert tui["pane"] == working + _composer_pane(), "The paste was left in the input box."
 
 
 _SUBMITTED_ECHO = """\
@@ -11453,6 +11651,49 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
     assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
     empty_box = "\n".join([rule, "❯ ", rule])
     assert not claude_native_bridge._draft_in_input_box(empty_box, needle, tail_needle=tail_needle)
+
+
+# Claude Code working on a turn while a draft taller than its input box sits in it: the
+# opening rule counts the rows scrolled above view, the glyph row among them.
+_BUSY_SCROLLED_DRAFT_PANE = "\n".join(
+    [
+        "✻ Working… (37s · ↓ 1.3k tokens)",
+        "─── ↑ 2 more " + "─" * 40,
+        "  step 3 of the plan",
+        "  step 4 of the plan",
+        "  and then run the tests.",
+        "─" * 53,
+        "  Opus 5.5 │ xhigh │ ? for shortcuts",
+        "  ⏵⏵ auto mode on (shift+tab to cycle)",
+    ]
+)
+
+
+def test_a_draft_below_a_rule_counting_hidden_rows_is_seen_by_its_end() -> None:
+    """
+    A box whose opening rule reads "↑ N more" shows only its last rows; no ``❯`` row shows.
+
+    Read as no box at all, a message pasted while Claude worked was never seen, so
+    delivery waited out its budget for a prompt and killed the busy pane.
+    """
+    content = "step 1 of the plan\nstep 2 of the plan\nstep 3 of the plan\n" + (
+        "step 4 of the plan\nand then run the tests."
+    )
+    needle = claude_native_bridge._submit_needle(content)
+    tail_needle = claude_native_bridge._submit_tail_needle(content)
+    pane = _BUSY_SCROLLED_DRAFT_PANE
+
+    assert claude_native_bridge._composer_box(pane) == claude_native_bridge._ComposerBox(
+        ["  step 3 of the plan", "  step 4 of the plan", "  and then run the tests."],
+        framed=False,
+    )
+    assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle)
+    other = claude_native_bridge._submit_tail_needle("x\nan entirely different message")
+    assert not claude_native_bridge._draft_in_input_box(pane, "x", tail_needle=other)
+    # Without the count the rule is an ordinary one, and its first row must carry the glyph.
+    plain = pane.replace("─── ↑ 2 more ", "─" * 13)
+    assert claude_native_bridge._composer_box(plain) is None
+    assert not claude_native_bridge._draft_in_input_box(plain, needle, tail_needle=tail_needle)
 
 
 @pytest.mark.parametrize(
@@ -16671,12 +16912,15 @@ async def test_hook_evaluate_endpoint_fails_closed_on_unreachable_upstream(
     [
         httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known"),
         httpx.ConnectTimeout("connect timed out"),
+        httpx.ReadError("[Errno 104] Connection reset by peer"),
+        httpx.WriteError("[Errno 32] Broken pipe"),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
     ],
 )
 async def test_hook_evaluate_endpoint_retries_connect_failures_within_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, error: Exception
 ) -> None:
-    """A prompt survives a connection failure lasting beyond three attempts."""
+    """A prompt survives an unreachable server or dropped connections beyond three attempts."""
     client = _ScriptedPolicyClient(error, error, error, {"result": "POLICY_ACTION_ALLOW"})
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -16724,13 +16968,14 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
             assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "ask"
         else:
             assert body == "", "PostToolUse must still fail open"
-        assert client.calls == 6
+        # Backoff doubles to 10s and stops before the 180s budget would be passed.
+        assert client.calls == 21
         assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [
             1,
             2,
             4,
             8,
-            10,
+            *[10] * 16,
         ]
     finally:
         relay.close()
@@ -16739,7 +16984,7 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [401, 504, httpx.RequestError("no auth token"), httpx.ReadError("torn poll")],
+    [401, httpx.RequestError("no auth token"), httpx.ReadTimeout("ask timed out")],
 )
 async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     tmp_path: Path,
@@ -16747,7 +16992,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     _policy_retry_clock: Mock,
     failure: int | Exception,
 ) -> None:
-    """HTTP, auth, and held-poll failures retain the existing three attempts."""
+    """Client-error, auth and read-timeout failures retain the existing three attempts."""
     client = _ScriptedPolicyClient(failure)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -16761,6 +17006,73 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
         assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
         assert client.calls == 3
         assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [0.4, 0.4]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [502, 503, 504, 429])
+async def test_hook_evaluate_endpoint_waits_out_a_restarting_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _policy_retry_clock: Mock, status: int
+) -> None:
+    """A server answering 5xx/429 while it restarts gets a real verdict, not an "ask"."""
+    client = _ScriptedPolicyClient(*[status] * 8, {"result": "POLICY_ACTION_ALLOW"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    try:
+        body = await asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
+        )
+        assert body == "", f"an ALLOW after the restart must not prompt, got {body!r}"
+        assert client.calls == 9
+        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [
+            1,
+            2,
+            4,
+            8,
+            10,
+            10,
+            10,
+            10,
+        ]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sever", [504, httpx.ReadError("gateway severed the poll")], ids=["504", "torn"]
+)
+async def test_hook_evaluate_endpoint_reparks_an_approval_poll_a_gateway_cut_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _policy_retry_clock: Mock,
+    sever: int | Exception,
+) -> None:
+    """An approval the server held past the budget is re-posted, not asked again.
+
+    A front door caps a request at 300s, longer than the 180s wait budget, so
+    a budget counted from the first POST failed the first cut-off poll at once.
+    """
+    held_s = 300.0
+
+    class _HeldPolicyPolls(_ScriptedPolicyClient):
+        """The first two POSTs are held for the gateway's whole cap, then cut off."""
+
+        async def post(self, url: str, json: dict[str, object] | None = None) -> SimpleNamespace:
+            if self.calls < 2:
+                _policy_retry_clock.monotonic.return_value += held_s
+            return await super().post(url, json)
+
+    client = _HeldPolicyPolls(sever, sever, {"result": "POLICY_ACTION_ALLOW"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    try:
+        body = await asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/hook/claude/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
+        )
+        assert body == "", f"the approved call must not prompt again, got {body!r}"
+        assert client.calls == 3
+        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [1, 1]
+        assert len({body["_omnigent_elicitation_id"] for body in client.bodies if body}) == 1
     finally:
         relay.close()
 
@@ -18340,7 +18652,15 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approved", [True, False])
+@pytest.mark.parametrize(
+    "approved",
+    [
+        pytest.param(
+            True,
+        ),
+        False,
+    ],
+)
 async def test_relay_approval_outlives_execution_and_http_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool
 ) -> None:
@@ -18900,3 +19220,189 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
     (tmp_path / "resume_cost_baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert claude_native_bridge.read_resume_cost_baseline(tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_relay_answers_an_unapproved_call_before_claudes_tool_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approval nobody answers ends with a reason before Claude Code gives up."""
+    from omnigent.runner import pending_approvals
+
+    monkeypatch.setattr(claude_native_bridge, "_client_tool_timeout_s", lambda: 420.0)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_TIMEOUT_MARGIN_S", 419.9)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_ANSWER_FLOOR_S", 0.1)
+    events: list[dict] = []
+
+    async def executor(name, arguments):
+        return {
+            "approved": await pending_approvals.wait_for_user_approval(
+                elicitation_id="elicit_client_limit",
+                conversation_id="conv_client_limit",
+                publish_event=lambda _, event: events.append(event),
+                timeout_seconds=30,
+            )
+        }
+
+    result = await asyncio.wait_for(
+        asyncio.to_thread(
+            claude_native_bridge._run_relay_tool,
+            executor,
+            asyncio.get_running_loop(),
+            "sys_scheduled_task_update",
+            {},
+        ),
+        5,
+    )
+    assert result["isError"]
+    text = result["content"][0]["text"]
+    assert "needs a person's approval" in text and "not applied" in text
+    assert "7-minute" in text
+    for _ in range(50):
+        if events:
+            break
+        await asyncio.sleep(0.02)
+    assert events[-1]["reason"] == "unanswered"
+
+
+async def test_a_scheduled_task_approval_outlives_claudes_tool_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the limit the agent hears it's waiting; a later approval still runs the call."""
+    from omnigent.runner import pending_approvals
+
+    monkeypatch.setattr(claude_native_bridge, "_client_tool_timeout_s", lambda: 420.0)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_TIMEOUT_MARGIN_S", 419.9)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_ANSWER_FLOOR_S", 0.1)
+    detached: list[tuple] = []
+
+    async def executor(name, arguments):
+        approved = await pending_approvals.wait_for_user_approval(
+            elicitation_id="elicit_outlives",
+            conversation_id="conv_outlives",
+            publish_event=lambda _, event: None,
+            timeout_seconds=30,
+        )
+        return {"created": approved}
+
+    result = await asyncio.wait_for(
+        asyncio.to_thread(
+            claude_native_bridge._run_relay_tool,
+            executor,
+            asyncio.get_running_loop(),
+            "sys_scheduled_task_create",
+            {},
+            on_detach=lambda name, future, approval: detached.append((name, future, approval)),
+        ),
+        5,
+    )
+    assert not result.get("isError")
+    assert "waiting for a person's approval" in result["content"][0]["text"]
+    [(name, future, approval)] = detached
+    assert (name, approval) == ("sys_scheduled_task_create", "elicit_outlives")
+    # The call wasn't cancelled: the approval is still open, and answering it runs the call.
+    assert not future.done() and pending_approvals.has_pending("conv_outlives")
+    pending_approvals.detach("elicit_outlives", "conv_outlives")
+    assert not pending_approvals.has_pending("conv_outlives")
+    assert pending_approvals.resolve("elicit_outlives", True)
+    assert await asyncio.wait_for(asyncio.wrap_future(future), 5) == {"created": True}
+
+
+async def test_only_scheduled_task_approvals_outlive_claudes_tool_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Other tools waiting on approval are still cancelled at the limit."""
+    from omnigent.runner import pending_approvals
+
+    monkeypatch.setattr(claude_native_bridge, "_client_tool_timeout_s", lambda: 420.0)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_TIMEOUT_MARGIN_S", 419.9)
+    monkeypatch.setattr(claude_native_bridge, "_CLIENT_TOOL_ANSWER_FLOOR_S", 0.1)
+    detached: list[tuple] = []
+
+    async def executor(name, arguments):
+        return await pending_approvals.wait_for_user_approval(
+            elicitation_id="elicit_other_tool",
+            conversation_id="conv_other_tool",
+            publish_event=lambda _, event: None,
+            timeout_seconds=30,
+        )
+
+    result = await asyncio.wait_for(
+        asyncio.to_thread(
+            claude_native_bridge._run_relay_tool,
+            executor,
+            asyncio.get_running_loop(),
+            "sys_os_shell",
+            {},
+            on_detach=lambda *args: detached.append(args),
+        ),
+        5,
+    )
+    assert result["isError"] and "not applied" in result["content"][0]["text"]
+    assert detached == []
+
+
+async def test_a_detached_call_reports_its_outcome_to_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once answered, the session gets the outcome and is no longer held as awaiting."""
+    import concurrent.futures
+
+    from omnigent.runner import pending_approvals, subagent_work
+
+    sent: list[tuple[str, str]] = []
+
+    async def wake(client, session_id, notice, **_):
+        sent.append((session_id, notice))
+        return True
+
+    monkeypatch.setattr(subagent_work, "_deliver_subagent_wake_post", wake)
+    loop = asyncio.get_running_loop()
+    parked = asyncio.create_task(
+        pending_approvals.wait_for_user_approval(
+            elicitation_id="elicit_report",
+            conversation_id="conv_report",
+            publish_event=lambda _, event: None,
+            timeout_seconds=30,
+        )
+    )
+    await asyncio.sleep(0)
+    assert pending_approvals.has_pending("conv_report")
+    future: concurrent.futures.Future[object] = concurrent.futures.Future()
+    claude_native_bridge._report_detached_tool_call(
+        loop, object(), "conv_report", "sys_scheduled_task_create", future, "elicit_report"
+    )
+    for _ in range(50):
+        if not pending_approvals.has_pending("conv_report"):
+            break
+        await asyncio.sleep(0.01)
+    assert not pending_approvals.has_pending("conv_report")
+    future.set_result({"content": [{"type": "text", "text": '{"id": "task_1"}'}]})
+    for _ in range(50):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    [(session_id, notice)] = sent
+    assert session_id == "conv_report"
+    assert "has been answered" in notice and "task_1" in notice
+    pending_approvals.resolve("elicit_report", False)
+    await parked
+
+
+def test_client_tool_timeout_prefers_managed_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.claude_native import main as claude_native_main
+
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({"env": {"MCP_TOOL_TIMEOUT": "420000"}}))
+    monkeypatch.setattr(claude_native_main, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+    monkeypatch.setenv("MCP_TOOL_TIMEOUT", "60000")
+    claude_native_bridge._client_tool_timeout_s.cache_clear()
+    try:
+        assert claude_native_bridge._client_tool_timeout_s() == 420.0
+        managed.write_text("{}")
+        claude_native_bridge._client_tool_timeout_s.cache_clear()
+        assert claude_native_bridge._client_tool_timeout_s() == 60.0
+    finally:
+        claude_native_bridge._client_tool_timeout_s.cache_clear()

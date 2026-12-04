@@ -6,6 +6,7 @@
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import type { ElicitationRequest } from "./events";
+import { isOwnerLevel } from "./permissionsApi";
 import { parseEvent } from "./sse";
 import { showsUnreadFor } from "./sessionMute";
 
@@ -72,10 +73,15 @@ export interface UnreadInboxItem {
 }
 
 /**
- * Collect sessions with unseen agent output, newest first.
+ * Collect sessions with unseen output that needs the viewer, newest first.
  *
  * `isUnseen` is the sidebar dot's predicate (injected to keep this module
- * free of the read-state store), so both surfaces agree on what's unread.
+ * free of the read-state store). A session qualifies only when its
+ * `attention_at` (a person-started turn ended, or it asked for human input)
+ * is unseen, so automatic orchestrator and worker turns stay out of the Inbox
+ * and its badge, and only the session's owner is asked; one the viewer marked
+ * unread still counts. When the server
+ * lacks the `session_attention` capability, any unseen output qualifies.
  * Rows with pending approvals are skipped — they're already listed as
  * approval items, and one session shouldn't appear twice. Muted sessions are
  * skipped too, matching their hidden sidebar dot; their approvals still list.
@@ -83,13 +89,24 @@ export interface UnreadInboxItem {
 export function collectUnreadInboxItems(
   rows: Conversation[],
   isUnseen: (id: string, updatedAt: number, status: string | undefined) => boolean,
+  isMarkedUnread: (id: string) => boolean = () => false,
+  attentionSupported = false,
 ): UnreadInboxItem[] {
+  // A row without a stamp (0, null, or built client-side) never needed the viewer.
+  // Only the session's owner is asked: project members and people it was shared
+  // with would otherwise get each other's finished turns as FYIs.
+  const needsViewer = (row: Conversation) =>
+    !attentionSupported ||
+    isMarkedUnread(row.id) ||
+    (!!row.attention_at &&
+      isOwnerLevel(row.permission_level ?? null) &&
+      isUnseen(row.id, row.attention_at, row.status));
   return rows
     .filter(
       (row) =>
         !row.archived &&
         (row.pending_elicitations_count ?? 0) === 0 &&
-        showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
+        showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status) && needsViewer(row)),
     )
     .sort((a, b) => b.updated_at - a.updated_at)
     .map((row) => ({ row, kind: row.status === "failed" ? "error" : "done" }));
@@ -205,4 +222,58 @@ export function groupInboxEntries<T extends { at: number }>(
     else groups.push({ label, entries: [entry] });
   }
   return groups;
+}
+
+// Ticket request reasons that are open asks for the viewer's decision or sign-off: a
+// routed `needs-human` ask, or one awaiting product-ok or risk-ok. A cc is informational.
+const TICKET_APPROVAL_REASONS: ReadonlySet<string> = new Set(["owner", "product-ok", "risk-ok"]);
+
+/** Whether a ticket request needs the viewer's approval; unknown reasons don't count. */
+export function isTicketApprovalRequest(item: { reason: string }): boolean {
+  return TICKET_APPROVAL_REASONS.has(item.reason);
+}
+
+export const NEEDS_APPROVAL_GROUP = "Needs your approval" as const;
+export const QUESTIONS_GROUP = "Questions for you" as const;
+export const ANSWERED_GROUP = "Recently answered" as const;
+
+/** Whether a ticket request is a plain question to the viewer rather than a sign-off. */
+export function isTicketQuestion(item: { reason: string; ask_kind?: string }): boolean {
+  return item.reason !== "cc" && item.ask_kind === "question";
+}
+
+/**
+ * The Inbox's groups: questions for the viewer, then entries needing their approval,
+ * each newest first, then everything else in its time groups.
+ */
+export function groupInboxEntriesByApproval<T extends { at: number }>(
+  entries: T[],
+  needsApproval: (entry: T) => boolean,
+  now: Date = new Date(),
+  isQuestion: (entry: T) => boolean = () => false,
+  isAnswered: (entry: T) => boolean = () => false,
+): {
+  label:
+    InboxTimeGroup | typeof NEEDS_APPROVAL_GROUP | typeof QUESTIONS_GROUP | typeof ANSWERED_GROUP;
+  approval: boolean;
+  entries: T[];
+}[] {
+  const newestFirst = (a: T, b: T) => b.at - a.at;
+  const questions = entries.filter(isQuestion).sort(newestFirst);
+  const approvals = entries
+    .filter((entry) => !isQuestion(entry) && needsApproval(entry))
+    .sort(newestFirst);
+  const answered = entries.filter(isAnswered).sort(newestFirst);
+  const rest = groupInboxEntries(
+    entries.filter((entry) => !isQuestion(entry) && !needsApproval(entry) && !isAnswered(entry)),
+    now,
+  ).map((group) => ({ ...group, approval: false }));
+  return [
+    ...(questions.length ? [{ label: QUESTIONS_GROUP, approval: true, entries: questions }] : []),
+    ...(approvals.length
+      ? [{ label: NEEDS_APPROVAL_GROUP, approval: true, entries: approvals }]
+      : []),
+    ...rest,
+    ...(answered.length ? [{ label: ANSWERED_GROUP, approval: false, entries: answered }] : []),
+  ];
 }

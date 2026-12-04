@@ -69,7 +69,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock, record_doc_reads
 from tests.factory.conftest import TEST_KEY
-from tests.server.helpers import create_test_session
+from tests.server.helpers import create_test_session, seed_native_agents
 from tests.server.test_factory_lifecycle import _PilotOnlyFlags
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc, _selection
 
@@ -122,7 +122,7 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
         if people
         else {}
     )
-    return create_app(
+    app = create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -133,6 +133,8 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
         project_access_provider=SqlProjectShareProvider(db_uri),
         **accounts,
     )
+    seed_native_agents(db_uri, tmp_path)
+    return app
 
 
 @pytest_asyncio.fixture
@@ -290,9 +292,9 @@ def test_beta_routes_stay_out_of_the_public_api_reference(
     try:
         mounted = [route for route in app.routes if isinstance(route, routes.BetaRoute)]
         assert {route.path for route in mounted} >= {
-            "/v1/projects/{project_id}/memory/entry",
-            "/v1/projects/{project_id}/memory/entries",
-            "/v1/projects/{project_id}/memory/search",
+            "/v1/projects/{project_id}/factory/memory/entry",
+            "/v1/projects/{project_id}/factory/memory/entries",
+            "/v1/projects/{project_id}/factory/memory/search",
             "/v1/projects/{project_id}/beta-sample",
             "/v1/projects/{project_id}/beta-sample/{key}",
             "/v1/projects/{project_id}/factory/beta/spend",
@@ -745,7 +747,7 @@ def test_background_beta_work_reads_only_the_background_gate() -> None:
 @pytest.mark.asyncio
 async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str) -> None:
     _, client, project, _ = await make("factory", opted_in=True, people=True)
-    base = f"/v1/projects/{project}/memory"
+    base = f"/v1/projects/{project}/factory/memory"
     body = {"path": "/project/notes", "text": "Saved knowledge"}
     assert (await client.put(f"{base}/entry", json=body)).json() == body
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
@@ -782,7 +784,7 @@ async def test_memory_caps_give_409_and_updates_and_delete_free_capacity(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True)
-    base = f"/v1/projects/{project}/memory"
+    base = f"/v1/projects/{project}/factory/memory"
     large = {"path": "/project/limit", "text": "é" * (MAX_TEXT_BYTES // 2)}
     assert (await client.put(f"{base}/entry", json=large)).status_code == 200
     oversized = await client.put(f"{base}/entry", json={**large, "text": large["text"] + "é"})
@@ -828,7 +830,7 @@ async def test_memory_caps_give_409_and_updates_and_delete_free_capacity(
 @pytest.mark.asyncio
 async def test_memory_write_too_large_to_store_gives_409_and_keeps_the_entry(make: Any) -> None:
     _, client, project, _ = await make("factory", opted_in=True)
-    entry = f"/v1/projects/{project}/memory/entry"
+    entry = f"/v1/projects/{project}/factory/memory/entry"
     saved = {"path": "/project/note", "text": "kept"}
     assert (await client.put(entry, json=saved)).status_code == 200
     # Random 7-bit text hardly compresses, so at the text limit its stored envelope is
@@ -846,7 +848,7 @@ async def test_memory_write_too_large_to_store_gives_409_and_keeps_the_entry(mak
 @pytest.mark.asyncio
 async def test_memory_search_route_continues_and_tokens_keep_their_filters(make: Any) -> None:
     _, client, project, _ = await make("factory", opted_in=True)
-    base = f"/v1/projects/{project}/memory"
+    base = f"/v1/projects/{project}/factory/memory"
     paths = {f"/project/{index}" for index in range(5)}
     for path in paths:
         body = {"path": path, "text": "a shared term"}
@@ -884,7 +886,7 @@ async def test_memory_search_route_continues_and_tokens_keep_their_filters(make:
 @pytest.mark.parametrize("path", ["/project/../x", "/project/x\n", "/project/" + "x" * 504])
 async def test_memory_routes_refuse_invalid_paths(make: Any, path: str) -> None:
     _, client, project, _ = await make("factory", opted_in=True)
-    base = f"/v1/projects/{project}/memory"
+    base = f"/v1/projects/{project}/factory/memory"
     assert (await client.put(f"{base}/entry", json={"path": path, "text": "x"})).status_code == 400
     assert (await client.get(f"{base}/entry", params={"path": path})).status_code == 400
     assert (await client.delete(f"{base}/entry", params={"path": path})).status_code == 400
@@ -1088,7 +1090,7 @@ async def test_telemetry_route_and_tool_require_project_read_access(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     runtime = app.state.factory
     runtime.record_usage("ticket.filed", project_id=project, user_id=ALICE)
-    url = f"/v1/projects/{project}/telemetry"
+    url = f"/v1/projects/{project}/factory/telemetry"
     response = await client.get(url)
     assert response.status_code == 200, response.text
     assert response.json()["counts"] == {"ticket.filed": 1}
@@ -1128,7 +1130,7 @@ async def test_ticket_filing_records_usage_and_recording_failure_does_not_fail_r
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True)
-    url = f"/v1/projects/{project}/tickets"
+    url = f"/v1/projects/{project}/factory/tickets"
     entered, release, recorded = threading.Event(), threading.Event(), threading.Event()
     append = app.state.factory.beta.append_events
 
@@ -1150,7 +1152,7 @@ async def test_ticket_filing_records_usage_and_recording_failure_does_not_fail_r
         release.set()
         await request
     assert await asyncio.to_thread(recorded.wait, 5)
-    telemetry_url = f"/v1/projects/{project}/telemetry"
+    telemetry_url = f"/v1/projects/{project}/factory/telemetry"
     assert (await client.get(telemetry_url)).json()["counts"] == {"ticket.filed": 1}
 
     failed = threading.Event()

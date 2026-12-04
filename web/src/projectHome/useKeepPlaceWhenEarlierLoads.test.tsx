@@ -182,4 +182,15 @@ describe("useKeepPlaceWhenEarlierLoads", () => {
     view.rerender(<List items={["d", "e", "f", "g", "h", "i", "j", "k"]} />);
     expect(scroller().scrollTop).toBe(400);
   });
+
+  it("keeps the place of a reader scrolling up, wherever the list's top is", () => {
+    const view = render(<List items={["d", "e", "f", "g", "h", "i", "j"]} />);
+    readerScrollsTo(400);
+    // One long step up leaves the list's top 180 px down a 500 px view, below its upper third.
+    readerScrollsTo(20);
+    keepPlace();
+    view.rerender(<List items={["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]} />);
+    expect(scroller().scrollTop).toBe(170);
+    expect(screen.getByText("d").getBoundingClientRect().top).toBe(180);
+  });
 });

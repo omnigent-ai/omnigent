@@ -4,9 +4,26 @@ Omnigent agents can have long-term memory that persists across sessions,
 harnesses, models and forks. Something saved from a Claude Code session can be
 recalled from a later Codex session, or after forking to another model.
 
-Memory is off by default. Turn it on for a server with `OMNIGENT_FEATURES=memory`.
-While it is off, agents get no memory tools and no startup note, and runners make
-no calls to the memory routes.
+Project memory and personal memory are switched separately:
+
+- **A project's agent memory** is on by default, for existing and new projects. A
+  project turns it off in its Project settings (*Agent memory*, for the owner and
+  editors; agents can't change it), stored as `config.memory = {"enabled": false}`.
+  The switch takes effect without a restart: new sessions pick it up, and running
+  sessions on their next reload. It covers the project's shared and role memory,
+  working-state notes, role branches, merge-back and the daily memory review (*Daily
+  memory review*, off until turned on, and only while agent memory is on). Turning it
+  off keeps every memory; they come back when it's turned on again. While it's off the
+  project's sessions get no memory tools and no startup note, the branch route
+  refuses, and its branches are left alone. For now project memory ignores
+  `OMNIGENT_FEATURES`, even `-memory`; a production release should restore a
+  server-wide kill switch behind a setting.
+- **Personal memory**, a user's own memory outside projects, is off by default and on
+  for a server with `OMNIGENT_FEATURES=memory`. While it is off, sessions outside
+  projects get no memory tools and no startup note.
+
+`/v1/info` reports `memory` (personal memory is on) and `project_memory` (projects have
+theirs unless they switch it off).
 
 ## Tools
 
@@ -83,6 +100,27 @@ input (an `EDIT` grant or higher), because the collaborator's turns would run
 with the owner's memory. Read-only sharing is unaffected. An embedded server
 with sign-in but no permission store can't check this, so it refuses memory tool
 calls.
+
+## Branches of a project role
+
+A branch is a second session for one thread of a role's work, started with
+`sys_project_identity_branch` or `POST /v1/projects/{id}/identities/{identity}/branches`.
+It is numbered per role ("Lead · 01", never reused) and listed under the role in the
+project's sidebar folder until it retires. It keeps a private copy of the role's
+working state under `/identities/<role>/branches/<session>/`.
+
+A branch never retires with its working state unreviewed. It proposes changes with
+`sys_project_working_state_propose`; once it has had no turn for the project's
+`branch_idle_hours` (default 72), or is archived, without having proposed, the server
+asks it to. If it still hasn't after `branch_merge_grace_minutes` (default 30), or it
+is archived, the role's main session gets the differences between the copy and the
+main document instead. The branch shows *Merging* until the main session records its
+decision with `sys_project_working_state_resolve`; a copy with no differences is
+declined as "no changes" without asking. The branch then retires: its session is
+archived (its chat stays in history and search) and its own memory is deleted. The
+decision stays under `/identities/<role>/merges/<session>`, which only the main
+session writes. Without project memory there is no working state to review, so a
+finished branch simply retires.
 
 ## Backends
 

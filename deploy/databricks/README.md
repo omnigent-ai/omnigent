@@ -168,6 +168,16 @@ inventory and rollback procedure. Runner overrides such as `-claude_osc_status`
 also need to be set on separately running hosts; restart their host/runners
 and launch fresh terminals.
 
+Project Slack links need the managed Omnigent API that runs their channel
+watchers. Pass it on every deploy: the deploy replaces the app's environment,
+so leaving it out also clears a value set by hand in the Apps page, and links
+wait with a setup message. After the first deploy with it, click Retry on each
+link:
+
+```bash
+--slack-automation-api-url https://<workspace>/api/2.0/omnigent
+```
+
 > [!TIP]
 > The generated app lock defaults to public PyPI. To use a private index or
 > proxy, set `UV_INDEX_URL` before running `deploy.py`. Databricks Apps

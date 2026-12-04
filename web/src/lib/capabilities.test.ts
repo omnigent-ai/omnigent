@@ -597,6 +597,37 @@ describe("custom agents settings capability", () => {
   );
 });
 
+describe("ticket agent involvement capability", () => {
+  it.each([undefined, false, "true", true])("requires explicit support: %s", async (supported) => {
+    expect(
+      (await probe({ project_ticket_agent_involvement: supported }))
+        .project_ticket_agent_involvement,
+    ).toBe(supported === true);
+  });
+});
+
+describe("custom ticket stages capability", () => {
+  it.each([undefined, false, "true", true])("requires explicit support: %s", async (supported) => {
+    expect((await probe({ project_ticket_stages: supported })).project_ticket_stages).toBe(
+      supported === true,
+    );
+  });
+});
+
+describe("project mandate capability", () => {
+  it.each([undefined, false, "true", true])("requires explicit support: %s", async (supported) => {
+    expect((await probe({ project_mandate: supported })).project_mandate).toBe(supported === true);
+  });
+});
+
+describe("ticket response summary capability", () => {
+  it.each([undefined, false, "true", true])("requires explicit support: %s", async (supported) => {
+    expect((await probe({ project_ticket_summary: supported })).project_ticket_summary).toBe(
+      supported === true,
+    );
+  });
+});
+
 describe("picker curation", () => {
   it("reads the names and the default off the probe", async () => {
     const parsed = await probe({

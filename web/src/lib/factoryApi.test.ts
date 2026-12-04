@@ -26,7 +26,7 @@ describe("listTicketEvents", () => {
 
       const [path] = vi.mocked(authenticatedFetch).mock.calls[0]!;
       const url = new URL(String(path), "https://example.test");
-      expect(url.pathname).toBe("/v1/projects/project/tickets/ticket/events");
+      expect(url.pathname).toBe("/v1/projects/project/factory/tickets/ticket/events");
       expect(url.searchParams.get("after")).toBe("4:cursor+part");
       expect(url.searchParams.get("limit")).toBe("50");
       expect(url.searchParams.get("newest_first")).toBe(newestFirst ? "true" : null);
@@ -46,11 +46,15 @@ describe("Factory filtered reads", () => {
   }
 
   it.each([
-    [{ group: "owner", value: "" }, null, `${PROJECT}/tickets?stage_id=open&owner=&limit=10`],
+    [
+      { group: "owner", value: "" },
+      null,
+      `${PROJECT}/factory/tickets?stage_id=open&owner=&limit=10`,
+    ],
     [
       { group: "owner", value: "BuildBot" },
       "f1.a+b/c=",
-      `${PROJECT}/tickets?stage_id=open&owner=BuildBot&after=f1.a%2Bb%2Fc%3D&limit=10`,
+      `${PROJECT}/factory/tickets?stage_id=open&owner=BuildBot&after=f1.a%2Bb%2Fc%3D&limit=10`,
     ],
   ] as const)("lists a cell for %o after %s", async (filter, after, path) => {
     expect(await requestedPath(() => listCellTickets("p1", "open", filter, after))).toBe(path);
@@ -68,13 +72,13 @@ describe("Factory filtered reads", () => {
 
   it("repeats each counted value, keeping the empty one", async () => {
     expect(await requestedPath(() => getTicketCounts("p1", "owner", ["BuildBot", ""]))).toBe(
-      `${PROJECT}/tickets/counts?group=owner&value=BuildBot&value=`,
+      `${PROJECT}/factory/tickets/counts?group=owner&value=BuildBot&value=`,
     );
   });
 
   it.each([
-    [null, `${PROJECT}/tickets/lanes?group=owner`],
-    ["next", `${PROJECT}/tickets/lanes?group=owner&after=next`],
+    [null, `${PROJECT}/factory/tickets/lanes?group=owner`],
+    ["next", `${PROJECT}/factory/tickets/lanes?group=owner&after=next`],
   ])("lists lanes after %s", async (after, path) => {
     expect(await requestedPath(() => listTicketLanes("p1", "owner", after))).toBe(path);
   });

@@ -669,6 +669,8 @@ async def test_message_routing_lookup_and_keyless_delivery(outcome):
         "dashed",
         "legacy",
         "managed",
+        "lead",
+        "orchestrator",
         "invalid",
         "query",
         "fragment",
@@ -688,6 +690,9 @@ async def test_message_destination_accepts_supported_session_ids(spelling):
         "dashed": str(destination),
         "legacy": f"conv_{destination.hex}",
         "managed": "1234567890123456",
+        # The project's router, by name; the server resolves it for the sender.
+        "lead": "lead",
+        "orchestrator": " Orchestrator ",
         "invalid": "not-a-session-id",
         "query": f"{destination.hex}?unexpected",
         "fragment": f"{destination.hex}#unexpected",
@@ -716,15 +721,17 @@ async def test_message_destination_accepts_supported_session_ids(spelling):
                 conversation_id="manager",
             )
         )
-    if spelling in ("hex", "dashed", "legacy", "managed"):
+    if spelling in ("hex", "dashed", "legacy", "managed", "lead", "orchestrator"):
         assert result == {"queued": True}
-        expected_id = supplied if spelling == "managed" else destination.hex
+        expected_id = {"managed": supplied, "lead": "lead", "orchestrator": "orchestrator"}.get(
+            spelling, destination.hex
+        )
         assert [str(r.url) for r in requests] == [
             f"http://server/v1/sessions/{expected_id}/events"
         ]
     else:
         assert result == {
-            "error": "Provide a valid session_id (UUID or numeric managed ID)",
+            "error": "Provide a valid session_id (UUID, numeric managed ID or `lead`)",
             "delivery": "refused",
         }
         assert requests == []
@@ -1391,18 +1398,22 @@ async def test_explicit_host_create_preserves_worktree_and_project(
             )
         )
     posts = [r for r in requests if r.method == "POST"]
-    if supported is not True:
+    # Only explicit host placement needs scripted sessions; project_id works like project_name.
+    if supported is not True and placement == "host":
         assert "unavailable" in result["error"]
         assert not posts
         return
     body = json.loads(posts[0].content)
-    assert posts[0].url.path == "/v1/sessions/orchestrated/host"
-    assert body["host_id"] == destination
-    assert body["workspace"] == "/repos/example"
-    assert body["git"] == {"branch_name": "review", "base_branch": "main"}
     assert body["project_id"] == _PROJECT_ID
     assert "parent_session_id" not in body
-    assert posts[0].extensions["omnigent_host_id"] == destination
+    if placement == "same_host":
+        assert posts[0].url.path == "/v1/sessions/orchestrated"
+    else:
+        assert posts[0].url.path == "/v1/sessions/orchestrated/host"
+        assert body["host_id"] == destination
+        assert body["workspace"] == "/repos/example"
+        assert body["git"] == {"branch_name": "review", "base_branch": "main"}
+        assert posts[0].extensions["omnigent_host_id"] == destination
     assert posts[0].headers[ORCHESTRATION_SOURCE_HEADER] == "manager"
     assert result["conversation_id"] == session
     assert result["initial_message"]["queued"] is True

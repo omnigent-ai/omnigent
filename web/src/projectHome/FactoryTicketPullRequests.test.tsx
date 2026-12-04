@@ -8,7 +8,7 @@ import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
-const TICKET = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+const TICKET = `/v1/projects/${PROJECT_ID}/factory/tickets/${TICKET_ID}`;
 const MERGED = "https://github.com/example/repo/pull/7";
 const OPEN = "https://github.com/example/repo/pull/8";
 const ELSEWHERE = "https://gitlab.example.com/group/repo/-/merge_requests/3";

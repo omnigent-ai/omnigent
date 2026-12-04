@@ -136,6 +136,7 @@ import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { scopeHasComments } from "@/lib/projectFileScope";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { usePendingWork } from "@/hooks/usePendingWork";
 import { pendingFileName } from "@/lib/pendingWork";
@@ -308,6 +309,7 @@ function useToolbarOverflow(actionsKey: string): {
   pathMeasureRef: React.RefObject<HTMLSpanElement | null>;
   chipRef: React.RefObject<HTMLSpanElement | null>;
   trailingRef: React.RefObject<HTMLDivElement | null>;
+  endRef: React.RefObject<HTMLDivElement | null>;
   measureRef: React.RefObject<HTMLDivElement | null>;
   collapsed: boolean;
 } {
@@ -317,6 +319,7 @@ function useToolbarOverflow(actionsKey: string): {
   const pathMeasureRef = useRef<HTMLSpanElement | null>(null);
   const chipRef = useRef<HTMLSpanElement | null>(null);
   const trailingRef = useRef<HTMLDivElement | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
@@ -334,6 +337,7 @@ function useToolbarOverflow(actionsKey: string): {
       const navWidth = navRef.current?.offsetWidth ?? 0;
       const chipWidth = chipRef.current?.offsetWidth ?? 0;
       const trailingWidth = trailingRef.current?.offsetWidth ?? 0;
+      const endWidth = endRef.current?.offsetWidth ?? 0;
       const buttonsWidth = measure.scrollWidth;
       // Path-aware reserve: the label's intrinsic text width, clamped. Measured
       // from an OFFSCREEN, unconstrained clone of the label — NOT the live
@@ -346,7 +350,14 @@ function useToolbarOverflow(actionsKey: string): {
       );
       // ~12px covers the inter-group flex gaps.
       const required =
-        backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + trailingWidth + 12;
+        backWidth +
+        navWidth +
+        titleReserve +
+        chipWidth +
+        buttonsWidth +
+        trailingWidth +
+        endWidth +
+        12;
       setCollapsed(available < required);
     };
     evaluate();
@@ -365,6 +376,7 @@ function useToolbarOverflow(actionsKey: string): {
     pathMeasureRef,
     chipRef,
     trailingRef,
+    endRef,
     measureRef,
     collapsed,
   };
@@ -453,6 +465,19 @@ interface FileViewerProps {
    * "X/N" index won't line up with the list. Defaults to the panel's default sort.
    */
   sort?: ChangedSort;
+  /**
+   * A display name shown as the header's heading in place of the copyable
+   * workspace path, for files that live outside a workspace (project files).
+   */
+  title?: string;
+  /** Name the main actions in the header (Comments, Download, Copy link) instead of bare icons. */
+  labelledActions?: boolean;
+  /** The file's stable app address; Copy link and comment links copy it instead of this page's. */
+  fileLink?: string;
+  /** Replaces the HTML pop-out: Open in new tab, for any file type, runs this instead. */
+  onOpenInNewTab?: () => void;
+  /** Controls kept at the header's end, outside the overflow menu (a dialog's size and close). */
+  headerEnd?: ReactNode;
 }
 
 /** The preview can't show comment anchors, so a linked or picked comment opens Source. */
@@ -519,6 +544,11 @@ function FileViewerBody({
   viewport,
   onCommentsOpenChange,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
+  title,
+  labelledActions = false,
+  fileLink,
+  onOpenInNewTab,
+  headerEnd,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
@@ -544,6 +574,7 @@ function FileViewerBody({
   // effects below only force it open, never closed, so a restored-open value
   // survives and a restored-closed value can still be opened by ?comment=.
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const hasComments = scopeHasComments(conversationId);
   // In frameless mode the panel is embedded in the parent aside — no own
   // width or slide animation. Still call the hook unconditionally to
   // satisfy Rules of Hooks; just pass false so it never animates.
@@ -769,8 +800,8 @@ function FileViewerBody({
 
   const copyFileLink = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-    const url = new URL(window.location.href);
-    if (!syncUrl) {
+    const url = new URL(fileLink ?? window.location.href);
+    if (!syncUrl && !fileLink) {
       url.pathname = rebasePath(`/c/${conversationId}`);
       url.search = "";
       url.searchParams.set("file", path);
@@ -781,16 +812,18 @@ function FileViewerBody({
         setLinkCopied(true);
         window.clearTimeout(linkCopiedTimerRef.current);
         linkCopiedTimerRef.current = window.setTimeout(() => setLinkCopied(false), 2000);
+        // The named button may sit in the overflow menu, so confirm here too.
+        if (labelledActions) toast.success("Link copied");
       },
       (err) => console.warn("Failed to copy file link", err),
     );
-  }, [activeSelection, syncUrl, rebasePath, conversationId, path]);
+  }, [activeSelection, fileLink, syncUrl, rebasePath, conversationId, path, labelledActions]);
 
   const copyCommentLink = useCallback(
     (commentId: string) => {
       if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-      const url = new URL(window.location.href);
-      if (!syncUrl) {
+      const url = new URL(fileLink ?? window.location.href);
+      if (!syncUrl && !fileLink) {
         url.pathname = rebasePath(`/c/${conversationId}`);
         url.search = "";
         url.searchParams.set("file", path);
@@ -800,7 +833,7 @@ function FileViewerBody({
         .writeText(url.toString())
         .then(undefined, (err) => console.warn("Failed to copy comment link", err));
     },
-    [syncUrl, rebasePath, conversationId, path],
+    [fileLink, syncUrl, rebasePath, conversationId, path],
   );
 
   const sender = useOptionalCommentSender();
@@ -1569,7 +1602,14 @@ function FileViewerBody({
   // HTML artifacts can be popped out into their own browser tab for full-window
   // viewing. The artifact still runs in the same sandboxed, opaque-origin iframe
   // as the in-app preview (isolated from the host app) — just full-screen.
-  if (lang === "html" && fileQuery.data && viewMode !== "diff") {
+  if (onOpenInNewTab) {
+    toolbarActions.push({
+      key: "open-new-tab",
+      label: "Open in new tab",
+      icon: <SquareArrowOutUpRightIcon className="size-4" />,
+      onSelect: onOpenInNewTab,
+    });
+  } else if (lang === "html" && fileQuery.data && viewMode !== "diff") {
     toolbarActions.push({
       key: "open-new-tab",
       label: "Open in new tab",
@@ -1588,16 +1628,19 @@ function FileViewerBody({
     });
   }
   // PDFs render through PdfViewer with text-layer comment anchors.
-  toolbarActions.push({
-    key: "comments",
-    label: commentsOpen ? "Hide comments" : "Show comments",
-    icon: <MessageSquareTextIcon className="size-4" />,
-    active: commentsOpen,
-    onSelect: () => {
-      commentsInitializedRef.current = true;
-      setCommentsOpen((prev) => !prev);
-    },
-  });
+  if (hasComments) {
+    toolbarActions.push({
+      key: "comments",
+      label: commentsOpen ? "Hide comments" : "Show comments",
+      textLabel: labelledActions ? "Comments" : undefined,
+      icon: <MessageSquareTextIcon className="size-4" />,
+      active: commentsOpen,
+      onSelect: () => {
+        commentsInitializedRef.current = true;
+        setCommentsOpen((prev) => !prev);
+      },
+    });
+  }
   if (showsChangesAction) {
     const toggleDiff = () =>
       guardDirty(() => {
@@ -1653,7 +1696,16 @@ function FileViewerBody({
       onSelect: () => revealInFileManager(revealTarget),
     });
   }
-  if (!isDeletedFile && (fileQuery.data || isVideo)) {
+  if (!isDeletedFile && (fileQuery.data || isVideo) && labelledActions) {
+    toolbarActions.push({
+      key: "download",
+      label: "Download file",
+      textLabel: "Download",
+      tooltip: "Download",
+      icon: <DownloadIcon className="size-4" />,
+      onSelect: downloadFile,
+    });
+  } else if (!isDeletedFile && (fileQuery.data || isVideo)) {
     settingsMenu.push({
       key: "download",
       label: "Download file",
@@ -1706,26 +1758,41 @@ function FileViewerBody({
       onSelect: () => setHideWhitespace((prev) => !prev),
     });
   }
+  if (labelledActions) {
+    toolbarActions.push({
+      key: "copy-link",
+      label: "Copy link",
+      textLabel: linkCopied ? "Copied" : "Copy link",
+      icon: linkCopied ? (
+        <CheckIcon className="size-4 text-green-500" />
+      ) : (
+        <Link2Icon className="size-4" />
+      ),
+      onSelect: copyFileLink,
+    });
+  }
   toolbarActions.push({
     key: "view-settings",
     label: "View settings",
-    tooltip: "View settings",
+    tooltip: labelledActions ? "More" : "View settings",
     icon: <MoreHorizontalIcon className="size-4" />,
     menu: settingsMenu,
     // A push, commit or checkout since the last read changes where Open in GitHub goes.
     onMenuOpen: repositoryContext.refresh,
   });
-  toolbarActions.push({
-    key: "copy-link",
-    label: "Copy link to file",
-    tooltip: linkCopied ? "Copied!" : "Copy link",
-    icon: linkCopied ? (
-      <CheckIcon className="size-4 text-green-500" />
-    ) : (
-      <Link2Icon className="size-4" />
-    ),
-    onSelect: copyFileLink,
-  });
+  if (!labelledActions) {
+    toolbarActions.push({
+      key: "copy-link",
+      label: "Copy link to file",
+      tooltip: linkCopied ? "Copied!" : "Copy link",
+      icon: linkCopied ? (
+        <CheckIcon className="size-4 text-green-500" />
+      ) : (
+        <Link2Icon className="size-4" />
+      ),
+      onSelect: copyFileLink,
+    });
+  }
   if (onShare) {
     toolbarActions.push({
       key: "share-file",
@@ -1757,20 +1824,21 @@ function FileViewerBody({
     pathMeasureRef: toolbarPathMeasureRef,
     chipRef: toolbarChipRef,
     trailingRef: toolbarTrailingRef,
+    endRef: toolbarEndRef,
     measureRef: toolbarMeasureRef,
     collapsed: toolbarCollapsed,
   } = useToolbarOverflow(
     // Re-measure when anything that contributes to the required width changes:
     // the action set (per view mode), the save chip's presence, the prev/next
-    // nav cluster's presence, a trailing control's presence, or the file path (its
-    // intrinsic width feeds the path-aware title reserve). Each shifts the constants
-    // the effect reads.
+    // nav cluster's presence, a trailing or header-end control's presence, or the file path (its
+    // intrinsic width feeds the path-aware title reserve). Each shifts the constants the effect reads.
     [
       toolbarActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
       `trailing:${toolbarTrailing !== undefined}`,
+      `end:${headerEnd ? 1 : 0}`,
       `path:${path}`,
     ].join("|"),
   );
@@ -1794,13 +1862,14 @@ function FileViewerBody({
       <Button
         type="button"
         variant={action.active ? "default" : "ghost"}
-        size="icon-sm"
+        size={action.textLabel ? "sm" : "icon-sm"}
         aria-label={action.disabledLabel ?? action.label}
         disabled={action.disabled}
         tabIndex={interactive ? undefined : -1}
         onClick={interactive ? action.onSelect : undefined}
       >
         {action.icon}
+        {action.textLabel}
       </Button>
     );
     return action.disabled ? <span className="inline-flex">{button}</span> : button;
@@ -1996,33 +2065,47 @@ function FileViewerBody({
             </div>
           )}
           {/* Always show the file path/name in the toolbar, in every view. */}
-          {pathHeader ?? (
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label={`Copy file path: ${path}`}
-                    className="min-w-0 cursor-pointer truncate rounded text-left font-mono text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => {
-                      const absolutePath = absoluteWorkspacePath(path, workspaceRoot);
-                      if (absolutePath === null) {
-                        toast.error("Workspace path unavailable");
-                        return;
-                      }
-                      void copyText(absolutePath).then(
-                        () => toast.success("File path copied"),
-                        () => toast.error("Failed to copy file path"),
-                      );
-                    }}
-                  >
+          {pathHeader ??
+            (title !== undefined ? (
+              <div
+                data-testid="file-viewer-title"
+                className="flex min-w-0 items-baseline gap-2"
+                title={`${title} · ${path}`}
+              >
+                <span className="truncate text-[15px] font-semibold text-foreground">{title}</span>
+                {path !== title && (
+                  <span className="hidden min-w-0 truncate text-xs font-normal text-muted-foreground sm:inline">
                     {path}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent>Copy file path</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          )}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={`Copy file path: ${path}`}
+                      className="min-w-0 cursor-pointer truncate rounded text-left font-mono text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => {
+                        const absolutePath = absoluteWorkspacePath(path, workspaceRoot);
+                        if (absolutePath === null) {
+                          toast.error("Workspace path unavailable");
+                          return;
+                        }
+                        void copyText(absolutePath).then(
+                          () => toast.success("File path copied"),
+                          () => toast.error("Failed to copy file path"),
+                        );
+                      }}
+                    >
+                      {path}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>Copy file path</TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+            ))}
         </div>
         <div
           className="relative flex min-w-0 items-center justify-end gap-1"
@@ -2165,9 +2248,14 @@ function FileViewerBody({
             aria-hidden
             className="pointer-events-none absolute left-[-9999px] top-0 font-mono text-sm whitespace-nowrap"
           >
-            {path}
+            {title ?? path}
           </span>
         </div>
+        {headerEnd ? (
+          <div ref={toolbarEndRef} className="flex shrink-0 items-center gap-1">
+            {headerEnd}
+          </div>
+        ) : null}
       </div>
 
       <BesideSidebarContent beside={besideSidebar}>
@@ -2299,7 +2387,7 @@ function FileViewerBody({
               )}
             </RenderErrorBoundary>
           </div>
-          {commentsOpen && (
+          {commentsOpen && hasComments && (
             <CommentsPanel
               comments={openComments}
               addressedComments={addressedComments}
@@ -2316,7 +2404,14 @@ function FileViewerBody({
                     body,
                     anchor_content: activeSelection.anchor_content,
                   },
-                  { onSuccess: () => setActiveSelection(null) },
+                  {
+                    onSuccess: () => setActiveSelection(null),
+                    // Keep the selection so the person can retry; say why it didn't save.
+                    onError: (error) =>
+                      toast.error(
+                        `Couldn't save the comment: ${error instanceof Error ? error.message : "unknown error"}`,
+                      ),
+                  },
                 );
               }}
               canAddress={canEdit && sender !== null}

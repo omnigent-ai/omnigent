@@ -28,6 +28,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 
@@ -51,6 +52,7 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    NewConversationItem,
     ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
@@ -58,6 +60,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
+from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY, Project, ProjectIdentity
 from omnigent.errors import (
     ErrorCategory,
     ErrorCode,
@@ -131,6 +134,20 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.project_main_session import (
+    MainSessionCreation,
+    default_project_agent_id,
+    main_session_state,
+    prepare_main_creation,
+)
+from omnigent.server.role_session_modes import (
+    approval_skipping_choice,
+    is_role_session,
+    is_role_session_create,
+    refuse_role_session_skip_mode,
+    refuse_role_session_start,
+    with_auto_mode_default,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -169,12 +186,10 @@ from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_UI_LABEL_KEY,
     _CLAUDE_NATIVE_UI_LABEL_VALUE,
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
-    _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     _CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     _CODEX_NATIVE_COLLABORATION_MODES,
     _CODEX_NATIVE_WRAPPER_LABEL_VALUE,
-    _DEVIN_NATIVE_WRAPPER_LABEL_VALUE,
     _EXTERNAL_CONVERSATION_ITEM_TYPE,
     _FORK_HISTORY_NATIVE_HARNESSES,
     _logger,
@@ -210,6 +225,7 @@ from omnigent.server.routes._sessions.helpers import (
     _owns_host_runner,
     _parse_session_create_metadata,
     _permission_level_from_grants,
+    _persist_session_status_error_labels,
     _pin_claude_permission_launch_args,
     _presentation_labels_for_agent,
     _prune_session_read_state,
@@ -218,6 +234,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_permission_mode,
     _publish_sandbox_status,
     _publish_session_superseded,
+    _publish_status,
     _publish_terminal_pending,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
@@ -241,6 +258,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
+    announce_projects_changed,
     reconcile_orphaned_running_status,
 )
 from omnigent.server.routes._sessions.orchestration import (
@@ -254,6 +272,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
+    _factory_runs_for_project,
     _get_session_snapshot,
     _host_row_offline,
     _is_native_terminal_session,
@@ -277,6 +296,7 @@ from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
     CreatedSessionResponse,
+    ErrorDetail,
     PaginatedList,
     ProjectSessionCreateRequest,
     ReadStatePutRequest,
@@ -317,13 +337,13 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
-    PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    ConversationAlreadyExistsError,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -355,6 +375,23 @@ from omnigent.version import VERSION
 
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
+
+
+def _permission_harness_for_session(
+    conv: Conversation,
+    *,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> str | None:
+    """Resolve native permission controls without treating custom agents as wrappers."""
+    wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+    if wrapper is not None:
+        native = native_coding_agent_for_wrapper_label(wrapper)
+        return native.harness if native is not None else None
+    if conv.parent_conversation_id is not None:
+        return None
+    return _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
+
 
 # An image a prompt carries inline rather than as a stored file.
 _INLINE_IMAGE_URL = re.compile(r"^data:image/[\w.+-]+;base64,", re.IGNORECASE)
@@ -833,6 +870,8 @@ def register_core_routes(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
+    register_project_session_create: Callable[..., None] | None = None,
+    register_project_session_branch: Callable[..., None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -914,6 +953,11 @@ def register_core_routes(
         await startup.enqueue(
             session_id, event, user_id=user_id, headers=request.headers, first=first
         )
+        # A person's first message, not an agent's or runner's, is worth an Inbox entry.
+        if not request.headers.get(ORCHESTRATION_SOURCE_HEADER) and not request.headers.get(
+            RUNNER_TUNNEL_TOKEN_HEADER
+        ):
+            session_live_state.mark_attention_pending(session_id)
         if not first:
             await startup.deliver_pending(request.app, session_id)
 
@@ -1035,14 +1079,15 @@ def register_core_routes(
 
     @contextlib.asynccontextmanager
     async def _create_undone_on_failure(
-        *, undo_cancelled: bool
+        *, undo_cancelled: bool, keep_when: Callable[[], bool] | None = None
     ) -> AsyncIterator[_UnreturnedCreate]:
         """Undo a create that stops after persisting its session, before it is seeded.
 
         Seeding is the owner grant and the first input: a create that stops earlier
         would leave a listed session with neither, and no launch. A cancellation is
         undone only when *undo_cancelled*; a cancelled top-level create runs to its
-        end instead.
+        end instead. A create that *keep_when* reports as kept, such as a project's Lead
+        bound before its launch failed, is never undone: the caller records the failure.
         """
         unreturned = _UnreturnedCreate()
         try:
@@ -1052,7 +1097,8 @@ def register_core_routes(
                 await _finish_undo(unreturned)
             raise
         except Exception:
-            await _finish_undo(unreturned)
+            if keep_when is None or not keep_when():
+                await _finish_undo(unreturned)
             raise
 
     async def _unreturned_fork_agent_copy(
@@ -1699,7 +1745,42 @@ def register_core_routes(
                     error_phase=ErrorPhase.RUNNER_LAUNCH.value,
                 ),
             )
+            if getattr(request.state, "project_main_bound_session_id", None) == session_id:
+                raise OmnigentError(
+                    launch_result.get("error") or "Host could not start the orchestrator",
+                    code=launch_result.get("error_code") or ErrorCode.RUNNER_UNAVAILABLE,
+                )
         return runner_id, launch_failed
+
+    async def _refuse_role_side_chat(request: Request, user_id: str | None, action: str) -> None:
+        """Refuse a coordination write from a side chat of the Lead or an identity."""
+        from omnigent.server.role_side_chat import refuse_role_side_chat
+
+        await asyncio.to_thread(
+            refuse_role_side_chat,
+            request,
+            action=action,
+            user_id=user_id,
+            conversations=conversation_store,
+            projects=project_store,
+        )
+
+    async def _side_chat_project_role(
+        project: Project, parent_id: str, include_instructions: bool
+    ) -> dict[str, str] | None:
+        """The Lead or identity role a side chat's source session holds, if any."""
+        from omnigent.server.role_side_chat import project_role_of_session
+
+        if project_store is None:
+            return None
+        return await asyncio.to_thread(
+            project_role_of_session,
+            project,
+            normalize_uuid(parent_id) or parent_id,
+            conversation_store,
+            project_store,
+            include_instructions=include_instructions,
+        )
 
     def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
@@ -1743,6 +1824,9 @@ def register_core_routes(
             raise OmnigentError(
                 "Independent sessions require an orchestration source", code=ErrorCode.FORBIDDEN
             )
+        await _refuse_role_side_chat(
+            request, _require_user(request, auth_provider), "Starting sessions"
+        )
         if request.url.path.endswith("/sessions/orchestrated/host") and not (
             request.app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS)
         ):
@@ -1799,9 +1883,185 @@ def register_core_routes(
     async def _create_session(
         request: Request,
         user_id: str | None,
+        payload_override: dict[str, Any] | None = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> SessionResponse | CreatedSessionResponse:
+        """Keep a bound orchestrator visible when its launch fails."""
+        request.state.project_main_creation = None
+        request.state.project_main_bound_session_id = None
+        request.state.project_main_bundled = False
+        try:
+            return await _create_session_impl(request, user_id, payload_override, before_launch)
+        except Exception as exc:
+            creation = request.state.project_main_creation
+            bound_id = request.state.project_main_bound_session_id
+            if bound_id is not None:
+                error = ErrorDetail(
+                    code=exc.code if isinstance(exc, OmnigentError) else "session_launch_failed",
+                    message=str(exc)
+                    if isinstance(exc, OmnigentError)
+                    else "The Lead was saved, but could not start. Retry from the session.",
+                )
+                await _persist_session_status_error_labels(bound_id, error, conversation_store)
+                await asyncio.to_thread(
+                    conversation_store.set_session_live_status, bound_id, "failed"
+                )
+                _publish_status(
+                    bound_id,
+                    "failed",
+                    error=error,
+                    persist_live_status=False,
+                    failure_origin="project_main_session_launch",
+                )
+                _publish_terminal_pending(bound_id, False)
+                _announce_session_added(user_id, bound_id)
+                return await _main_creation_response(request, bound_id)
+            if creation is not None and (
+                isinstance(exc, (IntegrityError, ConversationAlreadyExistsError))
+                or (
+                    isinstance(exc, OmnigentError)
+                    and exc.code in (ErrorCode.ALREADY_EXISTS, ErrorCode.CONFLICT)
+                )
+            ):
+                assert project_store is not None
+                current = await asyncio.to_thread(
+                    project_store.get, creation.project.id, user_id=user_id
+                )
+                if current is not None and current.main_session_id == creation.session_id:
+                    return await _main_creation_response(request, creation.session_id)
+                if isinstance(exc, (IntegrityError, ConversationAlreadyExistsError)):
+                    raise OmnigentError(
+                        "Lead creation is in progress; retry this submission",
+                        code=ErrorCode.CONFLICT,
+                    ) from exc
+            raise
+
+    async def _main_creation_response(
+        request: Request, session_id: str
+    ) -> SessionResponse | CreatedSessionResponse:
+        snapshot = await get_session(
+            request,
+            Response(),
+            session_id,
+            include_items=True,
+            include_liveness=False,
+            include_live_status=False,
+            refresh_state=False,
+            include_usage=False,
+        )
+        if request.state.project_main_bundled:
+            if snapshot.agent_name is None:
+                raise OmnigentError("Session agent is unavailable", code=ErrorCode.NOT_FOUND)
+            return CreatedSessionResponse(
+                session_id=session_id, agent_id=snapshot.agent_id, agent_name=snapshot.agent_name
+            )
+        return snapshot
+
+    async def _prepare_main(
+        request: Request,
+        user_id: str | None,
+        body: SessionCreateInput | SessionCreateMetadata,
+        *,
+        initial_project: bool = False,
+    ) -> MainSessionCreation | None:
+        if not body.project_main_session:
+            return None
+        if project_store is None or body.project_id is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        # A Factory project's Lead is Factory's; this project board path never adds one.
+        if await _factory_runs_for_project(
+            getattr(request.app.state, "factory", None), body.project_id
+        ):
+            raise OmnigentError(
+                "Factory manages this project's Lead; start it from the Factory board",
+                code=ErrorCode.CONFLICT,
+            )
+        await asyncio.to_thread(
+            require_named_source_private, request, user_id, conversation_store, permission_store
+        )
+        creation = await prepare_main_creation(
+            request,
+            user_id=user_id,
+            project_id=body.project_id,
+            expected_id=body.expected_main_session_id,
+            projects=project_store,
+            conversations=conversation_store,
+            permissions=permission_store,
+            initial_project=initial_project,
+        )
+        request.state.project_main_creation = creation
+        if body.title is None:
+            body.title = "Lead"
+        return creation
+
+    async def _bind_main(
+        request: Request,
+        user_id: str | None,
+        creation: MainSessionCreation | None,
+        session_id: str,
+        agent_name: str | None,
+        *,
+        notify_project: bool = True,
+    ) -> None:
+        if creation is None:
+            return
+        assert project_store is not None
+        try:
+            state = await main_session_state(
+                creation.project, conversation_store, permission_store
+            )
+            if state not in ("absent", "missing", "archived"):
+                raise OmnigentError(
+                    "The orchestrator is no longer replaceable; reload the project",
+                    code=ErrorCode.CONFLICT,
+                )
+            await asyncio.to_thread(
+                project_store.set_main_session,
+                creation.project.id,
+                session_id,
+                user_id=user_id,
+                expected_main_session_id=creation.expected_id,
+            )
+        except OmnigentError:
+            # This request owns this unlaunched row, never the competing winner.
+            await request.app.state.project_session_delete(request, session_id)
+            raise
+        request.state.project_main_bound_session_id = session_id
+        if notify_project:
+            announce_projects_changed(user_id)
+        await asyncio.to_thread(
+            conversation_store.append,
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="seed",
+                    data=MessageData(
+                        role="assistant",
+                        agent=agent_name,
+                        content=[
+                            {
+                                "type": "output_text",
+                                "text": "Hello, what would you like to work on?",
+                            }
+                        ],
+                    ),
+                )
+            ],
+        )
+
+    async def _create_session_impl(
+        request: Request,
+        user_id: str | None,
+        payload_override: dict[str, Any] | None = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> SessionResponse | CreatedSessionResponse:
         """Create a session for *user_id*; see :func:`create_session`."""
-        content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        content_type = (
+            "application/json"
+            if payload_override is not None
+            else request.headers.get("content-type", "").split(";", 1)[0].lower()
+        )
         if (
             content_type == "multipart/form-data"
             and ORCHESTRATION_SOURCE_HEADER in request.headers
@@ -1826,14 +2086,25 @@ def register_core_routes(
             payload = (
                 json.loads(str(form.get("metadata", "{}")))
                 if form is not None
+                else payload_override
+                if payload_override is not None
                 else await request.json()
             )
             # Dispatch on the VALUE, not key presence: a null project_id is
             # "no project", so it must keep the legacy request shape (and its
             # 422 contract) byte-identical to an absent key.
+            # An agent's independent create may leave its agent to its project's default.
             create_model = (
                 ProjectSessionCreateRequest
-                if isinstance(payload, dict) and payload.get("project_id") is not None
+                if isinstance(payload, dict)
+                and (
+                    payload.get("project_id") is not None
+                    or (
+                        payload_override is None
+                        and ORCHESTRATION_SOURCE_HEADER in request.headers
+                        and "agent_id" not in payload
+                    )
+                )
                 else SessionCreateRequest
             )
             body = create_model.model_validate(payload)
@@ -1859,6 +2130,14 @@ def register_core_routes(
 
         await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
+        main_creation = await _prepare_main(
+            request, user_id, body, initial_project=payload_override is not None
+        )
+        if main_creation is not None:
+            if main_creation.replay:
+                return await _main_creation_response(request, main_creation.session_id)
+            if body.agent_id is None:
+                body.agent_id = await default_project_agent_id(request, agent_store, body.host_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         if explicit_host and (
             body.host_type != "external" or not body.host_id or not body.workspace
@@ -1867,7 +2146,11 @@ def register_core_routes(
                 "Explicit host placement requires host_id and workspace on an external host",
                 code=ErrorCode.INVALID_INPUT,
             )
-        orchestration_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        orchestration_source = (
+            None
+            if payload_override is not None
+            else request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        )
         source = None
         if orchestration_source is not None:
             source = await asyncio.to_thread(
@@ -2023,6 +2306,9 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            main_creation=main_creation,
+            before_launch=before_launch,
+            project_route=payload_override is not None,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2042,6 +2328,9 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
+        main_creation: MainSessionCreation | None = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+        project_route: bool = False,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2051,13 +2340,19 @@ def register_core_routes(
 
         :param identity_source: The verified agent session a server route starts a
             project identity's session for.
+        :param main_creation: The project's Lead creation this session fills, if any.
+        :param before_launch: Awaited with the new session's id before its launch.
+        :param project_route: Whether a project route, not a person's request, starts it.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
         try:
             async with _create_undone_on_failure(
-                undo_cancelled=body.parent_session_id is not None
+                undo_cancelled=body.parent_session_id is not None,
+                keep_when=lambda: (
+                    getattr(request.state, "project_main_bound_session_id", None) is not None
+                ),
             ) as unreturned:
                 resp, conv, resolved_body = await _create_session_from_existing_agent(
                     conversation_store,
@@ -2088,7 +2383,23 @@ def register_core_routes(
                     and not launching_task.notifications,
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    conversation_id=main_creation.session_id
+                    if main_creation is not None
+                    else None,
                 )
+                await _bind_main(
+                    request,
+                    user_id,
+                    main_creation,
+                    resp.id,
+                    resp.agent_name,
+                    notify_project=not project_route,
+                )
+                if main_creation is not None:
+                    resp.project_main_session = True
+                    resp.project_orchestrator = True
+                if before_launch is not None:
+                    await before_launch(resp.id)
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
                 # Without this, the runner doesn't know this session exists
@@ -2286,6 +2597,8 @@ def register_core_routes(
             and body.parent_session_id is None
             and orchestration_source is None
             and body.sibling_source_id is None
+            and not project_route
+            and not body.project_main_session
         ):
             await _grant_default_public(
                 request.app.state,
@@ -2339,6 +2652,8 @@ def register_core_routes(
 
     if register_session_create is not None:
         register_session_create(create_session_for_person)
+    if register_project_session_create is not None:
+        register_project_session_create(_create_session)
 
     async def _create_bundled_session_from_multipart(
         request: Request,
@@ -2381,6 +2696,12 @@ def register_core_routes(
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
         await scope_session_create(request, parsed_metadata)
+        request.state.project_main_bundled = True
+        main_creation = await _prepare_main(request, user_id, parsed_metadata)
+        if main_creation is not None and main_creation.replay:
+            replay = await _main_creation_response(request, main_creation.session_id)
+            assert isinstance(replay, CreatedSessionResponse)
+            return replay
         if parsed_metadata.sibling_source_id is not None:
             from omnigent.server.session_families import authorize_sibling_source
 
@@ -2578,6 +2899,9 @@ def register_core_routes(
             validate_create_harness_readiness,
         )
 
+        # Lead and role sessions never start in a mode that skips approvals.
+        if is_role_session_create(request, parsed_metadata):
+            refuse_role_session_start(parsed_metadata)
         await validate_create_harness_readiness(
             harness=spec_harness(spec),
             host_id=parsed_metadata.host_id,
@@ -2654,7 +2978,10 @@ def register_core_routes(
             # A create that stops before it is seeded leaves nothing it made behind;
             # only a child create stops with its request.
             async with _create_undone_on_failure(
-                undo_cancelled=parsed_metadata.parent_session_id is not None
+                undo_cancelled=parsed_metadata.parent_session_id is not None,
+                keep_when=lambda: (
+                    getattr(request.state, "project_main_bound_session_id", None) is not None
+                ),
             ) as unreturned:
                 unreturned.remove_worktree = remove_created_worktree
                 insert = asyncio.ensure_future(
@@ -2672,6 +2999,9 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        conversation_id=main_creation.session_id
+                        if main_creation is not None
+                        else None,
                     )
                 )
                 try:
@@ -2736,6 +3066,9 @@ def register_core_routes(
                         await to_thread_joined(
                             permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                         )
+                await _bind_main(
+                    request, user_id, main_creation, result.session_id, result.agent_name
+                )
                 await _accept_initial_input(
                     request, result.session_id, parsed_metadata.initial_input, user_id
                 )
@@ -2782,6 +3115,7 @@ def register_core_routes(
                 user_id is not None
                 and parsed_metadata.parent_session_id is None
                 and parsed_metadata.sibling_source_id is None
+                and not parsed_metadata.project_main_session
             ):
                 await _grant_default_public(
                     request.app.state,
@@ -2817,18 +3151,14 @@ def register_core_routes(
         """
         Return the caller's project summaries in their preferred display order.
 
-        Dual-reads both project representations and unions them by name:
-        - **First-class projects** (``project_store``) — carry an ``id`` and
-          appear even when empty (the whole point of the first-class entity).
+        Dual-reads both project representations:
+        - **First-class projects** (``project_store``) — every project the
+          caller owns or was shared, each by its ``id``, even when empty. Two
+          may share a name, e.g. the caller's own and one shared with them.
         - **Legacy label-projects** (implicit ``omni_project`` label) — exist
           while at least one owned session carries the label; ``id`` is
-          ``None`` until such a project is promoted to first-class.
-
-        A name present in both sources collapses to one entry that keeps the
-        first-class ``id``. Filing is owner-only, so both halves are scoped to
-        the caller (label-projects to their owned sessions, first-class to
-        their owned rows) — a project shared to them but owned by another user
-        does not surface as one of their own folders.
+          ``None`` until such a project is promoted to first-class. A label
+          naming a first-class project is that project, not a second entry.
 
         :returns: Project summaries in custom order, or alphabetical order by default.
         """
@@ -2843,30 +3173,36 @@ def register_core_routes(
             project_ids = (
                 {project_id for _, project_id in source.sessions} if source is not None else None
             )
-            # First-class first so its id wins when a name exists in both.
-            by_name: dict[str, SessionProjectSummary] = {}
+            summaries: list[SessionProjectSummary] = []
             if project_store is not None:
                 for proj in project_store.list(user_id=user_id):
                     if project_ids is not None and proj.id not in project_ids:
                         continue
                     icon = proj.config.get("icon")
-                    by_name[proj.name] = SessionProjectSummary(
-                        id=proj.id,
-                        name=proj.name,
-                        icon=icon if isinstance(icon, str) else None,
-                        muted=proj.config.get("muted") is True,
+                    home_page = proj.config.get("home_page")
+                    summaries.append(
+                        SessionProjectSummary(
+                            id=proj.id,
+                            name=proj.name,
+                            icon=icon if isinstance(icon, str) else None,
+                            muted=proj.config.get("muted") is True,
+                            owner_user_id=proj.user_id,
+                            home_page=home_page if isinstance(home_page, str) else None,
+                        )
                     )
+            first_class_names = {summary.name for summary in summaries}
             # Legacy path: label-derived projects (id=None unless already first-class).
             legacy_names = (
                 [] if source is not None else conversation_store.list_projects(owned_by=user_id)
             )
             for name in sorted(legacy_names):
-                by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
+                if name not in first_class_names:
+                    summaries.append(SessionProjectSummary(id=None, name=name))
             from omnigent.stores.project_store import apply_project_order
 
             order = project_store.get_order(user_id=user_id) if project_store is not None else None
             return apply_project_order(
-                list(by_name.values()),
+                summaries,
                 order,
                 project_id=lambda p: p.id,
                 project_name=lambda p: p.name,
@@ -2932,6 +3268,7 @@ def register_core_routes(
         include_live_status: bool = Query(default=True),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
+        include_project_mandate: bool = Query(default=False),
     ) -> SessionResponse:
         """
         Return a session snapshot: identity, status, and committed
@@ -2962,6 +3299,9 @@ def register_core_routes(
             clients can independently request this route with
             ``include_usage=true``, ``include_items=false``,
             ``include_liveness=false``, and ``refresh_state=false``.
+        :param include_project_mandate: When ``True``, return the session's
+            project mandate as ``project_mandate``. Runners request it to
+            compose startup instructions; other clients read it from the project.
         :param refresh_state: When ``True``, refresh runner-derived
             snapshot overlays from the live session instead of serving
             stale AP-process caches. Browser reload/bind requests use
@@ -3025,6 +3365,82 @@ def register_core_routes(
             session_live_state.reconcile_pending_count(
                 conv.id, conv.pending_elicitation_count, runner_id=conv.runner_id
             )
+        if conv.project_id is not None and project_store is not None:
+            project_id = conv.project_id
+            identity_id = (conv.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+
+            # One read burst over one pool checkout: the project and, for the Lead or a
+            # role, the team, which holds the session's role and decides the router.
+            def _read_project_context() -> tuple[
+                Project | None, ProjectIdentity | None, list[ProjectIdentity] | None
+            ]:
+                with shared_read_scope():
+                    project = project_store.get(project_id, user_id=user_id)
+                    if project is None:
+                        return None, None, None
+                    is_main = project.main_session_id == conv.id and not conv.archived
+                    may_hold_role = bool(identity_id) and not conv.archived
+                    team = (
+                        project_store.list_identities(project.id, user_id=project.user_id)
+                        if is_main or may_hold_role
+                        else None
+                    )
+                    identity = (
+                        next((row for row in team or () if row.id == identity_id), None)
+                        if may_hold_role
+                        else None
+                    )
+                    holds_role = identity is not None and identity.active_session_id == conv.id
+                    return project, identity, team if is_main or holds_role else None
+
+            project, identity, identities = await asyncio.to_thread(_read_project_context)
+            snapshot.project_main_session = (
+                project is not None and project.main_session_id == conv.id and not conv.archived
+            )
+            snapshot.project_orchestrator = snapshot.project_main_session
+            if include_project_mandate and project is not None:
+                snapshot.project_mandate = project.mandate
+                if snapshot.project_main_session:
+                    snapshot.project_lead_charter = project.lead_charter
+            if project is not None and identity_id and not conv.archived:
+                if identity is not None and identity.active_session_id == conv.id:
+                    snapshot.project_identity = {"id": identity.id, "name": identity.name}
+                    if include_project_mandate:
+                        # Runners compose the persona with the mandate.
+                        # A role's stored scope stays in the API but no longer steers it.
+                        snapshot.project_identity["instructions"] = identity.instructions
+            if project is not None and conv.side_chat_parent_id and not conv.archived:
+                side_role = await _side_chat_project_role(
+                    project, conv.side_chat_parent_id, include_project_mandate
+                )
+                if side_role is not None:
+                    from omnigent.server.role_side_chat import (
+                        role_run_holds_role,
+                        scheduled_task_store_of,
+                    )
+
+                    # A scheduled run of the role's own automation acts as the role.
+                    if await asyncio.to_thread(
+                        role_run_holds_role,
+                        conv,
+                        side_role["id"],
+                        scheduled_task_store_of(request),
+                    ):
+                        side_role["scheduled_run"] = "1"
+                    if project.main_session_id:
+                        side_role["lead_session_id"] = (
+                            normalize_uuid(project.main_session_id) or project.main_session_id
+                        )
+                snapshot.project_side_chat_role = side_role
+            if project is not None and identities is not None:
+                from omnigent.server.project_router import choose_router
+
+                router = choose_router(project, identities)
+                snapshot.project_router = (
+                    snapshot.project_main_session
+                    if router.is_lead
+                    else (snapshot.project_identity or {}).get("id") == router.identity_id
+                )
         return snapshot
 
     @router.get(
@@ -3128,6 +3544,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        exclude_agent_created: bool = Query(default=False),
     ) -> dict[str, Any]:
         """
         List sessions with cursor-based pagination.
@@ -3194,6 +3611,9 @@ def register_core_routes(
             ``"all"`` (default) returns all accessible non-archived
             sessions, matching the legacy behaviour. ``include_archived``
             adds archived rows to ``"mine"``, ``"shared"`` and ``"all"``.
+        :param exclude_agent_created: When ``True``, omit sessions another
+            session created, except automation runs and project identities —
+            the ticket workers a project folder hides by default.
         :returns: A :class:`PaginatedList` of
             :class:`SessionListItem`.
         """
@@ -3286,7 +3706,38 @@ def register_core_routes(
                 pinned=pinned,
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
+                project_owner=project_owner_param,
+                exclude_agent_created=exclude_agent_created,
             )
+
+        project_owner_param: str | None = None
+        if (
+            project
+            and user_id is not None
+            and owned_by_param == user_id
+            and project_store is not None
+            and effective_visibility in ("all", "archived")
+        ):
+            # A shared project's folder lists every member's sessions in it,
+            # resolving the name against the owner's projects.
+            named = [
+                entry
+                for entry in await asyncio.to_thread(project_store.list, user_id=user_id)
+                if entry.name == project
+            ]
+            own = next((entry for entry in named if entry.user_id == user_id), None)
+            shared_project = (
+                named[0]
+                if named and own is None
+                else own
+                if own is not None
+                and await asyncio.to_thread(project_store.list_shares, own.id, user_id=user_id)
+                else None
+            )
+            if shared_project is not None:
+                owned_by_param = None
+                accessible_by_param = user_id
+                project_owner_param = shared_project.user_id
 
         def _read_page() -> _SessionPageReads:
             # One read-only burst over a single pool checkout per engine: the
@@ -3436,7 +3887,7 @@ def register_core_routes(
         # single-session snapshot, the WS stream, and the /health poll, not
         # from list rows. Skipping it here removes the session-connectivity
         # and hosts-table queries from every GET /v1/sessions.
-        if agent_scope_enabled(request):
+        if is_agent_connection(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
             listed = [conv for batch in reads.batches for conv in batch.conversations]
             hidden = await asyncio.to_thread(
@@ -3617,7 +4068,7 @@ def register_core_routes(
                 )
                 is not None
             ]
-        if connection is not None and agent_scope_enabled(connection):
+        if connection is not None and is_agent_connection(connection):
             # An agent watches only sessions it may read, as in the list.
             hidden = await asyncio.to_thread(
                 connection.app.state.agent_session_scope.hidden_ids, connection, convs
@@ -4345,6 +4796,9 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
+        caller = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "")
+        if caller is not None and caller != normalize_uuid(session_id):
+            await _refuse_role_side_chat(request, user_id, "Changing other sessions")
         if body.archived is True:
             await asyncio.to_thread(
                 require_archive_outside_source_lineage, request, session_id, conversation_store
@@ -4424,15 +4878,15 @@ def register_core_routes(
             )
             if conv_for_permission_mode is None:
                 raise _session_not_found()
-            # The mode lives in the harness's own TUI, so both the eligible wrapper
-            # and the vocabulary are per harness — Devin's rungs are not Claude's,
-            # and validating one against the other would reject a valid switch.
-            wrapper_for_permission_mode = conv_for_permission_mode.labels.get(
-                _CLAUDE_NATIVE_WRAPPER_LABEL_KEY
+            permission_harness = await asyncio.to_thread(
+                _permission_harness_for_session,
+                conv_for_permission_mode,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
-            if wrapper_for_permission_mode == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE:
+            if permission_harness == "claude-native":
                 allowed_permission_modes: tuple[str, ...] = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
-            elif wrapper_for_permission_mode == _DEVIN_NATIVE_WRAPPER_LABEL_VALUE:
+            elif permission_harness == "devin-native":
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
                 allowed_permission_modes = DEVIN_PERMISSION_MODES
@@ -4467,15 +4921,32 @@ def register_core_routes(
             )
             if conv_for_approval_mode is None:
                 raise _session_not_found()
-            if (
-                conv_for_approval_mode.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-                != _CODEX_NATIVE_WRAPPER_LABEL_VALUE
-            ):
+            approval_harness = await asyncio.to_thread(
+                _permission_harness_for_session,
+                conv_for_approval_mode,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if approval_harness != "codex-native":
                 raise OmnigentError(
                     "approval_mode is only supported for codex-native sessions",
                     code=ErrorCode.INVALID_INPUT,
                 )
             requested_codex_approval_mode = body.approval_mode
+        # A running Lead or role session can't switch into a mode that skips approvals.
+        role_skip_choice = approval_skipping_choice(
+            permission_mode=requested_permission_mode or requested_codex_approval_mode,
+            terminal_launch_args=body.terminal_launch_args,
+            labels=body.labels,
+        )
+        if role_skip_choice is not None:
+            role_source = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if role_source is None:
+                raise _session_not_found()
+            if await is_role_session(
+                role_source, project_store, conversation_store, user_id=user_id
+            ):
+                refuse_role_session_skip_mode(role_skip_choice)
         family_pin_value: str | None = None
         if body.family_pinned is not None:
             from omnigent.server.session_orchestration import require_owned_session
@@ -4642,6 +5113,17 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        # A Lead or role session's new args keep naming a mode for its next launch.
+        if terminal_launch_args is not None and await is_role_session(
+            conv, project_store, conversation_store, user_id=user_id
+        ):
+            role_harness = await asyncio.to_thread(
+                _permission_harness_for_session,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            terminal_launch_args = with_auto_mode_default(role_harness, terminal_launch_args)
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -6393,6 +6875,22 @@ def register_core_routes(
         return response
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
+
+    async def _branch_session(request: Request, source_id: str, title: str) -> Any:
+        """A side chat of *source_id* that copies none of its history: a role's branch.
+
+        It keeps the role's persona but not its authority, like any side chat, and
+        starts from the role's memory rather than the main session's conversation.
+        """
+        return await _fork_session(
+            request,
+            source_id,
+            SessionForkRequest(title=title, side_chat=True),
+            copy_history=False,
+        )
+
+    if register_project_session_branch is not None:
+        register_project_session_branch(_branch_session)
 
     @router.post(
         "/sessions/{session_id}/managed-host",

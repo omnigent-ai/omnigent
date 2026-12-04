@@ -4429,6 +4429,45 @@ async def test_only_a_task_without_a_session_inherits_its_agents_mode(
     assert cleared.status_code == 200, cleared.text
 
 
+async def test_only_one_automation_continuing_a_session_can_cap_its_cost(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    # A fire never replaces another automation's cap, so a second capped one would
+    # fail every run; it's refused when it's set up instead.
+    session_id = _owned_session(db_uri)
+    hourly = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=session_id, max_cost_usd=3),
+        headers=_headers(),
+    )
+    assert hourly.status_code == 200, hourly.text
+
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=session_id, max_cost_usd=3),
+        headers=_headers(),
+    )
+    assert refused.status_code == 400
+    assert (
+        "already continues this session with its own cost cap"
+        in (refused.json()["error"]["message"])
+    )
+
+    # Without a cap of its own it runs under the first one's.
+    daily = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=session_id),
+        headers=_headers(),
+    )
+    assert daily.status_code == 200, daily.text
+    url = f"/v1/scheduled-tasks/{daily.json()['id']}"
+    capped = await auth_client.patch(url, json={"max_cost_usd": 3}, headers=_headers())
+    assert capped.status_code == 400
+    # Edits that don't add a cap still go through.
+    renamed = await auth_client.patch(url, json={"name": "daily"}, headers=_headers())
+    assert renamed.status_code == 200, renamed.text
+
+
 async def test_a_picked_session_must_run_the_saved_mcp_services(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -6362,6 +6401,7 @@ async def test_owner_shares_lists_and_revokes_an_automation(
             "scheduled_task_id": task_id,
             "level": 1,
             "display_name": user,
+            "new_account": True,
         }
 
     # Paged like a session's grants, in grantee order.
@@ -6408,6 +6448,32 @@ async def test_owner_shares_lists_and_revokes_an_automation(
     revoked = await auth_client.delete(_permissions_url(task_id, slashed), headers=_headers())
     assert revoked.status_code == 204, revoked.text
     assert _task_grantees(db_uri, task_id) == ["carol@example.com", "dave@example.com"]
+
+
+@_SHARING
+async def test_automation_share_reaches_the_person_whatever_letter_case_was_typed(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    task_id = await _create_task(auth_client)
+    # Bob uses the app: he owns a session.
+    store = SqlAlchemyPermissionStore(db_uri)
+    store.ensure_user("bob@example.com")
+    store.grant("bob@example.com", uuid.uuid4().hex, LEVEL_OWNER)
+
+    shared = await _share(auth_client, task_id, "Bob@Example.com")
+    assert shared.status_code == 200, shared.text
+    assert (shared.json()["user_id"], shared.json()["new_account"]) == ("bob@example.com", False)
+    # A mistyped address is kept as typed, and flagged so the dialog can warn.
+    typo = await _share(auth_client, task_id, "bob.smith@example.com")
+    assert typo.status_code == 200, typo.text
+    assert (typo.json()["user_id"], typo.json()["new_account"]) == ("bob.smith@example.com", True)
+    assert _task_grantees(db_uri, task_id) == ["bob.smith@example.com", "bob@example.com"]
+
+    # The owner in other letter case is still the owner, and reserved names never match.
+    for refused in ("Alice@Example.com", "LOCAL"):
+        response = await _share(auth_client, task_id, refused)
+        assert response.status_code == 400, (refused, response.text)
+    assert _task_grantees(db_uri, task_id) == ["bob.smith@example.com", "bob@example.com"]
 
 
 @_SHARING

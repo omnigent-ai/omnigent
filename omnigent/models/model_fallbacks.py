@@ -53,6 +53,16 @@ PI_ANTHROPIC_ADAPTIVE_THINKING = StaticModelFallback(
 )
 
 
+# The factory creates the Slack watcher in another workspace, before any session there can
+# list that workspace's models, so the watcher's defaults are pinned here.
+SLACK_WATCHER_MODELS = StaticModelFallback(
+    model_ids=("system.ai.claude-sonnet-5-5", "system.ai.claude-opus-5-5"),
+    owner="Project Slack watcher (omnigent.server.slack_provisioning)",
+    provenance="Owner-chosen defaults: Sonnet 5.5 discovers messages, Opus 5.5 works each thread",
+    discovery_gap="the managed automation API exposes no model catalog to the provisioning app",
+)
+
+
 PI_ANTHROPIC_BUDGET_THINKING = StaticModelFallback(
     model_ids=("claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-5"),
     owner="Pi model compatibility (omnigent.models.pi_model_compatibility)",

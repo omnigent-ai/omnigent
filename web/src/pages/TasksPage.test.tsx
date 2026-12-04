@@ -36,6 +36,7 @@ vi.mock("@/components/scheduled/automationListPaletteCommands", async (importOri
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: vi.fn() }));
+vi.mock("@/hooks/useHosts", () => ({ useHosts: () => ({ data: [] }) }));
 
 vi.mock("@/hooks/useScheduledTasks", () => ({
   useScheduledTasks: vi.fn(),

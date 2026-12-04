@@ -10,7 +10,18 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -26,6 +37,9 @@ from omnigent.db.account_authority import (
     require_active_account,
 )
 from omnigent.db.db_models import (
+    SqlConversationMetadata,
+    SqlProject,
+    SqlProjectShare,
     SqlScheduledTask,
     SqlScheduledTaskShare,
     SqlSessionPermission,
@@ -51,6 +65,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
+    LEVEL_MANAGE,
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
@@ -62,8 +77,14 @@ from omnigent.stores.permission_store import (
     MAX_GRANTS_PAGE_SIZE,
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
     MAX_SHARED_WORKFLOWS_PAGE_SIZE,
+    FoundAccount,
     PermissionStore,
     require_grantee_id_fits,
+)
+from omnigent.stores.project_store.access import (
+    project_session_owners,
+    same_member,
+    session_level_via_project,
 )
 
 # Sentinel rows excluded from list_users() — never real, actionable
@@ -1133,6 +1154,49 @@ class SqlAlchemyPermissionStore(PermissionStore):
         }
         return {user_id: name for user_id, name in found.items() if name is not None}
 
+    def find_account(self, user_id: str) -> FoundAccount | None:
+        """Find an existing account in any letter case. See base class for contract."""
+        workspace = current_workspace_id()
+        with self._session("find_share_account") as session:
+            rows = session.execute(
+                select(SqlUser.id, SqlUser.is_admin, SqlUser.last_login_at).where(
+                    SqlUser.workspace_id == workspace,
+                    func.lower(SqlUser.id) == user_id.lower(),
+                    SqlUser.deleted_at.is_(None),
+                )
+            ).all()
+            if not rows:
+                return None
+            candidates = [row.id for row in rows]
+            used = {row.id for row in rows if row.is_admin or row.last_login_at is not None}
+            # One existence check per candidate, however many sessions they own.
+            owns_session = exists().where(
+                SqlSessionPermission.workspace_id == workspace,
+                SqlSessionPermission.user_id == SqlUser.id,
+                SqlSessionPermission.level >= LEVEL_OWNER,
+            )
+            owns_project = exists().where(
+                SqlProject.workspace_id == workspace, SqlProject.user_id == SqlUser.id
+            )
+            used.update(
+                session.scalars(
+                    select(SqlUser.id).where(
+                        SqlUser.workspace_id == workspace,
+                        SqlUser.id.in_(candidates),
+                        or_(owns_session, owns_project),
+                    )
+                ).all()
+            )
+        if user_id in used:
+            return FoundAccount(user_id, in_use=True)
+        if len(used) == 1:
+            return FoundAccount(next(iter(used)), in_use=True)
+        if used:
+            return None
+        if user_id in candidates:
+            return FoundAccount(user_id, in_use=False)
+        return FoundAccount(candidates[0], in_use=False) if len(candidates) == 1 else None
+
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
@@ -1195,6 +1259,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
         grant = self.get(user_id, conversation_id)
         if grant is not None and grant.level >= required_level:
             return True
+        project_level = self.project_levels(user_id, [conversation_id]).get(conversation_id)
+        if project_level is not None and project_level >= required_level:
+            return True
 
         public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
         public_level = effective_public_level(public_grant.level if public_grant else None)
@@ -1202,6 +1269,50 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return True
 
         return False
+
+    def accessible_sessions(
+        self,
+        user_id: str | None,
+        conversation_ids: Sequence[str],
+        required_level: int,
+    ) -> set[str]:
+        """:meth:`check_access` for many sessions: one grant read, then project levels."""
+        cls = SqlAlchemyPermissionStore
+        if (
+            type(self).check_access is not cls.check_access
+            or type(self).get is not cls.get
+            or type(self).project_levels is not cls.project_levels
+        ):
+            # A store that changes those rules keeps its own per-session check.
+            return super().accessible_sessions(user_id, conversation_ids, required_level)
+        if user_id is None:
+            return set()
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return set()
+        grant = SqlSessionPermission
+        with self._session("select_session_access_grants") as session:
+            rows = session.execute(
+                select(grant.conversation_id, grant.user_id, grant.level).where(
+                    grant.workspace_id == current_workspace_id(),
+                    grant.conversation_id.in_(unique_ids),
+                    grant.user_id.in_({user_id, RESERVED_USER_PUBLIC}),
+                )
+            ).all()
+            direct = {cid: level for cid, grantee, level in rows if grantee == user_id}
+            public = {
+                cid: level for cid, grantee, level in rows if grantee == RESERVED_USER_PUBLIC
+            }
+            allowed = {cid for cid in unique_ids if direct.get(cid, 0) >= required_level}
+            rest = [cid for cid in unique_ids if cid not in allowed]
+            project = self._project_levels(session, user_id, rest)
+        for conversation_id in rest:
+            public_level = effective_public_level(public.get(conversation_id))
+            if project.get(conversation_id, 0) >= required_level or (
+                public_level is not None and public_level >= required_level
+            ):
+                allowed.add(conversation_id)
+        return allowed
 
     def get_permission_level(
         self,
@@ -1219,6 +1330,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
             level
             for level in (
                 grant.level if grant is not None else None,
+                self.project_levels(user_id, [conversation_id]).get(conversation_id),
                 effective_public_level(public_grant.level if public_grant else None),
             )
             if level is not None
@@ -1323,11 +1435,19 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 SqlSessionPermission,
                 (workspace_id, RESERVED_USER_PUBLIC, conversation_id),
             )
+            grant_levels = [
+                level
+                for level in (
+                    user_grant.level if user_grant is not None else None,
+                    self._project_levels(session, user_id, [conversation_id]).get(conversation_id),
+                )
+                if level is not None
+            ]
             access = ResolvedAccess(
                 is_admin=user_row is not None
                 and user_row.deleted_at is None
                 and user_row.is_admin,
-                user_grant_level=user_grant.level if user_grant is not None else None,
+                user_grant_level=max(grant_levels) if grant_levels else None,
                 public_grant_level=public_grant.level if public_grant is not None else None,
             )
         # Cache only a positive standing: a no-access result is left uncached so
@@ -1340,6 +1460,50 @@ class SqlAlchemyPermissionStore(PermissionStore):
         ):
             self._resolve_cache_store(conversation_id, user_id, access, generation)
         return access
+
+    @staticmethod
+    def _project_levels(
+        session: Session, user_id: str, conversation_ids: Sequence[str]
+    ) -> dict[str, int]:
+        """Levels *user_id* holds through project membership, keyed by session."""
+        if not conversation_ids:
+            return {}
+        # The member's share level caps what the project confers, so a viewer stays a viewer.
+        share_level = (
+            select(func.max(SqlProjectShare.level))
+            .where(
+                SqlProjectShare.workspace_id == SqlProject.workspace_id,
+                SqlProjectShare.project_id == SqlProject.id,
+                same_member(SqlProjectShare.user_id, user_id),
+            )
+            .correlate(SqlProject)
+            .scalar_subquery()
+        )
+        stmt = (
+            project_session_owners(user_id)
+            .add_columns(share_level)
+            .where(SqlConversationMetadata.id.in_(list(conversation_ids)))
+        )
+        levels: dict[str, int] = {}
+        for conversation_id, owner, member_level in session.execute(stmt).all():
+            # The owner manages sessions members start; a member gets what their share confers.
+            level = LEVEL_MANAGE if owner == user_id else session_level_via_project(member_level)
+            if level is not None:
+                levels[conversation_id] = level
+        return levels
+
+    def project_levels(
+        self, user_id: str | None, conversation_ids: Sequence[str]
+    ) -> dict[str, int]:
+        """Project-membership levels. See base class for contract."""
+        if user_id is None or not conversation_ids:
+            return {}
+        with self._session("select_project_session_levels") as session:
+            return self._project_levels(session, user_id, conversation_ids)
+
+    def invalidate_access_cache(self) -> None:
+        """Drop cached access decisions after a project share changes."""
+        self._invalidate_resolve_cache_all()
 
     def has_any_grants(self, conversation_id: str) -> bool:
         """Check for any permission rows. See base class for contract."""

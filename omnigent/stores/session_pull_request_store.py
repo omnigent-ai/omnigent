@@ -43,6 +43,7 @@ from omnigent.db.utils import (
     now_epoch_us,
     run_write_transaction,
 )
+from omnigent.server.project_status_cache import invalidate_after_commit
 
 _logger = logging.getLogger(__name__)
 
@@ -114,6 +115,8 @@ class StoredPullRequest(PullRequestReport):
     :ivar run_recorded: Whether the server recorded ``run_id`` when it first stored
         the PR, so ``None`` there means the PR was first seen outside any run.
         False for a PR the user linked and for PRs stored before runs were recorded.
+    :ivar merged_at: Epoch seconds of the first fetch that found the PR merged, or
+        ``None`` when no fetch has, including PRs merged before this was recorded.
     """
 
     state: str | None = None
@@ -121,6 +124,7 @@ class StoredPullRequest(PullRequestReport):
     state_checked_at: float | None = None
     run_id: str | None = None
     run_recorded: bool = False
+    merged_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -362,6 +366,11 @@ def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) 
     def refresh(entry: StoredPullRequest) -> StoredPullRequest:
         if entry.url != fetched.url:
             return entry
+        # Only a fetch that sees the move to merged dates it; one already stored as
+        # merged before this was recorded stays undated.
+        newly_merged = (
+            fetched.state == "MERGED" and entry.merged_at is None and entry.state != "MERGED"
+        )
         changed = (entry.state, entry.is_draft) != (fetched.state, fetched.is_draft) or (
             title is not None and title != entry.title
         )
@@ -377,9 +386,19 @@ def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) 
             is_draft=fetched.is_draft,
             state_checked_at=checked_at,
             title=title or entry.title,
+            merged_at=checked_at if newly_merged else entry.merged_at,
         )
 
     return replace(document, prs=tuple(refresh(pr) for pr in document.prs))
+
+
+def _merged_prs(document: _Document) -> set[tuple[str, str, float | None]]:
+    """What a project's PRs-merged count reads from this session's document."""
+    return {
+        (pr.url, pr.relationship, pr.merged_at)
+        for pr in document.prs
+        if pr.merged_at is not None or pr.state == "MERGED"
+    }
 
 
 def _result(document: _Document) -> SessionPullRequests:
@@ -502,6 +521,17 @@ class SessionPullRequestStore:
                     )
                     .values(pull_requests=_encode(updated))
                 )
+                if _merged_prs(updated) != _merged_prs(current):
+                    invalidate_after_commit(
+                        session,
+                        session.scalar(
+                            select(SqlConversationMetadata.project_id).where(
+                                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                SqlConversationMetadata.id == conversation_id,
+                            )
+                        ),
+                        ("prs",),
+                    )
             return updated
 
         written = cast(

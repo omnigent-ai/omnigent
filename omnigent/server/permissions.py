@@ -113,6 +113,7 @@ def check_session_access(
     conversation: Conversation | None = None,
     *,
     label_keys: tuple[str, ...] | None = None,
+    user_is_admin: bool | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -136,13 +137,18 @@ def check_session_access(
     :param conversation: Optional authoritative row already loaded for
         ``conversation_id``. A mismatched row is rejected rather than used for
         authorization. Parent delegation still loads the parent normally.
+    :param user_is_admin: *user_id*'s :func:`acts_as_admin` result,
+        for a caller checking many sessions in one request; ``None`` looks it up.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     if conversation is not None and conversation.id != conversation_id:
         return False
 
-    if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
-        return True
+    if user_id is not None:
+        if user_is_admin is None:
+            user_is_admin = acts_as_admin(user_id, permission_store)
+        if user_is_admin:
+            return True
 
     conv = conversation or (
         conversation_store.get_conversation(conversation_id)
@@ -160,12 +166,18 @@ def check_session_access(
             permission_store,
             conversation_store,
             label_keys=label_keys,
+            user_is_admin=user_is_admin,
         )
 
     if permission_store.check_access(user_id, conversation_id, required_level):
         return True
     via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level
+
+
+def acts_as_admin(user_id: str, permission_store: PermissionStore) -> bool:
+    """Whether *user_id* acts as an admin in this request (role and browser view)."""
+    return effective_admin(permission_store.is_admin(user_id))
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:

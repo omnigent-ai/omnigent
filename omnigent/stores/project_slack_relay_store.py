@@ -1,0 +1,422 @@
+"""Durable relay state for a project's Slack link, kept out of any agent's history.
+
+The watcher is stateless between runs. Everything it needs to resume lives here:
+the channel cursor, which messages were already handled, which threads the
+project is talking in, and the replies waiting to be posted. Delivery to the
+Lead happens between :meth:`SlackRelayStore.classify` and
+:meth:`SlackRelayStore.commit`, keyed on each message's ts, so a crash in between
+redelivers instead of losing a message, and the session queue drops the repeat.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import (
+    SqlProjectSlackBinding,
+    SqlProjectSlackMessage,
+    SqlProjectSlackOutbox,
+    SqlProjectSlackThread,
+    current_workspace_id,
+)
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    now_epoch,
+    run_write_transaction,
+)
+from omnigent.errors import ErrorCode, OmnigentError
+
+OPEN_THREADS_MAX = 50
+# Watchers send this author when Slack's privacy filter hid a reply's user ID.
+ANONYMOUS_AUTHOR = "unknown"
+THREAD_OPEN_SECONDS = 7 * 24 * 3600
+BATCH_LIMIT = 40
+REPLY_LEASE_SECONDS = 300
+REPLY_ATTEMPTS_MAX = 3
+
+
+def _ts_key(ts: str) -> tuple[int, int]:
+    seconds, _, fraction = ts.partition(".")
+    try:
+        return int(seconds), int(fraction or 0)
+    except ValueError:
+        return 0, 0
+
+
+def newer(left: str | None, right: str | None) -> str | None:
+    """The later of two Slack timestamps."""
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return left if _ts_key(left) >= _ts_key(right) else right
+
+
+@dataclass(frozen=True)
+class SlackEvent:
+    ts: str
+    thread_ts: str
+    user: str
+    user_name: str
+    text: str
+    permalink: str
+    mentioned: bool
+
+
+@dataclass(frozen=True)
+class RelayReply:
+    id: str
+    thread_ts: str
+    text: str
+    check_first: bool
+
+
+class SlackRelayStore:
+    def __init__(self, storage_location: str) -> None:
+        engine = get_or_create_engine(storage_location)
+        self._session = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.project_slack_relay_store"
+        )
+        self._session_immediate = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.project_slack_relay_store", immediate=True
+        )
+
+    def state(
+        self, binding_id: str, *, after: str | None = None, paged: bool = False
+    ) -> dict[str, Any]:
+        """What the watcher reads first: its cursor and the threads to re-read."""
+        with self._session("read_slack_relay_state") as session:
+            binding = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
+            threads = session.scalars(
+                select(SqlProjectSlackThread)
+                .where(
+                    SqlProjectSlackThread.workspace_id == current_workspace_id(),
+                    SqlProjectSlackThread.binding_id == binding_id,
+                    *(
+                        [SqlProjectSlackThread.thread_ts > (after or "")]
+                        if paged
+                        else [
+                            SqlProjectSlackThread.updated_at >= now_epoch() - THREAD_OPEN_SECONDS
+                        ]
+                    ),
+                )
+                .order_by(
+                    SqlProjectSlackThread.thread_ts
+                    if paged
+                    else SqlProjectSlackThread.updated_at.desc()
+                )
+                .limit(OPEN_THREADS_MAX + 1)
+            ).all()
+            page = threads[:OPEN_THREADS_MAX]
+            pending_threads = set(
+                session.scalars(
+                    select(SqlProjectSlackOutbox.thread_ts).where(
+                        SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                        SqlProjectSlackOutbox.binding_id == binding_id,
+                        SqlProjectSlackOutbox.thread_ts.in_([thread.thread_ts for thread in page]),
+                        SqlProjectSlackOutbox.state.in_(("pending", "claimed", "uncertain")),
+                    )
+                ).all()
+            )
+            return {
+                "cursor": binding.channel_cursor if binding is not None else None,
+                "created_at": binding.created_at if binding is not None else None,
+                "sync_cursor": binding.thread_sync_cursor if binding is not None else None,
+                "threads": [
+                    {
+                        "thread_ts": thread.thread_ts,
+                        "last_seen_ts": thread.last_seen_ts,
+                        "worker_session_id": thread.worker_session_id,
+                        "has_pending_replies": thread.thread_ts in pending_threads,
+                    }
+                    for thread in page
+                ],
+                "batch_limit": BATCH_LIMIT,
+                "next_cursor": page[-1].thread_ts
+                if paged and len(threads) > OPEN_THREADS_MAX
+                else None,
+            }
+
+    def checkpoint_sync(self, binding_id: str, cursor: str | None) -> None:
+        """Save a manager's batch position so a restart doesn't starve later threads."""
+
+        def write(session: Session) -> None:
+            binding = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
+            if binding is not None:
+                binding.thread_sync_cursor = cursor
+
+        run_write_transaction(self._session_immediate, "checkpoint_slack_thread_sync", write)
+
+    def register_worker(
+        self,
+        binding_id: str,
+        thread_ts: str,
+        session_id: str,
+        *,
+        expected_session_id: str | None = None,
+    ) -> str:
+        """Assign a thread's transport worker without overwriting a concurrent registration."""
+
+        def write(session: Session) -> str:
+            row = session.scalar(
+                select(SqlProjectSlackThread)
+                .where(
+                    SqlProjectSlackThread.workspace_id == current_workspace_id(),
+                    SqlProjectSlackThread.binding_id == binding_id,
+                    SqlProjectSlackThread.thread_ts == thread_ts,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                raise OmnigentError("No such Slack thread", code=ErrorCode.NOT_FOUND)
+            if row.worker_session_id not in (None, session_id, expected_session_id):
+                raise OmnigentError(
+                    "This thread already has a transport worker", code=ErrorCode.CONFLICT
+                )
+            row.worker_session_id = session_id
+            return session_id
+
+        return run_write_transaction(
+            self._session_immediate, "register_slack_thread_worker", write
+        )
+
+    def classify(
+        self, binding_id: str, events: list[SlackEvent]
+    ) -> tuple[list[SlackEvent], list[SlackEvent]]:
+        """Split *events* into ones to hand the Lead and ones to skip.
+
+        A message is handed on once: when it ``@``-mentions omni, or replies in a
+        thread the project is already talking in. Repeats and chatter are skipped.
+        """
+        with self._session("classify_slack_events") as session:
+            done = set(
+                session.scalars(
+                    select(SqlProjectSlackMessage.message_ts).where(
+                        SqlProjectSlackMessage.workspace_id == current_workspace_id(),
+                        SqlProjectSlackMessage.binding_id == binding_id,
+                        SqlProjectSlackMessage.message_ts.in_([event.ts for event in events]),
+                    )
+                ).all()
+            )
+            known = set(
+                session.scalars(
+                    select(SqlProjectSlackThread.thread_ts).where(
+                        SqlProjectSlackThread.workspace_id == current_workspace_id(),
+                        SqlProjectSlackThread.binding_id == binding_id,
+                        SqlProjectSlackThread.thread_ts.in_([event.thread_ts for event in events]),
+                    )
+                ).all()
+            )
+        deliver: list[SlackEvent] = []
+        skip: list[SlackEvent] = []
+        seen: set[str] = set()
+        for event in sorted(events, key=lambda item: _ts_key(item.ts)):
+            if event.ts in done or event.ts in seen:
+                continue
+            seen.add(event.ts)
+            if event.mentioned or event.thread_ts in known:
+                deliver.append(event)
+                known.add(event.thread_ts)
+            else:
+                skip.append(event)
+        return deliver, skip
+
+    def commit(
+        self,
+        binding_id: str,
+        *,
+        delivered: list[SlackEvent],
+        skipped: list[SlackEvent],
+        outcome_for: dict[str, str] | None = None,
+        cursor: str | None,
+    ) -> None:
+        """Record handled messages, update their threads, and advance the cursor."""
+        now = now_epoch()
+        outcomes = outcome_for or {}
+
+        def write(session: Session) -> None:
+            workspace = current_workspace_id()
+            for event in [*delivered, *skipped]:
+                if session.get(SqlProjectSlackMessage, (workspace, binding_id, event.ts)) is None:
+                    session.add(
+                        SqlProjectSlackMessage(
+                            workspace_id=workspace,
+                            binding_id=binding_id,
+                            message_ts=event.ts,
+                            outcome=outcomes.get(
+                                event.ts, "delivered" if event in delivered else "ignored"
+                            ),
+                            created_at=now,
+                        )
+                    )
+            for event in delivered:
+                if outcomes.get(event.ts, "delivered") != "delivered":
+                    continue
+                thread = session.get(
+                    SqlProjectSlackThread, (workspace, binding_id, event.thread_ts)
+                )
+                if thread is None:
+                    session.add(
+                        SqlProjectSlackThread(
+                            workspace_id=workspace,
+                            binding_id=binding_id,
+                            thread_ts=event.thread_ts,
+                            root_user=event.user,
+                            request_ts=event.ts,
+                            last_seen_ts=event.ts,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    session.flush()
+                else:
+                    thread.request_ts = newer(thread.request_ts, event.ts) or event.ts
+                    thread.last_seen_ts = newer(thread.last_seen_ts, event.ts) or event.ts
+                    thread.updated_at = now
+            if cursor is not None:
+                binding = session.get(SqlProjectSlackBinding, (workspace, binding_id))
+                if binding is not None:
+                    binding.channel_cursor = newer(binding.channel_cursor, cursor)
+
+        run_write_transaction(self._session_immediate, "commit_slack_events", write)
+
+    def thread(self, binding_id: str, thread_ts: str) -> SqlProjectSlackThread | None:
+        with self._session("get_slack_thread") as session:
+            row = session.get(
+                SqlProjectSlackThread, (current_workspace_id(), binding_id, thread_ts)
+            )
+            if row is not None:
+                session.expunge(row)
+            return row
+
+    def enqueue_reply(
+        self,
+        binding_id: str,
+        thread_ts: str,
+        render: Any,
+        *,
+        ticket_id: str | None = None,
+        needs_response: bool = False,
+    ) -> str:
+        """Queue a reply for *thread_ts*; returns its id.
+
+        ``render(reply_id, mention_user)`` builds the Slack text; *mention_user*
+        is the thread's root author when the reply *needs_response* from them,
+        at most once per new request, else ``None``.
+
+        :raises OmnigentError: ``NOT_FOUND`` when the project isn't in that thread.
+        """
+        now = now_epoch()
+        reply_id = uuid.uuid4().hex
+
+        def write(session: Session) -> str:
+            workspace = current_workspace_id()
+            thread = session.get(SqlProjectSlackThread, (workspace, binding_id, thread_ts))
+            if thread is None:
+                raise OmnigentError(
+                    "That Slack thread isn't one this project was asked in",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            mention = None
+            # A hidden root author can't be tagged; their next real request still can be.
+            if (
+                needs_response
+                and thread.root_user != ANONYMOUS_AUTHOR
+                and thread.mentioned_request_ts != thread.request_ts
+            ):
+                mention = thread.root_user
+                thread.mentioned_request_ts = thread.request_ts
+            if ticket_id is not None:
+                thread.ticket_id = ticket_id
+            thread.updated_at = now
+            session.add(
+                SqlProjectSlackOutbox(
+                    workspace_id=workspace,
+                    id=reply_id,
+                    binding_id=binding_id,
+                    thread_ts=thread_ts,
+                    text=render(reply_id, mention),
+                    state="pending",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return reply_id
+
+        return run_write_transaction(self._session_immediate, "enqueue_slack_reply", write)
+
+    def claim_replies(
+        self, binding_id: str, *, limit: int = 10, thread_ts: str | None = None
+    ) -> list[RelayReply]:
+        """Lease up to *limit* replies to post, oldest first.
+
+        A reply whose earlier lease ran out, or whose post was uncertain, comes
+        back with ``check_first`` so the watcher looks for it before reposting.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> list[RelayReply]:
+            rows = session.scalars(
+                select(SqlProjectSlackOutbox)
+                .where(
+                    SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                    SqlProjectSlackOutbox.binding_id == binding_id,
+                    SqlProjectSlackOutbox.state.in_(("pending", "claimed", "uncertain")),
+                    *([SqlProjectSlackOutbox.thread_ts == thread_ts] if thread_ts else []),
+                )
+                .order_by(SqlProjectSlackOutbox.created_at)
+                .limit(max(limit * 3, limit))
+            ).all()
+            claimed: list[RelayReply] = []
+            for row in rows:
+                if len(claimed) >= limit:
+                    break
+                if row.state == "claimed" and (row.lease_until or 0) > now:
+                    continue
+                check_first = row.state in ("claimed", "uncertain")
+                row.state = "claimed"
+                row.attempts += 1
+                row.lease_until = now + REPLY_LEASE_SECONDS
+                row.updated_at = now
+                claimed.append(RelayReply(row.id, row.thread_ts, row.text, check_first))
+            return claimed
+
+        return run_write_transaction(self._session_immediate, "claim_slack_replies", write)
+
+    def ack_reply(
+        self,
+        binding_id: str,
+        reply_id: str,
+        *,
+        slack_ts: str | None = None,
+        failed: str | None = None,
+        uncertain: bool = False,
+    ) -> str:
+        """Settle a claimed reply; returns its new state."""
+        now = now_epoch()
+
+        def write(session: Session) -> str:
+            row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), reply_id))
+            if row is None or row.binding_id != binding_id:
+                raise OmnigentError("No such reply", code=ErrorCode.NOT_FOUND)
+            if row.state == "posted":
+                return row.state
+            if slack_ts:
+                row.state, row.slack_ts, row.last_error = "posted", slack_ts, None
+            elif uncertain:
+                row.state = "uncertain"
+            else:
+                row.last_error = (failed or "failed")[:500]
+                row.state = "failed" if row.attempts >= REPLY_ATTEMPTS_MAX else "pending"
+            row.lease_until = None
+            row.updated_at = now
+            return row.state
+
+        return run_write_transaction(self._session_immediate, "ack_slack_reply", write)

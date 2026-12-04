@@ -61,7 +61,7 @@ import {
   fileContentToBlob,
   type useFileContent,
 } from "@/hooks/useFileContent";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
@@ -90,6 +90,8 @@ import { PreviewSearchBar } from "./PreviewSearchBar";
 import { renderLineTokens } from "./codeViewerRendering";
 import { HtmlCommentViewer } from "./HtmlCommentViewer";
 import { PreviewCommentBanner } from "./PreviewCommentBanner";
+import { rehypeSourceOffsets } from "./markdownPreviewSource";
+import { useMarkdownPreviewComments } from "./useMarkdownPreviewComments";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useLightbox } from "@/components/ImageLightbox";
 import { getEmbedRoot } from "@/lib/host";
@@ -187,6 +189,11 @@ const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
 ];
 // Deferred previews also chunk their blocks (last, so sanitize can't strip the wrappers).
 const MARKDOWN_CHUNKED_REHYPE_PLUGINS = [...MARKDOWN_REHYPE_PLUGINS, rehypeChunkBlocks];
+// Last, so only text that came from the source (not KaTeX output) is tagged.
+const COMMENTABLE_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
+  ...MARKDOWN_REHYPE_PLUGINS,
+  rehypeSourceOffsets,
+];
 
 // Tailwind Preflight applies `img { height: auto }`, which overrides the HTML
 // `width`/`height` *attributes* (presentational hints lose to any author CSS).
@@ -291,18 +298,24 @@ const cachedMarkdown = createLruCache<ReactElement>(
   MARKDOWN_CACHE_MAX_CHARS,
 );
 
-function renderMarkdown(content: string, chunked: boolean): ReactElement {
+function renderMarkdown(content: string, chunked: boolean, sourceOffsets: boolean): ReactElement {
+  const rehypePlugins = sourceOffsets
+    ? COMMENTABLE_REHYPE_PLUGINS
+    : chunked
+      ? MARKDOWN_CHUNKED_REHYPE_PLUGINS
+      : MARKDOWN_REHYPE_PLUGINS;
   const render = () =>
     // ReactMarkdown is hook-free, so its element tree can outlive this mount.
     ReactMarkdown({
       remarkPlugins: MARKDOWN_REMARK_PLUGINS,
-      rehypePlugins: chunked ? MARKDOWN_CHUNKED_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS,
+      rehypePlugins,
       components: MARKDOWN_COMPONENTS,
       children: normalizeExplicitMathDelimiters(content),
     });
+  const variant = sourceOffsets ? "source" : chunked ? "chunked" : "plain";
   return content.length < MARKDOWN_CACHE_MIN_CHARS
     ? render()
-    : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
+    : cachedMarkdown(`${variant}:${content}`, render);
 }
 
 function MarkdownPreview({
@@ -313,8 +326,11 @@ function MarkdownPreview({
   tocOpen,
   onTocOpenChange,
   deferOffscreen = false,
+  sourceOffsets = false,
 }: {
   content: string;
+  /** Tag rendered text with source offsets so comments can anchor to it. */
+  sourceOffsets?: boolean;
   /** Skip layout of off-screen blocks; large documents otherwise lay out in full on open. */
   deferOffscreen?: boolean;
   /** Workspace path of the previewed file, e.g. ``"docs/README.md"``. */
@@ -327,8 +343,8 @@ function MarkdownPreview({
   // Rewrite `\(…\)`/`\[…\]` to `$$…$$` as chat does; remark-math only honours `$`.
   // Memoized so resizes and toolbar re-renders skip re-parsing the document.
   const markdown = useMemo(
-    () => renderMarkdown(content, deferOffscreen),
-    [content, deferOffscreen],
+    () => renderMarkdown(content, deferOffscreen, sourceOffsets),
+    [content, deferOffscreen, sourceOffsets],
   );
   return (
     <div className="flex h-full">
@@ -381,7 +397,15 @@ function PreviewWithSearch({
   onTocOpenChange,
   commentHint,
   deferOffscreen,
+  comments,
 }: {
+  /** Saved comments and the selection, so the Markdown preview itself takes comments. */
+  comments?: {
+    comments: readonly Comment[];
+    activeSelection: ActiveSelection | null;
+    onSetActiveSelection: (selection: ActiveSelection | null) => void;
+    canEdit: boolean;
+  };
   content: string;
   deferOffscreen?: boolean;
   /** Workspace path of the previewed file, for resolving relative links. */
@@ -428,6 +452,24 @@ function PreviewWithSearch({
     () => setTableRowsVersion((version) => version + 1),
     [],
   );
+  // Offsets are only exact when the rendered source is the file itself; math
+  // delimiter rewriting and truncation shift them, and very large files skip the
+  // per-run tagging, so those keep the Edit hint.
+  const commentable =
+    !!comments &&
+    kind === "markdown" &&
+    !truncated &&
+    !deferOffscreen &&
+    normalizeExplicitMathDelimiters(content) === content;
+  const addCommentButton = useMarkdownPreviewComments({
+    rootRef: previewRef,
+    content,
+    enabled: commentable,
+    canEdit: comments?.canEdit ?? false,
+    comments: comments?.comments ?? EMPTY_COMMENTS,
+    activeSelection: comments?.activeSelection ?? null,
+    onSetActiveSelection: comments?.onSetActiveSelection,
+  });
   const bar = (
     <PreviewSearchBar
       containerRef={previewRef}
@@ -470,6 +512,7 @@ function PreviewWithSearch({
         tocOpen={tocOpen}
         onTocOpenChange={onTocOpenChange}
         deferOffscreen={deferOffscreen}
+        sourceOffsets={commentable}
       />
     );
   // The find bar sits above the preview; a truncated preview also shows the
@@ -481,13 +524,14 @@ function PreviewWithSearch({
       {truncated && kind !== "spreadsheet" && <TruncatedBanner />}
       {/* A truncated file can't be edited (or commented on) in the editor
           either, so the hint would send the user to a dead end — suppress it. */}
-      {commentHint && !truncated && (
+      {commentHint && !truncated && !commentable && (
         <PreviewCommentBanner
           conversationId={commentHint.conversationId}
           onSwitchToEdit={commentHint.onSwitchToEdit}
         />
       )}
       <div className="min-h-0 flex-1">{preview}</div>
+      {addCommentButton}
     </div>
   );
 }
@@ -662,7 +706,7 @@ export function CodeViewer({
   onRequestEditMode,
   attachToAgent = false,
 }: CodeViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  const canEdit = useCanComment(conversationId);
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
@@ -1190,6 +1234,12 @@ export function CodeViewer({
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }
+        comments={{
+          comments: previewComments,
+          activeSelection,
+          onSetActiveSelection,
+          canEdit,
+        }}
       />
     );
   }

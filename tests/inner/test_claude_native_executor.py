@@ -836,6 +836,8 @@ async def test_failed_injection_clears_framework_context(
 
     monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
     monkeypatch.setattr(claude_native_executor, "kill_session", lambda *args, **kwargs: None)
+    # A timeout is held for the input box first; an empty hold reports it at once.
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 0.0)
     executor = ClaudeNativeExecutor(tmp_path)
     events = [
         event
@@ -1186,6 +1188,32 @@ async def test_enqueue_session_message_materializes_image(
     assert len(written) == 1
     assert written[0].name == "steering_img.png"
     assert await executor.enqueue_session_message("session-key", "follow-up")
+    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+
+
+@pytest.mark.asyncio
+async def test_changed_project_instructions_ride_the_next_prompt_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The runner's left-behind instructions update joins one prompt's hidden context."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_FRAMEWORK_CONTEXT_FILE,
+        CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+    )
+
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+    executor = ClaudeNativeExecutor(tmp_path)
+    (tmp_path / CLAUDE_INSTRUCTIONS_UPDATE_FILE).write_text("Current mandate: say PINEAPPLE.")
+
+    assert await executor.enqueue_session_message("session-key", "what is 3+3?")
+    assert sent[-1]["content"] == "what is 3+3?"
+    assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == (
+        "Current mandate: say PINEAPPLE."
+    )
+    assert not (tmp_path / CLAUDE_INSTRUCTIONS_UPDATE_FILE).exists()
+    assert await executor.enqueue_session_message("session-key", "and 5+5?")
     assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
 
 
@@ -1782,7 +1810,7 @@ async def test_run_turn_preserves_the_live_pane_after_prompt_timeout(
     monkeypatch.setattr(
         claude_native_executor,
         "kill_session",
-        lambda bridge_dir_arg, *, timeout_s, expected_close=False: killed.append(bridge_dir_arg),
+        lambda bridge_dir_arg, *, timeout_s: killed.append(bridge_dir_arg),
     )
     executor = ClaudeNativeExecutor(bridge_dir)
     failed = [
@@ -2399,3 +2427,171 @@ async def test_run_turn_ignores_missing_tmux_during_exit_cleanup(
 
     assert isinstance(events[0], ExecutorError)
     assert events[0].message == "terminal exited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_bytes", [4096, 512 * 1024 * 1024])
+async def test_run_turn_holds_a_message_until_the_transcript_disk_has_space(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    free_bytes: int,
+) -> None:
+    """
+    A full disk holds the message before typing and delivers once space returns.
+
+    Claude Code would otherwise run the message without recording it, leaving
+    the web transcript missing and later reporting a delivery failure.
+    """
+    transcript = tmp_path / "projects" / "session.jsonl"
+    (tmp_path / claude_bridge._STATE_FILE).write_text(
+        json.dumps({"transcript_path": str(transcript)}), encoding="utf-8"
+    )
+    checked: list[Path] = []
+    typed: list[str] = []
+
+    def fake_disk_usage(path: Path) -> SimpleNamespace:
+        checked.append(Path(path))
+        available = free_bytes if len(checked) == 1 else 512 * 1024 * 1024
+        return SimpleNamespace(total=1 << 40, used=(1 << 40) - available, free=available)
+
+    def fake_inject_user_message(
+        bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0
+    ) -> None:
+        del bridge_dir_arg, timeout_s
+        typed.append(content)
+
+    monkeypatch.setattr(shutil, "disk_usage", fake_disk_usage)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fake_inject_user_message)
+    monkeypatch.setattr(claude_native_executor, "_HOST_DISK_POLL_S", 0.0, raising=False)
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hello from web"}],
+            tools=[],
+            system_prompt="ignored",
+        )
+    ]
+
+    assert typed == ["hello from web"]
+    assert events == (
+        [
+            TextChunk(text=claude_native_executor._HOST_DISK_WAIT_MESSAGE),
+            TurnComplete(response=None),
+        ]
+        if free_bytes == 4096
+        else [TurnComplete(response=None)]
+    )
+    assert checked == [transcript.parent] if free_bytes > 4096 else [transcript.parent] * 2
+
+
+@pytest.mark.asyncio
+async def test_run_turn_keeps_the_terminal_when_the_prompt_never_renders(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A readiness timeout reports the message as not delivered and leaves the pane running.
+
+    Closing it would also end Claude's own work and any background jobs in the
+    terminal, and fail the session.
+    """
+    bridge_dir = tmp_path / "bridge"
+    killed: list[Path] = []
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudePromptTimeout("terminal did not become ready")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s: killed.append(bridge_dir_arg),
+    )
+    monkeypatch.setattr(claude_native_executor, "_MESSAGE_HOLD_S", 0.0)
+
+    executor = ClaudeNativeExecutor(bridge_dir)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    assert killed == []
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].message == "terminal did not become ready"
+    assert events[0].undelivered is True
+
+
+@pytest.mark.asyncio
+async def test_run_turn_reports_reap_failure_with_an_exited_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed hard-stop remains visible beside the delivery error."""
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudeTerminalExited("terminal did not become ready", exit_status="1")
+
+    def fail_kill(bridge_dir_arg: Path, *, timeout_s: float, expected_close: bool = False) -> None:
+        del bridge_dir_arg, timeout_s, expected_close
+        raise RuntimeError("tmux kill failed")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(claude_native_executor, "kill_session", fail_kill)
+
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    assert isinstance(events[0], ExecutorError)
+    assert "terminal did not become ready" in events[0].message
+    assert "Cleanup also failed: tmux kill failed" in events[0].message
+    assert events[0].undelivered is True
+
+
+@pytest.mark.asyncio
+async def test_run_turn_ignores_missing_tmux_during_an_exited_terminals_reap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A pane that exited during readiness polling needs no cleanup error."""
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudeTerminalExited("terminal did not become ready", exit_status="1")
+
+    def absent_kill(
+        bridge_dir_arg: Path, *, timeout_s: float, expected_close: bool = False
+    ) -> None:
+        del bridge_dir_arg, timeout_s, expected_close
+        raise TmuxSessionNotAdvertised("not advertised")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(claude_native_executor, "kill_session", absent_kill)
+
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].message == "terminal did not become ready"
