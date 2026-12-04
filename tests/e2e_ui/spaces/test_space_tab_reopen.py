@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import secrets
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from playwright.sync_api import Page, expect
@@ -186,12 +185,6 @@ def _workspace_toolbar_open_sidebar(page: Page):
     return page.get_by_role("toolbar", name="Workspace tabs").get_by_label("Open sidebar")
 
 
-def _url_space(page: Page) -> str | None:
-    """The space the URL names as full screen, or None."""
-    values = parse_qs(urlsplit(page.url).query).get("space")
-    return values[0] if values else None
-
-
 def test_a_full_screen_space_survives_narrowing_and_widening_the_window(
     page: Page, spaces_server: str
 ) -> None:
@@ -206,14 +199,12 @@ def test_a_full_screen_space_survives_narrowing_and_widening_the_window(
     page.set_viewport_size(_PHONE)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-    assert _url_space(page) == space_id
 
     # Widening back: the space is full screen on the desktop again, and the URL still names it.
     page.set_viewport_size(_DESKTOP)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
     expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-    assert _url_space(page) == space_id
 
 
 def test_a_phone_sheet_space_stays_full_screen_when_widened_and_narrowed_again(
@@ -231,10 +222,8 @@ def test_a_phone_sheet_space_stays_full_screen_when_widened_and_narrowed_again(
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
     expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-    assert _url_space(page) == space_id
 
     # Narrowing again: the space is the phone's sheet once more, still named by the URL.
     page.set_viewport_size(_PHONE)
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
-    assert _url_space(page) == space_id

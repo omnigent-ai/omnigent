@@ -501,10 +501,7 @@ export function useSpaceRailTabState(
     }
   }, [mobile, closeMobile]);
 
-  // The panel's own full screen (its maximized state) follows the chosen space's full screen on
-  // a desktop, and a layout change carries the full screen across: a space full screen on a
-  // desktop opens its phone sheet, and a phone's sheet fills the panel's screen on a desktop.
-  // The URL is not touched here; only entering or leaving full screen writes it.
+  // Carry full screen across layout changes; otherwise follow the desktop panel.
   const layoutMobileRef = useRef(mobile);
   useEffect(() => {
     const switched = layoutMobileRef.current !== mobile;
