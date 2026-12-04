@@ -20,6 +20,7 @@ import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import type * as ClipboardModule from "@/lib/clipboard";
 import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -30,7 +31,10 @@ import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 
-vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 // ── Mock heavy child components ───────────────────────────────────────────────

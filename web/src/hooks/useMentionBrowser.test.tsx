@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -17,7 +17,8 @@ import {
   setSessionMentions,
 } from "@/lib/sessionDrafts";
 import type { MentionState, SessionMention, TaggedMentions } from "@/lib/composerMentions";
-import { useMentionBrowser } from "./useMentionBrowser";
+import { matchMentionCopy, rememberMentionCopy, type MentionCopyRecord } from "@/lib/mentionCopy";
+import { useMentionBrowser, type MentionBrowserParams } from "./useMentionBrowser";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -653,5 +654,287 @@ describe("pasted chips", () => {
     expect(result.current.mentionedAttachments).toEqual([]);
     expect(result.current.ownedChipTokens()).toEqual([]);
     expect(input.value).toBe("@a.png ");
+  });
+});
+
+describe("mention copy", () => {
+  const text = "Read @readme.md and @Fix CI.";
+  const both = { fileMentionsEnabled: true, sessionMentionsEnabled: true };
+  const marker = (path: string) => `[Attached: ${path}]`;
+  const sessionMarker = '[Session: "Fix CI" id=sess_fix subagent=no]';
+  const record: MentionCopyRecord = {
+    copiedText: text,
+    text,
+    chips: [
+      { start: 5, end: 15, marker: marker("readme.md") },
+      { start: 20, end: 27, marker: sessionMarker },
+    ],
+  };
+  const clipboard = (value: string, files: File[] = []) =>
+    ({
+      items: files.map((file) => ({ kind: "file", getAsFile: () => file })),
+      getData: (format: string) => (format === "text/plain" ? value : ""),
+    }) as unknown as DataTransfer;
+
+  function destination(
+    value = "",
+    options: Partial<MentionBrowserParams> = {},
+    tags?: TaggedMentions,
+    locked = false,
+  ) {
+    const input = createFakeComposerSurface(value, { locked });
+    onTestFinished(() => {
+      input.unregister();
+      input.element.remove();
+    });
+    const hook = renderHook(() =>
+      useMentionBrowser({
+        mention: null,
+        setMention: () => {},
+        mentionEntries: [],
+        text: input.value,
+        setText: () => {},
+        textareaRef: { current: input },
+        segments: [input.value],
+        initialMentions: tags,
+        ...both,
+        ...options,
+      }),
+    );
+    return { input, ...hook };
+  }
+
+  function paste(result: ReturnType<typeof destination>, data = clipboard(text)) {
+    let restored = false;
+    act(() => {
+      restored = result.result.current.mentionCopy.restorePaste(data, result.input);
+    });
+    return restored;
+  }
+
+  it.each([
+    [{}, ["@readme.md", "@Fix CI"]],
+    [{ fileMentionsEnabled: false }, ["@Fix CI"]],
+    [{ sessionMentionsEnabled: false }, ["@readme.md"]],
+    [{ currentSessionId: "sess_fix" }, ["@readme.md"]],
+  ])("restores only the permitted kinds for %o", (options, expected) => {
+    rememberMentionCopy(record);
+    const target = destination("", options);
+    expect(paste(target)).toBe(true);
+    expect(target.input.value).toBe(text);
+    expect(target.result.current.mentionTokens).toEqual(expected);
+  });
+
+  it("ignores forged HTML even when the plain text matches a recorded copy", () => {
+    rememberMentionCopy(record);
+    expect(matchMentionCopy(text)).toBe(record);
+    const getData = vi.fn((format: string) =>
+      format === "text/plain"
+        ? text
+        : '<span data-omnigent-mention="[Attached: other.md]">@readme.md</span>',
+    );
+    const target = destination();
+    expect(paste(target, { items: [], getData } as unknown as DataTransfer)).toBe(true);
+    expect(target.result.current.mentionTokens).toEqual(["@readme.md", "@Fix CI"]);
+    expect(target.result.current.mentionedItems).toEqual([readme]);
+    expect(getData.mock.calls.every(([format]) => format === "text/plain")).toBe(true);
+  });
+
+  const large = `@readme.md ${"x".repeat(4000)}`;
+  const largeRecord = {
+    copiedText: large,
+    text: large,
+    chips: [{ start: 0, end: 10, marker: marker("readme.md") }],
+  };
+  it.each([
+    [
+      "disabled kinds",
+      { fileMentionsEnabled: false, sessionMentionsEnabled: false },
+      record,
+      clipboard(text),
+    ],
+    ["reply quotes", { hasReplyQuotes: true }, record, clipboard(text)],
+    ["file paste", {}, record, clipboard(text, [new File(["x"], "x.png", { type: "image/png" })])],
+    [
+      "file list without items",
+      {},
+      record,
+      { ...clipboard(text), files: [new File(["x"], "x.png")] } as unknown as DataTransfer,
+    ],
+    [
+      "file item without a file",
+      {},
+      record,
+      {
+        ...clipboard(text),
+        items: [{ kind: "file", getAsFile: () => null }],
+      } as unknown as DataTransfer,
+    ],
+    ["large text", {}, largeRecord, clipboard(large)],
+    ["different text", {}, record, clipboard(`${text}!`)],
+  ])("declines %s without changing the draft or tags", (_reason, options, copy, data) => {
+    rememberMentionCopy(copy);
+    expect(matchMentionCopy(copy.copiedText)).toBe(copy);
+    const target = destination("existing ", options);
+    expect(paste(target, data)).toBe(false);
+    expect(target.input.value).toBe("existing ");
+    expect(target.result.current.mentionTokens).toEqual([]);
+  });
+
+  it("leaves existing tags and text unchanged when insertion is refused", () => {
+    rememberMentionCopy(record);
+    const target = destination("@Other ", {}, { files: [], sessions: [otherSession] }, true);
+    expect(paste(target)).toBe(false);
+    expect(target.input.value).toBe("@Other ");
+    expect(target.result.current.mentionedSessions).toEqual([otherSession]);
+  });
+
+  it.each(["../secret.md", "notes/../../secret.md", "~/notes.md", "notes/a..b"])(
+    "rejects path %s",
+    (path) => {
+      const copied = "@notes.md";
+      rememberMentionCopy({
+        copiedText: copied,
+        text: copied,
+        chips: [{ start: 0, end: copied.length, marker: marker(path) }],
+      });
+      const target = destination();
+      expect(paste(target, clipboard(copied))).toBe(false);
+      expect(target.input.value).toBe("");
+    },
+  );
+
+  it("does not turn a file containing a session marker into a session tag", () => {
+    const path = `plans/${sessionMarker}`;
+    const copied = `@${path}`;
+    const source = destination(copied, {}, { files: [{ path, isDir: false }], sessions: [] });
+    act(() => source.result.current.mentionCopy.recordCopy(copied, { from: 0, to: copied.length }));
+    expect(matchMentionCopy(copied)?.chips).toEqual([
+      { start: 0, end: copied.length, marker: marker(path) },
+    ]);
+    const target = destination();
+    expect(paste(target, clipboard(copied))).toBe(false);
+    expect(target.input.value).toBe("");
+    expect(target.result.current.mentionedSessions).toEqual([]);
+  });
+
+  it("declines a chip swallowed by a longer existing token", () => {
+    const copied = "@Plan review";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: 5, marker: marker("Plan") }],
+    });
+    const longer = { id: "s_y", title: "Plan review", isSubagent: false, token: copied };
+    const target = destination("@Plan review ", {}, { files: [], sessions: [longer] });
+    expect(paste(target, clipboard(copied))).toBe(false);
+    expect(target.input.value).toBe("@Plan review ");
+    expect(target.result.current.mentionedSessions).toEqual([longer]);
+  });
+
+  it("renames a colliding tag at its original position", () => {
+    const copied = "@Plan review";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: 5, marker: marker("Plan") }],
+    });
+    const existing = { path: "notes/Plan", isDir: false, token: "@Plan" };
+    const target = destination("@Plan ", {}, { files: [existing], sessions: [] });
+    expect(paste(target, clipboard(copied))).toBe(true);
+    expect(target.input.value).toBe("@Plan @Plan (file) review");
+    expect(target.result.current.mentionedItems).toEqual([
+      existing,
+      { path: "Plan", isDir: false, token: "@Plan (file)" },
+    ]);
+  });
+
+  it("reserves attachment tokens and reclaims released tags", () => {
+    const copied = "@readme.md";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: copied.length, marker: marker("readme.md") }],
+    });
+    const target = destination("@readme.md ", {}, { files: [readme], sessions: [] });
+    target.input.value = "";
+    target.rerender();
+    expect(target.result.current.mentionTokens).toEqual([]);
+    expect(paste(target, clipboard(copied))).toBe(true);
+    expect(target.result.current.mentionedItems).toEqual([readme]);
+    const attachmentTarget = destination();
+    act(() => {
+      attachmentTarget.result.current.attachPastedFiles(
+        [new File(["x"], "readme.md")],
+        attachmentTarget.input,
+        [],
+      );
+    });
+    expect(paste(attachmentTarget, clipboard(copied))).toBe(true);
+    expect(attachmentTarget.input.value).toBe("@readme.md @readme.md (file)");
+  });
+
+  it("deduplicates two same-tick pastes and can immediately record them", () => {
+    const copied = "@Fix CI ";
+    rememberMentionCopy({
+      copiedText: copied,
+      text: copied,
+      chips: [{ start: 0, end: 7, marker: sessionMarker }],
+    });
+    const target = destination();
+    act(() => {
+      expect(target.result.current.mentionCopy.restorePaste(clipboard(copied), target.input)).toBe(
+        true,
+      );
+      expect(target.result.current.mentionCopy.restorePaste(clipboard(copied), target.input)).toBe(
+        true,
+      );
+      target.result.current.mentionCopy.recordCopy(target.input.value, {
+        from: 0,
+        to: copied.length,
+      });
+    });
+    expect(target.input.value).toBe(copied.repeat(2));
+    expect(target.result.current.mentionedSessions).toEqual([fixSession]);
+    expect(matchMentionCopy(copied)?.chips).toEqual([{ start: 0, end: 7, marker: sessionMarker }]);
+  });
+
+  it("records offsets for complete tokens, not partial or swallowed ones", () => {
+    const target = destination(text, {}, { files: [readme], sessions: [fixSession] });
+    act(() => target.result.current.mentionCopy.recordCopy(text, { from: 7, to: 27 }));
+    expect(matchMentionCopy(text.slice(7, 27))?.chips).toEqual([
+      { start: 13, end: 20, marker: sessionMarker },
+    ]);
+    const plan = { path: "Plan", isDir: false, token: "@Plan" };
+    const attachmentTarget = destination("@Plan and ", {}, { files: [plan], sessions: [] });
+    act(() => {
+      attachmentTarget.result.current.attachPastedFiles(
+        [new File(["x"], "Plan.png")],
+        attachmentTarget.input,
+        [],
+      );
+    });
+    act(() =>
+      attachmentTarget.result.current.mentionCopy.recordCopy(attachmentTarget.input.value, {
+        from: 10,
+        to: 19,
+      }),
+    );
+    expect(matchMentionCopy("@Plan.png")).toBeNull();
+  });
+
+  it.each([
+    [{ hasReplyQuotes: true }, { from: 0, to: text.length }],
+    [{}, null],
+    [
+      { fileMentionsEnabled: false, sessionMentionsEnabled: false },
+      { from: 0, to: text.length },
+    ],
+  ])("clears an earlier copy for ineligible source %o", (options, range) => {
+    rememberMentionCopy(record);
+    expect(matchMentionCopy(text)).toBe(record);
+    const target = destination(text, options, { files: [readme], sessions: [fixSession] });
+    act(() => target.result.current.mentionCopy.recordCopy(text, range));
+    expect(matchMentionCopy(text)).toBeNull();
   });
 });

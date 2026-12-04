@@ -3520,6 +3520,7 @@ function ComposerImpl(
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention,
@@ -3533,6 +3534,10 @@ function ComposerImpl(
     textareaRef,
     isMobile,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
+    fileMentionsEnabled: mentionEnabled,
+    sessionMentionsEnabled: true,
+    hasReplyQuotes: draft.quotes.length > 0,
+    currentSessionId: conversationId ?? undefined,
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.
@@ -5137,6 +5142,7 @@ function ComposerImpl(
           ref: bindTailTextarea,
           value: replyDocument ?? draft.text,
           replyQuotes: true,
+          mentionCopy,
           // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
