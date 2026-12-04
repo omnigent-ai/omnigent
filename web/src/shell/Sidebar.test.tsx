@@ -11,7 +11,12 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
+import {
+  clearRecentlyCreated,
+  markRecentlyCreated,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
@@ -79,6 +84,9 @@ const {
   pinnedIdsRef,
   projectSessionsMock,
   projectSessionsLoadingRef,
+  projectSessionsErrorRef,
+  projectSessionsFetchingRef,
+  projectSessionsRefetch,
   projectSessionsNextPage,
   useHostsMock,
   usePullRequestInfoMock,
@@ -112,6 +120,9 @@ const {
   // prove a folder fetches its members independently of the global window.
   projectSessionsMock: { current: {} as Record<string, unknown[]> },
   projectSessionsLoadingRef: { current: false },
+  projectSessionsErrorRef: { current: null as Error | null },
+  projectSessionsFetchingRef: { current: false },
+  projectSessionsRefetch: vi.fn(),
   // Per-project server-page stub: a folder listed here reports another page
   // and calls its function from fetchNextPage.
   projectSessionsNextPage: { current: {} as Record<string, () => unknown> },
@@ -169,6 +180,7 @@ vi.mock("@/hooks/useConversations", async () => {
     useProjectSessions: (project: string, enabled: boolean, _sortBy: unknown, archived = false) => {
       const override = projectSessionsMock.current[project];
       const loading = enabled && projectSessionsLoadingRef.current;
+      const error = enabled ? projectSessionsErrorRef.current : null;
       const rows = !enabled
         ? []
         : (override ??
@@ -178,15 +190,17 @@ vi.mock("@/hooks/useConversations", async () => {
           ));
       return {
         data:
-          enabled && !loading
+          enabled && !loading && !error
             ? {
                 pages: [{ data: rows, first_id: null, last_id: null, has_more: false }],
                 pageParams: [undefined],
               }
             : undefined,
         isLoading: loading,
-        isError: false,
-        error: null,
+        isFetching: enabled && projectSessionsFetchingRef.current,
+        isError: error !== null,
+        error,
+        refetch: projectSessionsRefetch,
         fetchNextPage: projectSessionsNextPage.current[project] ?? vi.fn(),
         hasNextPage: enabled && project in projectSessionsNextPage.current,
         isFetchingNextPage: false,
@@ -389,6 +403,9 @@ beforeEach(() => {
   fetchProjectSessionIdsMock.mockResolvedValue([]);
   projectSessionsMock.current = {};
   projectSessionsLoadingRef.current = false;
+  projectSessionsErrorRef.current = null;
+  projectSessionsFetchingRef.current = false;
+  projectSessionsRefetch.mockReset();
   projectSessionsNextPage.current = {};
   pinnedIdsRef.current = [];
   // Default to a multi-user server so the tab-based tests see the tabs.
@@ -3101,6 +3118,115 @@ describe("Sidebar project sections", () => {
     expect(within(projectSection).getByText("conv_far_2")).toBeInTheDocument();
   });
 
+  it("keeps the viewer's sessions listed while identity is still unresolved", () => {
+    // A transient /v1/me failure leaves the viewer unknown until a retry succeeds.
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    try {
+      projectsMock.push("Customer X");
+      const owned = { owner: "viewer@example.com", permission_level: 4 };
+      const filed = { ...owned, labels: { omni_project: "Customer X" } };
+      mockConversations([
+        conv("conv_unfiled", "Claude Code", owned),
+        conv("conv_filed", "Claude Code", filed),
+        conv("conv_shared_filed", "Claude Code", {
+          owner: "other@example.com",
+          permission_level: 1,
+          labels: { omni_project: "Customer X" },
+        }),
+      ]);
+      projectSessionsMock.current["Customer X"] = [conv("conv_far", "Claude Code", filed)];
+      renderSidebar();
+      selectSessionFilter("mine");
+
+      fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      const projectSection = screen.getByText("Customer X").closest("section")!;
+      expect(within(projectSection).getByText("conv_filed")).toBeInTheDocument();
+      expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
+      expect(within(projectSection).queryByText("conv_shared_filed")).toBeNull();
+      expect(within(projectSection).queryByText(/No sessions/)).toBeNull();
+      expect(screen.getByText("conv_unfiled")).toBeInTheDocument();
+    } finally {
+      viewer.mockRestore();
+    }
+  });
+
+  it("names the viewer from a folder's own rows when the main list has none", () => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    try {
+      projectsMock.push("Customer X");
+      mockConversations([]);
+      projectSessionsMock.current["Customer X"] = [
+        conv("conv_far", "Claude Code", {
+          owner: "viewer@example.com",
+          permission_level: 4,
+          labels: { omni_project: "Customer X" },
+        }),
+      ];
+      renderSidebar();
+      selectSessionFilter("mine");
+
+      fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      const projectSection = screen.getByText("Customer X").closest("section")!;
+      expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
+      expect(within(projectSection).queryByText(/No sessions/)).toBeNull();
+    } finally {
+      viewer.mockRestore();
+    }
+  });
+
+  it("offers a retry instead of the empty state when a folder's fetch fails", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsErrorRef.current = new Error("429 Too Many Requests");
+    const { refresh } = renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+    const projectSection = screen.getByText("Customer X").closest("section")!;
+    expect(within(projectSection).queryByText(/No sessions/)).toBeNull();
+    expect(within(projectSection).getByText(/Couldn't load sessions/)).toBeInTheDocument();
+    fireEvent.click(within(projectSection).getByRole("button", { name: "Retry" }));
+    expect(projectSessionsRefetch).toHaveBeenCalled();
+
+    projectSessionsErrorRef.current = null;
+    projectSessionsMock.current["Customer X"] = [
+      conv("conv_far", "Claude Code", { labels: { omni_project: "Customer X" } }),
+    ];
+    refresh();
+    expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
+    expect(within(projectSection).queryByText(/Couldn't load sessions/)).toBeNull();
+  });
+
+  it("keeps a folder's listed sessions alongside the retry when its fetch fails", () => {
+    projectsMock.push("Customer X");
+    mockConversations([
+      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+    ]);
+    projectSessionsErrorRef.current = new Error("503 Service Unavailable");
+    renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+    const projectSection = screen.getByText("Customer X").closest("section")!;
+    expect(within(projectSection).getByText("conv_filed")).toBeInTheDocument();
+    expect(within(projectSection).getByText(/Couldn't load sessions/)).toBeInTheDocument();
+    expect(within(projectSection).getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("disables a folder's Retry while its fetch is running", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsErrorRef.current = new Error("503 Service Unavailable");
+    projectSessionsFetchingRef.current = true;
+    const { refresh } = renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+    const projectSection = screen.getByText("Customer X").closest("section")!;
+    expect(within(projectSection).getByRole("button", { name: "Retry" })).toBeDisabled();
+
+    projectSessionsFetchingRef.current = false;
+    refresh();
+    expect(within(projectSection).getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
   it("shows a window member inside the folder even when the folder's own fetch lacks it", () => {
     // The optimistic-move frame: the row already carries the folder's
     // first-class id in the loaded window (useMoveToProject's overlay), but
@@ -3549,6 +3675,92 @@ describe("Sidebar project Show more", () => {
       "conv_filed_4",
       "conv_filed_6",
     ]);
+  });
+
+  // A fork filed with its source, created after Custom started.
+  const fork = conv("conv_fork", "Claude Code", {
+    labels: { omni_project: "Customer X" },
+    created_at: 2000,
+    updated_at: 2000,
+  });
+  // A fork made in this tab arrives.
+  const forkArrives = (refresh: () => void) => {
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
+    refresh();
+  };
+  const startCustom = () =>
+    localStorage.setItem(
+      "omnigent:sidebar-view",
+      JSON.stringify({ ordering: "custom", custom: { base: "updated", since: 1000, ids: [] } }),
+    );
+
+  it("saves a fork made in this tab right below its source in a Custom-order folder", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("places a fork its folder listed before the fork request returned", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
+    renderGroupingSidebar();
+    toggleFolder();
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+
+    // Remembering the source re-renders nothing else: no list changes.
+    act(() => rememberForkSource("conv_fork", "conv_filed_1"));
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("keeps a fork's slot when a session from Custom's cutoff second arrives with it", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    // Created in this tab in the second Custom started, then listed with the fork.
+    const cutoff = conv("conv_cutoff", "Claude Code", {
+      labels: { omni_project: "Customer X" },
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    markRecentlyCreated(cutoff);
+    onTestFinished(clearRecentlyCreated);
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [fork, cutoff, ...filedSessions(3)];
+    refresh();
+    expect(folderRowIds()).toEqual([
+      "conv_cutoff",
+      "conv_filed_0",
+      "conv_filed_1",
+      "conv_fork",
+      "conv_filed_2",
+    ]);
+  });
+
+  it("leaves a fork at the top without starting Custom under Updated order", () => {
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    forkArrives(refresh);
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+    expect(localStorage.getItem("omnigent:sidebar-view")).toBeNull();
+    // Used up once listed, so switching to Custom later doesn't move the fork.
+    expect(takeListedForkSources(() => true).size).toBe(0);
   });
 
   it("lists the configured number of sessions per Show more click until none remain", () => {

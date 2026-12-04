@@ -1,8 +1,15 @@
-// A ticket's detail beside the board: its description, open ask, linked sessions
-// and activity. Editors edit, move and comment; everyone else reads.
+// A ticket's detail beside the board: its description, open ask, labels, roles and
+// sessions, related tickets and activity. Editors edit, move, label and comment;
+// everyone else reads.
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type MutationKey,
+} from "@tanstack/react-query";
 import { PencilIcon, RotateCcwIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,26 +25,48 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useViewerId } from "@/hooks/useViewerId";
 import {
   commentOnTicket,
   factoryKeys,
   getTicket,
-  listTicketSessions,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
   type Ticket,
   type TicketEdit,
+  type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
-import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { FactoryTicketLayout } from "./FactoryTicketLayout";
+import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
+import { RoleMentionTextarea } from "./FactoryRoleMentions";
+import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import {
+  TicketAssigneePicker,
+  TicketLabelChips,
+  TicketLabelEditor,
+} from "./FactoryTicketLabelControls";
+import { FactoryTicketLayout } from "./FactoryTicketLayout";
+import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
+import { submitOnCommandEnter } from "./factoryFormKeys";
+import {
+  clearSentFactoryDrafts,
+  dropDraftsOnRefusal,
+  dropFactoryDrafts,
+  factoryDraftSender,
+  useFactoryDraft,
+  type FactoryDraftSender,
+} from "./factoryTicketDrafts";
 
-export { eventSummary } from "./FactoryTicketActivity";
+const NO_RELATED: string[] = [];
+const NO_ROLES: ProjectIdentity[] = [];
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -51,15 +80,52 @@ export function FactoryTicketPanel({
   ticketId,
   stages,
   canEdit,
+  activityPaused = false,
+  returnFocusSessionId = null,
+  onFocusReturned,
   ...layout
 }: {
   projectId: string;
   ticketId: string;
   stages: FactoryStage[];
   canEdit: boolean;
+  /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
+  activityPaused?: boolean;
+  /** The role chat just closed, whose card takes focus back. */
+  returnFocusSessionId?: string | null;
+  onFocusReturned?: () => void;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  // Removals arrive through the activity's watch, which pauses under a chat, so the ticket,
+  // the pull requests linked meanwhile and their statuses are read again once the chat closes.
+  const wasPaused = useRef(activityPaused);
+  useEffect(() => {
+    if (wasPaused.current && !activityPaused) {
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticket(projectId, ticketId),
+        exact: true,
+      });
+      void refreshTicketPullRequests(client, projectId, ticketId);
+    }
+    wasPaused.current = activityPaused;
+  }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId);
+  const viewerId = useViewerId();
+  const identities = useFactoryIdentities(projectId);
+  const assigneeLabelId = useId();
+  const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
+  const assigneeWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
+  const answer = useTicketWrite(projectId, ticketId, (text: string) =>
+    commentOnTicket(projectId, ticketId, text),
+  );
+  // Description file paths open in the Lead's workspace once a read of its session
+  // succeeds; a refusal or deletion unbinds them, a transient failure doesn't.
+  const leadId = identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
+  const leadSessionId = useSessionReadable(leadId) ? leadId : null;
   const {
     formId,
     editing,
@@ -85,6 +151,7 @@ export function FactoryTicketPanel({
       ) {
         removalRevision.current += 1;
         setRemovedKey(`${projectId}:${ticketId}`);
+        dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
         setTitle("");
         setDescription("");
@@ -95,11 +162,21 @@ export function FactoryTicketPanel({
   }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
+    queryFn: async () => {
+      // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
+      const reader = factoryDraftSender();
+      try {
+        return await getTicket(projectId, ticketId);
+      } catch (error) {
+        dropDraftsOnRefusal(error, reader, projectId, ticketId);
+        throw error;
+      }
+    },
     enabled: !unavailable,
   });
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
@@ -148,13 +225,19 @@ export function FactoryTicketPanel({
               onValueChange={(value) => changeStage.mutate(value)}
             >
               <SelectTrigger aria-label="Stage" size="sm" className="min-w-0 flex-1">
-                <SelectValue>{stage?.name ?? ticket.stage_id}</SelectValue>
+                <SelectValue>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <StageIcon stage={stage} />
+                    <span className="truncate">{stage?.name ?? ticket.stage_id}</span>
+                  </span>
+                </SelectValue>
               </SelectTrigger>
               <SelectContent position="popper" side="bottom" align="start">
                 {activeStages(stages).length > 0 && (
                   <SelectGroup>
                     {activeStages(stages).map((candidate) => (
                       <SelectItem key={candidate.id} value={candidate.id}>
+                        <StageIcon stage={candidate} />
                         {candidate.name}
                       </SelectItem>
                     ))}
@@ -165,6 +248,7 @@ export function FactoryTicketPanel({
                     <SelectLabel>Finish as</SelectLabel>
                     {endStages(stages).map((candidate) => (
                       <SelectItem key={candidate.id} value={candidate.id}>
+                        <StageIcon stage={candidate} />
                         {candidate.name}
                       </SelectItem>
                     ))}
@@ -173,7 +257,10 @@ export function FactoryTicketPanel({
               </SelectContent>
             </Select>
           ) : (
-            <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
+            <Badge variant="outline">
+              <StageIcon stage={stage} />
+              {stage?.name ?? ticket.stage_id}
+            </Badge>
           )}
           {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
             <Button
@@ -206,24 +293,43 @@ export function FactoryTicketPanel({
             </dd>
           </>
         )}
-        {ticket.labels.length > 0 && (
+        <dt id={assigneeLabelId} className="self-start text-muted-foreground">
+          Assignee
+        </dt>
+        <dd data-testid="factory-ticket-assignee" className="min-w-0">
+          <TicketAssigneePicker
+            labels={ticket.labels}
+            identities={identities.data}
+            canEdit={canEdit}
+            write={assigneeWrite}
+            labelId={assigneeLabelId}
+          />
+        </dd>
+        {(ticket.labels.length > 0 || canEdit) && (
           <>
             <dt className="self-start text-muted-foreground">Labels</dt>
-            <dd className="flex min-w-0 flex-wrap gap-1.5">
-              {ticket.labels.map((label) => (
-                <Badge
-                  key={label.key}
-                  variant="secondary"
-                  className="max-w-full whitespace-normal break-words"
-                >
-                  {label.key}: {label.value}
-                </Badge>
-              ))}
+            <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
+              <TicketLabelChips labels={ticket.labels} ask={ticket.ask} viewerId={viewerId} />
+              {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
             </dd>
           </>
         )}
       </dl>
-      <LinkedSessions projectId={projectId} ticketId={ticketId} />
+      <FactoryTicketPullRequests projectId={projectId} ticketId={ticketId} />
+      <FactoryTicketRoles
+        projectId={projectId}
+        ticketId={ticketId}
+        labels={ticket.labels}
+        ask={ticket.ask}
+        returnFocusSessionId={returnFocusSessionId}
+        onFocusReturned={onFocusReturned}
+      />
+      <FactoryRelatedTickets
+        projectId={projectId}
+        ticketId={ticketId}
+        relatedIds={ticket.related_ids ?? NO_RELATED}
+        stages={stages}
+      />
     </div>
   );
   return (
@@ -244,6 +350,7 @@ export function FactoryTicketPanel({
         ) : undefined
       }
       properties={properties}
+      actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
       {(twoColumns) => (
@@ -290,28 +397,41 @@ export function FactoryTicketPanel({
                 </div>
               </form>
             ) : (
-              <p className="text-sm whitespace-pre-wrap">
-                {ticket.description || (
-                  <span className="text-muted-foreground">No description</span>
+              <div data-testid="factory-ticket-description">
+                {ticket.description ? (
+                  <TicketMarkdown sessionId={leadSessionId}>{ticket.description}</TicketMarkdown>
+                ) : (
+                  <p className="text-sm text-muted-foreground">No description</p>
                 )}
-              </p>
+              </div>
             )}
           </section>
           {edit.isError && <WriteError error={edit.error} />}
           {changeStage.isError && <WriteError error={changeStage.error} />}
           {ticket.ask && (
-            <div className="rounded-lg border border-status-yellow/40 bg-status-yellow/10 p-3 text-sm">
-              <p className="font-medium">Waiting on a person</p>
-              <p className="whitespace-pre-wrap">
-                {ticket.ask.question ?? `Needs ${ticket.ask.reason}`}
-              </p>
-            </div>
+            <FactoryTicketDecision
+              ask={ticket.ask}
+              viewerId={viewerId}
+              requestedBy={ticket.requested_by}
+              identities={identities.data}
+              canAnswer={canEdit}
+              answer={answer}
+              onReply={() => {
+                commentBox.current?.scrollIntoView({ block: "center" });
+                commentBox.current?.focus();
+              }}
+            />
           )}
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
             lastPosition={ticket.last_position}
             canEdit={canEdit}
+            paused={activityPaused}
+            viewerId={viewerId}
+            fileSessionId={leadSessionId}
+            roles={identities.data?.data ?? NO_ROLES}
+            commentBox={commentBox}
           />
         </>
       )}
@@ -324,10 +444,14 @@ function useTicketWrite<TVariables>(
   projectId: string,
   ticketId: string,
   write: (variables: TVariables) => Promise<unknown>,
-  onDone?: (variables: TVariables) => void,
+  {
+    onDone,
+    mutationKey,
+  }: { onDone?: (variables: TVariables) => void; mutationKey?: MutationKey } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey,
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -356,7 +480,7 @@ function useTicketEditor(projectId: string, ticketId: string) {
     projectId,
     ticketId,
     (changes: TicketEdit) => updateTicket(projectId, ticketId, changes),
-    () => setEditing(false),
+    { onDone: () => setEditing(false) },
   );
   const changeStage = useTicketWrite(projectId, ticketId, (stageId: string) =>
     updateTicket(projectId, ticketId, { stage_id: stageId }),
@@ -390,114 +514,78 @@ function useTicketEditor(projectId: string, ticketId: string) {
   };
 }
 
-function LinkedSessions({ projectId, ticketId }: { projectId: string; ticketId: string }) {
-  const sessions = useInfiniteQuery({
-    queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
-    queryFn: ({ pageParam }) => listTicketSessions(projectId, ticketId, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-  });
-  function retrySessions() {
-    if (sessions.isFetchNextPageError) void sessions.fetchNextPage();
-    else void sessions.refetch();
-  }
-  const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
-  if (sessions.isError && links.length === 0) {
-    return (
-      <div role="alert" className="text-sm text-muted-foreground">
-        Couldn’t load linked sessions.
-        <Button variant="ghost" size="xs" onClick={retrySessions}>
-          Try again
-        </Button>
-      </div>
-    );
-  }
-  if (links.length === 0) return null;
-  return (
-    <section aria-label="Linked sessions" className="flex flex-col gap-1.5">
-      <h3 className="text-sm font-medium text-muted-foreground">Linked sessions</h3>
-      <ul className="flex flex-col gap-1 text-sm">
-        {links.map((link) => (
-          <li key={link.session_id}>
-            <Link
-              to={`/c/${encodeURIComponent(link.session_id)}`}
-              className="underline-offset-2 hover:underline"
-            >
-              {link.involvement || "Open session"}
-            </Link>
-          </li>
-        ))}
-      </ul>
-      {sessions.isError && (
-        <div role="alert">
-          Couldn’t load more linked sessions.
-          <Button variant="ghost" size="xs" onClick={retrySessions}>
-            Try again
-          </Button>
-        </div>
-      )}
-      {sessions.hasNextPage && (
-        <Button
-          variant="ghost"
-          size="xs"
-          className="self-start"
-          disabled={sessions.isFetchingNextPage}
-          onClick={() => void sessions.fetchNextPage()}
-        >
-          {sessions.isFetchingNextPage ? "Loading…" : "Load more linked sessions"}
-        </Button>
-      )}
-    </section>
-  );
-}
-
 function TicketActivity({
   projectId,
   ticketId,
   lastPosition,
   canEdit,
+  paused,
+  viewerId,
+  fileSessionId,
+  roles,
+  commentBox,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition: number;
   canEdit: boolean;
+  paused: boolean;
+  viewerId: string | null;
+  fileSessionId: string | null;
+  roles: readonly ProjectIdentity[];
+  commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const queryClient = useQueryClient();
+  // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
+  // made twice.
+  const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
+  const posting = useIsMutating({ mutationKey }) > 0;
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    (body: string) => commentOnTicket(projectId, ticketId, body),
-    (posted) => setText((current) => (current.trim() === posted ? "" : current)),
+    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+      commentOnTicket(projectId, ticketId, sent.trim()),
+    {
+      mutationKey,
+      onDone: ({ sent, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+    },
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    if (text.trim()) comment.mutate(text.trim());
+    // Ctrl/Cmd+Enter submits even while the button is disabled, so a pending post is checked here.
+    if (text.trim() && queryClient.isMutating({ mutationKey }) === 0) {
+      comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
   }
   return (
     <div className="flex flex-col gap-3">
-      <FactoryTicketActivity
-        projectId={projectId}
-        ticketId={ticketId}
-        lastPosition={lastPosition}
-      />
+      {!paused && (
+        <FactoryTicketActivity
+          projectId={projectId}
+          ticketId={ticketId}
+          lastPosition={lastPosition}
+          viewerId={viewerId}
+          fileSessionId={fileSessionId}
+        />
+      )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <Textarea
+          <RoleMentionTextarea
+            ref={commentBox}
             aria-label="Comment"
-            placeholder="Add a comment"
+            placeholder="Add a comment; @ mentions a role"
             value={text}
             maxLength={2000}
             rows={3}
-            onChange={(event) => setText(event.target.value)}
+            roles={roles}
+            onValueChange={setText}
+            onKeyDown={submitOnCommandEnter}
           />
           {comment.isError && <WriteError error={comment.error} />}
-          <Button
-            type="submit"
-            size="sm"
-            className="self-end"
-            disabled={!text.trim() || comment.isPending}
-          >
-            {comment.isPending ? "Posting…" : "Comment"}
+          <Button type="submit" size="sm" className="self-end" disabled={!text.trim() || posting}>
+            {posting ? "Posting…" : "Comment"}
           </Button>
         </form>
       )}

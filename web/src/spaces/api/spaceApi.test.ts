@@ -9,6 +9,7 @@ import {
   getSpace,
   getSpaceContent,
   getSpaceShelf,
+  getSessionSpaceChoices,
   getSessionSpaces,
   listSpaceComments,
   listSpaces,
@@ -196,6 +197,48 @@ describe("space API", () => {
       hasOwned: true,
     });
     expect(beside.map((space) => space.id)).toEqual(["a", "b"]);
+  });
+
+  it("reads every page of a session's choices, marking the shown and hidden spaces", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        json({ items: [{ ...WIRE_SPACE, id: "a", shown: true }], next_cursor: "p1" }),
+      )
+      .mockResolvedValueOnce(
+        json({ items: [{ ...WIRE_SPACE, id: "b", shown: false }], next_cursor: null }),
+      );
+
+    const choices = await getSessionSpaceChoices("conv_1");
+
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "/v1/spaces/sessions/conv_1/choices?limit=20",
+      "/v1/spaces/sessions/conv_1/choices?limit=20&cursor=p1",
+    ]);
+    expect(choices.map(({ id, shown }) => ({ id, shown }))).toEqual([
+      { id: "a", shown: true },
+      { id: "b", shown: false },
+    ]);
+  });
+
+  it("falls back to the spaces shown beside a session when the server has no choices", async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ error: { code: "NOT_FOUND", message: "no route" } }, 404))
+      .mockResolvedValueOnce(json({ items: [{ ...WIRE_SPACE, id: "a" }], next_cursor: null }));
+
+    const choices = await getSessionSpaceChoices("conv_1");
+
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "/v1/spaces/sessions/conv_1/choices?limit=20",
+      "/v1/spaces/sessions/conv_1?limit=20",
+    ]);
+    expect(choices.map(({ id, shown }) => ({ id, shown }))).toEqual([{ id: "a", shown: true }]);
+  });
+
+  it("passes any other failure on the choices through", async () => {
+    fetchMock.mockResolvedValueOnce(json({ error: { code: "INTERNAL", message: "down" } }, 500));
+
+    await expect(getSessionSpaceChoices("conv_1")).rejects.toMatchObject({ status: 500 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("reads comments past a short page and sorts them by time", async () => {

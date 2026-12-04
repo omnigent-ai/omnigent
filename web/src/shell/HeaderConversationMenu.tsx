@@ -12,6 +12,7 @@ import {
   GitForkIcon,
   InfoIcon,
   MailIcon,
+  PanelsTopLeftIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
@@ -76,6 +77,8 @@ import { useAddSiblingSessionHotkey } from "@/hooks/useAddSiblingSessionHotkey";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { useRevealSpaceInSession, useSessionSpaceChoices } from "@/spaces/ui/spaceQueries";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
@@ -137,6 +140,9 @@ export function HeaderConversationMenu({
   const openSessionWindow = useOpenSessionWindow();
   const { trackClick } = useOmnigentAnalytics();
   const togglePinned = useTogglePinnedConversation();
+  // The spaces this session can show, hidden ones included, for Show space.
+  const spaceChoices = useSessionSpaceChoices(conversation.id, !isTempConvId(conversation.id));
+  const revealSpace = useRevealSpaceInSession(conversation.id);
   // Pin writes don't overlap, so Pin/Unpin is disabled while one is saving.
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
   const moveToProject = useMoveToProject();
@@ -401,6 +407,26 @@ export function HeaderConversationMenu({
             <CompactShortcutKeys keys={FORK_SESSION_KEYS} className="ml-auto pl-4" />
           )}
         </SessionActionMenuItem>
+      )}
+      {spaceChoices.data !== undefined && spaceChoices.data.length > 0 && (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger data-testid="header-show-space" className="whitespace-nowrap">
+            <PanelsTopLeftIcon className="size-3.5" />
+            Show space…
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="min-w-56">
+            {spaceChoices.data.map((space) => (
+              <DropdownMenuItem
+                key={space.id}
+                data-testid="header-show-space-item"
+                onSelect={() => void revealSpace(space)}
+              >
+                <span className="min-w-0 truncate">{space.name}</span>
+                {!space.shown && <span className="ml-auto pl-4 text-muted-foreground">Hidden</span>}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
       )}
       <DropdownMenuItem
         data-testid="header-export-conversation"

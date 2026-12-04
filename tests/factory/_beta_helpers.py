@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.compression import decode
 from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
 
 class FakeClock:
@@ -18,6 +22,31 @@ class FakeClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+def record_doc_reads(
+    store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch
+) -> list[int]:
+    """Record how many rows each ``list_docs`` call on *store* fetches from the database.
+
+    The store reads one row past the requested limit to see whether another page
+    follows, so a call that returns a next cursor has fetched its limit and one row more.
+    Terminal pages also count rows whose envelopes could not be read.
+    """
+    reads: list[int] = []
+    original = store.list_docs
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        page = original(*args, **kwargs)
+        reads.append(
+            kwargs["limit"] + 1
+            if page.next_cursor is not None
+            else len(page.items) + page.unreadable
+        )
+        return page
+
+    monkeypatch.setattr(store, "list_docs", record)
+    return reads
 
 
 def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:
@@ -47,3 +76,29 @@ def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
     finally:
         for engine in engines:
             sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def _cipher_down(patch: pytest.MonkeyPatch, cipher: Any, what: str) -> None:
+    """Make *cipher* unreachable for every ``"decrypt"``, for a ``"counter"``'s decrypt
+    only, or for every ``"encrypt"``."""
+    decrypt = cipher.decrypt
+
+    def refuse(*_args: Any) -> Any:
+        raise RuntimeError("the key service is down")
+
+    def refuse_counters(metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        framed = decrypt(metadata, ciphertext)
+        try:
+            payload = json.loads(decode(framed) or "")
+        except ValueError:
+            # Text, not a JSON payload.
+            return framed
+        # The store's counters are the only payloads of this shape.
+        if isinstance(payload, dict) and payload.keys() == {"v", "n"}:
+            refuse()
+        return framed
+
+    if what == "encrypt":
+        patch.setattr(cipher, "encrypt", refuse)
+    else:
+        patch.setattr(cipher, "decrypt", refuse if what == "decrypt" else refuse_counters)
