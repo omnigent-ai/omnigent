@@ -190,10 +190,12 @@ def test_full_context_auto_compacts_despite_user_setting(
 
 
 @pytest.mark.parametrize("harness", ["claude-sdk", "claude-native"])
+@pytest.mark.parametrize("interrupt_before_compaction", [False, True], ids=["compact", "stop"])
 def test_self_compaction_waits_for_turn_and_preserves_followup(
     tmp_path: Path,
     isolated_mock_llm_server_url: str,
     harness: str,
+    interrupt_before_compaction: bool,
 ) -> None:
     """Real MCP calls coalesce, settle behind queued input, and retain the summary."""
     mock_url = isolated_mock_llm_server_url
@@ -206,7 +208,13 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
     tool_name = "mcp__omnigent__sys_session_compact"
     configure_mock_llm(
         mock_url,
-        [{"text": f"<summary>{summary_marker}. {fact}</summary>"}],
+        [
+            {
+                "text": f"<summary>{summary_marker}. {fact}</summary>",
+                "block": True,
+                "gate": "summary",
+            }
+        ],
         match=_COMPACTION_PROMPT,
         required_tools=[],
     )
@@ -358,6 +366,23 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
                 assert result["already_queued"] is duplicate
             assert_compaction_is_waiting()
 
+            if interrupt_before_compaction:
+                interrupted = client.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
+                )
+                interrupted.raise_for_status()
+                httpx.post(f"{mock_url}/gate/release", params={"gate": "final"}).raise_for_status()
+                poll_until(lambda: settled(""), timeout_s=_TURN_TIMEOUT_S)
+                configure(recall_marker, [{"text": f"RECALLED_{marker}"}])
+                send_user_text(client, session_id=session_id, text=recall_marker)
+                poll_until(lambda: settled(f"RECALLED_{marker}"), timeout_s=_TURN_TIMEOUT_S)
+                requests = get_mock_requests(mock_url)
+                assert not any(_COMPACTION_PROMPT in json.dumps(request) for request in requests)
+                assert not any(
+                    item.get("type") == "compaction" for item in _items(client, session_id)
+                )
+                return
+
             send_user_text(client, session_id=session_id, text=followup_marker)
             released = httpx.post(f"{mock_url}/gate/release", params={"gate": "final"})
             assert released.json()["released"]
@@ -372,15 +397,29 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
             released = httpx.post(f"{mock_url}/gate/release", params={"gate": "followup"})
             assert released.json()["released"]
             poll_until(
+                lambda: (
+                    httpx.get(f"{mock_url}/gate/pending").json()["pending"]
+                    and any(
+                        _COMPACTION_PROMPT in json.dumps(request)
+                        for request in get_mock_requests(mock_url)
+                    )
+                ),
+                timeout_s=_TURN_TIMEOUT_S,
+            )
+
+            configure(recall_marker, [{"text": f"RECALLED_{marker}"}])
+            send_user_text(client, session_id=session_id, text=recall_marker)
+            assert not any(
+                recall_marker in json.dumps(request) for request in get_mock_requests(mock_url)
+            ), "the follow-up reached the model while compaction was still running"
+            released = httpx.post(f"{mock_url}/gate/release", params={"gate": "summary"})
+            assert released.json()["released"]
+            poll_until(
                 lambda: any(
                     item.get("type") == "compaction" for item in _items(client, session_id)
                 ),
                 timeout_s=_TURN_TIMEOUT_S,
             )
-            poll_until(lambda: settled(f"FOLLOWUP_DONE_{marker}"), timeout_s=_TURN_TIMEOUT_S)
-
-            configure(recall_marker, [{"text": f"RECALLED_{marker}"}])
-            send_user_text(client, session_id=session_id, text=recall_marker)
             poll_until(lambda: settled(f"RECALLED_{marker}"), timeout_s=_TURN_TIMEOUT_S)
             requests = get_mock_requests(mock_url)
             recalled = [r for r in requests if recall_marker in json.dumps(r)]
@@ -393,13 +432,21 @@ def test_self_compaction_waits_for_turn_and_preserves_followup(
             compaction_requests = [r for r in requests if _COMPACTION_PROMPT in json.dumps(r)]
             assert len(compaction_requests) == 1
             assert f"FINISHED_{marker}" in json.dumps(compaction_requests[0])
+            assert followup_marker in json.dumps(compaction_requests[0])
             items = _items(client, session_id)
             compactions = [item for item in items if item.get("type") == "compaction"]
             assert len(compactions) == 1
             assert summary_marker in json.dumps(compactions[0]["compacted_messages"])
             assert compactions[0]["last_item_id"] in {item["id"] for item in items}
+            assert (
+                sum(
+                    item.get("role") == "user" and recall_marker in json.dumps(item)
+                    for item in items
+                )
+                == 1
+            )
         finally:
-            for gate in ("final", "followup"):
+            for gate in ("final", "followup", "summary"):
                 httpx.post(f"{mock_url}/gate/release", params={"gate": gate}).raise_for_status()
             (tmp_path / "captured-requests.json").write_text(
                 json.dumps(get_mock_requests(mock_url), indent=2)

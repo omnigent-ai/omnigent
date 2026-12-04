@@ -326,6 +326,8 @@ can supply their own provider through the existing launcher interface.
   --reruns 0` covers native Codex against a local Responses provider, requiring
   isolated system configuration. They verify queued MCP acknowledgements,
   duplicate coalescing, deferred compaction, and a usable next-turn summary.
+  The Claude cases also check input before and during compaction, exactly-once
+  delivery, and interrupting a queued compaction before continuing the session.
 
 For `created-by`, extend the creation journey below: open the worker and verify
 its header has no "Created by" label, and that its sidebar card names the manager
