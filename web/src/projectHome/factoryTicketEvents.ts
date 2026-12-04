@@ -36,15 +36,32 @@ export function agentNoteFoldKeys(
   groups: readonly (TicketEvent | TicketEvent[])[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
+  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
   const keys = new Map<string, string>();
   const claimed = new Set<string>();
-  for (const group of groups) {
-    if (!Array.isArray(group)) continue;
-    const kept = group
+  const selected = new Map<TicketEvent[], string>();
+
+  // After a remembered run splits, the fold containing its anchor keeps that key.
+  for (const group of folds) {
+    const anchor = group.find((note) => previous.get(note.id) === note.id)?.id;
+    if (anchor !== undefined && !claimed.has(anchor)) {
+      selected.set(group, anchor);
+      claimed.add(anchor);
+    }
+  }
+  for (const group of folds) {
+    if (selected.has(group)) continue;
+    const remembered = group
       .map((note) => previous.get(note.id))
       .find((key) => key !== undefined && !claimed.has(key));
-    const key = kept ?? group[0].id;
+    const availableNote = group.find((note) => !claimed.has(note.id))?.id;
+    let key = remembered ?? availableNote ?? group[0].id;
+    for (let suffix = 1; claimed.has(key); suffix += 1) key = `${group[0].id}#${suffix}`;
+    selected.set(group, key);
     claimed.add(key);
+  }
+  for (const group of folds) {
+    const key = selected.get(group)!;
     for (const note of group) keys.set(note.id, key);
   }
   return keys;

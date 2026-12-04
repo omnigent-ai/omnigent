@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { BotIcon } from "lucide-react";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Badge } from "@/components/ui/badge";
@@ -21,7 +21,6 @@ import {
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
-  type TicketReadState,
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
@@ -42,7 +41,7 @@ import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
-import { FactoryTicketUnreadDivider, getFirstUnreadPosition } from "./FactoryTicketUnreadDivider";
+import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -55,66 +54,6 @@ function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<strin
 
 function scrollTop(scroller: HTMLElement | Window): number {
   return scroller instanceof HTMLElement ? scroller.scrollTop : scroller.scrollY;
-}
-
-function cachedTicketReadState(
-  client: QueryClient,
-  projectId: string,
-  ticketId: string,
-): TicketReadState | undefined {
-  const laneKey = [...factoryKeys.board(projectId), "lane"];
-  const lanes = client
-    .getQueryCache()
-    .findAll({ queryKey: laneKey })
-    .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt);
-  for (const lane of lanes) {
-    const data = lane.state.data as InfiniteData<LanePage> | undefined;
-    for (const page of data?.pages ?? []) {
-      const readState = page.readState?.find((row) => row.ticket_id === ticketId);
-      if (readState !== undefined) return readState;
-    }
-  }
-  return undefined;
-}
-
-/** Captures a loaded marker once for this account/project/ticket, before mark-seen runs. */
-function useInitialUnreadPosition(projectId: string, ticketId: string, viewerId: string | null) {
-  const client = useQueryClient();
-  const capture = () => ({
-    projectId,
-    ticketId,
-    viewerId,
-    hasKnownViewer: viewerId !== null,
-    position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
-  });
-  const [captured, setCaptured] = useState<{
-    projectId: string;
-    ticketId: string;
-    viewerId: string | null;
-    hasKnownViewer: boolean;
-    position: number | null;
-  }>(capture);
-  let current = captured;
-  const scopeChanged = current.projectId !== projectId || current.ticketId !== ticketId;
-  const viewerChanged = current.viewerId !== viewerId;
-  // The first null-to-known transition resolves the account that supplied the cached row.
-  const initialViewerResolution =
-    !scopeChanged &&
-    viewerChanged &&
-    current.viewerId === null &&
-    viewerId !== null &&
-    !current.hasKnownViewer;
-  if (viewerChanged && !initialViewerResolution) {
-    current = { ...current, projectId, ticketId, viewerId, hasKnownViewer: true, position: null };
-    setCaptured(current);
-  } else if (viewerChanged) {
-    current = { ...current, viewerId, hasKnownViewer: true };
-    setCaptured(current);
-  } else if (scopeChanged) {
-    current = capture();
-    setCaptured(current);
-  }
-  return current.position;
 }
 
 /** Event positions fit the store's signed 32-bit position column. */
@@ -163,12 +102,14 @@ export function FactoryTicketActivity({
   projectId,
   ticketId,
   lastPosition,
+  firstUnreadPosition,
   viewerId = null,
   fileSessionId = null,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition?: number;
+  firstUnreadPosition: number | null;
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
@@ -178,14 +119,13 @@ export function FactoryTicketActivity({
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
-  const initialUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId);
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
   const grouped = useMemo(
-    () => groupAgentNotes(entries, initialUnreadPosition),
-    [entries, initialUnreadPosition],
+    () => groupAgentNotes(entries, firstUnreadPosition),
+    [entries, firstUnreadPosition],
   );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
@@ -315,7 +255,7 @@ export function FactoryTicketActivity({
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
-                firstUnreadPosition={initialUnreadPosition}
+                firstUnreadPosition={firstUnreadPosition}
                 eventPosition={firstEvent.position}
               />
               {Array.isArray(group) ? (

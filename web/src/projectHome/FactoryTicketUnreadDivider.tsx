@@ -1,11 +1,87 @@
+import { useState } from "react";
+import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { Separator } from "@/components/ui/separator";
-import type { TicketReadState } from "@/lib/factoryApi";
+import { factoryKeys, type TicketReadState } from "@/lib/factoryApi";
+import type { LanePage } from "./FactoryTicketBoard";
+
+function cachedTicketReadState(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+): TicketReadState | undefined {
+  const laneKey = [...factoryKeys.board(projectId), "lane"];
+  const lanes = client
+    .getQueryCache()
+    .findAll({ queryKey: laneKey })
+    .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt);
+  for (const lane of lanes) {
+    const data = lane.state.data as InfiniteData<LanePage> | undefined;
+    for (const page of data?.pages ?? []) {
+      const readState = page.readState?.find((row) => row.ticket_id === ticketId);
+      if (readState !== undefined) return readState;
+    }
+  }
+  return undefined;
+}
 
 /** The exact next event after a usable pre-open marker, or no displayable boundary. */
 export function getFirstUnreadPosition(readState: TicketReadState | undefined): number | null {
   if (readState === undefined || !readState.unread || readState.seen_position === null) return null;
   const position = readState.seen_position + 1;
   return position <= readState.last_position ? position : null;
+}
+
+/** Captures a loaded marker once for this account/project/ticket, before mark-seen runs. */
+export function useInitialUnreadPosition(
+  projectId: string,
+  ticketId: string,
+  viewerId: string | null,
+  paused = false,
+) {
+  const client = useQueryClient();
+  const capture = () => ({
+    projectId,
+    ticketId,
+    viewerId,
+    hasKnownViewer: viewerId !== null,
+    position: paused
+      ? undefined
+      : getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+  });
+  const [captured, setCaptured] = useState<{
+    projectId: string;
+    ticketId: string;
+    viewerId: string | null;
+    hasKnownViewer: boolean;
+    position: number | null | undefined;
+  }>(capture);
+  let current = captured;
+  const scopeChanged = current.projectId !== projectId || current.ticketId !== ticketId;
+  const viewerChanged = current.viewerId !== viewerId;
+  // The first null-to-known transition resolves the account that supplied the cached row.
+  const initialViewerResolution =
+    !scopeChanged &&
+    viewerChanged &&
+    current.viewerId === null &&
+    viewerId !== null &&
+    !current.hasKnownViewer;
+  if (viewerChanged && !initialViewerResolution) {
+    current = { ...current, projectId, ticketId, viewerId, hasKnownViewer: true, position: null };
+    setCaptured(current);
+  } else if (viewerChanged) {
+    current = { ...current, viewerId, hasKnownViewer: true };
+    setCaptured(current);
+  } else if (scopeChanged) {
+    current = capture();
+    setCaptured(current);
+  } else if (current.position === undefined && !paused) {
+    current = {
+      ...current,
+      position: getFirstUnreadPosition(cachedTicketReadState(client, projectId, ticketId)),
+    };
+    setCaptured(current);
+  }
+  return current.position ?? null;
 }
 
 /** Marks the exact first unread event once that event is present in the loaded activity. */

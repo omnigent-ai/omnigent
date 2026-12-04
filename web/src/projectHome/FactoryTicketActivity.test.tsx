@@ -23,6 +23,7 @@ import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import type { LanePage } from "./FactoryTicketBoard";
+import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
   ...(await original<typeof FactoryApi>()),
@@ -46,6 +47,32 @@ const observers: {
   active: boolean;
 }[] = [];
 const clients: QueryClient[] = [];
+
+function ActivityWithCapturedBoundary({
+  projectId,
+  ticketId,
+  lastPosition,
+  viewerId,
+  paused,
+}: {
+  projectId: string;
+  ticketId: string;
+  lastPosition: number;
+  viewerId: string | null;
+  paused: boolean;
+}) {
+  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
+  if (paused) return null;
+  return (
+    <FactoryTicketActivity
+      projectId={projectId}
+      ticketId={ticketId}
+      lastPosition={lastPosition}
+      firstUnreadPosition={firstUnreadPosition}
+      viewerId={viewerId}
+    />
+  );
+}
 
 function entry(position: number): TicketEvent {
   return {
@@ -104,6 +131,7 @@ function open({
   lastPosition = 10,
   queryClient,
   viewerId = null,
+  paused = false,
   readState: initialReadState,
 }: {
   newest?: boolean;
@@ -112,6 +140,7 @@ function open({
   lastPosition?: number;
   queryClient?: QueryClient;
   viewerId?: string | null;
+  paused?: boolean;
   readState?: TicketReadState;
 } = {}) {
   const client =
@@ -121,7 +150,7 @@ function open({
     });
   clients.push(client);
   if (initialReadState !== undefined) cacheReadState(client, initialReadState);
-  let activityProps = { projectId: "project", ticketId: "ticket", viewerId };
+  let activityProps = { projectId: "project", ticketId: "ticket", viewerId, paused };
   const view = () => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider
@@ -135,11 +164,12 @@ function open({
           <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
           <Link to="?ticket=ticket&event=3">Jump to event 3</Link>
           <div data-testid="activity-scroller" style={{ overflowY: "auto" }}>
-            <FactoryTicketActivity
+            <ActivityWithCapturedBoundary
               projectId={activityProps.projectId}
               ticketId={activityProps.ticketId}
               lastPosition={lastPosition}
               viewerId={activityProps.viewerId}
+              paused={activityProps.paused}
             />
           </div>
         </MemoryRouter>
@@ -801,6 +831,17 @@ describe("Factory activity paging", () => {
     cacheReadState(client, readState(1, 3));
     rerenderActivity({});
     expect(screen.queryByText("Unread")).not.toBeInTheDocument();
+  });
+
+  it("waits to capture until activity first resumes from an initial pause", async () => {
+    fetchEvents.mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: null });
+    const { client, rerenderActivity } = open({ paused: true });
+    expect(screen.queryByText("Comment 3")).not.toBeInTheDocument();
+
+    cacheReadState(client, readState(1, 3));
+    rerenderActivity({ paused: false });
+    await screen.findByText("Comment 3");
+    expectDividerBefore(2);
   });
 
   it("updates the cached marker so reopening does not restore the divider", async () => {
