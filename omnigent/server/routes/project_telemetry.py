@@ -559,11 +559,9 @@ def create_project_telemetry_router(
         )
         sessions.update(session_id for _, session_id, _ in [*activity, *links])
         sessions.update(session_id for session_id, _, _ in turns)
-        found = conversation_store.get_conversations(sorted(sessions)) if sessions else {}
-        root_of = {
-            session_id: conversation.root_conversation_id or session_id
-            for session_id, conversation in found.items()
-        }
+        root_of = (
+            conversation_store.get_root_conversation_ids(sorted(sessions)) if sessions else {}
+        )
         histories = ticket_store.stage_histories(project.id, user_id=user_id)
         by_ticket = spend_by_ticket(
             rows,

@@ -10373,6 +10373,52 @@ def test_spawn_tree_read_examines_rows_through_the_root_index(
             assert "TEMP B-TREE" not in plan, plan
 
 
+def test_root_conversation_ids_read_only_ids_and_roots(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    # Small batches, so the ids span several statements.
+    monkeypatch.setattr(sqlalchemy_store, "_ROOT_READ_BATCH_SIZE", 2)
+    root = conversation_store.create_conversation(labels={"note": "x" * 100})
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    other = conversation_store.create_conversation()
+    statements: list[str] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
+    engines = {conversation_store._conv_engine, conversation_store._engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        roots = conversation_store.get_root_conversation_ids(
+            [grandchild.id, child.id, other.id, root.id, "f" * 32, child.id]
+        )
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    # Missing ids are left out, and a top-level session is its own root.
+    assert roots == {
+        root.id: root.id,
+        child.id: root.id,
+        grandchild.id: root.id,
+        other.id: other.id,
+    }
+    # Five distinct ids in batches of two; connection PRAGMAs are setup, not reads.
+    reads = [s for s in statements if not s.startswith("PRAGMA")]
+    assert len(reads) == 3
+    assert not any("conversation_labels" in s or "conversation_metadata" in s for s in reads)
+    assert conversation_store.get_root_conversation_ids([]) == {}
+
+
 def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

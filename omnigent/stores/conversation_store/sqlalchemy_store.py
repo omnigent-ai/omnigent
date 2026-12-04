@@ -186,6 +186,9 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Ids per statement when reading only roots: two narrow columns, well under every
+# backend's bound-parameter limit.
+_ROOT_READ_BATCH_SIZE = 500
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -7941,6 +7944,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
+
+    def get_root_conversation_ids(self, conversation_ids: list[str]) -> dict[str, str]:
+        """See :meth:`ConversationStore.get_root_conversation_ids`; ids and roots only, batched."""
+        roots: dict[str, str] = {}
+        unique_ids = sorted(set(conversation_ids))
+        if not unique_ids:
+            return roots
+        with self._conv_session("get_root_conversation_ids") as session:
+            for batch_ids in batched(unique_ids, _ROOT_READ_BATCH_SIZE):
+                for row in session.execute(
+                    select(SqlConversation.id, SqlConversation.root_conversation_id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(batch_ids),
+                    )
+                ):
+                    roots[str(row.id)] = str(row.root_conversation_id or row.id)
+        return roots
 
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
         """

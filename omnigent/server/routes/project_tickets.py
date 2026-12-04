@@ -251,11 +251,7 @@ def attributed_ticket_spend(
         else usage.sessions_with_events(project_id, COST_EVENT, since_epoch=since)
     )
     sessions = {session_id for _, session_id, _ in [*activity, *links]} | set(linked) | costed
-    found = conversations.get_conversations(sorted(sessions)) if sessions else {}
-    root_of = {
-        session_id: conversation.root_conversation_id or session_id
-        for session_id, conversation in found.items()
-    }
+    root_of = conversations.get_root_conversation_ids(sorted(sessions)) if sessions else {}
 
     def root(session_id: str) -> str:
         return root_of.get(session_id, session_id)

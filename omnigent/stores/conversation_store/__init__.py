@@ -2818,6 +2818,23 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_root_conversation_ids(self, conversation_ids: list[str]) -> dict[str, str]:
+        """
+        Each existing conversation's spawn-tree root, its own id for a top-level one.
+
+        For callers that only need to group sessions by root, such as spend
+        attribution, without loading rows, labels or metadata. Missing ids are
+        omitted. Default: read full rows with :meth:`get_conversations`.
+
+        :param conversation_ids: Conversation ids, e.g. ``["conv_abc123"]``.
+            Duplicates are tolerated.
+        :returns: Mapping ``conversation_id -> root conversation id``.
+        """
+        return {
+            conversation_id: conversation.root_conversation_id or conversation_id
+            for conversation_id, conversation in self.get_conversations(conversation_ids).items()
+        }
+
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
         """
         Up to *limit* distinct spawn-tree roots of sessions that use *agent_id*.
