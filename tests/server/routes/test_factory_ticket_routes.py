@@ -6,13 +6,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 
-from omnigent.factory import tickets
+from omnigent.db.db_models import SqlProjectTicketEvent
+from omnigent.factory import ticket_routes, ticket_store, tickets
+from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
@@ -332,3 +336,234 @@ async def test_storage_failures_distinguish_damage_from_retryable_outages(
     )
     assert response.headers.get("retry-after") == ("1" if unavailable else None)
     assert "private" not in response.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("history_rows", "timed", "interrupted", "expected_removed"),
+    [
+        pytest.param(400, False, False, 402, id="several-batches"),
+        pytest.param(5200, False, False, 5000, id="batch-cap"),
+        pytest.param(400, True, False, 400, id="time-budget"),
+        pytest.param(400, False, True, 200, id="second-batch-failure"),
+    ],
+)
+async def test_cleanup_commits_short_batches_with_request_limits(
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    history_rows: int,
+    timed: bool,
+    interrupted: bool,
+    expected_removed: int,
+) -> None:
+    client, project_id, board_url = board
+    ticket = _ok(await client.post(board_url, json={"title": "Large history"}, headers=AS_ALICE))
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    with store._session("seed_cleanup_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project_id,
+                    "ticket_id": ticket["id"],
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(history_rows)
+            ],
+        )
+    cleanup_url = f"{board_url}:delete-all"
+    # Each completed batch advances the clock by a second, without sleeping.
+    elapsed = iter([0.0, 1.0, 2.0])
+    clock = SimpleNamespace(monotonic=lambda: next(elapsed) if timed else 0.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_routes, "time", clock, raising=False)
+        if interrupted:
+            delete_batch = SqlAlchemyProjectTicketStore.delete_project_ticket_batch
+            calls = 0
+
+            def fail_second_batch(self: Any, project: str) -> dict[str, int]:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("second batch failed")
+                return delete_batch(self, project)
+
+            patch.setattr(
+                SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", fail_second_batch
+            )
+            with pytest.raises(RuntimeError, match="second batch failed"):
+                await client.post(cleanup_url, headers=AS_ALICE)
+        else:
+            progress = _ok(await client.post(cleanup_url, headers=AS_ALICE))
+            assert progress == {
+                "deleted": int(expected_removed == history_rows + 2),
+                "removed_rows": expected_removed,
+                "remaining": int(expected_removed < history_rows + 2),
+            }
+    # A separate session observes the earlier commits, including after an error.
+    with store._session("count_cleanup_history") as session:
+        remaining_events = session.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlProjectTicketEvent)
+            .where(SqlProjectTicketEvent.project_id == project_id)
+        )
+    assert remaining_events == max(0, history_rows + 1 - expected_removed)
+    remaining_rows = history_rows + 2 - expected_removed
+    assert _ok(await client.post(cleanup_url, headers=AS_ALICE)) == {
+        "deleted": int(remaining_rows > 0),
+        "removed_rows": remaining_rows,
+        "remaining": 0,
+    }
+
+
+async def test_legacy_client_clears_previous_row_capacity_in_500_requests(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _project_id, board_url = board
+    # Simulate a large history so this protocol test does not need millions of DB rows.
+    rows_left = 2_500_000
+    batch_calls = 0
+
+    def delete_batch(self: Any, project_id: str) -> dict[str, int]:
+        nonlocal rows_left, batch_calls
+        removed = min(200, rows_left)
+        rows_left -= removed
+        batch_calls += 1
+        return {
+            "deleted": int(rows_left == 0),
+            "removed_rows": removed,
+            "remaining": int(rows_left > 0),
+        }
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", delete_batch)
+    monkeypatch.setattr(
+        ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0.0), raising=False
+    )
+    removed_rows = 0
+    deleted = 0
+    for _ in range(500):
+        progress = _ok(await client.post(f"{board_url}:delete-all", headers=AS_ALICE))
+        assert progress["removed_rows"] == 5_000
+        removed_rows += progress["removed_rows"]
+        deleted += progress["deleted"]
+        if progress["remaining"] == 0:
+            break
+    else:
+        pytest.fail("A client limited to 500 requests could not clear the previous row capacity")
+    assert removed_rows == 2_500_000
+    assert rows_left == 0
+    assert deleted == 1
+    assert batch_calls == 12_500
+
+
+async def test_filtered_reads_page_lanes_and_counts_through_their_routes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, project_id, board = board
+    settings = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+    # This server filters and groups by owner, which it compares exactly.
+    assert settings["ticket_filters"] is True
+    assert settings["ticket_filter_groups"] == ["owner"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ticket_store.SqlAlchemyProjectTicketStore,
+            "owner_comparisons_exact",
+            lambda self: False,
+        )
+        inexact = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+        assert inexact["ticket_filter_groups"] == []
+        for path, params in (
+            ("", [("owner", ALICE)]),
+            ("/lanes", [("group", "owner")]),
+            ("/counts", [("group", "owner"), ("value", ALICE)]),
+        ):
+            refused = await client.get(board + path, params=params, headers=AS_ALICE)
+            assert refused.status_code == 409 and "owner" in refused.text, path
+        # Unfiltered lists don't compare owners, so they still answer.
+        assert (await client.get(board, headers=AS_ALICE)).status_code == 200
+    # A viewer reads the lanes; without a share the board doesn't exist.
+    assert (await client.get(f"{board}/lanes?group=owner", headers=AS_BOB)).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    assert (await client.get(f"{board}/lanes?group=owner", headers=AS_BOB)).status_code == 200
+    _share(db_uri, project_id, LEVEL_EDIT)
+    for title, headers in (("a1", AS_ALICE), ("a2", AS_ALICE), ("b1", AS_BOB)):
+        _ok(await client.post(board, json={"title": title}, headers=headers))
+    SqlAlchemyProjectTicketStore(db_uri).create_ticket(
+        project_id,
+        title="nobody",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=ALICE),
+        requested_by=None,
+    )
+
+    first = _ok(await client.get(board, params={"owner": ALICE, "limit": 1}, headers=AS_ALICE))
+    cursor = first["next_cursor"]
+    rest = _ok(await client.get(board, params={"owner": ALICE, "after": cursor}, headers=AS_ALICE))
+    assert len(first["data"] + rest["data"]) == 2 and rest["next_cursor"] is None
+    other = await client.get(board, params={"owner": "", "after": cursor}, headers=AS_ALICE)
+    assert other.status_code == 400 and "different filter" in other.text
+    nul = await client.get(board, params={"owner": "a\x00b"}, headers=AS_ALICE)
+    assert nul.status_code == 400 and "not a user id" in nul.text
+    # The sub-paths aren't read as ticket ids, and repeated values reach the service.
+    nobody = {"value": "", "no_value": True}
+    lanes = _ok(await client.get(f"{board}/lanes", params={"group": "owner"}, headers=AS_ALICE))
+    assert lanes["lanes"] == [{"value": ALICE}, {"value": BOB}, nobody]
+    assert lanes["has_more"] is False and lanes["next_cursor"] is None
+    stale = await client.get(
+        f"{board}/lanes", params={"group": "owner", "after": "l1.other.YnVn"}, headers=AS_ALICE
+    )
+    assert stale.status_code == 400 and "different group" in stale.text
+    # Omitted is no filter, present but empty is "no owner", and "none" is a user id.
+    for params, titles in (
+        ({}, ["a1", "a2", "b1", "nobody"]),
+        ({"owner": ""}, ["nobody"]),
+        ({"owner": "none"}, []),
+    ):
+        listed = _ok(await client.get(board, params=params, headers=AS_ALICE))["data"]
+        assert sorted(ticket["title"] for ticket in listed) == titles, params
+    counts = _ok(
+        await client.get(
+            f"{board}/counts",
+            params=[("group", "owner"), ("value", ALICE), ("value", "")],
+            headers=AS_ALICE,
+        )
+    )
+    assert [lane["value"] for lane in counts["lanes"]] == [ALICE, ""]
+    assert counts["lanes"][0]["stages"][0] == {"id": "open", "count": 2, "more": False}
+    # Only owner is a group; a count names its values, at most eight.
+    for path, params in (
+        ("lanes", [("group", "stage")]),
+        ("lanes", [("group", "assignee")]),
+        ("lanes", [("group", "kind")]),
+        ("counts", [("group", "kind"), ("value", "bug")]),
+        ("counts", [("group", "owner")]),
+        ("counts", [("group", "owner"), *[("value", f"u{n}@example.com") for n in range(9)]]),
+    ):
+        refused = await client.get(f"{board}/{path}", params=params, headers=AS_ALICE)
+        assert refused.status_code == 422, (path, params)
+    # One lane a page: next_cursor round-trips through the query string to the last page.
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+        first = _ok(
+            await client.get(f"{board}/lanes", params={"group": "owner"}, headers=AS_ALICE)
+        )
+        last = _ok(
+            await client.get(
+                f"{board}/lanes",
+                params={"group": "owner", "after": first["next_cursor"]},
+                headers=AS_ALICE,
+            )
+        )
+    assert first["lanes"] == [{"value": ALICE}] and first["has_more"] is True
+    assert last["lanes"] == [{"value": BOB}, nobody] and last["next_cursor"] is None
+    too_long = await client.get(
+        f"{board}/lanes", params={"group": "owner", "after": "x" * 1401}, headers=AS_ALICE
+    )
+    assert too_long.status_code == 422

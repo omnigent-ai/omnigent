@@ -13,7 +13,11 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta.kinds import Scope
-from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import (
+    WORKSPACE_SCOPE,
+    SqlAlchemyBetaFactoryStore,
+    paired_kinds,
+)
 
 ALICE = "alice@example.com"
 
@@ -37,11 +41,24 @@ def _scopes(store: SqlAlchemyBetaFactoryStore, project: str) -> dict[Scope, str]
     return {Scope.PROJECT: project, Scope.USER: user, Scope.WORKSPACE: WORKSPACE_SCOPE}
 
 
+def _claim_key(project: str) -> str:
+    """The key of the claims *project*'s documents hold."""
+    return "C" + project[:10].upper()
+
+
 def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
-    """One document of every kind, an event of every stream and an item of every queue."""
+    """One document of every kind, an event of every stream and an item of every queue.
+
+    Each claim is written with the document that holds it, through the paired write.
+    """
     scopes = _scopes(store, project)
     for name, kind in kinds.DOC_KINDS.items():
-        assert store.put_doc(scopes[kind.scope], name, kind.key.example(), {"v": 1}) is True
+        if (holder := kind.held_by) is not None:
+            key = kinds.DOC_KINDS[holder.kind].key.example()
+            payload = {"v": 1, holder.key_field: _claim_key(project)}
+            assert store.put_with_claim(project, holder.kind, key, payload, claim_kind=name)
+        elif name not in paired_kinds():
+            assert store.put_doc(scopes[kind.scope], name, kind.key.example(), {"v": 1}) is True
     for stream in kinds.EVENT_STREAMS:
         assert store.append_events(project, stream, [{"v": 1}]) == 1
     for queue in kinds.QUEUES:
@@ -59,11 +76,12 @@ def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
 
     assert _rows(db_uri, SqlBetaFactoryDoc, project) == 0
     assert _rows(db_uri, SqlBetaFactoryEvent, project) == 0
-    # Kinds kept outside the project expire on their own.
+    # Kinds kept outside the project expire on their own, the project's claims included.
     scopes = _scopes(store, project)
     for name, kind in kinds.DOC_KINDS.items():
         if kind.scope is not Scope.PROJECT:
-            doc = store.get_doc(scopes[kind.scope], name, kind.key.example())
+            key = _claim_key(project) if kind.held_by is not None else kind.key.example()
+            doc = store.get_doc(scopes[kind.scope], name, key)
             assert doc is not None and doc.expires_day is not None
     # Queue items go when a worker claims them, since the deleted project's gate is closed.
     closed.add(project)

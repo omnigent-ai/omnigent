@@ -9,7 +9,7 @@ public API reference while Factory is in beta.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
@@ -74,9 +74,14 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> dict[str, Any]:
+def settings_view(
+    snapshot: FactorySettingsSnapshot,
+    caller: FactoryCaller,
+    filter_groups: Callable[[], Sequence[str]],
+) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
-    owner-only board readers."""
+    owner-only board readers. *filter_groups* names the ticket filters this database
+    compares exactly."""
     settings = snapshot.settings
     mandate = settings.get("mandate")
     stages = project_stages(settings)
@@ -88,6 +93,10 @@ def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> d
         "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
         "permission_level": caller.level,
+        # This server filters tickets; ticket_filter_groups names the fields it compares
+        # exactly here, which leaves out owner on MySQL until that column is exact.
+        "ticket_filters": True,
+        "ticket_filter_groups": list(filter_groups()),
     }
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
@@ -135,7 +144,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(
-            settings_view, factory.settings.snapshot(caller.project), caller
+            settings_view,
+            factory.settings.snapshot(caller.project),
+            caller,
+            factory.tickets.filter_groups,
         )
 
     @router.put("/projects/{project_id}/factory")
@@ -153,7 +165,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+        )
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -165,7 +182,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(
-                settings_view, factory.settings.snapshot(caller.project), caller
+                settings_view,
+                factory.settings.snapshot(caller.project),
+                caller,
+                factory.tickets.filter_groups,
             )
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -176,7 +196,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+        )
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
