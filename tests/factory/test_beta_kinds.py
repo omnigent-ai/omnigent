@@ -39,6 +39,7 @@ DOC_KINDS = {
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
     "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}
@@ -49,6 +50,7 @@ RESERVED_DOC_CODES = {109: "attention"}
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
+    "board_reads": (103, 30, 50000, 5.0, 50),
 }
 # Stream codes of removed streams, so no other stream may take them.
 RESERVED_STREAM_CODES = {101: "cost"}
