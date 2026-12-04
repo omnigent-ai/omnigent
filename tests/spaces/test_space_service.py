@@ -4067,6 +4067,121 @@ def test_shelf_pins_own_and_shared_spaces_per_viewer(spaces: Fixture) -> None:
         owner.pin(mine["id"], {"pinned": "yes"})
 
 
+def test_a_session_shows_a_space_again_after_hiding_its_last_one(spaces: Fixture) -> None:
+    owner = spaces.service()
+    space = owner.create("Only")
+    session = "Session_R1"
+
+    owner.link_session(space["id"], session, {"linked": True})
+    assert owner.link_session(space["id"], session, {"linked": False})["items"] == []
+    # The hidden space is still one the session can show, marked as hidden.
+    hidden = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in hidden["items"]] == [(space["id"], False)]
+    # Shown again with the same change as the first time: the session lists it again.
+    relinked = owner.link_session(space["id"], session, {"linked": True})
+    assert [item["id"] for item in relinked["items"]] == [space["id"]]
+    assert [item["id"] for item in owner.session_spaces(session)["items"]] == [space["id"]]
+    shown = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in shown["items"]] == [(space["id"], True)]
+    # A session that never showed a space keeps nothing, and lists nothing.
+    assert owner.session_space_choices("Session_R2")["items"] == []
+    owner.delete(space["id"])
+    assert owner.session_space_choices(session)["items"] == []
+
+
+def test_a_session_keeps_hidden_spaces_newest_first_within_its_cap(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_HIDDEN_SESSION_SPACES", 2)
+    owner = spaces.service()
+    first, second, third = (owner.create(name)["id"] for name in ("First", "Second", "Third"))
+    session = "Session_H1"
+
+    for app_id in (first, second, third):
+        owner.link_session(app_id, session, {"linked": True})
+    for app_id in (first, second, third):
+        owner.link_session(app_id, session, {"linked": False})
+    # Hidden last, first in the list; the oldest hidden one falls off the cap.
+    hidden = owner.session_space_choices(session)["items"]
+    assert [(item["id"], item["shown"]) for item in hidden] == [(third, False), (second, False)]
+
+    # Showing one again takes it off the hidden list and puts it in the shown list.
+    owner.link_session(second, session, {"linked": True})
+    choices = owner.session_space_choices(session)["items"]
+    assert [(item["id"], item["shown"]) for item in choices] == [(second, True), (third, False)]
+
+
+def test_session_space_choices_pages_shown_then_hidden_spaces(spaces: Fixture) -> None:
+    owner = spaces.service()
+    ids = [owner.create(name)["id"] for name in ("One", "Two", "Three")]
+    session = "Session_P1"
+    for app_id in ids:
+        owner.link_session(app_id, session, {"linked": True})
+    owner.link_session(ids[0], session, {"linked": False})
+
+    first = owner.session_space_choices(session, limit=2)
+    assert [(item["id"], item["shown"]) for item in first["items"]] == [
+        (ids[1], True),
+        (ids[2], True),
+    ]
+    assert first["next_cursor"] is not None
+    second = owner.session_space_choices(session, limit=2, cursor=first["next_cursor"])
+    assert [(item["id"], item["shown"]) for item in second["items"]] == [(ids[0], False)]
+    assert second["next_cursor"] is None
+    with pytest.raises(InvalidInput):
+        owner.session_space_choices(session, limit=0)
+
+
+def test_a_choices_page_with_an_unreadable_space_still_continues(spaces: Fixture) -> None:
+    owner = spaces.service()
+    gone, kept = owner.create("Gone")["id"], owner.create("Kept")["id"]
+    session = "Session_U1"
+    owner.link_session(gone, session, {"linked": True})
+    owner.link_session(kept, session, {"linked": True})
+    owner.delete(gone)
+
+    # The first entry no longer resolves: its page is empty, but the next page is still there.
+    first = owner.session_space_choices(session, limit=1)
+    assert first["items"] == []
+    assert first["next_cursor"] is not None
+    second = owner.session_space_choices(session, limit=1, cursor=first["next_cursor"])
+    assert [item["id"] for item in second["items"]] == [kept]
+    assert second["next_cursor"] is None
+
+
+def test_hiding_and_showing_a_space_in_a_cited_session_keeps_its_action_session(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    space = owner.create("Cited")
+    owner.link_session(space["id"], "Session_A1", {"linked": True})
+    # Cited in another session: shown there without taking the space's actions.
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    assert owner.get_space_session(space["id"])["session_id"] == "Session_A1"
+
+
+def test_a_shelf_written_before_hidden_spaces_were_kept_still_reads(spaces: Fixture) -> None:
+    owner = spaces.service()
+    space = owner.create("Legacy")
+    session = "Session_L1"
+    # A document as an earlier server wrote it: shown spaces only, no hidden list.
+    owner._save_shelf(
+        "sessions",
+        owner._session_key(session),
+        None,
+        {"session_id": session, "spaces": [space["id"]]},
+    )
+
+    assert [item["id"] for item in owner.session_spaces(session)["items"]] == [space["id"]]
+    assert [item["shown"] for item in owner.session_space_choices(session)["items"]] == [True]
+    owner.link_session(space["id"], session, {"linked": False})
+    assert [
+        (item["id"], item["shown"]) for item in owner.session_space_choices(session)["items"]
+    ] == [(space["id"], False)]
+
+
 def test_session_links_show_readable_spaces_and_route_actions(spaces: Fixture) -> None:
     owner = spaces.service()
     first, second = owner.create("First"), owner.create("Second")
