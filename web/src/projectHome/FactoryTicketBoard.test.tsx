@@ -819,8 +819,16 @@ describe("Factory project insights", () => {
     const work = await within(dialog).findByRole("region", { name: "Work started" });
     expect(work).toHaveTextContent("Tickets filed12");
     expect(work).toHaveTextContent("Sessions started5");
+    const conversations = within(dialog).getByRole("region", { name: "Conversations" });
+    expect(conversations).toHaveTextContent("Messages sent120");
+    expect(conversations).toHaveTextContent("Turns ended80");
     const team = within(dialog).getByRole("region", { name: "Team" });
+    expect(team).toHaveTextContent("Roles created3");
+    expect(team).toHaveTextContent("Role edits7");
     expect(team).toHaveTextContent("Roles deleted0");
+    expect(within(dialog).getByRole("region", { name: "Board activity" })).toHaveTextContent(
+      "Board reads1,000",
+    );
     expect(dialog).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
     expect(dialog).toHaveTextContent("Approximate counts of collected events");
     expect(dialog).toHaveTextContent("Some recorded activity could not be read and is excluded.");
@@ -869,7 +877,7 @@ describe("Factory project insights", () => {
     },
   );
 
-  it.each([403, 503])(
+  it.each([403, 404, 503])(
     "hides cached insights after %s and permits retry of service errors",
     async (status) => {
       let failed = false;
@@ -894,7 +902,7 @@ describe("Factory project insights", () => {
       await waitFor(() =>
         expect(screen.queryByRole("region", { name: "Work started" })).toBeNull(),
       );
-      if (status === 403) {
+      if (status !== 503) {
         expect(
           screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
         ).toBeNull();
