@@ -95,10 +95,13 @@ def _session(
     *,
     relationship: str = "created",
     state: str = "MERGED",
+    workspace: str | None = None,
 ) -> str:
     conversations = runtime.conversation_store
     assert conversations is not None
-    session = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
+    session = conversations.create_conversation(
+        conversation_id=uuid.uuid4().hex, workspace=workspace
+    )
     conversations.set_conversation_project(session.id, project)
     prs = SessionPullRequestStore(conversations.storage_location)
     host = urlsplit(url).hostname

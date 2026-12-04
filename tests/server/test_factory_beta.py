@@ -1160,6 +1160,86 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["restricted_read_only", "on"])
+async def test_merged_pr_reads_follow_session_access_in_one_batch(
+    make: Any, db_uri: str, mode: str
+) -> None:
+    from omnigent.factory import tickets
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.ticket_store import EventActor
+    from omnigent.server.auth import LEVEL_OWNER, SharingMode
+    from tests.factory.test_beta_pr_metrics import URL, _session
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    entity = runtime.project(project)
+    assert entity is not None
+    app.state.factory_sharing_mode = lambda: SharingMode(mode)
+    permissions = app.state.permission_store
+    bob = {"X-Forwarded-Email": BOB}
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    ticket_url = URL + "8"
+    session_only = _session(runtime, project, workspace="/home/alice")
+    ticket_backed = _session(runtime, project, ticket_url, workspace="/home/alice")
+    for session_id in (session_only, ticket_backed):
+        permissions.grant(ALICE, session_id, LEVEL_OWNER)
+    caller = FactoryCaller(ALICE, entity, LEVEL_MANAGE)
+    ticket = tickets.create_ticket(runtime, caller, title="Ship a change")["id"]
+    runtime.tickets.append_event(
+        project,
+        ticket,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "pull_request", "url": ticket_url},
+    )
+    tickets.update_ticket(runtime, caller, ticket, stage_id="done")
+    base = f"/v1/projects/{project}/factory/beta/merged-prs"
+    assert (await client.post(base + "/refresh")).json()["complete"] is True
+    stored = runtime.beta.list_docs(project, "merged_prs")
+    owner = (await client.get(base)).json()
+    assert {row["session_id"] for row in owner["items"]} == {session_only, ticket_backed}
+    assert owner["unreadable"] == 0
+
+    with recorded_statements(db_uri) as statements:
+        response = await client.get(base, headers=bob)
+    assert response.status_code == 200
+    viewer = response.json()
+    expected = (
+        [{**row, "session_id": None} for row in owner["items"] if row["url"] == ticket_url]
+        if mode == "restricted_read_only"
+        else owner["items"]
+    )
+    assert viewer == {**owner, "items": expected}
+    grant_reads = [
+        statement
+        for statement in statements
+        if "SELECT" in statement and "FROM session_permissions" in statement
+    ]
+    assert len(grant_reads) == 1
+    assert " IN (" in grant_reads[0]
+    # A withheld row leaves a short page, with the physical document's cursor.
+    pages = []
+    cursor = None
+    while True:
+        params = {"limit": "1"}
+        if cursor is not None:
+            params["after"] = cursor
+        page = (await client.get(base, headers=bob, params=params)).json()
+        assert page["unreadable"] == 0
+        pages.extend(page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == expected
+    # A direct session grant still permits reading a home-directory session.
+    permissions.grant(BOB, session_only, LEVEL_READ)
+    granted = (await client.get(base, headers=bob)).json()
+    assert next(row for row in granted["items"] if row["url"] == URL)["session_id"] == session_only
+    # Reading and redaction do not rewrite the shared cached documents.
+    assert runtime.beta.list_docs(project, "merged_prs") == stored
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("damaged_reader", ["merged", "marker"])
 async def test_pr_metrics_reads_filter_damaged_payloads(make: Any, damaged_reader: str) -> None:
     from omnigent.factory.beta.pr_metrics import pr_key

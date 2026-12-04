@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, seal
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.entities import ResolvedAccess
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -51,7 +52,8 @@ from omnigent.factory.beta.store import (
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import DONE, project_stages
 from omnigent.git_providers import EnvInstances, provider, resolve_pr_url
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
+from omnigent.server.permissions import resolved_allows
 from omnigent.server.session_pull_requests import open_store
 from omnigent.stores.session_pull_request_store import (
     _RELATIONSHIP_RANK,
@@ -504,6 +506,51 @@ def record_tool(call: "BetaToolCall") -> str:
     return f"Recorded line counts for {count} commits."
 
 
+def _readable_sessions(request: Request, user_id: str | None, session_ids: set[str]) -> set[str]:
+    """Resolve a page's session read access with one batched grant lookup."""
+    permissions = request.app.state.permission_store
+    if permissions is None or not session_ids:
+        return session_ids
+    if user_id is not None and effective_admin(permissions.is_admin(user_id)):
+        return session_ids
+    runtime = request.app.state.factory
+    conversations = runtime.conversation_store
+    if conversations is None:
+        return set()
+    sessions = conversations.get_conversations(list(session_ids))
+    # Sub-agents inherit their root session's access, as the session routes do.
+    roots = {session.root_conversation_id for session in sessions.values()}
+    missing = roots - sessions.keys()
+    if missing:
+        sessions.update(conversations.get_conversations(list(missing)))
+    grants = permissions.list_for_sessions(list(roots))
+    readable: set[str] = set()
+    remaining = []
+    for root in roots:
+        if root not in sessions:
+            continue
+        levels = {grant.user_id: grant.level for grant in grants.get(root, [])}
+        access = ResolvedAccess(
+            False,
+            levels.get(user_id) if user_id is not None else None,
+            levels.get(RESERVED_USER_PUBLIC),
+        )
+        if resolved_allows(access, LEVEL_READ):
+            readable.add(root)
+        else:
+            remaining.append(sessions[root])
+    readable.update(
+        session_id
+        for session_id, level in runtime.session_levels(user_id, remaining).items()
+        if level >= LEVEL_READ
+    )
+    return {
+        session_id
+        for session_id in session_ids
+        if session_id in sessions and sessions[session_id].root_conversation_id in readable
+    }
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Mount JSON reads for viewers and rebuilds and reports for editors."""
     path = "/v1/projects/{project_id}/factory/beta"
@@ -532,11 +579,23 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 ):
                     status["complete"] = False
             items = [item for doc in page.items if (item := _merged_pr(doc)) is not None]
+            unreadable = page.unreadable + len(page.items) - len(items)
+            readable = _readable_sessions(
+                request,
+                caller.user_id,
+                {item["session_id"] for item in items if item["session_id"]},
+            )
+            visible = []
+            for item in items:
+                if item["session_id"] is None or item["session_id"] in readable:
+                    visible.append(item)
+                elif item["ticket_count"]:
+                    visible.append({**item, "session_id": None})
             return {
-                "items": items,
+                "items": visible,
                 "next_cursor": page.next_cursor,
                 "refresh": status,
-                "unreadable": page.unreadable + len(page.items) - len(items),
+                "unreadable": unreadable,
             }
 
         return await asyncio.to_thread(read)
