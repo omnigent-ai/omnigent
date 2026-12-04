@@ -226,7 +226,7 @@ def require_orchestration_source(
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     source = require_private_bound_source(request, user_id, conversations, permissions)
     if target_id is not None:
-        from omnigent.factory.beta.slack_forwarding import MANAGER_TARGET_LABEL
+        from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
         if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
             raise OmnigentError(
@@ -242,7 +242,9 @@ def require_orchestration_source(
     return source
 
 
-def orchestration_message(source_id: str, message: object) -> SessionStartupInput:
+def orchestration_message(
+    source_id: str, message: object, *, context: str | None = None
+) -> SessionStartupInput:
     """Build a text-only task with a display label, not proof of message origin."""
     if (
         not isinstance(message, str)
@@ -253,6 +255,10 @@ def orchestration_message(source_id: str, message: object) -> SessionStartupInpu
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    if context is not None:
+        from omnigent.factory.session_messaging import forwarded_message
+
+        message = forwarded_message(context, message)
     return SessionStartupInput(
         type="message",
         data={
@@ -264,9 +270,11 @@ def orchestration_message(source_id: str, message: object) -> SessionStartupInpu
     )
 
 
-def peer_message_context(state: Any, source: Conversation, target_id: str) -> str | None:
+def peer_message_context(
+    state: Any, source: Conversation, target_id: str, *, input_available: bool = True
+) -> str | None:
     """Apply the associated manager's restriction after ordinary source verification."""
-    from omnigent.factory.beta.slack_forwarding import MANAGER_TARGET_LABEL, forwarding_context
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
         not state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION)
@@ -279,6 +287,7 @@ def peer_message_context(state: Any, source: Conversation, target_id: str) -> st
         getattr(state, "scheduled_task_store", None),
         source,
         target_id,
+        input_available=input_available,
     )
 
 
@@ -289,7 +298,7 @@ def resolve_manager_router_alias(
     permissions: PermissionStore | None,
 ) -> str:
     """Resolve the messaging alias only for a verified, associated private manager."""
-    from omnigent.factory.beta.slack_forwarding import forwarding_destination
+    from omnigent.factory.session_messaging import forwarding_destination
 
     if not peer_session_messaging_enabled(request.app.state.feature_flags):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)

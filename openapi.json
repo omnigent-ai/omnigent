@@ -15801,17 +15801,6 @@
             "title": "Background Titles Enabled",
             "type": "boolean"
           },
-          "factory_forwarding_source_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Factory Forwarding Source Id"
-          },
           "model_override": {
             "anyOf": [
               {

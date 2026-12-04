@@ -152,7 +152,6 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
-    factory_forwarding_source_id: str | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -268,7 +267,6 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
-        factory_forwarding_source_id: str | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -311,7 +309,6 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
-                    factory_forwarding_source_id=factory_forwarding_source_id,
                 )
             }
         )
@@ -855,9 +852,6 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
-                factory_forwarding_source_id=options.factory_forwarding_source_id
-                if options
-                else None,
             )
             event = SessionEventInput(
                 type=item.type,

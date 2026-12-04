@@ -1642,26 +1642,6 @@ def register_events_routes(
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
         forwarding_source_id: str | None = None
-        if isinstance(request, StartupInputContext) and request.factory_forwarding_source_id:
-            from omnigent.server.session_orchestration import (
-                require_owned_session,
-            )
-
-            if not user_id or permission_store is None:
-                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
-            saved_source = await asyncio.to_thread(
-                require_owned_session,
-                request.factory_forwarding_source_id,
-                user_id,
-                conversation_store,
-                permission_store,
-                private=True,
-            )
-            context = await asyncio.to_thread(
-                peer_message_context, request.app.state, saved_source, session_id
-            )
-            if context is None:
-                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -1693,24 +1673,16 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
-            from omnigent.factory.beta.slack_forwarding import forwarded_message
             from omnigent.server.session_orchestration import (
                 orchestration_message,
             )
 
-            # Validate the input before adding the trusted server envelope.
-            body = orchestration_message(source.id, body.data.get("message"))
             context = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
             if context is not None:
                 forwarding_source_id = source.id
-                body.data["content"] = [
-                    {
-                        "type": "input_text",
-                        "text": forwarded_message(context, body.data["content"][0]["text"]),
-                    }
-                ]
+            body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -2000,12 +1972,34 @@ def register_events_routes(
             )
         )
 
+        async def refuse_forwarding_unavailable() -> None:
+            # Refuse before persisting: older startup drainers cannot revalidate Slack.
+            if forwarding_source_id is not None:
+                current_source = await asyncio.to_thread(
+                    require_orchestration_source,
+                    cast(Request, request),
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                    target_id=session_id,
+                    manager_alias=manager_alias,
+                )
+                await asyncio.to_thread(
+                    peer_message_context,
+                    request.app.state,
+                    current_source,
+                    session_id,
+                    input_available=False,
+                )
+                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+
         async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
                 return None
             if not await startup.accepts(current, request.app):
                 return None
+            await refuse_forwarding_unavailable()
             if peer_message:
                 current_source = await asyncio.to_thread(
                     require_orchestration_source,
@@ -2027,7 +2021,6 @@ def register_events_routes(
                 user_id=user_id,
                 headers=request.headers,
                 first=False,
-                factory_forwarding_source_id=forwarding_source_id,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -3550,6 +3543,20 @@ def register_events_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 ) from exc
             return {"queued": True, "item_id": body.data["call_id"]}
+        if forwarding_source_id is not None:
+            forwarding_client = await _get_runner_client(session_id, runner_router)
+            if forwarding_client is None:
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
+                await refuse_forwarding_unavailable()
+            forwarding_initializer = getattr(request.app.state, "runner_session_initializer", None)
+            if (
+                _is_native_terminal_session(conv)
+                and forwarding_initializer is not None
+                and not forwarding_initializer.is_initialized(conv, forwarding_client)
+            ):
+                await refuse_forwarding_unavailable()
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
         # that case the session-init handshake may still be racing the first
@@ -3557,12 +3564,16 @@ def register_events_routes(
         # a replacement.
         _runner_needs_session_init = False
         # Item event (message, function_call_output, etc.).
-        if conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
-            session_id=session_id,
-            conv=conv,
-            app_state=request.app.state,
-            conversation_store=conversation_store,
-            request=request,
+        if (
+            forwarding_source_id is None
+            and conv.host_id is not None
+            and await _maybe_wake_stale_resumable_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=request.app.state,
+                conversation_store=conversation_store,
+                request=request,
+            )
         ):
             # A resumable managed wake may have re-launched the runner and
             # updated liveness while this handler was holding an old row.
@@ -3575,6 +3586,8 @@ def register_events_routes(
             conv = conv_after_wake
             _runner_needs_session_init = True
         runner_client = await _get_runner_client(session_id, runner_router)
+        if runner_client is None:
+            await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)

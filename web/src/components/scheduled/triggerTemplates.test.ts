@@ -1411,9 +1411,10 @@ describe("trigger header", () => {
   it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
     const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
     const saved = config("slack", { factoryTarget });
-    const prompt = encodeTriggerPrompt(saved, CTX);
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, pollingIntervalMinutes: 240 });
     expect(decodeTriggerPrompt(prompt)).toEqual(saved);
     const body = stripTriggerHeader(prompt);
+    expect(body).toContain("On the first run, use 240 minutes ago.");
     expect(body).not.toContain("sys_session_create");
     expect(body).toContain('session_id "lead"');
     expect(body).not.toContain("sys_project_identity_list");
@@ -1433,10 +1434,14 @@ describe("trigger header", () => {
   });
 
   it("rejects a malformed Factory destination or one on a non-Slack template", () => {
-    for (const source of ["slack", "jira"] as const) {
+    for (const [source, projectId] of [
+      ["slack", "invalid"],
+      ["jira", "invalid"],
+      ["jira", "a".repeat(32)],
+    ] as const) {
       const prompt = encodeTriggerPrompt(
         config(source, {
-          factoryTarget: { projectId: "invalid", bindingId: "b".repeat(32) },
+          factoryTarget: { projectId, bindingId: "b".repeat(32) },
         }),
         CTX,
       );

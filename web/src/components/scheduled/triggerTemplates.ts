@@ -2082,6 +2082,9 @@ function slackThreadRepliesStep(shared: boolean, messageMaxChars: number, factor
 
 function renderFactorySlackPrompt(fields: TriggerFields, ctx: TriggerPromptContext): string {
   const target = fields.factoryTarget!;
+  const initialLookbackMinutes = Math.max(60, ctx.pollingIntervalMinutes ?? 60);
+  const initialLookback =
+    initialLookbackMinutes === 60 ? "one hour" : `${initialLookbackMinutes} minutes`;
   const text = sourceText("slack", fields, true);
   const budget = ctx.messageMaxChars ?? SESSION_MESSAGE_MAX_CHARS;
   return [
@@ -2089,7 +2092,7 @@ function renderFactorySlackPrompt(fields: TriggerFields, ctx: TriggerPromptConte
     text.watch(),
     `This manager belongs to project ${target.projectId}, binding ${target.bindingId}. The server validates this association. Never start a task session, router, Lead or per-thread worker. Never forward to any other session.`,
     "Each run:",
-    `1. Read your latest reply's CHECKED_THROUGH, DELIVERY_PENDING, Slack IDs: and Slack threads: lines and your own prior sends. Note the current time before any search. On the first run, use one hour ago. Load the Slack history tools, sys_session_get_info, sys_session_get_history and sys_session_message together if tools load on demand. If messaging or Slack access is unavailable, stop and report it without advancing the watermark.`,
+    `1. Read your latest reply's CHECKED_THROUGH, DELIVERY_PENDING, Slack IDs: and Slack threads: lines and your own prior sends. Note the current time before any search. On the first run, use ${initialLookback} ago. Load the Slack history tools, sys_session_get_info, sys_session_get_history and sys_session_message together if tools load on demand. If messaging or Slack access is unavailable, stop and report it without advancing the watermark.`,
     `2. Send only through sys_session_message with session_id "lead" ("orchestrator" is the same alias). The server checks this manager's association and resolves the live router at each delivery. Never look up identities or discover a router session ID. If no live router exists, keep the check time and thread watermarks before the refused messages, report factory_router_unavailable, and retry on later polls for up to ${FOLLOWED_SLACK_THREAD_HOURS} hours from each message's timestamp, then drop it and report the code. Never start the Lead.`,
     `3. ${text.search()} Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Resolve the Omnigent bot's canonical user ID through the Slack directory; auth.test identifies your account, not the bot. If bot identity cannot be verified, forward nothing and keep the watermark. Plain @omni text is not a mention. Ignore bot/system/Omnigent-attributed messages. A follow-up in an already tracked thread need not mention the bot again.`,
     `4. Check your own earlier replies and calls for each title "Slack <channel> <message ts>". Read your own session history with sys_session_get_history if needed, using your session ID from sys_session_get_info; never read or resolve a router session by ID. Only accepted or uncertain sends count as handled; a refused call never marks a message as handled. Never resend an accepted or uncertain send, even when the latest history no longer contains it: your own calls remain the record. This history dedupe is best effort.`,

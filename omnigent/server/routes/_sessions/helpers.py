@@ -11821,7 +11821,7 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
-    from omnigent.factory.beta.slack_forwarding import MANAGER_TARGET_LABEL
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
         raise OmnigentError(

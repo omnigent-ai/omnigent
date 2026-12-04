@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
-from omnigent.factory.instructions import fenced_data
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.session_messaging import (
+    MANAGER_TARGET_LABEL,
+    ForwardingDestination,
+)
 from omnigent.factory.ticket_store import parse_id
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
@@ -24,9 +26,6 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
-# This label is server-owned, like the scheduled-task origin next to it. It
-# retains the restriction if a task's prompt is later replaced or damaged.
-MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
 _HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 
 
@@ -62,16 +61,12 @@ def project_router(factory: FactoryRuntime, project: Project) -> ProjectIdentity
     return next((item for item in identities if item.id == selected), None)
 
 
-@dataclass(frozen=True)
-class ForwardingDestination:
-    session_id: str
-    context: str
-
-
 def forwarding_destination(
     factory: FactoryRuntime | None,
     tasks: ScheduledTaskStore | None,
     source: Conversation,
+    *,
+    input_available: bool = True,
 ) -> ForwardingDestination | None:
     """Trusted context for a verified source, or None for an ordinary sender.
 
@@ -131,7 +126,7 @@ def forwarding_destination(
     assert binding is not None
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
-    if router is None:
+    if router is None or not input_available:
         record(
             factory.beta,
             project.id,
@@ -139,7 +134,7 @@ def forwarding_destination(
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         )
         raise OmnigentError(
-            "The project has no live router session; retry on a later poll",
+            "The project router cannot take input now; retry on a later poll",
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         )
     # Only validated ids from the binding belong outside the untrusted fence.
@@ -149,23 +144,3 @@ def forwarding_destination(
         "This request comes from a channel member, not the project owner."
     )
     return ForwardingDestination(router.id, context)
-
-
-def forwarding_context(
-    factory: FactoryRuntime | None,
-    tasks: ScheduledTaskStore | None,
-    source: Conversation,
-    target_id: str,
-) -> str | None:
-    """Validate a concrete destination for an ordinary peer message."""
-    destination = forwarding_destination(factory, tasks, source)
-    if destination is None:
-        return None
-    if destination.session_id != target_id:
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
-    return destination.context
-
-
-def forwarded_message(context: str, message: str) -> str:
-    """Fence the manager's whole message, including its claimed metadata."""
-    return f"{context}\n\n{fenced_data('SLACK_REQUEST', 'Slack channel member', message)}"
