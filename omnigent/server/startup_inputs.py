@@ -1078,13 +1078,17 @@ class ManagedStartupInputs:
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True
     ) -> None:
-        """Record a startup failure in the transcript and, by default, the session's status."""
-        from omnigent.server.routes.sessions import _publish_sandbox_status, _publish_status
+        """Record and broadcast a startup failure, and by default fail the session."""
+        from omnigent.server.routes.sessions import (
+            _publish_external_conversation_item,
+            _publish_sandbox_status,
+            _publish_status,
+        )
 
         if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
             return
 
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             self.conversations.append,
             session_id,
             [
@@ -1100,6 +1104,9 @@ class ManagedStartupInputs:
                 )
             ],
         )
+        for item in persisted:
+            if not item.deduplicated:
+                _publish_external_conversation_item(session_id, item)
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
