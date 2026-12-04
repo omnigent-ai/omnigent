@@ -173,6 +173,7 @@ it("Tab falls through with nothing highlighted", () => {
   const { view, setText } = stage();
   const event = key("Tab");
   expect(view.result.current.handleKey(event, intent)).toBe(false);
+  expect(event.preventDefault).not.toHaveBeenCalled();
   expect(setText).not.toHaveBeenCalled();
 });
 

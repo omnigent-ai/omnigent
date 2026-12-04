@@ -4558,9 +4558,10 @@ function ComposerImpl(
     )
       return;
 
-    // Bare "/model" opens the inline list; a draft already reading "/model " (list open,
-    // Esc'd, caret moved or selected) falls through to the existing bare-command handling.
-    if (cmd === "/model" && parts.length === 1 && modelListAvailable && value !== "/model ") {
+    // Bare "/model" opens the inline list; a draft already expanded to "/model " (any
+    // case — list open, Esc'd, caret moved or selected) falls through to the existing
+    // bare-command handling.
+    if (cmd === "/model" && parts.length === 1 && modelListAvailable && !/\s$/.test(value)) {
       dirtyRef.current = true;
       setValue("/model ");
       setCommandError(null);

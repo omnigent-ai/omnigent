@@ -7158,30 +7158,30 @@ describe("Composer placeholder", () => {
 // A pending elicitation parks the agent's turn server-side on the verdict
 // Future — a message posted then just sits queued and unread until the card
 // is answered. These tests pin the composer lock that surfaces that state.
-describe("Composer pending elicitation", () => {
-  /**
-   * A real ElicitationBlock (no mocks) matching the shape the BlockStream
-   * reducer emits for `response.elicitation_request` — the same blocks the
-   * composer's pending-elicitation selector scans.
-   */
-  function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
-    return {
-      type: "elicitation",
-      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
-      elicitationId: "elic_1",
-      targetSessionId: null,
-      message: "Allow shell command?",
-      phase: "tool_call",
-      policyName: "ask-before-shell",
-      contentPreview: "{}",
-      requestedSchema: {},
-      url: null,
-      status: "pending",
-      response: null,
-      ...overrides,
-    };
-  }
+/**
+ * A real ElicitationBlock (no mocks) matching the shape the BlockStream reducer
+ * emits for `response.elicitation_request` — the same blocks the composer's
+ * pending-elicitation selector scans.
+ */
+function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
+  return {
+    type: "elicitation",
+    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
+    elicitationId: "elic_1",
+    targetSessionId: null,
+    message: "Allow shell command?",
+    phase: "tool_call",
+    policyName: "ask-before-shell",
+    contentPreview: "{}",
+    requestedSchema: {},
+    url: null,
+    status: "pending",
+    response: null,
+    ...overrides,
+  };
+}
 
+describe("Composer pending elicitation", () => {
   beforeEach(() => {
     setComposerState({ conversationId: "conv_test", skills: [] });
   });
@@ -11713,31 +11713,24 @@ describe("Composer /model list in the CodeMirror editor", () => {
   ] as const)("%s keeps the /model list closed", async (_name, pendingApproval) => {
     const onSend = vi.fn();
     const submitApproval = vi.fn().mockResolvedValue(undefined);
-    const elicitation: ElicitationBlock = {
-      type: "elicitation",
-      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
-      elicitationId: "elic_1",
-      targetSessionId: null,
-      message: "Allow shell command?",
-      phase: "tool_call",
-      policyName: "ask-before-shell",
-      contentPreview: "{}",
-      requestedSchema: {},
-      url: null,
-      status: "pending",
-      response: null,
-    };
     const store: Parameters<typeof setComposerState>[0] = pendingApproval
-      ? { blocks: [elicitation], submitApproval }
+      ? { blocks: [elicitationBlock()], submitApproval }
       : {};
-    const { editor } = await renderModelComposer(
+    const { editor, setModel } = await renderModelComposer(
       pendingApproval ? { onSend } : { onSend, sendDisabledReason: "Waiting for the runner" },
       store,
     );
-    type(editor, "/model ");
+    type(editor, "/model");
     expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    const form = editor.closest("form");
+    if (form === null) throw new Error("composer form missing");
+    fireEvent.submit(form);
+    // Submit stays blocked: nothing runs, and the draft is not rewritten.
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(setModel).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
     expect(submitApproval).not.toHaveBeenCalled();
+    expect(composerTargetOf(editor)?.value).not.toBe("/model ");
   });
 
   it("Esc closes the list until the draft changes", async () => {
@@ -11913,13 +11906,18 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(composerTargetOf(editor)?.value).toBe("");
   });
 
-  it.each(["Enter", "Send"] as const)(
-    "%s on an Esc-dismissed bare /model runs today's bare-command behaviour",
-    async (way) => {
+  it.each([
+    ["Enter", "/model", true],
+    ["Send", "/model", true],
+    ["Enter", "/MODEL ", false],
+    ["Send", "/MODEL ", false],
+  ] as const)(
+    "%s on an Esc-dismissed %s draft runs today's bare-command behaviour",
+    async (way, typed, expandFirst) => {
       const onSend = vi.fn();
       const { editor } = await renderModelComposer({ onSend });
-      type(editor, "/model");
-      fireEvent.keyDown(editor, { key: "Enter" });
+      type(editor, typed);
+      if (expandFirst) fireEvent.keyDown(editor, { key: "Enter" });
       await screen.findByTestId("slash-model-menu");
       fireEvent.keyDown(editor, { key: "Escape" });
       expect(screen.queryByTestId("slash-model-menu")).toBeNull();
