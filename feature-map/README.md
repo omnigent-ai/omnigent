@@ -255,7 +255,7 @@ map an area, remove it here in the same change.
   mapped; credential configuration and the other commands remain unmapped)
 - Install lifecycle: `omnigent upgrade`, `omnigent update`, `omnigent uninstall`
 - Other running-agent and server workflows: `omnigent run` (local/native modes),
-  `omnigent start`, `omnigent stop`,
+  `omnigent start`, `omnigent stop`, `omnigent https`,
   `omnigent server`, `omnigent attach`, `omnigent resume`, `omnigent session`,
   `omnigent import`
 - Bundled agents and the Copilot harness: `omnigent polly`, `omnigent debby`,
