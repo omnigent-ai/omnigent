@@ -1397,7 +1397,7 @@ def register_events_routes(
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            result = await _post_event_impl(
+            return await _post_event_impl(
                 request,
                 session_id,
                 body,
@@ -1405,18 +1405,6 @@ def register_events_routes(
                 scope_checked=True,
                 manager_alias=manager_alias,
             )
-            replay = getattr(request.state, "routing_replay", None)
-            if replay is not None:
-                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
-
-                await asyncio.to_thread(
-                    conversation_store.replace_label_if,
-                    replay[0],
-                    TURN_ROUTING_REPLAY_LABEL,
-                    expected=replay[1],
-                    value=None,
-                )
-            return result
 
     router.include_router(event_router)
 
@@ -1719,7 +1707,18 @@ def register_events_routes(
                 routing_replay = verified_replay(request, conv, body)
                 if routing_replay is None:
                     raise OmnigentError("Invalid routed prompt replay", code=ErrorCode.FORBIDDEN)
-                request.state.routing_replay = (conv.id, routing_replay)
+                from omnigent.session_level_cap import TURN_ROUTING_REPLAY_LABEL
+
+                # Claim before dispatch so another replica cannot post the same replay.
+                claimed = await asyncio.to_thread(
+                    conversation_store.replace_label_if,
+                    conv.id,
+                    TURN_ROUTING_REPLAY_LABEL,
+                    expected=routing_replay,
+                    value=None,
+                )
+                if not claimed:
+                    raise OmnigentError("Invalid routed prompt replay", code=ErrorCode.FORBIDDEN)
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES
             and body.type not in _STOPPING_EVENT_TYPES
@@ -1832,6 +1831,7 @@ def register_events_routes(
             from omnigent.server.session_orchestration import (
                 orchestration_message,
             )
+
             # The other session runs at its user's own level, so it would act on the
             # capped session's words with more than the cap allows.
             refuse_capped_source(source, "send messages to other sessions")

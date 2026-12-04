@@ -22,6 +22,9 @@ def save_prompt(store: ConversationStore, conv: Conversation, body: SessionEvent
     """Remember a prompt only after the ordinary input path authorizes it."""
     from omnigent.runner.turn_routing import already_routed
 
+    previous = conv.labels.get(TURN_ROUTING_REPLAY_LABEL)
+    if previous is not None:
+        store.replace_label_if(conv.id, TURN_ROUTING_REPLAY_LABEL, expected=previous, value=None)
     content = body.data.get("content")
     if (
         already_routed(conv)

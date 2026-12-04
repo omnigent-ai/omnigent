@@ -1699,15 +1699,19 @@ async def test_a_token_only_child_message_checks_its_parent_only_while_factory_m
         await runner.aclose()
 
 
+@pytest.mark.parametrize("replay_case", ["recovery", "concurrent", "replaced"])
 async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    replay_case: str,
 ) -> None:
+    from threading import Barrier
     from unittest.mock import AsyncMock
 
     from omnigent.runner import turn_routing
+    from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
     from tests.server.routes.test_factory_identity_sessions import NATIVE_AGENT_ID
 
     client = client_for("factory")
@@ -1851,21 +1855,73 @@ async def test_a_capped_sessions_routed_first_prompt_replays_only_to_itself(
                     headers=HEADERS,
                 )
                 assert forged.status_code == 400, forged.text
-            # Recovery calls the real _deliver_prompt with the saved replay record.
-            await turn_routing._recover_pending_replay(
-                source_id,
-                pending=pending,
-                bridge_dir=tmp_path,
-                server_client=agent_client,
-                ready=lambda: True,
-            )
-            event_responses = [r for r in responses if r.request.url.path.endswith("/events")]
-            assert event_responses and event_responses[-1].status_code == 202, [
-                (r.status_code, r.text) for r in event_responses
-            ]
-            await poll_until_async(lambda: delivered_prompts() == delivered_before_replay + 1)
-            assert "Replay this first prompt" in json.dumps(forwarded[-1])
-            assert turn_routing.read_pending_replay(tmp_path) is None
+            if replay_case == "concurrent":
+                barrier = Barrier(2, timeout=10)
+                replace_label_if = SqlAlchemyConversationStore.replace_label_if
+
+                def claim_together(
+                    self: Any, conversation_id: str, key: str, **kwargs: Any
+                ) -> bool:
+                    if key == TURN_ROUTING_REPLAY_LABEL and kwargs.get("value") is None:
+                        barrier.wait()
+                    return replace_label_if(self, conversation_id, key, **kwargs)
+
+                with monkeypatch.context() as concurrent:
+                    concurrent.setattr(
+                        SqlAlchemyConversationStore, "replace_label_if", claim_together
+                    )
+                    results = await asyncio.gather(
+                        *(
+                            turn_routing._deliver_prompt(
+                                source_id,
+                                prompt="Replay this first prompt",
+                                server_client=agent_client,
+                                model="routed-model",
+                                replay_id=verdict.replay_id,
+                            )
+                            for _ in range(2)
+                        )
+                    )
+                assert sorted(results) == [False, True]
+                event_responses = [r for r in responses if r.request.url.path.endswith("/events")]
+                assert sorted(r.status_code for r in event_responses[-2:]) == [202, 403]
+                await poll_until_async(lambda: delivered_prompts() == delivered_before_replay + 1)
+            elif replay_case == "replaced":
+                # Real routing stamps this label; later input must still revoke its grant.
+                store.set_labels(source_id, {ROUTING_DECISION_LABEL_KEY: "routed"})
+                replacement = await client.post(
+                    f"/v1/sessions/{source_id}/events",
+                    headers=HEADERS,
+                    json=_message("A newer accepted prompt"),
+                )
+                assert replacement.status_code == 202, replacement.text
+                assert not await turn_routing._deliver_prompt(
+                    source_id,
+                    prompt="Replay this first prompt",
+                    server_client=agent_client,
+                    model="routed-model",
+                    replay_id=verdict.replay_id,
+                )
+                assert responses[-1].status_code == 403
+                await poll_until_async(lambda: "A newer accepted prompt" in json.dumps(forwarded))
+                assert delivered_prompts() == delivered_before_replay
+                assert TURN_ROUTING_REPLAY_LABEL not in store.get_conversation(source_id).labels
+            else:
+                # Recovery calls the real _deliver_prompt with the saved replay record.
+                await turn_routing._recover_pending_replay(
+                    source_id,
+                    pending=pending,
+                    bridge_dir=tmp_path,
+                    server_client=agent_client,
+                    ready=lambda: True,
+                )
+                event_responses = [r for r in responses if r.request.url.path.endswith("/events")]
+                assert event_responses and event_responses[-1].status_code == 202, [
+                    (r.status_code, r.text) for r in event_responses
+                ]
+                await poll_until_async(lambda: delivered_prompts() == delivered_before_replay + 1)
+                assert "Replay this first prompt" in json.dumps(forwarded[-1])
+                assert turn_routing.read_pending_replay(tmp_path) is None
             assert _cap_label(db_uri, source_id) == str(LEVEL_READ)
             assert _cap_label(db_uri, higher_id) == str(LEVEL_EDIT)
             for destination in (source_id, _session_of(peer)[0], _session_of(independent)[0]):
