@@ -2062,6 +2062,20 @@ class SqlAlchemyBetaFactoryStore:
                 session.execute(
                     update(docs).where(*scope, docs.doc_key.in_(renew)).values(expires_day=renewed)
                 )
+                session.execute(
+                    update(docs)
+                    .where(
+                        tuple_(docs.workspace_id, docs.project_id, docs.kind, docs.doc_key).in_(
+                            [
+                                (workspace, WORKSPACE_SCOPE, COUNTER_KIND_CODE, key)
+                                for key in (claim.code.to_bytes(2, "big"), _TOTAL_KEY)
+                            ]
+                        ),
+                        or_(docs.expires_day.is_(None), docs.expires_day < renewed),
+                    )
+                    .values(expires_day=renewed)
+                    .execution_options(synchronize_session=False)
+                )
             return PurgeBatch(released, len(rows), cursor)
 
         try:

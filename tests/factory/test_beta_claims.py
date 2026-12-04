@@ -421,6 +421,17 @@ def test_damaged_workspace_counters_do_not_stop_claim_renewals(
     assert queue_states and all(state["claims_complete"] for state in queue_states)
     for workspace in (4, 9):
         assert _expiry(db_uri, "C0HELD", workspace) == day_of(clock.now) + CLAIM_TTL_DAYS
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = connection.execute(
+            sa.select(
+                docs.workspace_id, sa.type_coerce(docs.payload, sa.LargeBinary), docs.expires_day
+            ).where(docs.project_id == WORKSPACE_SCOPE, docs.kind == COUNTER_KIND_CODE)
+        ).all()
+    assert len(rows) == 4
+    assert all(row.expires_day == day_of(clock.now) + CLAIM_TTL_DAYS for row in rows)
+    assert all(
+        row[1] == b"\x01\x00not a compression frame" for row in rows if row.workspace_id == 4
+    )
 
 
 @pytest.mark.parametrize("down", [None, "decrypt", "encrypt", "create", "enter"])
@@ -669,7 +680,7 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     assert _expiry(db_uri, "C0LIVE") == written + 1 and _expiry(db_uri, "C0VAGUE") == written
     counters = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
     assert len(counters) == 2
-    assert all(row == ({"v": 1, "n": 2}, written) for row in counters.values())
+    assert all(row == ({"v": 1, "n": 2}, written + 1) for row in counters.values())
     clock.now += (CLAIM_TTL_DAYS + 5) * 86_400
     assert _sweep(store) == 0 and run_purge(store, holder="worker") == 1
     assert list(_claims(store)) == ["C0LIVE"]
@@ -679,6 +690,60 @@ def test_the_sweep_renews_held_claims_and_releases_those_whose_holder_is_gone(
     assert run_purge(store, holder="worker") == 1
     assert run_purge(store, holder="worker") == 2
     assert _claims(store) == {} and _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == 0
+
+
+@pytest.mark.parametrize("mixed_expiry", [False, True])
+def test_renewed_claims_keep_counters_out_of_the_purge_expiry_range(
+    db_uri: str,
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    mixed_expiry: bool,
+) -> None:
+    _live(db_uri, project)
+    _link(store, project, uuid.uuid4().hex, "C0HELD")
+    started = clock.now
+    later = day_of(started) + 200
+    docs = SqlBetaFactoryDoc
+    counters = (
+        docs.workspace_id == 0,
+        docs.project_id == WORKSPACE_SCOPE,
+        docs.kind == COUNTER_KIND_CODE,
+    )
+    if mixed_expiry:
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(sa.update(docs).where(*counters).values(expires_day=None))
+            connection.execute(
+                sa.update(docs)
+                .where(*counters, docs.doc_key == beta_store._TOTAL_KEY)
+                .values(expires_day=later)
+            )
+    for elapsed in (1, 29, 31, 61):
+        clock.now = started + elapsed * 86_400
+        assert _sweep(store) == 0
+        today = day_of(clock.now)
+        assert _expiry(db_uri, "C0HELD") == today + CLAIM_TTL_DAYS
+        stored = _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE)
+        assert len(stored) == 2
+        assert all(
+            expiry is not None and expiry >= today + CLAIM_TTL_DAYS
+            for _, expiry in stored.values()
+        )
+        if mixed_expiry:
+            assert stored[beta_store._TOTAL_KEY][1] == later
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.execute(
+                    sa.select(docs.doc_key).where(*counters, docs.expires_day < today)
+                ).all()
+                == []
+            )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(sa.delete(docs).where(*counters))
+    clock.now += 86_400
+    assert _sweep(store) == 0
+    assert _expiry(db_uri, "C0HELD") == day_of(clock.now) + CLAIM_TTL_DAYS
+    assert _docs(db_uri, WORKSPACE_SCOPE, COUNTER_KIND_CODE) == {}
 
 
 def test_workspace_counters_expire_after_the_last_claim(
