@@ -19,10 +19,9 @@ two parametrized methods driven by :data:`_UNIFORM_INTERRUPT` /
 ``POST /api/session/{id}/interrupt``) keep dedicated methods; claude stop is likewise
 special-cased and codex/pi alias stop to their interrupt handler.
 
-Coverage note: antigravity-native has no handler here and :meth:`interrupt` /
-:meth:`stop` return ``None`` for it, so the caller falls through to the
-in-process turn cancel. opencode-native interrupts through its server's
-``POST /api/session/{id}/interrupt`` and aliases stop to interrupt.
+Antigravity interrupts a running foreground cascade through its native RPC. Its
+stop operation still falls through to the in-process cancel. OpenCode aliases
+stop to interrupt.
 """
 
 from __future__ import annotations
@@ -42,6 +41,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.native.orchestration import (
     _cancel_auto_forwarder_task,
     _claude_native_bridge_id_for_session,
+    _session_labels_for_runner_spawn,
 )
 from omnigent.runner.resource_registry import (
     _STATUS_EMITTING_TERMINAL_ROLES,
@@ -374,7 +374,7 @@ class NativeInterruptRunner:
 
         :returns: A response when this harness has an interrupt handler, else
             ``None`` so the caller falls through to the in-process turn cancel
-            (antigravity).
+            for harnesses without native interrupt support.
         """
         agent = native_coding_agent_for_harness(harness_name)
         if agent is None:
@@ -384,6 +384,8 @@ class NativeInterruptRunner:
             return await self._claude_interrupt(conv_id)
         if key == "codex":
             return await self._codex_interrupt(conv_id)
+        if key == "antigravity":
+            return await self._antigravity_interrupt(conv_id)
         if key == "opencode":
             return await self._opencode_interrupt(conv_id)
         spec = _UNIFORM_INTERRUPT.get(key)
@@ -879,6 +881,32 @@ class NativeInterruptRunner:
             # Only MCP startup was stopped; a message not yet submitted is the runner's to cancel.
             return None
         self._defer_parent_wake_after_native_interrupt(conv_id)
+        return Response(status_code=204)
+
+    async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
+        from omnigent.harnesses.antigravity_native.bridge import (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+        )
+        from omnigent.inner.antigravity_native_executor import interrupt_active_cascade
+
+        labels = await _session_labels_for_runner_spawn(
+            server_client=self._server_client, session_id=conv_id
+        )
+        bridge_dir = bridge_dir_for_bridge_id(
+            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+        )
+        accepted = await asyncio.to_thread(interrupt_active_cascade, bridge_dir, conv_id)
+        if accepted is None:
+            return None  # Native launch is still the in-process turn's responsibility.
+        if not accepted:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "antigravity_native_interrupt_unconfirmed",
+                    "detail": "Could not interrupt a running Antigravity turn for this session.",
+                },
+            )
         return Response(status_code=204)
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:

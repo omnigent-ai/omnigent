@@ -141,12 +141,41 @@ def test_native_cancel_capability_follows_stop_registry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["antigravity-native", "claude-sdk", None])
+@pytest.mark.parametrize("harness", ["claude-sdk", None])
 async def test_no_handler_harnesses_return_none(harness: str | None) -> None:
     """Harnesses without an interrupt/stop handler return None (caller falls through)."""
     runner, _ = _make_runner()
     assert await runner.interrupt(harness, "conv_x") is None
     assert await runner.stop(harness, "conv_x") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("accepted", "status"), [(True, 204), (False, 409), (None, None)])
+async def test_antigravity_interrupt_routes_through_the_owned_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+    accepted: bool | None,
+    status: int | None,
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+    from omnigent.inner import antigravity_native_executor
+    from omnigent.runner.native import interrupt as interrupt_mod
+
+    labels = {bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "shared-bridge"}
+    monkeypatch.setattr(
+        interrupt_mod, "_session_labels_for_runner_spawn", AsyncMock(return_value=labels)
+    )
+    observed = []
+
+    def _cancel(bridge_dir: Path, session_id: str) -> bool | None:
+        observed.append((bridge_dir, session_id))
+        return accepted
+
+    monkeypatch.setattr(antigravity_native_executor, "interrupt_active_cascade", _cancel)
+    runner, _ = _make_runner()
+    response = await runner.interrupt("antigravity-native", "active-session")
+    assert (response.status_code if response is not None else None) == status
+    assert observed == [(bridge.bridge_dir_for_bridge_id("shared-bridge"), "active-session")]
+    assert await runner.stop("antigravity-native", "active-session") is None
 
 
 _OPENCODE_STATE = SimpleNamespace(
