@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.ticket_store import TicketEvent
+    from omnigent.stores.session_pull_request_store import SessionPullRequests
 
 #: Source limits per refresh. Reaching one refuses the rebuild instead of publishing
 #: a count that silently leaves out sources.
@@ -114,7 +115,12 @@ class RefreshStatus(BaseModel):
     complete: bool
     generation: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     refreshed_at: int | None = None
-    count: int | None = Field(default=None, ge=0)
+    count: int | None = Field(
+        default=None,
+        ge=0,
+        description="Project-wide canonical PR total, including session-only rows withheld "
+        "from this reader. Filtering items and session links does not change this aggregate.",
+    )
     skipped_invalid_urls: int | None = Field(
         default=None, ge=0, description="Invalid URL references skipped during this refresh."
     )
@@ -192,6 +198,33 @@ def _ticket_events(
     raise BetaCapError("PR source events per refresh", EVENT_MAX)
 
 
+def _session_items(
+    linked_sessions: dict[str, "SessionPullRequests"], source_url: Callable[[str], str | None]
+) -> dict[str, dict[str, Any]]:
+    """Merge session sources by relationship, first-seen time, then session ID."""
+    items: dict[str, dict[str, Any]] = {}
+    claims: dict[str, tuple[int, float, str]] = {}
+    for session_id, linked in linked_sessions.items():
+        for pr in linked.entries:
+            if pr.state != "MERGED":
+                continue
+            url = source_url(pr.url)
+            if url is None:
+                continue
+            claim = (-_RELATIONSHIP_RANK.get(pr.relationship, 0), pr.first_seen_at, session_id)
+            if url not in claims or claim < claims[url]:
+                claims[url] = claim
+                items[url] = {
+                    "v": 1,
+                    "url": url,
+                    "merged_at": None,
+                    "session_id": session_id,
+                    "ticket_ids": [],
+                    "ticket_count": 0,
+                }
+    return items
+
+
 def derive(
     runtime: "FactoryRuntime", project: "Project", *, diagnostics: dict[str, int] | None = None
 ) -> dict[str, dict[str, Any]]:
@@ -200,7 +233,9 @@ def derive(
     Choose the strongest source globally, then filter for the reader. A session-only
     PR is omitted when its representative is unreadable, even if a weaker readable
     claim exists. A ticket-backed PR remains visible with a null session ID. Reads
-    do not select from a union of readable claims or add disclosure counts.
+    do not select from a union of readable claims. Filtering changes items and session
+    links, not refresh.count: that is the project-wide canonical PR total, including
+    session-only rows withheld from this reader.
     """
     prs = open_store(runtime.conversation_store)
     if prs is None:
@@ -268,26 +303,7 @@ def derive(
         linked_sessions = prs.read_many(session_ids, strict=True)
     except UnreadablePullRequestsError as exc:
         raise BetaStoreError("Session PR sources cannot be read") from exc
-    items: dict[str, dict[str, Any]] = {}
-    claims: dict[str, tuple[int, float, str]] = {}
-    for session_id, linked in linked_sessions.items():
-        for pr in linked.entries:
-            if pr.state != "MERGED":
-                continue
-            url = source_url(pr.url)
-            if url is None:
-                continue
-            claim = (-_RELATIONSHIP_RANK.get(pr.relationship, 0), pr.first_seen_at, session_id)
-            if url not in claims or claim < claims[url]:
-                claims[url] = claim
-                items[url] = {
-                    "v": 1,
-                    "url": url,
-                    "merged_at": None,
-                    "session_id": session_id,
-                    "ticket_ids": [],
-                    "ticket_count": 0,
-                }
+    items = _session_items(linked_sessions, source_url)
 
     done = {
         stage.id
