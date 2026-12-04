@@ -20,6 +20,9 @@ secret. People's own writes are stored as written.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -72,19 +75,31 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.stages import CANCELLED, DONE, Stage, Stages, project_stages
+from omnigent.factory.ticket_outputs import (
+    OUTPUT_EVENT,
+    OUTPUT_URL_MAX_CHARS,
+    linked_pull_requests,
+    output_events,
+)
 from omnigent.factory.ticket_store import (
     EVENT_PAGE_MAX,
+    FILTER_COUNT_LANES_MAX,
+    FILTER_FIELDS,
+    FILTER_NULL,
     HANDOFF_PAYLOAD_KEY,
     RELATED_IDS_MAX,
+    TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
     Ticket,
     TicketChange,
     TicketEvent,
     TicketEventCapError,
+    TicketFilter,
     TicketSession,
     TicketStoreError,
     parse_id,
     ticket_cursor,
+    ticket_filter,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 
@@ -105,6 +120,12 @@ FINAL_UPDATE_MIN_CHARS = 160
 FINAL_UPDATE_MIN_PROSE_WORDS = 25
 #: Most tickets the board summary counts in one stage; it says "more" past that.
 SUMMARY_STAGE_COUNT_MAX = 500
+#: Most tickets one filtered board cell counts; it says "more" past that ("100+").
+FILTER_COUNT_MAX = 100
+#: Marks a cursor bound to one filter; the store's own cursor follows its fingerprint.
+_FILTER_CURSOR_PREFIX = "f1."
+#: Marks a lanes cursor; its group and the page's last value, encoded, follow.
+_LANE_CURSOR_PREFIX = "l1."
 #: Most tickets one search or ``completed_since`` call reads, newest first; its cursor
 #: resumes the scan.
 SCAN_MAX = 500
@@ -117,6 +138,8 @@ COMPLETION_PAGE = EVENT_PAGE_MAX
 #: Activity reads one ``completed_since`` listing makes before it stops at a ticket:
 #: each history read counts one, plus one per entry it returns.
 COMPLETED_SINCE_EVENT_BUDGET = 1_000
+#: Most of a ticket's latest pull requests its listing returns, from one bounded read.
+PULL_REQUESTS_MAX = 20
 
 _Hit = TypeVar("_Hit")
 
@@ -256,6 +279,23 @@ def _scanned(
         ", ".join(rules),
     )
     return stored[:max_chars]
+
+
+def _outputs(
+    caller: FactoryCaller, outputs: Sequence[Mapping[str, Any]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """The output events for *outputs*. An agent's link must pass the secret scan whole,
+    since a redacted link wouldn't open."""
+    events = output_events(outputs)
+    # Canonical links may lower-case the path, which hides a mixed-case secret: scan both.
+    written = [str(output.get("url", "")) for output in outputs]
+    stored = [payload["url"] for _, payload in events]
+    for index, url in [*enumerate(written), *enumerate(stored)]:
+        if _scanned(caller, f"output:{index}", url, OUTPUT_URL_MAX_CHARS, []) != url:
+            raise _invalid(
+                "A pull request link cannot be stored because it matched the secret scan"
+            )
+    return events
 
 
 def _scanned_labels(
@@ -721,6 +761,13 @@ def create_ticket(
             events=_ask_events(settled),
         )
     factory.ticket_events_written(ticket)
+    factory.queue_usage(
+        "ticket.filed",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=ticket.id,
+    )
     return _with_ask(factory, caller, ticket)
 
 
@@ -738,8 +785,10 @@ def update_ticket(
     comment: str | None = None,
     audience: str | None = None,
     final: bool = False,
+    outputs: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Edit a ticket's fields, move it, change its labels and post a comment, at once.
+    """Edit a ticket's fields, move it, change its labels, post a comment and add its
+    outputs (the pull requests its work opened), at once.
 
     Label adds and removes apply to the labels as they are when the write commits,
     so concurrent label edits all survive. A final update is valid only when the
@@ -772,6 +821,7 @@ def update_ticket(
     if removed & {label["key"] for label in added}:
         raise _invalid("A label key can't be both added and removed")
     related = _related(ticket_key, related_ids) if related_ids is not None else None
+    linked = _outputs(caller, outputs)
     answering = comment is not None and _answers_person(factory, caller, ticket_key)
     default = (
         _agent_default(factory, caller, audience, final=final, answering=answering)
@@ -781,7 +831,7 @@ def update_ticket(
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, related, posted)
-    if all(value is None for value in requested) and not added and not removed:
+    if all(value is None for value in requested) and not (added or removed or linked):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
@@ -840,6 +890,8 @@ def update_ticket(
         summary = _summary(comment_payload, comment)
         if summary is None and changes:
             summary = f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
+        if summary is None and linked:
+            summary = "Linked a pull request" if len(linked) == 1 else "Linked pull requests"
         return TicketChange(
             title=new_title,
             description=new_description,
@@ -851,7 +903,7 @@ def update_ticket(
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
             settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
-            events=_ask_events(settled, redacted=ask_redacted),
+            events=(*_ask_events(settled, redacted=ask_redacted), *linked),
         )
 
     with _store_errors():
@@ -879,12 +931,15 @@ def comment_on_ticket(
     text: str,
     audience: str | None = None,
     final: bool = False,
+    outputs: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Comment on a ticket (Editor); *final* posts its final update for the human.
+    """Comment on a ticket (Editor), adding any *outputs* it reports; *final* posts its
+    final update for the human.
 
     :returns: The ticket and the comment.
     """
     require_level(caller, LEVEL_EDIT)
+    linked = _outputs(caller, outputs)
     answering = _answers_person(factory, caller, ticket_id)
     default = _agent_default(factory, caller, audience, final=final, answering=answering)
     text = _text(text, "comment", COMMENT_MAX_CHARS)
@@ -910,6 +965,7 @@ def comment_on_ticket(
                 latest_update=_summary(comment_payload, text),
                 comment=comment_payload,
                 settles_handoffs_for=settles,
+                events=linked,
             )
         return TicketChange(
             labels=settled.labels,
@@ -917,6 +973,7 @@ def comment_on_ticket(
             latest_update=_summary(comment_payload, text),
             comment=comment_payload,
             settles_handoffs_for=settles,
+            events=linked,
         )
 
     hint = "; post the final update with the move into an end stage" if final else ""
@@ -1130,16 +1187,58 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     }
 
 
+def _require_exact(factory: FactoryRuntime, field: str) -> None:
+    """Refuse a filter field this database can't compare exactly, such as owner ids
+    on MySQL until the owner column compares them exactly.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a field tickets don't filter on, before
+        ``CONFLICT`` for one this database can't compare exactly.
+    """
+    if field not in FILTER_FIELDS:
+        raise _invalid(f"{field} is not a ticket filter")
+    if field not in factory.tickets.filter_groups():
+        raise OmnigentError(
+            f"Filtering by {field} isn't available on this database yet, because it "
+            "doesn't compare those values exactly",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+def _filter_fingerprint(lane: TicketFilter, stage_id: str | None) -> str:
+    """A short digest of one filtered listing, so its cursors resume only that listing."""
+    listing = json.dumps([lane.field, lane.value, stage_id], separators=(",", ":"))
+    return hashlib.sha256(listing.encode()).hexdigest()[:16]
+
+
+def _store_cursor(after: str | None, fingerprint: str | None) -> str | None:
+    """The store cursor *after* carries, when it belongs to this listing's filter.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a cursor from a different filter.
+    """
+    if after is None:
+        return None
+    filtered = after.startswith(_FILTER_CURSOR_PREFIX)
+    if fingerprint is None and not filtered:
+        return after
+    if fingerprint is not None and filtered:
+        mark, _, cursor = after.removeprefix(_FILTER_CURSOR_PREFIX).partition(".")
+        if mark == fingerprint:
+            return cursor
+    raise _invalid("This cursor belongs to a different filter; start again from the first page")
+
+
 def list_tickets(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
+    owner: str | None = None,
     after: str | None = None,
     limit: int = 50,
     completed_since: int | None = None,
 ) -> dict[str, Any]:
-    """One page of the project's tickets, newest first, optionally in one stage.
+    """One page of the project's tickets, newest first, optionally in one stage and
+    either finished since *completed_since* or with one owner.
 
     With *completed_since*, only tickets that finished at or after it (see
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
@@ -1148,26 +1247,50 @@ def list_tickets(
     while ``next_cursor`` continues. A ticket with only comments since then still costs
     one indexed read of up to :data:`COMPLETION_FIRST_PAGE` entries, so a call may make
     one per ticket it reads.
+
+    Otherwise *owner* (the canonical user id of whoever filed the ticket, matched exactly)
+    narrows it, an empty value selecting tickets without an owner; it doesn't combine
+    with *completed_since*. A filtered page's ``next_cursor`` resumes only the same owner
+    and stage.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for an owner with *completed_since*, or
+        ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
     if completed_since is not None:
+        if owner is not None:
+            raise _invalid("completed_since doesn't combine with an owner filter")
         return _finished_since(
             factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
         )
     with _store_errors():
+        lane = ticket_filter(owner=owner)
+    fingerprint, stage_ids = None, []
+    if lane is not None:
+        _require_exact(factory, lane.field)
+        fingerprint = _filter_fingerprint(lane, stage_id)
+        if stage_id is None:
+            stage_ids = [stage.id for stage in _stages(caller.project).stages]
+    with _store_errors():
+        query: dict[str, Any] = {
+            "stage_id": stage_id,
+            "owner": owner,
+            "stage_ids": stage_ids,
+            "after": _store_cursor(after, fingerprint),
+            "limit": _page(limit),
+        }
         if get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN) is None:
-            page = factory.tickets.list_tickets(
-                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
-            )
+            page = factory.tickets.list_tickets(caller.project.id, **query)
             roles = _roles_for(factory, caller.project, [ticket.labels for ticket in page.items])
         else:
-            page, names = factory.tickets.list_tickets_with_roles(
-                caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
-            )
+            page, names = factory.tickets.list_tickets_with_roles(caller.project.id, **query)
             roles = _view_roles(caller.project, names, [ticket.labels for ticket in page.items])
+    next_cursor = page.next_cursor
+    if next_cursor is not None and fingerprint is not None:
+        next_cursor = f"{_FILTER_CURSOR_PREFIX}{fingerprint}.{next_cursor}"
     return {
         "data": [ticket_view(ticket, roles) for ticket in page.items],
-        "next_cursor": page.next_cursor,
+        "next_cursor": next_cursor,
     }
 
 
@@ -1198,6 +1321,47 @@ def list_events(
         "data": [event_view(event, roles) for event in page.items],
         "next_cursor": page.next_cursor,
     }
+
+
+def pull_requests(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str, *, after: str | None = None
+) -> dict[str, Any]:
+    """One page of the ticket's linked pull requests, newest first.
+
+    A page is one indexed read of up to :data:`EVENT_PAGE_MAX` outputs before *after*,
+    keeping up to :data:`PULL_REQUESTS_MAX` distinct links. ``next_cursor`` continues
+    before the last output the page read; a link can recur on a later page.
+    """
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    before = _output_position(after)
+    with _store_errors():
+        outputs = factory.tickets.recent_events(
+            caller.project.id, ticket.id, OUTPUT_EVENT, before=before, limit=EVENT_PAGE_MAX
+        )
+    # One link past the limit, from the same read, says whether a later page has any.
+    found = linked_pull_requests(
+        ((event.position, event.payload) for event in outputs), PULL_REQUESTS_MAX + 1
+    )
+    links = found[:PULL_REQUESTS_MAX]
+    stopped: int | None = None
+    if len(found) > PULL_REQUESTS_MAX:
+        stopped = links[-1][1]
+    elif len(outputs) == EVENT_PAGE_MAX:
+        stopped = outputs[-1].position
+    return {
+        "data": [{"url": url} for url, _ in links],
+        "next_cursor": str(stopped) if stopped is not None else None,
+    }
+
+
+def _output_position(cursor: str | None) -> int:
+    """The event position a pull request page reads before; the newest without a cursor."""
+    if cursor is None:
+        return TICKET_EVENT_CAP
+    if not (cursor.isascii() and cursor.isdigit()) or int(cursor) > TICKET_EVENT_CAP:
+        raise _invalid("Bad pull request cursor")
+    return int(cursor)
 
 
 def list_sessions(
@@ -1279,6 +1443,100 @@ def ticket_summary(factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, 
         }
 
     return {"stages": rows, "delivered": total(DONE), "cancelled": total(CANCELLED)}
+
+
+def _lane_cursor(field: str, value: str) -> str:
+    encoded = base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+    return f"{_LANE_CURSOR_PREFIX}{field}.{encoded}"
+
+
+def _lane_after(field: str, cursor: str | None) -> str | None:
+    """The last lane value a lanes cursor carries, when it belongs to *field*.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a malformed cursor or another group's.
+    """
+    if cursor is None:
+        return None
+    if not cursor.startswith(_LANE_CURSOR_PREFIX):
+        raise _invalid("malformed cursor")
+    group, _, encoded = cursor.removeprefix(_LANE_CURSOR_PREFIX).partition(".")
+    if group != field:
+        raise _invalid("This cursor belongs to a different group; start again from the first page")
+    try:
+        value = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+    except ValueError as exc:
+        raise _invalid("malformed cursor") from exc
+    # Decoding skips stray characters, so only a cursor this listing issued is accepted.
+    if _lane_cursor(field, value) != cursor:
+        raise _invalid("malformed cursor")
+    return value
+
+
+def ticket_lanes(
+    factory: FactoryRuntime, caller: FactoryCaller, field: str, *, after: str | None = None
+) -> dict[str, Any]:
+    """One page of the values the project's tickets hold for filter *field*: the board's
+    lanes when it groups by owner.
+
+    Lists at most :data:`~omnigent.factory.ticket_store.FILTER_LANES_MAX` values in index
+    order; past them ``next_cursor`` resumes the listing. The last page ends with the lane
+    of tickets without a value: its ``value`` is empty, it is marked ``no_value``, and
+    clients give it their own label, such as "No owner".
+
+    :raises OmnigentError: ``CONFLICT`` for a field this database can't compare exactly.
+    """
+    require_level(caller, LEVEL_READ)
+    _require_exact(factory, field)
+    last = _lane_after(field, after)
+    with _store_errors():
+        found = factory.tickets.filter_lanes(caller.project.id, field, after=last)
+    lanes: list[dict[str, Any]] = [{"value": value} for value in found.values]
+    if found.has_none:
+        lanes.append({"value": FILTER_NULL, "no_value": True})
+    next_cursor = _lane_cursor(field, found.values[-1]) if found.has_more else None
+    return {"group": field, "lanes": lanes, "has_more": found.has_more, "next_cursor": next_cursor}
+
+
+def ticket_counts(
+    factory: FactoryRuntime, caller: FactoryCaller, field: str, values: Sequence[str]
+) -> dict[str, Any]:
+    """How many tickets each of *values* (lanes of filter *field*) holds in each of the
+    project's stages, counted up to :data:`FILTER_COUNT_MAX` per cell; ``more`` marks a
+    cell past it.
+
+    :raises OmnigentError: ``CONFLICT`` for a field this database can't compare exactly.
+    """
+    require_level(caller, LEVEL_READ)
+    _require_exact(factory, field)
+    lanes = list(dict.fromkeys(values))
+    if not 1 <= len(lanes) <= FILTER_COUNT_LANES_MAX:
+        raise _invalid(f"Count between 1 and {FILTER_COUNT_LANES_MAX} lanes at once")
+    stages = _stages(caller.project).stages
+    with _store_errors():
+        counts = factory.tickets.filter_counts(
+            caller.project.id,
+            field,
+            lanes,
+            [stage.id for stage in stages],
+            cap=FILTER_COUNT_MAX,
+        )
+    return {
+        "group": field,
+        "lanes": [
+            {
+                "value": value,
+                "stages": [
+                    {
+                        "id": stage.id,
+                        "count": min(counts[value, stage.id], FILTER_COUNT_MAX),
+                        "more": counts[value, stage.id] > FILTER_COUNT_MAX,
+                    }
+                    for stage in stages
+                ],
+            }
+            for value in lanes
+        ],
+    }
 
 
 def search_terms(query: str) -> list[str]:

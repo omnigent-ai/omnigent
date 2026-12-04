@@ -71,7 +71,13 @@ async def _rpc(
 
 
 async def _call(
-    client: httpx.AsyncClient, headers: dict[str, str], tool: str, /, **arguments: Any
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    tool: str,
+    /,
+    *,
+    parse_json: bool = True,
+    **arguments: Any,
 ) -> tuple[bool, Any]:
     """Call *tool* from the session in *headers*: whether it failed, and its output."""
     response = await _rpc(client, headers, "tools/call", {"name": tool, "arguments": arguments})
@@ -81,7 +87,7 @@ async def _call(
     text = result["content"][0]["text"]
     if result.get("isError"):
         return True, text
-    return False, json.loads(text)
+    return False, json.loads(text) if parse_json else text
 
 
 def _as(db_uri: str, headers: dict[str, str], user: str) -> None:
@@ -126,11 +132,21 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             headers={**HEADERS, MCP_SELECTION_HEADER: "1"},
         )
         listed = await _rpc(client, agent, "tools/list")
-        called = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
+        for name, arguments in (
+            ("ticket_list", {}),
+            ("artifact_list", {}),
+            ("artifact_save", {"filename": "a.md", "content": "a"}),
+            ("file_view", {"file_id": "0" * 32}),
+        ):
+            called = await _rpc(
+                client, agent, "tools/call", {"name": name, "arguments": arguments}
+            )
+            assert called.status_code == 403, (name, called.text)
     assert contents.status_code == 200, contents.text
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
-    assert listed.status_code == called.status_code == 403
+    assert listed.status_code == 403
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    assert not any(re.search(r"\bfiles\b", statement) for statement in statements)
 
 
 async def test_tools_call_the_board_in_process_as_the_session(
@@ -154,6 +170,12 @@ async def test_tools_call_the_board_in_process_as_the_session(
     listed = await _rpc(client, agent, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
         "mandate_propose",
+        "project_telemetry",
+        "memory_read",
+        "memory_write",
+        "memory_delete",
+        "memory_list",
+        "memory_search",
         *(tool.name for tool in TOOLS),
     ]
 
@@ -228,7 +250,11 @@ async def test_each_tool_takes_the_level_its_service_requires(
     }
     writes = {
         "ticket_create": {"title": "Release"},
-        "ticket_comment": {"ticket_id": ticket["id"], "text": "Noted."},
+        "ticket_comment": {
+            "ticket_id": ticket["id"],
+            "text": "Opened the fix.",
+            "outputs": [{"type": "pull_request", "url": "https://github.com/example/repo/pull/7"}],
+        },
     }
     create_identity = {"name": "Writer", "instructions": "Write the release notes."}
     allowed = {
@@ -243,6 +269,10 @@ async def test_each_tool_takes_the_level_its_service_requires(
         for name, arguments in calls.items():
             failed, output = await _call(client, agent, name, **arguments)
             assert failed == (name not in may), (level, name, output)
+    failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed, events
+    linked = {event["payload"].get("url") for event in events["data"] if event["kind"] == "output"}
+    assert linked == {"https://github.com/example/repo/pull/7"}
     # A Manager's agent edits only identities agents made, and only the project's owner
     # starts identities' sessions.
     failed, output = await _call(
@@ -427,37 +457,27 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     store.update_identity(
         project_id, role["id"], actor_user_id=ALICE, session_overrides={"permission_mode": "plan"}
     )
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    owned = next(item for item in page["data"] if item["id"] == role["id"])
+    assert owned["session_overrides"] == {"permission_mode": "plan"}
+    assert "agent_id" in owned and owned["owner_set"] == ["permission_mode"]
     _share(db_uri, project_id, LEVEL_MANAGE)
     _as(db_uri, agent, BOB)
-    for redact in (False, True):
-        option = {"redact_owner_settings": True} if redact else {}
-        failed, page = await _call(client, agent, "identity_list", **option)
-        assert not failed, page
-        viewed = next(item for item in page["data"] if item["id"] == role["id"])
-        assert viewed["session_overrides"] == ({} if redact else {"permission_mode": "plan"})
-        assert ("agent_id" in viewed) is not redact
-        assert viewed["owner_set"] == ["permission_mode"]
-        failed, edited = await _call(
-            client,
-            agent,
-            "identity_update",
-            identity_id=role["id"],
-            session_overrides={"model": "m1"},
-            **option,
-        )
-        assert not failed, edited
-        assert edited["session_overrides"] == (
-            {"model": "m1"} if redact else {"model": "m1", "permission_mode": "plan"}
-        )
-        store.update_identity(
-            project_id,
-            role["id"],
-            actor_user_id=ALICE,
-            session_overrides={"permission_mode": "plan"},
-        )
-    failed, created = await _call(
-        client, agent, "identity_create", name="Redacted", redact_owner_settings=True
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    viewed = next(item for item in page["data"] if item["id"] == role["id"])
+    assert viewed["session_overrides"] == {} and "agent_id" not in viewed
+    assert viewed["owner_set"] == ["permission_mode"]
+    failed, edited = await _call(
+        client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
+    assert not failed, edited
+    assert edited["session_overrides"] == {"model": "m1"} and "agent_id" not in edited
+    stored = store.get_identity(project_id, role["id"])
+    assert stored is not None
+    assert stored.session_overrides == {"model": "m1", "permission_mode": "plan"}
+    failed, created = await _call(client, agent, "identity_create", name="Hidden")
     assert not failed and "agent_id" not in created, created
     _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):

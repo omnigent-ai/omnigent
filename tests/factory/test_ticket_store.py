@@ -33,6 +33,7 @@ from omnigent.factory.ticket_store import (
     TicketValueTooLargeError,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 PERSON = EventActor(user_id="owner@example.com")
 AGENT = EventActor(session_id=uuid.uuid4().hex, agent_id=uuid.uuid4().hex)
@@ -267,10 +268,12 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
     assert (edited.title, edited.latest_update, edited.comment_count) == ("Edited", "Edited it", 1)
     assert [(event.kind, event.position) for event in events] == [("updated", 1), ("comment", 2)]
     # A change to the current values records nothing.
-    unchanged = store.edit_ticket(
-        project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
-    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        unchanged = store.edit_ticket(
+            project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
+        )
     assert unchanged == (edited, [])
+    assert not any(statement.startswith("UPDATE project_tickets") for statement in statements)
     assert store.edit_ticket(project, uuid.uuid4().hex, actor=PERSON, edit=edit) is None
 
     # Locking the project needs its row, and passes it to the edit.
@@ -955,8 +958,8 @@ def test_mysql_event_queries_use_indexes(
         expected_index = "ix_project_ticket_events_position"
         if query_kind == "outbox":
             expected_index = "ix_project_ticket_events_notification"
-            # The outbox hint must hold even when another plan looks cheaper.
-            assert plan["possible_keys"] == expected_index, plan
+        # The hint must hold even when another plan looks cheaper.
+        assert plan["possible_keys"] == expected_index, plan
         assert plan["key"] == expected_index, plan
         assert plan["type"] in ("ref", "range"), plan
         assert "filesort" not in (plan["Extra"] or "").lower(), plan
@@ -1318,6 +1321,19 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
     events = store.list_events(project, ticket.id)
     assert len(events.items) == 2
     assert cipher.calls == [("decrypt", 0, 2)]
+    for number in range(2):
+        store.append_event(
+            project, ticket.id, kind="output", payload={"file": number}, actor=PERSON
+        )
+    cipher.calls.clear()
+    outputs = store.list_events_of_kind(project, ticket.id, "output", limit=1)
+    assert [item.payload for item in outputs.items] == [{"file": 1}]
+    assert outputs.next_cursor is not None
+    assert cipher.calls == [("decrypt", 0, 2)]
+    remaining = store.list_events_of_kind(
+        project, ticket.id, "output", after=outputs.next_cursor, limit=1
+    )
+    assert [item.payload for item in remaining.items] == [{"file": 0}]
     cipher.damage = 0
     caplog.clear()
     with pytest.raises(envelope.EnvelopeDecodeError):
@@ -1330,8 +1346,112 @@ def test_ticket_pages_and_multi_field_writes_use_one_cipher_batch(
         store.list_tickets(project)
 
 
-def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
+def test_project_cleanup_sees_children_committed_before_the_ticket_lock(
     store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    if store._engine.dialect.name == "sqlite":
+        pytest.skip("SQLite serializes writers before candidate selection.")
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    ticket = _create(store, project, "Concurrent children")
+    writer = SqlAlchemyProjectTicketStore(db_uri)
+    committed = False
+
+    def commit_children(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal committed
+        if (
+            not committed
+            and "FROM project_tickets" in statement
+            and "ORDER BY project_tickets.id" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            # This read has established the cleanup snapshot, but no ticket is locked yet.
+            assert conn.in_transaction()
+            committed = True
+            assert writer.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+            assert (
+                writer.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={"text": "Concurrent"},
+                    actor=PERSON,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "after_cursor_execute", commit_children)
+    try:
+        progress = store.delete_project_ticket_batch(project)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", commit_children)
+    assert committed and progress["deleted"] == 1
+    assert store.get_ticket(project, ticket.id) is None
+    with store._session("check_cleanup_children") as session:
+        for model, _ in ticket_store._CHILDREN:
+            assert (
+                session.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(model)
+                    .where(*ticket_store._child_filter(model, (0, project, ticket.id)))
+                )
+                == 0
+            )
+    assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}
+
+
+def test_project_cleanup_locks_only_the_ticket_it_works_on(
+    store: SqlAlchemyProjectTicketStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
+    tickets = sorted(
+        [_create(store, project, "Large history"), _create(store, project, "Later ticket")],
+        key=lambda ticket: ticket.id,
+    )
+    with store._session("seed_large_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "ticket_id": tickets[0].id,
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(ticket_store.DELETE_BATCH + 1)
+            ],
+        )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete_project_ticket_batch(project) == {
+            "deleted": 0,
+            "removed_rows": ticket_store.DELETE_BATCH,
+            "remaining": 2,
+        }
+    ticket_reads = [query for query in _selects(statements) if "FROM project_tickets" in query]
+    candidates = ticket_reads[0]
+    assert "ORDER BY project_tickets.id" in candidates and "LIMIT" in candidates
+    assert "FOR UPDATE" not in candidates
+    if store._engine.dialect.name != "sqlite":
+        locks = [query for query in statements if "FOR UPDATE" in query]
+        assert "FROM projects" in locks[0]
+        ticket_locks = [query for query in locks if "FROM project_tickets" in query]
+        assert len(ticket_locks) == 1
+        assert "project_tickets.id =" in ticket_locks[0]
+        assert "LIMIT" not in ticket_locks[0]
+    assert store.get_ticket(project, tickets[1].id) == tickets[1]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
 ) -> None:
     SqlAlchemyProjectStore(db_uri).create(project, "Cleanup", PERSON.user_id)
     ticket = _create(store, project, "Large history")
@@ -1350,7 +1470,7 @@ def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
                     "created_at": 0,
                     "notification_state": 0,
                 }
-                for index in range(5000)
+                for index in range(400)
             ],
         )
     store.link_session(project, ticket.id, uuid.uuid4().hex)
@@ -1358,9 +1478,28 @@ def test_project_cleanup_bounds_rows_and_keeps_other_workspaces(
         SqlAlchemyProjectStore(db_uri).create(project, "Other workspace", PERSON.user_id)
         _create(store, project, "Retained")
     first = store.delete_project_ticket_batch(project)
-    assert first == {"deleted": 0, "removed_rows": 5000, "remaining": 1}
+    assert first == {"deleted": 0, "removed_rows": 200, "remaining": 1}
+    if interrupted:
+        events = _pages(lambda after: store.list_events(project, ticket.id, after=after))
+        links = store.ticket_sessions(project, ticket.id)
+        delete_children = ticket_store._delete_child_batch
+
+        def delete_then_fail(*args: Any, **kwargs: Any) -> int:
+            assert delete_children(*args, **kwargs) == 200
+            raise RuntimeError("interrupted during the second batch")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ticket_store, "_delete_child_batch", delete_then_fail)
+            with pytest.raises(RuntimeError, match="interrupted"):
+                store.delete_project_ticket_batch(project)
+        assert store.get_ticket(project, ticket.id) is not None
+        assert _pages(lambda after: store.list_events(project, ticket.id, after=after)) == events
+        assert store.ticket_sessions(project, ticket.id) == links
     second = store.delete_project_ticket_batch(project)
-    assert second == {"deleted": 1, "removed_rows": 3, "remaining": 0}
+    assert second == {"deleted": 0, "removed_rows": 200, "remaining": 1}
+    assert store.get_ticket(project, ticket.id) is not None
+    third = store.delete_project_ticket_batch(project)
+    assert third == {"deleted": 1, "removed_rows": 3, "remaining": 0}
     assert store.list_events(project, ticket.id).items == []
     assert store.ticket_sessions(project, ticket.id).items == []
     assert store.delete_project_ticket_batch(project) == {
@@ -1387,3 +1526,94 @@ def test_cleanup_count_is_capped_before_aggregation(
     for invalid in (0, 5_001):
         with pytest.raises(ValueError, match="limit"):
             store.count_project_tickets(project, limit=invalid)
+
+
+@pytest.mark.parametrize("boundary", ["empty", "oversized", "mixed-workspace"])
+def test_notification_page_boundaries_do_not_query_or_decrypt(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    event = ticket_store.PendingNotification(
+        workspace_id=0,
+        project_id=project,
+        ticket_id=uuid.uuid4().hex,
+        id=uuid.uuid4().hex,
+        position=0,
+        kind="comment",
+        actor=PERSON,
+        created_at=0,
+        notification_state=0,
+    )
+    with _statements(store) as statements:
+        if boundary == "empty":
+            assert store.notification_events([]) == {}
+        elif boundary == "oversized":
+            with pytest.raises(TicketStoreError):
+                store.notification_events([event] * (ticket_store.OUTBOX_PAGE_MAX + 1))
+        else:
+            with pytest.raises(envelope.EnvelopeWorkspaceError):
+                store.notification_events([event, replace(event, workspace_id=1)])
+    assert statements == [] and cipher.calls == []
+
+
+@pytest.mark.parametrize("payload", [None, b"invalid-envelope"])
+def test_notification_page_isolates_damaged_payloads(
+    store: SqlAlchemyProjectTicketStore,
+    project: str,
+    payload: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope, envelope_rows
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    from omnigent.db.envelope import EnvelopeDecodeError, seal_envelopes
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+
+    ticket = _create(store, project, "Notification page")
+    bad = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "bad"}, actor=PERSON
+    )
+    good = store.append_event(
+        project, ticket.id, kind="comment", payload={"text": "good"}, actor=PERSON
+    )
+    assert bad is not None and good is not None
+    stored = (
+        payload
+        if isinstance(payload, bytes)
+        else seal_envelopes(
+            0,
+            [payload],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == bad.id,
+            )
+            .values(payload=sa.type_coerce(stored, sa.LargeBinary))
+        )
+    pending = store.pending_notifications([NOTIFICATION_PENDING]).items
+    cipher.calls.clear()
+    before = envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__]
+    opened = store.notification_events(pending)
+    assert envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__] == before + 1
+    assert cipher.calls == [("decrypt", 0, len(pending) - int(isinstance(payload, bytes)))]
+    assert isinstance(opened[bad.id], EnvelopeDecodeError)
+    assert opened[good.id] == good

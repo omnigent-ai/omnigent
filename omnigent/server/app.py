@@ -488,6 +488,9 @@ class ServerInfoResponse(BaseModel):
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     space_shared_listing: bool = True
+    # The server keeps a space's build description and reports unbuilt spaces as drafts
+    # (``draft`` on a space). Absent on older servers, where a client keeps its old cleanup.
+    space_drafts: bool = False
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
@@ -3029,6 +3032,9 @@ def create_app(
             project_store.storage_location,
             enabled_for=factory_enabled_for,
             may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
@@ -3039,6 +3045,8 @@ def create_app(
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
+            file_store=file_store,
+            comment_store=comment_store,
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),
@@ -4549,6 +4557,7 @@ def create_app(
                 ),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
+                "space_drafts": bool(app.state.spaces_available()),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()

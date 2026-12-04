@@ -151,11 +151,12 @@ def test_native_codex_side_chat_inherits_context_and_closes_independently(
     assert _items(base_url, session_id) == parent_items
 
     expect(pane.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+    # Focus expands the compact mobile composer and reveals its settings.
+    page.get_by_test_id("side-chat-input").focus()
     settings = pane.get_by_role("button", name="Side chat model and effort")
     expect(settings).to_be_visible(timeout=30_000)
     settings.click()
     page.get_by_test_id("side-chat-model-edit").click()
-    page.get_by_placeholder("Search models…").fill("gpt-6-sol")
     option = page.locator('[data-model-id$="gpt-6-sol"]')
     selected_model = option.get_attribute("data-model-id")
     assert selected_model and selected_model != first_requests[0]["model"]

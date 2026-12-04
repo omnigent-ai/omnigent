@@ -90,6 +90,8 @@ before committing any change under `web/`.
 
 ## Test
 
+New test files for pure logic should start with `// @vitest-environment node`.
+
 ```bash
 pnpm run test          # vitest run
 pnpm run test:watch    # vitest in watch mode

@@ -45,6 +45,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
@@ -89,6 +90,9 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     encode_config,
     project_entity,
 )
+
+# The Lead check reads only the supplied projects' primary keys.
+LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
@@ -398,7 +402,18 @@ class SqlAlchemyFactorySettingsStore:
         with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(
-                    select(SqlProjectIdentity.project_id).where(
+                    select(SqlProjectIdentity.project_id)
+                    .prefix_with(
+                        f"/*+ MAX_EXECUTION_TIME({LEAD_LOOKUP_MAX_EXECUTION_MS}) */",
+                        dialect="mysql",
+                    )
+                    .prefix_with(
+                        "/* queryName=omnigent.factory.project_settings."
+                        "select_projects_with_lead */",
+                        dialect="mysql",
+                    )
+                    .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
                         SqlProjectIdentity.workspace_id == current_workspace_id(),
                         SqlProjectIdentity.project_id.in_(candidates),
                         SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
@@ -455,6 +470,11 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            if settings.get(FILES_DELETING):
+                raise OmnigentError(
+                    "Project deletion is in progress; retry deletion before changing settings",
+                    code=ErrorCode.CONFLICT,
+                )
             lead = get_envelope_row(
                 session,
                 SqlProjectIdentity,

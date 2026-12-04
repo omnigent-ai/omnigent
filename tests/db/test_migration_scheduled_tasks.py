@@ -11,16 +11,22 @@ legacy writers, history preservation, and guarded rollback.
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
 from packaging.version import Version
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -761,53 +767,289 @@ def test_occurrence_uniqueness_is_scoped_to_workspace_and_task(
             conn.execute(second)
 
 
-@pytest.fixture
-def dispatch_migration_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
-    """Pin rollback tests without rewinding the shared, head-migrated worker DB."""
-    starting_revision = getattr(request, "param", _DISPATCH_REVISION)
-    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
-    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
-    uri = f"sqlite:///{tmp_path / 'dispatch.db'}"
-    name = f"dispatch_{uuid4().hex}"
-    engine = None
-    database_created = False
-    try:
-        if admin is not None:
-            quoted = admin.dialect.identifier_preparer.quote(name)
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
-            database_created = True
-            uri = admin.url.set(database=name).render_as_string(hide_password=False)
-        engine = sa.create_engine(uri)
-        config = _build_alembic_config(uri)
-        if engine.dialect.name == "cockroachdb":
-            if _crdb_server_version(engine) >= Version("24.1"):
-                # Create indexes with their new tables instead of separate schema-change jobs.
-                with engine.connect().execution_options(isolation_level="SERIALIZABLE") as conn:
-                    conn.execute(sa.text("SET autocommit_before_ddl = false"))
-                    conn.commit()
-                    with conn.begin():
-                        OmnigentBase.metadata.create_all(bind=conn)
-                        ConversationBase.metadata.create_all(bind=conn)
-                command.stamp(config, "head")
-            engine.dispose()
-            engine = get_or_create_engine(uri).execution_options(isolation_level="SERIALIZABLE")
-            command.downgrade(config, starting_revision)
+class _RollbackDatabase:
+    """A scratch database that this module's rollback tests take turns using.
+
+    The rollback tests never rewind the shared, head-migrated worker database.
+    Building a separate database at an old revision is slow, though: CockroachDB
+    can only create one at ``head`` and then migrate it down one revision at a
+    time. So the module builds one scratch database when a test first needs it
+    and lends it to each test in turn. Before each test, it is migrated from the
+    revision where the previous test left it to the revision this test starts
+    from, which is usually only a few revisions away, and every table is emptied.
+    A test that fails may leave a schema that no migration can repair, so its
+    database is dropped and the next test builds a new one.
+
+    Only rows are cleared between tests. Autoincrement counters and schema
+    changes made by hand carry over to the next test that borrows the database.
+    Tests must not rely on fresh counters or leave hand-made schema changes behind.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self._sqlite_path = directory / "dispatch.db"
+        root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+        self._admin: Engine | None = None
+        if root_uri:
+            self._admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT")
+        self._database: str | None = None
+        self._uri = ""
+        self._engine: Engine | None = None
+
+    def lend(self, revision: str) -> Engine:
+        """Return the database at ``revision`` with no rows in any table."""
+        try:
+            if self._engine is None:
+                self.drop()
+                self._engine = self._build(revision)
+            else:
+                try:
+                    with self._engine.begin() as conn:
+                        preparer = conn.dialect.identifier_preparer
+                        for table in sa.inspect(conn).get_table_names():
+                            if table != "alembic_version":
+                                conn.execute(sa.text(f"DELETE FROM {preparer.quote(table)}"))
+                    self._migrate_to(revision)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not reuse the rollback database at revision %s; rebuilding it",
+                        revision,
+                        exc_info=True,
+                    )
+                    self.drop()
+                    self._engine = self._build(revision)
+        except BaseException:
+            self.drop()
+            raise
+        return self._engine
+
+    def take_back(self, *, reusable: bool) -> None:
+        """Close the test's connections, and drop the database unless it can be lent again."""
+        if not reusable:
+            self.drop()
+        elif self._engine is not None:
+            self._engine.dispose()
+
+    def drop(self) -> None:
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+        clear_engine_cache()
+        if self._admin is None:
+            self._sqlite_path.unlink(missing_ok=True)
+        elif self._database is not None:
+            quoted = self._admin.dialect.identifier_preparer.quote(self._database)
+            cascade = " CASCADE" if self._admin.dialect.name == "cockroachdb" else ""
+            with self._admin.connect() as conn:
+                conn.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
+            self._database = None
+
+    def close(self) -> None:
+        try:
+            self.drop()
+        finally:
+            if self._admin is not None:
+                self._admin.dispose()
+
+    def _build(self, revision: str) -> Engine:
+        if self._admin is None:
+            self._uri = f"sqlite:///{self._sqlite_path}"
         else:
-            command.upgrade(config, starting_revision)
+            name = f"dispatch_{uuid4().hex}"
+            quoted = self._admin.dialect.identifier_preparer.quote(name)
+            with self._admin.connect() as conn:
+                conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
+            self._database = name
+            self._uri = self._admin.url.set(database=name).render_as_string(hide_password=False)
+        engine = sa.create_engine(self._uri)
+        config = _build_alembic_config(self._uri)
+        if engine.dialect.name != "cockroachdb":
+            command.upgrade(config, revision)
+            return engine
+        if _crdb_server_version(engine) >= Version("24.1"):
+            # Create indexes with their new tables instead of separate schema-change jobs.
+            with engine.connect().execution_options(isolation_level="SERIALIZABLE") as conn:
+                conn.execute(sa.text("SET autocommit_before_ddl = false"))
+                conn.commit()
+                with conn.begin():
+                    OmnigentBase.metadata.create_all(bind=conn)
+                    ConversationBase.metadata.create_all(bind=conn)
+            command.stamp(config, "head")
+        engine.dispose()
+        engine = get_or_create_engine(self._uri).execution_options(isolation_level="SERIALIZABLE")
+        command.downgrade(config, revision)
+        return engine
+
+    def _migrate_to(self, revision: str) -> None:
+        """Downgrade when ``revision`` is below every current head, otherwise upgrade."""
+        assert self._engine is not None
+        config = _build_alembic_config(self._uri)
+        script = ScriptDirectory.from_config(config)
+        with self._engine.connect() as conn:
+            heads = MigrationContext.configure(conn).get_current_heads()
+        below_every_head = all(
+            revision in {ancestor.revision for ancestor in script.iterate_revisions(head, "base")}
+            for head in heads
+        )
+        (command.downgrade if below_every_head else command.upgrade)(config, revision)
+
+
+def test_rollback_database_close_disposes_admin_when_drop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    admin = Mock(spec=Engine)
+    database._admin = admin
+    error = RuntimeError("Database could not be dropped")
+    drop = Mock(side_effect=error)
+    monkeypatch.setattr(database, "drop", drop)
+
+    with pytest.raises(RuntimeError) as caught:
+        database.close()
+
+    assert caught.value is error
+    drop.assert_called_once_with()
+    admin.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_rollback_database_does_not_retry_failed_fresh_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse: bool
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        if reuse:
+            engine = database.lend(_COMPLETED_STATE_REVISION)
+            with engine.begin() as conn:
+                conn.execute(sa.text("DELETE FROM alembic_version"))
+            database.take_back(reusable=True)
+        error = RuntimeError("Fresh database could not be built")
+        build = Mock(side_effect=error)
+        monkeypatch.setattr(database, "_build", build)
+
+        with pytest.raises(RuntimeError) as caught:
+            database.lend(_DISPATCH_REVISION)
+
+        assert caught.value is error
+        build.assert_called_once_with(_DISPATCH_REVISION)
+        assert database._engine is None
+        assert not database._sqlite_path.exists()
+    finally:
+        database.close()
+
+
+def test_rollback_database_rebuilds_after_unreachable_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    logger = logging.getLogger(__name__)
+    # Alembic replaces the root handlers, so capture this logger directly.
+    logger.addHandler(caplog.handler)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        with engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM alembic_version"))
+        database.take_back(reusable=True)
+
+        rebuilt = database.lend(_DISPATCH_REVISION)
+
+        warning = next(record for record in caplog.records if record.name == __name__)
+        assert warning.levelno == logging.WARNING
+        assert _DISPATCH_REVISION in warning.getMessage()
+        assert warning.exc_info is not None
+        assert isinstance(warning.exc_info[1], CommandError)
+        assert "not a valid downgrade target" in str(warning.exc_info[1])
+        assert warning.exc_info[2] is not None
+        assert rebuilt is not engine
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=rebuilt)
+        with rebuilt.begin() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="fresh",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=1,
+                    created_at=1,
+                )
+            )
+            assert conn.execute(sa.select(sa.func.count()).select_from(tasks)).scalar_one() == 1
+    finally:
+        logger.removeHandler(caplog.handler)
+        database.close()
+
+
+def test_rollback_database_clears_completed_tasks_before_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    try:
+        engine = database.lend(_COMPLETED_STATE_REVISION)
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        with engine.begin() as conn:
+            conn.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="ended",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY;COUNT=2",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    state=4,
+                    created_at=1,
+                )
+            )
+        database.take_back(reusable=True)
+
+        assert database.lend(_DISPATCH_REVISION) is engine
+        with engine.connect() as conn:
+            assert MigrationContext.configure(conn).get_current_heads() == (_DISPATCH_REVISION,)
+            for table_name in sa.inspect(conn).get_table_names():
+                if table_name != "alembic_version":
+                    table = sa.Table(table_name, sa.MetaData(), autoload_with=conn)
+                    assert (
+                        conn.execute(sa.select(sa.func.count()).select_from(table)).scalar_one()
+                        == 0
+                    )
+    finally:
+        database.close()
+
+
+@pytest.fixture(scope="module")
+def _rollback_database(
+    tmp_path_factory: pytest.TempPathFactory, crdb_schema_lock: AbstractContextManager[object]
+) -> Iterator[_RollbackDatabase]:
+    database = _RollbackDatabase(tmp_path_factory.mktemp("rollback"))
+    try:
+        yield database
+    finally:
+        # The module's last test may not hold the schema lock, so take it to drop the database.
+        with crdb_schema_lock:
+            database.close()
+
+
+@pytest.fixture
+def dispatch_migration_engine(
+    _rollback_database: _RollbackDatabase,
+    did_test_pass: Callable[[], bool],
+    request: pytest.FixtureRequest,
+) -> Iterator[Engine]:
+    """Lend the module's scratch database at the test's starting revision, with no rows.
+
+    The starting revision defaults to the dispatch revision; tests choose another
+    one with indirect parametrization.
+    """
+    engine = _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION))
+    try:
         yield engine
     finally:
-        if engine is not None:
-            engine.dispose()
-        clear_engine_cache()
-        if admin is not None:
-            try:
-                if database_created:
-                    cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
-                    with admin.connect() as conn:
-                        conn.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
-            finally:
-                admin.dispose()
+        _rollback_database.take_back(reusable=did_test_pass())
 
 
 def test_dispatch_migration_preserves_history_and_round_trips(
@@ -1258,6 +1500,37 @@ def test_mcp_services_migration_keeps_existing_tasks_and_round_trips(
         assert conn.execute(sa.select(tasks.c.mcp_services)).scalars().all() == [None, None]
 
 
+@pytest.mark.parametrize("dispatch_migration_engine", [_MCP_SERVICES_PREVIOUS], indirect=True)
+@pytest.mark.parametrize(
+    "starting_revision",
+    [_MCP_SERVICES_PREVIOUS, _MCP_SERVICES_REVISION, _COMMENT_ANCHOR_REVISION],
+    ids=["before-both", "mcp-services-branch", "comment-anchor-branch"],
+)
+def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
+    dispatch_migration_engine: Engine, starting_revision: str
+) -> None:
+    """A database on either branch, or neither, gains both columns and one head."""
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    command.upgrade(config, starting_revision)
+    command.upgrade(config, _MCP_SERVICES_MERGE_REVISION)
+
+    inspector = sa.inspect(engine)
+    assert "mcp_services" in {c["name"] for c in inspector.get_columns("scheduled_tasks")}
+    assert "anchor_metadata" in {c["name"] for c in inspector.get_columns("comments")}
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.text("SELECT version_num FROM alembic_version")
+        ).scalars().all() == [_MCP_SERVICES_MERGE_REVISION]
+
+    command.downgrade(config, _MCP_SERVICES_REVISION)
+    with engine.connect() as conn:
+        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) == {
+            _MCP_SERVICES_REVISION,
+            _COMMENT_ANCHOR_REVISION,
+        }
+
+
 @pytest.mark.parametrize("dispatch_migration_engine", [_KIND_PREVIOUS], indirect=True)
 def test_kind_migration_makes_existing_tasks_automations_and_round_trips(
     dispatch_migration_engine: Engine,
@@ -1403,36 +1676,6 @@ def test_retry_and_overlap_migration_defaults_existing_tasks_and_round_trips(
     with engine.begin() as conn:
         assert conn.execute(sa.select(*settings)).all() == [(0, 1)] * 2
         assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
-
-
-@pytest.mark.parametrize(
-    "starting_revision",
-    [_MCP_SERVICES_PREVIOUS, _MCP_SERVICES_REVISION, _COMMENT_ANCHOR_REVISION],
-    ids=["before-both", "mcp-services-branch", "comment-anchor-branch"],
-)
-def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
-    dispatch_migration_engine: Engine, starting_revision: str
-) -> None:
-    """A database on either branch, or neither, gains both columns and one head."""
-    engine = dispatch_migration_engine
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    command.upgrade(config, starting_revision)
-    command.upgrade(config, _MCP_SERVICES_MERGE_REVISION)
-
-    inspector = sa.inspect(engine)
-    assert "mcp_services" in {c["name"] for c in inspector.get_columns("scheduled_tasks")}
-    assert "anchor_metadata" in {c["name"] for c in inspector.get_columns("comments")}
-    with engine.connect() as conn:
-        assert conn.execute(
-            sa.text("SELECT version_num FROM alembic_version")
-        ).scalars().all() == [_MCP_SERVICES_MERGE_REVISION]
-
-    command.downgrade(config, _MCP_SERVICES_REVISION)
-    with engine.connect() as conn:
-        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) == {
-            _MCP_SERVICES_REVISION,
-            _COMMENT_ANCHOR_REVISION,
-        }
 
 
 def test_timer_kind_downgrade_requires_live_connection() -> None:

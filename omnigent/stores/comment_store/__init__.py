@@ -188,6 +188,20 @@ class CommentStore(ABC):
         """
         ...
 
+    def delete_conversation_batch(self, conversation_id: str, *, limit: int) -> int:
+        """Delete up to *limit* of a conversation's comments, in primary-key order.
+
+        Call again until it deletes fewer than *limit*.
+
+        :param conversation_id: The conversation whose comments to delete.
+        :param limit: Most comments to delete, from 1 to 100.
+        :returns: How many comments were deleted.
+        """
+        comments, _next_cursor = self.list_page(conversation_id, limit=limit)
+        for comment in comments:
+            self.delete(comment.id, conversation_id)
+        return len(comments)
+
     @abstractmethod
     def remove_conversation(self, conversation_id: str) -> None:
         """Delete all comments for a conversation.

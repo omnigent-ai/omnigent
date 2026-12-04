@@ -6,13 +6,18 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 
-from omnigent.factory import tickets
+from omnigent.db.db_models import SqlProjectTicketEvent
+from omnigent.factory import ticket_routes, ticket_store, tickets
+from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
@@ -332,3 +337,373 @@ async def test_storage_failures_distinguish_damage_from_retryable_outages(
     )
     assert response.headers.get("retry-after") == ("1" if unavailable else None)
     assert "private" not in response.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("history_rows", "timed", "interrupted", "expected_removed"),
+    [
+        pytest.param(400, False, False, 402, id="several-batches"),
+        pytest.param(5200, False, False, 5000, id="batch-cap"),
+        pytest.param(400, True, False, 400, id="time-budget"),
+        pytest.param(400, False, True, 200, id="second-batch-failure"),
+    ],
+)
+async def test_cleanup_commits_short_batches_with_request_limits(
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    history_rows: int,
+    timed: bool,
+    interrupted: bool,
+    expected_removed: int,
+) -> None:
+    client, project_id, board_url = board
+    ticket = _ok(await client.post(board_url, json={"title": "Large history"}, headers=AS_ALICE))
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    with store._session("seed_cleanup_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project_id,
+                    "ticket_id": ticket["id"],
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(history_rows)
+            ],
+        )
+    cleanup_url = f"{board_url}:delete-all"
+    # Each completed batch advances the clock by a second, without sleeping.
+    elapsed = iter([0.0, 1.0, 2.0])
+    clock = SimpleNamespace(monotonic=lambda: next(elapsed) if timed else 0.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_routes, "time", clock, raising=False)
+        if interrupted:
+            delete_batch = SqlAlchemyProjectTicketStore.delete_project_ticket_batch
+            calls = 0
+
+            def fail_second_batch(self: Any, project: str) -> dict[str, int]:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("second batch failed")
+                return delete_batch(self, project)
+
+            patch.setattr(
+                SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", fail_second_batch
+            )
+            with pytest.raises(RuntimeError, match="second batch failed"):
+                await client.post(cleanup_url, headers=AS_ALICE)
+        else:
+            progress = _ok(await client.post(cleanup_url, headers=AS_ALICE))
+            assert progress == {
+                "deleted": int(expected_removed == history_rows + 2),
+                "removed_rows": expected_removed,
+                "remaining": int(expected_removed < history_rows + 2),
+            }
+    # A separate session observes the earlier commits, including after an error.
+    with store._session("count_cleanup_history") as session:
+        remaining_events = session.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlProjectTicketEvent)
+            .where(SqlProjectTicketEvent.project_id == project_id)
+        )
+    assert remaining_events == max(0, history_rows + 1 - expected_removed)
+    remaining_rows = history_rows + 2 - expected_removed
+    assert _ok(await client.post(cleanup_url, headers=AS_ALICE)) == {
+        "deleted": int(remaining_rows > 0),
+        "removed_rows": remaining_rows,
+        "remaining": 0,
+    }
+
+
+async def test_legacy_client_clears_previous_row_capacity_in_500_requests(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _project_id, board_url = board
+    # Simulate a large history so this protocol test does not need millions of DB rows.
+    rows_left = 2_500_000
+    batch_calls = 0
+
+    def delete_batch(self: Any, project_id: str) -> dict[str, int]:
+        nonlocal rows_left, batch_calls
+        removed = min(200, rows_left)
+        rows_left -= removed
+        batch_calls += 1
+        return {
+            "deleted": int(rows_left == 0),
+            "removed_rows": removed,
+            "remaining": int(rows_left > 0),
+        }
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", delete_batch)
+    monkeypatch.setattr(
+        ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0.0), raising=False
+    )
+    removed_rows = 0
+    deleted = 0
+    for _ in range(500):
+        progress = _ok(await client.post(f"{board_url}:delete-all", headers=AS_ALICE))
+        assert progress["removed_rows"] == 5_000
+        removed_rows += progress["removed_rows"]
+        deleted += progress["deleted"]
+        if progress["remaining"] == 0:
+            break
+    else:
+        pytest.fail("A client limited to 500 requests could not clear the previous row capacity")
+    assert removed_rows == 2_500_000
+    assert rows_left == 0
+    assert deleted == 1
+    assert batch_calls == 12_500
+
+
+async def test_filtered_reads_page_lanes_and_counts_through_their_routes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, project_id, board = board
+    settings = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+    # This server filters and groups by owner, which it compares exactly.
+    assert settings["ticket_filters"] is True
+    assert settings["ticket_filter_groups"] == ["owner"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ticket_store.SqlAlchemyProjectTicketStore,
+            "owner_comparisons_exact",
+            lambda self: False,
+        )
+        inexact = _ok(await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE))
+        assert inexact["ticket_filter_groups"] == []
+        for path, params in (
+            ("", [("owner", ALICE)]),
+            ("/lanes", [("group", "owner")]),
+            ("/counts", [("group", "owner"), ("value", ALICE)]),
+        ):
+            refused = await client.get(board + path, params=params, headers=AS_ALICE)
+            assert refused.status_code == 409 and "owner" in refused.text, path
+        # Unfiltered lists don't compare owners, so they still answer.
+        assert (await client.get(board, headers=AS_ALICE)).status_code == 200
+    # A viewer reads the lanes; without a share the board doesn't exist.
+    assert (await client.get(f"{board}/lanes?group=owner", headers=AS_BOB)).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    assert (await client.get(f"{board}/lanes?group=owner", headers=AS_BOB)).status_code == 200
+    _share(db_uri, project_id, LEVEL_EDIT)
+    for title, headers in (("a1", AS_ALICE), ("a2", AS_ALICE), ("b1", AS_BOB)):
+        _ok(await client.post(board, json={"title": title}, headers=headers))
+    SqlAlchemyProjectTicketStore(db_uri).create_ticket(
+        project_id,
+        title="nobody",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=ALICE),
+        requested_by=None,
+    )
+
+    first = _ok(await client.get(board, params={"owner": ALICE, "limit": 1}, headers=AS_ALICE))
+    cursor = first["next_cursor"]
+    rest = _ok(await client.get(board, params={"owner": ALICE, "after": cursor}, headers=AS_ALICE))
+    assert len(first["data"] + rest["data"]) == 2 and rest["next_cursor"] is None
+    other = await client.get(board, params={"owner": "", "after": cursor}, headers=AS_ALICE)
+    assert other.status_code == 400 and "different filter" in other.text
+    nul = await client.get(board, params={"owner": "a\x00b"}, headers=AS_ALICE)
+    assert nul.status_code == 400 and "not a user id" in nul.text
+    # The sub-paths aren't read as ticket ids, and repeated values reach the service.
+    nobody = {"value": "", "no_value": True}
+    lanes = _ok(await client.get(f"{board}/lanes", params={"group": "owner"}, headers=AS_ALICE))
+    assert lanes["lanes"] == [{"value": ALICE}, {"value": BOB}, nobody]
+    assert lanes["has_more"] is False and lanes["next_cursor"] is None
+    stale = await client.get(
+        f"{board}/lanes", params={"group": "owner", "after": "l1.other.YnVn"}, headers=AS_ALICE
+    )
+    assert stale.status_code == 400 and "different group" in stale.text
+    # Omitted is no filter, present but empty is "no owner", and "none" is a user id.
+    for params, titles in (
+        ({}, ["a1", "a2", "b1", "nobody"]),
+        ({"owner": ""}, ["nobody"]),
+        ({"owner": "none"}, []),
+    ):
+        listed = _ok(await client.get(board, params=params, headers=AS_ALICE))["data"]
+        assert sorted(ticket["title"] for ticket in listed) == titles, params
+    counts = _ok(
+        await client.get(
+            f"{board}/counts",
+            params=[("group", "owner"), ("value", ALICE), ("value", "")],
+            headers=AS_ALICE,
+        )
+    )
+    assert [lane["value"] for lane in counts["lanes"]] == [ALICE, ""]
+    assert counts["lanes"][0]["stages"][0] == {"id": "open", "count": 2, "more": False}
+    # Only owner is a group; a count names its values, at most eight.
+    for path, params in (
+        ("lanes", [("group", "stage")]),
+        ("lanes", [("group", "assignee")]),
+        ("lanes", [("group", "kind")]),
+        ("counts", [("group", "kind"), ("value", "bug")]),
+        ("counts", [("group", "owner")]),
+        ("counts", [("group", "owner"), *[("value", f"u{n}@example.com") for n in range(9)]]),
+    ):
+        refused = await client.get(f"{board}/{path}", params=params, headers=AS_ALICE)
+        assert refused.status_code == 422, (path, params)
+    # One lane a page: next_cursor round-trips through the query string to the last page.
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+        first = _ok(
+            await client.get(f"{board}/lanes", params={"group": "owner"}, headers=AS_ALICE)
+        )
+        last = _ok(
+            await client.get(
+                f"{board}/lanes",
+                params={"group": "owner", "after": first["next_cursor"]},
+                headers=AS_ALICE,
+            )
+        )
+    assert first["lanes"] == [{"value": ALICE}] and first["has_more"] is True
+    assert last["lanes"] == [{"value": BOB}, nobody] and last["next_cursor"] is None
+    too_long = await client.get(
+        f"{board}/lanes", params={"group": "owner", "after": "x" * 1401}, headers=AS_ALICE
+    )
+    assert too_long.status_code == 422
+
+
+PR = "https://github.com/example/repo/pull/7"
+OTHER_PR = "https://gitlab.example.com/group/repo/-/merge_requests/3"
+
+
+def _pull_requests(*urls: str) -> list[dict[str, str]]:
+    return [{"type": "pull_request", "url": url} for url in urls]
+
+
+async def test_outputs_link_a_tickets_pull_requests_once_each(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _project_id, board = board
+    ticket = (
+        f"{board}/{_ok(await client.post(board, json={'title': 'Ship'}, headers=AS_ALICE))['id']}"
+    )
+    links = f"{ticket}/pull-requests"
+    assert _ok(await client.get(links, headers=AS_ALICE)) == {
+        "object": "list",
+        "data": [],
+        "next_cursor": None,
+    }
+    # A comment adds its pull requests in canonical form, each once, deep links included.
+    outputs = _pull_requests(
+        f"{PR}/files?w=1#diff",
+        PR.replace("github.com", "GitHub.com"),
+        "https://github.com/Example/Repo/pull/7/changes",
+        f"https://github.com/EXAMPLE/REPO/pull/7/commits/{'a' * 40}",
+    )
+    body = {"text": "Opened the fix", "outputs": outputs}
+    _ok(await client.post(f"{ticket}/comments", json=body, headers=AS_ALICE))
+    # An edit adds them without a comment.
+    edit = {"outputs": _pull_requests(OTHER_PR)}
+    edited = _ok(await client.patch(ticket, json=edit, headers=AS_ALICE))
+    assert edited["latest_update"] == "Linked a pull request"
+    events = _ok(await client.get(f"{ticket}/events", headers=AS_ALICE))["data"]
+    assert [(event["kind"], event["payload"].get("url")) for event in events] == [
+        ("created", None),
+        ("comment", None),
+        ("output", PR),
+        ("output", OTHER_PR),
+    ]
+
+    with recorded_statements(db_uri) as statements:
+        listed = _ok(await client.get(links, headers=AS_ALICE))
+    assert listed == {
+        "object": "list",
+        "data": [{"url": OTHER_PR}, {"url": PR}],
+        "next_cursor": None,
+    }
+    reads = [statement for statement in statements if "project_ticket_events" in statement]
+    assert len(reads) == 1 and "LIMIT" in reads[0].upper()
+
+    for url in (
+        "https://example.com/docs",
+        "https://me:pw@github.com/a/b/pull/1",
+        "ftp://x/pull/1",
+    ):
+        refused = await client.post(
+            f"{ticket}/comments",
+            json={"text": "x", "outputs": _pull_requests(url)},
+            headers=AS_ALICE,
+        )
+        assert refused.status_code == 400, (url, refused.text)
+    for outputs in ([{"type": "link", "url": PR}], _pull_requests(*[PR] * 11)):
+        refused = await client.patch(ticket, json={"outputs": outputs}, headers=AS_ALICE)
+        assert refused.status_code == 422, refused.text
+    assert len(_ok(await client.get(f"{ticket}/events", headers=AS_ALICE))["data"]) == 4
+
+    async def pages() -> list[list[str]]:
+        found, after = [], None
+        while True:
+            params = {"after": after} if after is not None else {}
+            page = _ok(await client.get(links, params=params, headers=AS_ALICE))
+            found.append([link["url"] for link in page["data"]])
+            if (after := page["next_cursor"]) is None:
+                return found
+
+    # A page holds at most PULL_REQUESTS_MAX links and continues only when its read found
+    # one more.
+    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
+    assert await pages() == [[OTHER_PR], [PR]]
+    # A page reads a bounded window of outputs, so a link repeated many times doesn't hide
+    # an older one: it's on a later page.
+    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 20)
+    monkeypatch.setattr(tickets, "EVENT_PAGE_MAX", 2)
+    for _ in range(2):
+        repeat = {"outputs": _pull_requests(OTHER_PR)}
+        _ok(await client.patch(ticket, json=repeat, headers=AS_ALICE))
+    assert await pages() == [[OTHER_PR], [OTHER_PR, PR], []]
+    for cursor in ("x", "\u00b2"):
+        refused = await client.get(links, params={"after": cursor}, headers=AS_ALICE)
+        assert refused.status_code == 400, (cursor, refused.text)
+
+
+async def test_pull_request_status_reads_as_the_viewer_and_holds_the_board_level(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, project_id, board = board
+    ticket = (
+        f"{board}/{_ok(await client.post(board, json={'title': 'Ship'}, headers=AS_ALICE))['id']}"
+    )
+    edit = {"outputs": _pull_requests(PR, OTHER_PR)}
+    _ok(await client.patch(ticket, json=edit, headers=AS_ALICE))
+    asked: list[tuple[list[str], str, str | None]] = []
+
+    async def credential(_state: Any, user_id: str | None) -> tuple[str, str | None]:
+        return f"user:{user_id}", f"token-for-{user_id}"
+
+    async def statuses(urls: list[str], *, scope: str, token: str | None) -> list[Any]:
+        asked.append((list(urls), scope, token))
+        # GitHub showed only the first; the other keeps a plain link.
+        return [{"url": PR, "state": "MERGED"}]
+
+    monkeypatch.setattr(github_pr_status, "viewer_credential", credential)
+    monkeypatch.setattr(github_pr_status, "pull_request_statuses", statuses)
+    status_path = f"{ticket}/pull-requests/status"
+    expected = {"object": "list", "data": [{"url": PR, "state": "MERGED"}]}
+    assert _ok(await client.get(status_path, headers=AS_ALICE)) == expected
+    assert asked == [([OTHER_PR, PR], f"user:{ALICE}", f"token-for-{ALICE}")]
+
+    # Bob reads only once shared, as himself, and adding outputs still needs EDIT.
+    for path in (f"{ticket}/pull-requests", status_path):
+        assert (await client.get(path, headers=AS_BOB)).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    assert _ok(await client.get(status_path, headers=AS_BOB)) == expected
+    assert asked[-1] == ([OTHER_PR, PR], f"user:{BOB}", f"token-for-{BOB}")
+    comment = {"text": "Mine", "outputs": _pull_requests(PR)}
+    assert (
+        await client.post(f"{ticket}/comments", json=comment, headers=AS_BOB)
+    ).status_code == 403
+    unknown = f"{board}/{uuid.uuid4().hex}/pull-requests"
+    assert (await client.get(unknown, headers=AS_ALICE)).status_code == 404
+    # Agents list the links but don't read GitHub through the server as their user.
+    agent = _from_agent(db_uri, ALICE)
+    assert (await client.get(f"{ticket}/pull-requests", headers=agent)).status_code == 200
+    assert (await client.get(status_path, headers=agent)).status_code == 403
+    assert len(asked) == 2

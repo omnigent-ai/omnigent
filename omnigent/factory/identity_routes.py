@@ -132,13 +132,6 @@ class ReviewerChoice(BaseModel):
         return self.identity_ids if "identity_ids" in self.model_fields_set else self.identity_id
 
 
-REDACT_OWNER_SETTINGS_DESCRIPTION = (
-    "Opt in to omitting owner-only settings and agent references from non-owner responses. "
-    "Defaults to the legacy response; this is presentation, not a confidentiality boundary."
-)
-RedactOwnerSettings = Annotated[bool, Query(description=REDACT_OWNER_SETTINGS_DESCRIPTION)]
-
-
 IdentityId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 
 
@@ -168,57 +161,29 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         after: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=IDENTITY_PAGE, ge=1, le=IDENTITY_PAGE_MAX),
-        redact_owner_settings: RedactOwnerSettings = False,
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        return await run(
-            request,
-            caller,
-            identities.list_identities,
-            after=after,
-            limit=limit,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.list_identities, after=after, limit=limit)
 
     @router.post(identities_path)
     async def create_identity(
-        request: Request,
-        body: IdentityCreate,
-        caller: manager,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
         return await run(
-            request,
-            caller,
-            identities.create_identity,
-            redact_owner_settings=redact_owner_settings,
-            **body.model_dump(exclude_unset=True),
+            request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
 
     @router.get(identity_path)
     async def get_identity(
-        request: Request,
-        identity_id: IdentityId,
-        caller: reader,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, caller: reader
     ) -> dict[str, Any]:
         """One identity; the Lead's id is ``orchestrator``."""
-        return await run(
-            request,
-            caller,
-            identities.get_identity,
-            identity_id,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.get_identity, identity_id)
 
     @router.patch(identity_path)
     async def update_identity(
-        request: Request,
-        identity_id: IdentityId,
-        body: IdentityEdit,
-        caller: manager,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, body: IdentityEdit, caller: manager
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
@@ -230,7 +195,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             caller,
             identities.update_identity,
             identity_id,
-            redact_owner_settings=redact_owner_settings,
             **{
                 key: value
                 for key, value in body.model_dump(exclude_unset=True).items()
@@ -247,37 +211,19 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(identity_path + "/retire")
     async def retire_identity(
-        request: Request,
-        identity_id: IdentityId,
-        body: Retirement,
-        caller: manager_in_person,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, body: Retirement, caller: manager_in_person
     ) -> dict[str, Any]:
         """Retire an identity so it starts no sessions; a Manager in person."""
         return await run(
-            request,
-            caller,
-            identities.retire_identity,
-            identity_id,
-            reason=body.reason,
-            redact_owner_settings=redact_owner_settings,
+            request, caller, identities.retire_identity, identity_id, reason=body.reason
         )
 
     @router.post(identity_path + "/restore")
     async def restore_identity(
-        request: Request,
-        identity_id: IdentityId,
-        caller: manager_in_person,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
         """Restore a retired identity; a Manager in person."""
-        return await run(
-            request,
-            caller,
-            identities.restore_identity,
-            identity_id,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.restore_identity, identity_id)
 
     @router.put("/projects/{project_id}/factory/router")
     async def set_router(
