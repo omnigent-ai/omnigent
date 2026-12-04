@@ -1317,7 +1317,12 @@ describe("Project ticket board", () => {
     const user = userEvent.setup();
     renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
     const icons = await screen.findByRole("group", { name: "Ticket agents" });
-    expect(icons).toHaveClass("-space-x-2");
+    // Chips overlap by half and stay opaque, a hovered one rising above its neighbours.
+    expect(icons).toHaveClass("-space-x-3");
+    for (const orb of icons.children) {
+      expect(orb.className).not.toMatch(/(^| )(hover:)?bg-muted( |$)|border-border\//);
+      expect(orb).toHaveClass("bg-card", "hover:z-10");
+    }
     expect(
       within(icons)
         .getAllByRole("img")

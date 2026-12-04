@@ -5,14 +5,17 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { sessionAgentIdentity, type SessionAgentIdentity } from "@/lib/sessionAgentIdentity";
 import { cn } from "@/lib/utils";
-
-// Stacked orbs overlap; the ring in the card's color keeps each edge readable.
-const ORB_CLASS = "size-6 rounded-full border border-border/70 bg-card shadow-xs ring-2 ring-card";
+// Stacked orbs overlap by half. Every layer is opaque, the border and hover tints included, so
+// no orb shows through another; the card-colored ring cuts each one out of the one beneath.
+const ORB_CLASS =
+  "relative size-6 rounded-full border border-[color-mix(in_srgb,var(--foreground)_14%,var(--card))] bg-card shadow-xs ring-2 ring-card hover:z-10 focus-visible:z-10";
+/** An opaque hover tint, unlike the translucent `bg-muted`. */
+const ORB_HOVER_CLASS = "hover:bg-[color-mix(in_srgb,var(--foreground)_7%,var(--card))]";
 /** Orbs shown before the rest fold into one "+N" orb. */
 export const VISIBLE_AGENT_ORBS = 3;
-/** The first orb's width, then what each stacked orb adds (size-6, -space-x-2), in px. */
+/** The first orb's width, then what each stacked orb adds (size-6, -space-x-3), in px. */
 const ORB_PX = 24;
-const STACK_STEP_PX = 16;
+const STACK_STEP_PX = 12;
 
 type TicketAgentOrb = { persona: string } | { agent: SessionAgentIdentity };
 
@@ -67,7 +70,7 @@ export function TicketAgentIcons({
   if (!orbs.length) return null;
   const hidden = orbs.slice(VISIBLE_AGENT_ORBS);
   return (
-    <div role="group" aria-label="Ticket agents" className={cn("z-10 flex -space-x-2", className)}>
+    <div role="group" aria-label="Ticket agents" className={cn("z-10 flex -space-x-3", className)}>
       {orbs.slice(0, VISIBLE_AGENT_ORBS).map(([key, orb]) =>
         "persona" in orb ? (
           <span
@@ -83,7 +86,7 @@ export function TicketAgentIcons({
           <SessionAgentIcon
             key={key}
             agent={orb.agent}
-            className={`${ORB_CLASS} hover:bg-muted`}
+            className={`${ORB_CLASS} ${ORB_HOVER_CLASS}`}
             iconClassName="size-4"
           />
         ),
@@ -115,8 +118,9 @@ function MoreAgentsOrb({ names, others }: { names: string[]; others: boolean }) 
             if (event.key === "Escape") setOpen(false);
           }}
           className={cn(
-            "inline-flex shrink-0 items-center justify-center text-[11px] font-medium text-muted-foreground tabular-nums outline-none hover:bg-muted focus-visible:ring-ring",
+            "inline-flex shrink-0 items-center justify-center text-[11px] font-medium text-muted-foreground tabular-nums outline-none focus-visible:ring-ring",
             ORB_CLASS,
+            ORB_HOVER_CLASS,
           )}
         >
           {names.length ? `+${names.length}` : "+"}
