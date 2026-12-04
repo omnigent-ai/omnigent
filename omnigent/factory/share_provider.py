@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlConversationMetadata,
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -41,6 +42,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -90,6 +92,13 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
     )
     if users:
         session.execute(
+            delete(SqlPreference).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id.in_(users),
+                SqlPreference.key == seen_key(project_id),
+            )
+        )
+        session.execute(
             delete(SqlProjectShare).where(
                 SqlProjectShare.workspace_id == current_workspace_id(),
                 SqlProjectShare.project_id == project_id,
@@ -119,6 +128,14 @@ class SqlProjectShareProvider:
         if project.user_id == user_id:
             return LEVEL_MANAGE
         if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
+            return None
+        return self.cleanup_level(project, user_id)
+
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Read an existing grant for cleanup without opening encrypted role data."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None:
             return None
         with self._session("select_project_share") as session:
             row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
@@ -286,6 +303,13 @@ class SqlProjectShareProvider:
                     SqlProjectShare.workspace_id == current_workspace_id(),
                     SqlProjectShare.project_id == row.id,
                     SqlProjectShare.user_id == user_id,
+                )
+            )
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == seen_key(row.id),
                 )
             )
 

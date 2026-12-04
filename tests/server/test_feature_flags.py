@@ -40,6 +40,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -57,7 +58,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
@@ -100,6 +101,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -127,6 +129,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -149,6 +152,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -171,6 +175,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -232,6 +237,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -292,24 +298,30 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
+    ("override", "enabled", "intent", "page_sees_equal"),
     [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF),
-        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF),
-        ("floating_panes", True, FeatureIntent.ON),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF),
+        ("", False, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
+        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
+        ("floating_panes", True, FeatureIntent.ON, False),
+        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
+        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
+        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
     ],
 )
 def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
-    override: str, enabled: bool, intent: FeatureIntent
+    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
 ) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
 
     assert flags.enabled(Feature.FLOATING_PANES) is enabled
     assert flags.frontend_dict()["floating_panes"] is enabled
     assert flags.intent(Feature.FLOATING_PANES) is intent
+    # The page sees only resolved values: equal ones take a device's sidebar override, an
+    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
+    page = flags.frontend_dict()
+    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
 
 
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:

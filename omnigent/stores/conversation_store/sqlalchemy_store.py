@@ -135,6 +135,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -1177,10 +1178,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             # short-circuit on equal values), which is what we
             # want here.
             session.execute(
-                text("UPDATE conversations SET updated_at = updated_at WHERE id = :id"),
-                # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form
-                # so the WHERE matches the binary id column.
-                {"id": uuid_to_bytes(conversation_id)},
+                text(
+                    "UPDATE conversations SET updated_at = updated_at "
+                    "WHERE workspace_id = :workspace_id AND id = :id"
+                ),
+                # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form.
+                {"workspace_id": current_workspace_id(), "id": uuid_to_bytes(conversation_id)},
             )
 
     def create_conversation(
@@ -1800,22 +1803,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             child ids. Parents with no direct sub-agent children, or ids
             that do not exist, map to an empty list.
         """
+        if not parent_conversation_ids:
+            return {}
+        with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
+            return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
+
+    def _child_conversation_ids_by_parent(
+        self, ap_sess: Session, parent_conversation_ids: list[str]
+    ) -> dict[str, list[str]]:
         unique_ids = list(dict.fromkeys(parent_conversation_ids))
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
         if not unique_ids:
             return result
-
-        with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
-            rows = ap_sess.execute(
-                select(SqlConversation.parent_conversation_id, SqlConversation.id)
-                .where(SqlConversation.workspace_id == current_workspace_id())
-                .where(SqlConversation.parent_conversation_id.in_(unique_ids))
-                .order_by(
-                    SqlConversation.parent_conversation_id,
-                    desc(SqlConversation.created_at),
-                    desc(self._tiebreaker_col),
-                )
-            ).all()
+        rows = ap_sess.execute(
+            select(SqlConversation.parent_conversation_id, SqlConversation.id)
+            .where(SqlConversation.workspace_id == current_workspace_id())
+            .where(SqlConversation.parent_conversation_id.in_(unique_ids))
+            .order_by(
+                SqlConversation.parent_conversation_id,
+                desc(SqlConversation.created_at),
+                desc(self._tiebreaker_col),
+            )
+        ).all()
         for parent_id, child_id in rows:
             if parent_id is not None:
                 result[parent_id].append(child_id)
@@ -3176,6 +3185,54 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
+    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+        """Settle startup and queued inputs under the same lock as claims and appends."""
+
+        def write(session: Session) -> list[str]:
+            self._lock_conversation(session, conversation_id)
+            rows = list(
+                session.scalars(
+                    select(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    )
+                    .order_by(SqlConversationItem.id)
+                    .limit(MAX_PENDING_INPUTS + 1)
+                )
+            )
+            if len(rows) > MAX_PENDING_INPUTS:
+                raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+            submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
+            remaining = rows
+            if cancel:
+                remaining = []
+                for row in rows:
+                    if row.status == encode_item_status("incomplete"):
+                        remaining.append(row)
+                    else:
+                        session.delete(row)
+            label = session.get(
+                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+            )
+            if not remaining:
+                if label is not None:
+                    session.delete(label)
+            else:
+                cancelled = submitted and (
+                    cancel or (label is not None and label.value == "cancelled")
+                )
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {STARTUP_LABEL: "cancelled" if cancelled else "ready"},
+                    now_epoch(),
+                )
+            return submitted
+
+        return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
+
     def transition_pending_input(
         self,
         conversation_id: str,
@@ -3238,6 +3295,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             [data] = self._decode_item_data_batch([row.data])
             return _to_item(row, data)
 
+    def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
+        with self._conv_session("capture_transcript_boundary") as session:
+            position = session.scalar(
+                select(SqlConversationItem.position).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                )
+            )
+            return None if position is None else position + 1
+
     def list_items(
         self,
         conversation_id: str,
@@ -3246,6 +3314,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         before: str | None = None,
         order: str = "asc",
         type: str | None = None,
+        *,
+        before_position: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -3263,6 +3333,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param type: Optional item type filter. When provided, only items
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
+        :param before_position: Exclusive transcript position bound captured by a turn event.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
@@ -3296,6 +3367,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
                 )
             )
+            if before_position is not None:
+                stmt = stmt.where(SqlConversationItem.position < before_position)
             if type is not None:
                 stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
             if after:
@@ -7777,35 +7850,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
                 return None
-            cte = (
-                select(SqlConversation.id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id == conversation_id,
-                )
-                .cte(name="subtree", recursive=True)
-            )
-            cte = cte.union_all(
-                select(SqlConversation.id).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.parent_conversation_id == cte.c.id,
-                )
-            )
+            # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
+            # CTE with error 1146 when its temporary table has to be created on disk.
+            subtree_ids = [conversation_id]
+            seen_ids = {conversation_id}
+            level_ids = [conversation_id]
+            while level_ids:
+                children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
+                level_ids = [
+                    child_id
+                    for child_ids in children_by_parent.values()
+                    for child_id in child_ids
+                    if child_id not in seen_ids
+                ]
+                seen_ids.update(level_ids)
+                subtree_ids.extend(level_ids)
             # Keep origin capture in the same snapshot as the existing subtree deletion.
-            entries = ap_sess.execute(
-                select(cte.c.id, SqlConversationLabel.value).outerjoin(
-                    SqlConversationLabel,
-                    and_(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id == cte.c.id,
-                        SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-                    ),
+            origin_task_ids = ap_sess.scalars(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(subtree_ids),
+                    SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
                 )
             ).all()
-            subtree_ids = [entry[0] for entry in entries]
             retained_tasks = {
                 continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                for _, task_id in entries
+                for task_id in origin_task_ids
                 if task_id is not None
             }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))

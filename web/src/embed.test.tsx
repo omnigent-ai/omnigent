@@ -266,3 +266,30 @@ describe("mobile app embed target scope", () => {
     },
   );
 });
+
+describe("scopeCss highlight selectors", () => {
+  function scopedSelectors(selector: string): string[] {
+    return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
+  }
+
+  it("leaves every highlight rule in index.css unscoped", () => {
+    // A highlight added to index.css without updating the allowlist would be scoped again.
+    const highlights = new Set<string>();
+    css.walkRules((rule) => {
+      for (const selector of rule.selectors)
+        if (selector.includes("::highlight(")) highlights.add(selector);
+    });
+    expect([...highlights].sort()).toEqual([
+      "::highlight(diff-review-find-current)",
+      "::highlight(md-preview-search)",
+      "::highlight(md-preview-search-current)",
+    ]);
+  });
+
+  it("keeps other highlight names and ::selection scoped to the embed", () => {
+    expect(scopedSelectors("::highlight(host-search)")).toEqual([
+      ".omnigent-app ::highlight(host-search)",
+    ]);
+    expect(scopedSelectors("::selection")).toEqual([".omnigent-app ::selection"]);
+  });
+});

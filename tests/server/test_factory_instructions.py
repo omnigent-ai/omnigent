@@ -24,6 +24,7 @@ from omnigent.factory.instructions import (
     mandate_block,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_guidance import TICKET_WORK_INSTRUCTIONS
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
@@ -63,7 +64,9 @@ def _reviewer_session(db_uri: str, *, owner_id: str | None = None) -> Conversati
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", owner_id)
     SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=owner_id, changes={"enabled": True, "mandate": "Ship weekly."}
+        project_id,
+        actor_user_id=owner_id,
+        changes={"enabled": True, "mandate": "Ship weekly."},
     )
     reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=owner_id, name="Reviewer", instructions="Review every PR."
@@ -146,6 +149,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             UNTRUSTED_INPUT_NOTICE,
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
+            TICKET_WORK_INSTRUCTIONS,
         )
     )
     enabled = server in {"factory", "allowlisted-owner"}

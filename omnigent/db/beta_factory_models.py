@@ -18,7 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.db_models import OmnigentBase, Uuid16, current_workspace_id, sqlite_value_checks
-from omnigent.db.envelope import EnvelopedJSON
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON
 
 # Byte caps for each column, envelope framing included.
 BETA_FACTORY_DOC_KEY_MAX_BYTES = 128
@@ -55,7 +55,8 @@ class SqlBetaFactoryDoc(OmnigentBase):
         BoundedBinary(BETA_FACTORY_DOC_KEY_MAX_BYTES), primary_key=True
     )
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -116,7 +117,8 @@ class SqlBetaFactoryEvent(OmnigentBase):
     day: Mapped[int] = mapped_column(Integer, primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -177,7 +179,8 @@ class SqlBetaFactoryQueue(OmnigentBase):
     lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

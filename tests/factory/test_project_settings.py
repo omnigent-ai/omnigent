@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -16,7 +15,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identity_store, project_settings, ticket_store
+from omnigent.factory import identity_store, project_settings, redaction, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
@@ -107,6 +106,16 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert settings.update(uuid.uuid4().hex, actor_user_id=OWNER, changes={}) is None
     assert settings.update("not-an-id", actor_user_id=OWNER, changes={}) is None
+    with pytest.raises(OmnigentError) as refused_cleanup:
+        settings.disable_for_cleanup(project_id, actor_user_id=MANAGER)
+    assert refused_cleanup.value.code == ErrorCode.FORBIDDEN
+    cleaned = settings.disable_for_cleanup(project_id, actor_user_id=OWNER)
+    assert cleaned is not None and cleaned.config["factory"]["enabled"] is False
+    assert cleaned.config["model"] == "m1"
+    assert settings.disable_for_cleanup(project_id, actor_user_id=OWNER) == cleaned
+    assert identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
+    assert settings.disable_for_cleanup(uuid.uuid4().hex, actor_user_id=OWNER) is None
+    assert settings.disable_for_cleanup("not-an-id", actor_user_id=OWNER) is None
 
 
 def test_first_enable_rolls_back_when_inserting_the_lead_fails(
@@ -245,6 +254,7 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
     for owner_only in (
         {"board_readers": []},
         {"enabled": True},
+        {"review_stage": "review"},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(
@@ -267,9 +277,11 @@ def test_known_settings_are_checked_before_they_are_stored(
             "enabled": True,
             "mandate": "a" * PROJECT_MANDATE_MAX_BYTES,
             "board_readers": [other],
+            "review_stage": "code_review",
         },
     )
     assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
+    assert factory_settings(accepted.config)["review_stage"] == "code_review"
     for changes in (
         {"enabled": "yes"},
         {"mandate": 7},
@@ -283,6 +295,8 @@ def test_known_settings_are_checked_before_they_are_stored(
         {"board_readers": [project_id]},
         {"board_readers": [uuid.uuid4().hex for _ in range(MAX_BOARD_READERS + 1)]},
         {"stages": default_stages().document()},
+        {"review_stage": "Code Review"},
+        {"review_stage": ["review"]},
     ):
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes=changes)
@@ -325,7 +339,7 @@ def test_a_stage_edit_moves_the_tickets_of_removed_stages_with_the_document(
     assert event is not None and event.actor == EDITOR
     assert event.payload == {
         "changes": {"stage_id": "done"},
-        "stage": {"id": "done", "name": "Done", "is_complete": True},
+        "stage": {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
         "previous_stage": {"id": "review", "name": "Review", "is_complete": False},
         "reason": "stage_removed",
     }
@@ -403,6 +417,54 @@ def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     moved = tickets.get_ticket(project_id, full)
     assert moved is not None and moved.next_event_position == 4
     assert moved.latest_update == "Moved to Done (stage removed)"
+
+
+def test_end_stage_outcomes_are_stored_beside_the_stages_and_kept_by_edits_omitting_them(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    shipped = _ticket(tickets, project_id, "done")
+    ends = [
+        {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+        {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+    ]
+    document = {"stages": [*_stages("open", "review")["stages"], *ends]}
+    settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document=document, moves={"done": "dropped"}
+    )
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    stored_settings = factory_settings(stored.config)
+    assert all("outcome" not in stage for stage in stored_settings["stages"]["stages"])
+    assert stored_settings["stage_outcomes"] == {"dropped": "cancelled"}
+    event = tickets.latest_event(project_id, shipped, "updated")
+    assert event is not None
+    assert (event.payload["previous_stage"]["outcome"], event.payload["stage"]["outcome"]) == (
+        "done",
+        "cancelled",
+    )
+    # An edit that leaves the fields out, as an older client sends, keeps both end stages.
+    plain = [{"id": stage["id"], "name": stage["name"]} for stage in document["stages"]]
+    kept = settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document={"stages": plain}, moves={}
+    )
+    assert kept is not None
+    assert [(stage.id, stage.outcome) for stage in kept.end_stages] == [
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Only a stage edit writes the outcomes, and one without a cancelled stage clears them.
+    with pytest.raises(OmnigentError) as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"stage_outcomes": {}})
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document={"stages": plain[:3]}, moves={"dropped": "merged"}
+    )
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None and "stage_outcomes" not in factory_settings(stored.config)
 
 
 def test_generic_config_writes_keep_the_factory_namespace(
@@ -793,6 +855,17 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
                 )
             )
         )
+    before = projects.get(project_id, user_id=OWNER)
+    assert before is not None
+    with pytest.raises(OmnigentError) as refused:
+        settings._identities.get_lead(project_id, actor_user_id=OWNER)
+    assert refused.value.code == ErrorCode.CONFLICT
+    assert str(refused.value) == "Turn Factory on for the project first; that creates its Lead."
+    assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert unchanged == before
+    assert not factory_turned_on(settings.snapshot(unchanged))
+
     enabled = settings.update(
         project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Owner's choice"}
     )
@@ -801,37 +874,88 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
         "model": "m1",
         "factory": {"enabled": True, "mandate": "Owner's choice"},
     }
-    assert factory_turned_on(settings.snapshot(enabled))
-
-
-def test_get_lead_cannot_enable_settings_left_by_an_older_server(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
-) -> None:
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Legacy", OWNER)
-    config = {"factory": {"enabled": True, "mandate": "stale"}}
-    with projects._engine.begin() as connection:
-        connection.execute(
-            sa.update(SqlProject)
-            .where(SqlProject.workspace_id == 0, SqlProject.id == project_id)
-            .values(config=encode_config(config))
-        )
-    with pytest.raises(OmnigentError) as refused:
-        settings._identities.get_lead(project_id, actor_user_id=OWNER)
-    assert refused.value.code == ErrorCode.CONFLICT
-    assert str(refused.value) == "Turn Factory on for the project first; that creates its Lead."
-    assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
-    unchanged = projects.get(project_id, user_id=OWNER)
-    assert unchanged is not None and unchanged.config == config
-    assert not factory_turned_on(settings.snapshot(unchanged))
-
-    enabled = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    assert enabled is not None and enabled.config == {"factory": {"enabled": True}}
     assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is not None
     assert factory_turned_on(settings.snapshot(enabled))
 
 
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
+@pytest.mark.parametrize("by_agent", [False, True])
+@pytest.mark.parametrize("scan_fails", [False, True])
+def test_stage_text_and_moved_ticket_activity_use_the_scanned_values(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+    by_agent: bool,
+    scan_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    ticket_id = _ticket(tickets, project_id, "review")
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    caplog.set_level("INFO", logger=redaction.__name__)
+    if scan_fails:
+
+        def broken_scan(_text: str):
+            raise RuntimeError(f"scanner unavailable: {secret}")
+
+        monkeypatch.setattr(redaction, "redact_log_text_with_hits", broken_scan)
+    name, instructions = f"Stage {secret}", f"Use {secret}"
+    document = {"stages": [{"id": "open", "name": name, "instructions": instructions}]}
+    actor = EDITOR if by_agent else OWNER_ACTOR
+    changed = settings.update_stages(
+        project_id,
+        actor=actor,
+        actor_level=LEVEL_EDIT,
+        document=document,
+        moves={"review": "open"},
+    )
+    assert changed is not None
+    expected_name = "[REDACTED]" if scan_fails else "Stage [REDACTED]"
+    expected_instructions = "[REDACTED]" if scan_fails else "Use [REDACTED]"
+    assert (changed.initial.name, changed.initial.instructions) == (
+        (expected_name, expected_instructions) if by_agent else (name, instructions)
+    )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None and project_stages(factory_settings(project.config)) == changed
+    event = tickets.latest_event(project_id, ticket_id, "updated")
+    moved = tickets.get_ticket(project_id, ticket_id)
+    assert event is not None and moved is not None
+    assert event.payload["stage"]["name"] == changed.initial.name
+    assert moved.latest_update == f"Moved to {changed.initial.name} (stage removed)"
+    audits = [
+        record.args[1]
+        for record in caplog.records
+        if record.getMessage().startswith("Stored redacted Factory text")
+    ]
+    rule = "scan_failed" if scan_fails else "github_token"
+    assert audits == (
+        [
+            [
+                {"field": "stage:0.name", "rules": [rule]},
+                {"field": "stage:0.instructions", "rules": [rule]},
+            ]
+        ]
+        if by_agent
+        else []
+    )
+    assert secret not in caplog.text
+    if by_agent:
+        assert secret not in repr((project.config, event.payload, moved))
+        if scan_fails:
+            assert "RuntimeError" in caplog.text
+        else:
+            caplog.clear()
+            for field, value in (("name", "token=x " * 7), ("instructions", "token=x " * 60)):
+                with pytest.raises(OmnigentError) as refused:
+                    settings.update_stages(
+                        project_id,
+                        actor=actor,
+                        actor_level=LEVEL_EDIT,
+                        document={"stages": [{"id": "open", "name": "Open", field: value}]},
+                        moves={},
+                    )
+                assert refused.value.code == ErrorCode.INVALID_INPUT
+            assert projects.get(project_id, user_id=OWNER) == project
+            assert tickets.get_ticket(project_id, ticket_id) == moved
+            assert not any("Stored redacted" in record.getMessage() for record in caplog.records)

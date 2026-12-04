@@ -353,6 +353,8 @@ class StartupInputOptions(BaseModel):
     tools: list[dict[str, Any]] | None = None
     background_titles_enabled: bool = False
     scheduled_run: ScheduledRunLogContext | None = None
+    #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
+    automatic: str | None = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
