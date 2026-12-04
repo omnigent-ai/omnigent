@@ -877,6 +877,11 @@ def test_status_publications_use_completion_before_failure_not_the_next_turn(
     log = lab.root / "data" / "logs" / "runner" / "runner-test.log"
     log.parent.mkdir(parents=True)
     times = [base + n for n in (9, 10.5, 12.5, 20.5, 31)]
+    if year_boundary:
+        first_stamp, last_stamp = (
+            datetime.fromtimestamp(wall, tz=UTC).astimezone() for wall in (times[0], times[-1])
+        )
+        assert first_stamp.year != last_stamp.year
     log.write_text(
         "".join(
             _status_log_line(

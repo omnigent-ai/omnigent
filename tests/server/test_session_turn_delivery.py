@@ -43,18 +43,26 @@ def _input_wait(
     try:
         yield
     except (AssertionError, TimeoutError) as error:
-        state = {
-            name: list(getattr(inputs, name))
-            for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
-        }
-        pending = [
-            (item.status, item.id) for item in inputs.conversations.list_pending_inputs(session_id)
-        ]
-        details = [f"{state=}", f"{pending=}", f"{sent=}"]
-        names = {thread.ident: thread.name for thread in threading.enumerate()}
-        for ident, frame in sys._current_frames().items():
-            details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
-            details.extend(traceback.format_stack(frame))
+        details: list[str] = []
+        try:
+            state = {
+                name: list(getattr(inputs, name))
+                for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
+            }
+            details.extend([f"{state=}", f"{sent=}"])
+            pending = [
+                (item.status, item.id)
+                for item in inputs.conversations.list_pending_inputs(session_id)
+            ]
+            details.append(f"{pending=}")
+            names = {thread.ident: thread.name for thread in threading.enumerate()}
+            for ident, frame in sys._current_frames().items():
+                details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
+                details.extend(traceback.format_stack(frame))
+        except Exception as capture_error:
+            details.append(
+                f"State capture failed: {type(capture_error).__name__}: {capture_error}"
+            )
         raise AssertionError(f"{type(error).__name__}: {error}\n" + "\n".join(details)) from error
 
 
