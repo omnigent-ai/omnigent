@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
-from omnigent.factory.beta import cleanup, kpi_values, kpis
+from omnigent.db import envelope
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis
 from omnigent.factory.beta.cost import total_key
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import DAY, attribution, values
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaStoreError,
+    Page,
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
@@ -25,6 +31,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.db.test_envelope import _BatchCipher
 from tests.factory._beta_helpers import FakeClock
 
 NOW = 1_800_000_000
@@ -267,6 +274,8 @@ def test_role_values_use_assigned_tickets_and_role_roots(
     result = values(runtime, project, identity_id=role.id, now=NOW)
     assert [row["value"] for row in result["kpis"]] == [1, 2, 1]
     assert result["role_scope"]
+    assert result["partial"] is False and result["skipped"] == 0
+    assert result["skipped_by_source"] == {}
 
 
 def test_attribution_weights_activity_links_and_unknowns_exactly(
@@ -340,8 +349,11 @@ def test_source_paging_caps_and_corrupt_rows(
     runtime.beta.put_doc(
         project, "cost_day", total_key(TODAY - 1, "broken"), {"v": 1, "micros": "bad"}
     )
-    with pytest.raises(BetaStoreError, match="total"):
-        values(runtime, project, now=NOW)
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"][0]["value"] == 5
+    assert result["partial"] is True
+    assert result["skipped"] == 1
+    assert result["skipped_by_source"] == {"cost_day": 1}
 
 
 def test_cache_fallback_and_project_cleanup(
@@ -402,3 +414,143 @@ def test_missing_or_foreign_sessions_stay_unattributed(
     result = attribution(runtime, project, days=1, now=NOW)
     assert result["by_role"] == result["by_ticket"] == []
     assert result["unattributed_role_micros"] == result["unattributed_ticket_micros"] == 11
+
+
+@pytest.mark.parametrize("kind", ["cost_day", "merged_prs", "stage_moves"])
+def test_document_sources_skip_damage_and_new_versions(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # One-row pages force the reader to advance even when a whole page is unreadable.
+    monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
+    if kind == "cost_day":
+        keys = [total_key(TODAY - 1, character * 32) for character in ("1", "2", "3")]
+        payload = {"v": 1, "micros": 1_000_000}
+        metric = "spend_usd"
+    elif kind == "merged_prs":
+        keys = [character * 32 for character in ("1", "2", "3")]
+        payload = {"v": 1, "merged_at": (TODAY - 1) * DAY}
+        metric = "merged_prs"
+        runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", {"v": 1, "complete": True})
+    else:
+        identifier = ticket(
+            runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+        )
+        keys = ["a" * 32 + ":0", "b" * 32 + ":0", identifier + ":1"]
+        payload = {"v": 1, "stage": DONE, "kind": "updated", "created_at": (TODAY - 1) * DAY}
+        metric = "tickets_shipped"
+    define(runtime, project, metric)
+    for key, version in zip(keys, (1, 2, 1), strict=True):
+        runtime.beta.put_doc(project, kind, key, {**payload, "v": version})
+    docs = SqlBetaFactoryDoc
+    with runtime.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == kinds.DOC_KINDS[kind].code,
+                docs.doc_key == keys[0].encode(),
+            )
+            .values(payload=sa.type_coerce(b"damaged envelope", sa.LargeBinary))
+        )
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"][0]["value"] == 1
+    assert result["partial"] is True and result["skipped"] == 2
+    assert result["skipped_by_source"] == {kind: 2}
+    if kind == "cost_day":
+        spend = attribution(runtime, project, days=2, now=NOW)
+        assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 1_000_000
+        assert spend["partial"] is True and spend["skipped"] == 2
+        assert spend["skipped_by_source"] == {kind: 2}
+
+
+@pytest.mark.parametrize("version", [None, 2])
+def test_bad_refresh_marker_reports_a_skip_and_unavailable_value(
+    runtime: FactoryRuntime, project: str, version: int | None
+) -> None:
+    define(runtime, project, "merged_prs")
+    runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", {"v": 1, "complete": True})
+    payload = (
+        {"v": version, "complete": True}
+        if version is not None
+        else sa.type_coerce(b"bad envelope", sa.LargeBinary)
+    )
+    docs = SqlBetaFactoryDoc
+    with runtime.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == kinds.DOC_KINDS["merged_prs_refresh"].code,
+            )
+            .values(payload=payload)
+        )
+    result = values(runtime, project, now=NOW)
+    assert result["partial"] is True and result["skipped"] == 1
+    assert result["skipped_by_source"] == {"merged_prs_refresh": 1}
+    assert result["kpis"][0]["status"] == "unavailable"
+
+
+def test_unreadable_rows_still_consume_the_source_budget(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
+    calls = []
+
+    def unreadable_page(**kwargs: Any) -> Page[Any]:
+        calls.append(kwargs)
+        return Page([], next_cursor=str(len(calls)), unreadable=1)
+
+    skipped: Counter[str] = Counter()
+    with pytest.raises(BetaCapError):
+        kpi_values._pages(unreadable_page, 2, skipped=skipped, source="ticket_events")
+    assert len(calls) == 3
+    assert all(call["limit"] == 1 for call in calls)
+    assert skipped == {"ticket_events": 3}
+
+
+def test_incomplete_ticket_history_does_not_hide_other_tickets(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moves = [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+    damaged = ticket(runtime, project, monkeypatch, moves)
+    ticket(runtime, project, monkeypatch, moves)
+    define(runtime, project, "tickets_shipped")
+    read = runtime.tickets.list_events
+
+    def missing_history(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
+        if ticket_id == damaged:
+            return Page([], unreadable=2)
+        return read(project_id, ticket_id, **kwargs)
+
+    monkeypatch.setattr(runtime.tickets, "list_events", missing_history)
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"][0]["value"] == 1
+    assert result["partial"] is True and result["skipped"] == 3
+    assert result["skipped_by_source"] == {"ticket_events": 2, "ticket_history": 1}
+
+
+@pytest.mark.parametrize("metric", ["spend_usd", "merged_prs", "tickets_shipped"])
+def test_source_cipher_outages_remain_failures(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, metric: str
+) -> None:
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    define(runtime, project, metric)
+    definitions = kpis.current(runtime, project)
+    monkeypatch.setattr(kpis, "current", lambda *_args, **_kwargs: definitions)
+    if metric == "spend_usd":
+        runtime.beta.put_doc(
+            project, "cost_day", total_key(TODAY - 1, "root"), {"v": 1, "micros": 1}
+        )
+    elif metric == "merged_prs":
+        runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", {"v": 1, "complete": True})
+    else:
+        runtime.beta.put_doc(project, "stage_moves", "a" * 32 + ":0", {"v": 1, "stage": OPEN})
+    with monkeypatch.context() as patch:
+        patch.delitem(envelope._ciphers, "factory")
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            values(runtime, project, now=NOW)
+        if metric == "spend_usd":
+            with pytest.raises(EnvelopeCipherUnavailableError):
+                attribution(runtime, project, days=2, now=NOW)

@@ -5,6 +5,8 @@ today and preserves integer micro-dollars. Without per-turn costs, a session-day
 is split by its ticket activity that day, then by links overlapping that day.
 Current session role labels attribute whole root trees; historical role changes,
 helper creators and side-chat ancestry are not reconstructed.
+Unreadable or unsupported beta records are skipped and counted. Source caps and
+cipher outages still fail the read.
 """
 
 import asyncio
@@ -22,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.factory.beta import kpis
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
+from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.kpi_models import ProjectKpi
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, day_of
@@ -74,51 +77,97 @@ def _days(days: int, now: float | None) -> tuple[int, int]:
     return today - days + 1, today
 
 
-def _pages(read: Callable[..., Any], maximum: int, **kwargs: Any) -> list[Any]:
-    """Read a capped source through keyset pages; never return a partial aggregate."""
-    items, cursor = [], None
+def _pages(
+    read: Callable[..., Any],
+    maximum: int,
+    *,
+    skipped: Counter[str],
+    source: str = "records",
+    **kwargs: Any,
+) -> list[Any]:
+    """Read capped pages, counting unreadable and unsupported rows against the cap."""
+    items, cursor, scanned = [], None, 0
+    kind = kwargs.get("kind")
+    source = kind or source
     for _ in range(maximum // PAGE_MAX + 1):
-        page = read(after=cursor, limit=min(PAGE_MAX, maximum - len(items) + 1), **kwargs)
-        if getattr(page, "unreadable", 0):
-            raise BetaStoreError("A KPI source contains unreadable records")
-        items.extend(page.items)
-        if len(items) > maximum:
+        page = read(after=cursor, limit=min(PAGE_MAX, maximum - scanned + 1), **kwargs)
+        unreadable = getattr(page, "unreadable", 0)
+        skipped[source] += unreadable
+        scanned += len(page.items) + unreadable
+        if scanned > maximum:
             raise BetaCapError("KPI source records", maximum)
+        for item in page.items:
+            if kind and (
+                type(item.payload.get("v")) is not int
+                or item.payload["v"] != 1
+                or not DOC_KINDS[kind].key.matches(item.key)
+            ):
+                skipped[source] += 1
+                continue
+            items.append(item)
         cursor = page.next_cursor
         if cursor is None:
             return items
     raise BetaCapError("KPI source pages", maximum)
 
 
+def _partial(skipped: Counter[str]) -> dict[str, Any]:
+    """Describe the source rows left out of a successful read."""
+    count = skipped.total()
+    return {
+        "partial": count > 0,
+        "skipped": count,
+        "skipped_by_source": {source: count for source, count in sorted(skipped.items()) if count},
+    }
+
+
 def _tickets(
-    runtime: "FactoryRuntime", project: str
+    runtime: "FactoryRuntime", project: str, skipped: Counter[str]
 ) -> tuple[list[Any], dict[str, list[Any]], list[Any]]:
-    tickets = _pages(runtime.tickets.list_tickets, SOURCE_MAX, project_id=project)
+    tickets = _pages(
+        runtime.tickets.list_tickets,
+        SOURCE_MAX,
+        skipped=skipped,
+        source="tickets",
+        project_id=project,
+    )
     histories, links = {}, []
-    remaining = EVENT_MAX
+    remaining, remaining_links = EVENT_MAX, SOURCE_MAX
     for ticket in tickets:
+        before = skipped["ticket_events"]
         events = _pages(
-            runtime.tickets.list_events, remaining, project_id=project, ticket_id=ticket.id
+            runtime.tickets.list_events,
+            remaining,
+            skipped=skipped,
+            source="ticket_events",
+            project_id=project,
+            ticket_id=ticket.id,
         )
-        remaining -= len(events)
+        remaining -= len(events) + skipped["ticket_events"] - before
         histories[ticket.id] = events
+        before = skipped["ticket_links"]
+        previous_links = len(links)
         links.extend(
             _pages(
                 runtime.tickets.ticket_sessions,
-                SOURCE_MAX - len(links),
+                remaining_links,
+                skipped=skipped,
+                source="ticket_links",
                 project_id=project,
                 ticket_id=ticket.id,
             )
         )
+        remaining_links -= len(links) - previous_links + skipped["ticket_links"] - before
     return tickets, histories, links
 
 
 def _spend_rows(
-    runtime: "FactoryRuntime", project: str, first: int, last: int
+    runtime: "FactoryRuntime", project: str, first: int, last: int, skipped: Counter[str]
 ) -> list[tuple[str, int, int]]:
     docs = _pages(
         runtime.beta.list_docs,
         20_000,
+        skipped=skipped,
         project_id=project,
         kind="cost_day",
         first_prefix=total_key(first, ""),
@@ -128,8 +177,9 @@ def _spend_rows(
     for doc in docs:
         day, _, root = doc.key.partition(":")
         amount = doc.payload.get("micros")
-        if doc.payload.get("v") != 1 or type(amount) is not int:
-            raise BetaStoreError("A daily spend total cannot be read")
+        if type(amount) is not int:
+            skipped["cost_day"] += 1
+            continue
         rows.append((root, int(day), amount))
     return rows
 
@@ -156,7 +206,11 @@ def _stage(entry: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _ticket_series(
-    runtime: "FactoryRuntime", project: str, tickets: list[Any], events: dict[str, list[Any]]
+    runtime: "FactoryRuntime",
+    project: str,
+    tickets: list[Any],
+    events: dict[str, list[Any]],
+    skipped: Counter[str],
 ) -> dict[str, list[tuple[int, str, float | None]]]:
     """Use durable stage snapshots, with the rebuildable cache as a fallback.
 
@@ -165,7 +219,9 @@ def _ticket_series(
     """
     cached = {
         doc.key: doc.payload
-        for doc in _pages(runtime.beta.list_docs, 20_000, project_id=project, kind="stage_moves")
+        for doc in _pages(
+            runtime.beta.list_docs, 20_000, skipped=skipped, project_id=project, kind="stage_moves"
+        )
     }
     entity = runtime.project(project)
     if entity is None:
@@ -195,7 +251,8 @@ def _ticket_series(
             if stage is not None:
                 history.append((event, stage))
         if not history or history[-1][1]["id"] != ticket.stage_id:
-            raise BetaStoreError("Ticket stage history is incomplete")
+            skipped["ticket_history"] += 1
+            continue
 
         def done(stage: dict[str, Any]) -> bool:
             return bool(stage.get("is_complete")) and stage.get("outcome") != "cancelled"
@@ -269,6 +326,7 @@ def values(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Each current definition's value, target status and seven completed days of trend."""
+    skipped: Counter[str] = Counter()
     _, today = _days(days, now)
     first, last = today - days, today - 1
     earliest = min(first, today - TREND_DAYS)
@@ -284,7 +342,13 @@ def values(
         role = runtime.identities.get_identity(project, identity_id)
         if role is None:
             raise BetaStoreError("Identity not found")
-        tickets = _pages(runtime.tickets.list_tickets, SOURCE_MAX, project_id=project)
+        tickets = _pages(
+            runtime.tickets.list_tickets,
+            SOURCE_MAX,
+            skipped=skipped,
+            source="tickets",
+            project_id=project,
+        )
         role_tickets = {
             ticket.id
             for ticket in tickets
@@ -294,12 +358,12 @@ def values(
             )
         }
     if measurable & TICKET_METRICS:
-        tickets, events, _ = _tickets(runtime, project)
+        tickets, events, _ = _tickets(runtime, project, skipped)
         if role_tickets is not None:
             tickets = [ticket for ticket in tickets if ticket.id in role_tickets]
-        series.update(_ticket_series(runtime, project, tickets, events))
+        series.update(_ticket_series(runtime, project, tickets, events, skipped))
     if measurable & {"spend_usd", "spend_per_finished_ticket_usd"}:
-        spend_rows = _spend_rows(runtime, project, earliest, last)
+        spend_rows = _spend_rows(runtime, project, earliest, last, skipped)
         if identity_id is not None:
             sessions = _sessions(runtime, project, {root for root, _, _ in spend_rows})
             role_sessions = {
@@ -311,14 +375,24 @@ def values(
         series["spend_usd"] = [(day, root, amount) for root, day, amount in spend_rows]
     refresh = None
     if "merged_prs" in measurable:
-        marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
-        refresh = marker.payload if marker else None
+        markers = _pages(
+            runtime.beta.list_docs,
+            1,
+            skipped=skipped,
+            project_id=project,
+            kind="merged_prs_refresh",
+        )
+        refresh = markers[0].payload if markers else None
         if not refresh or refresh.get("v") != 1 or refresh.get("complete") is not True:
             reasons["merged_prs"] = "The merged PR snapshot has not finished refreshing."
         else:
             series["merged_prs"] = []
             merged = _pages(
-                runtime.beta.list_docs, SOURCE_MAX, project_id=project, kind="merged_prs"
+                runtime.beta.list_docs,
+                SOURCE_MAX,
+                skipped=skipped,
+                project_id=project,
+                kind="merged_prs",
             )
             if identity_id is not None:
                 sessions = _sessions(
@@ -336,14 +410,22 @@ def values(
                     if session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
                 }
             for doc in merged:
+                at = doc.payload.get("merged_at")
+                ticket_ids = doc.payload.get("ticket_ids", [])
+                session_id = doc.payload.get("session_id")
+                if (
+                    (at is not None and type(at) is not int)
+                    or (session_id is not None and not isinstance(session_id, str))
+                    or not isinstance(ticket_ids, list)
+                    or not all(isinstance(key, str) for key in ticket_ids)
+                ):
+                    skipped["merged_prs"] += 1
+                    continue
                 if identity_id is not None and not (
-                    set(doc.payload.get("ticket_ids", [])) & (role_tickets or set())
+                    set(ticket_ids) & (role_tickets or set())
                     or doc.payload.get("session_id") in (role_sessions or set())
                 ):
                     continue
-                at = doc.payload.get("merged_at")
-                if doc.payload.get("v") != 1 or (at is not None and type(at) is not int):
-                    raise BetaStoreError("A merged PR record cannot be read")
                 if at is not None:
                     series["merged_prs"].append((day_of(at), doc.key, None))
 
@@ -388,6 +470,7 @@ def values(
             }
         )
     return {
+        **_partial(skipped),
         "revision": definitions["revision"],
         "first_day": first,
         "last_day": last,
@@ -412,9 +495,10 @@ def attribution(
     runtime: "FactoryRuntime", project: str, *, days: int = 30, now: float | None = None
 ) -> dict[str, Any]:
     """Split daily costs without inventing turn-level precision or losing a remainder."""
+    skipped: Counter[str] = Counter()
     first, last = _days(days, now)
-    rows = _spend_rows(runtime, project, first, last)
-    tickets, events, links = _tickets(runtime, project) if rows else ([], {}, [])
+    rows = _spend_rows(runtime, project, first, last, skipped)
+    tickets, events, links = _tickets(runtime, project, skipped) if rows else ([], {}, [])
     ids = {root for root, _, _ in rows}
     ids.update(link.session_id for link in links)
     ids.update(
@@ -471,6 +555,7 @@ def attribution(
         shares[max(weights, key=lambda key: (weights[key], key))] += amount - sum(shares.values())
         by_ticket.update(shares)
     return {
+        **_partial(skipped),
         "unit": "micro_usd",
         "first_day": first,
         "last_day": last,
