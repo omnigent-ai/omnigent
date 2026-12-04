@@ -182,6 +182,7 @@ const {
 const omnigentCli = require("./omnigent_cli");
 const { workspaceSocketRequest } = require("./workspaceSocket");
 const { createWorkspaceSshForwards } = require("./workspaceSshForwards");
+const { createPortForwards } = require("./portForwards");
 const { createSshHostStore } = require("./sshHosts");
 const { createSshTargetChecks } = require("./sshTargets");
 const { createSshPreviewHosts } = require("./sshPreviewHosts");
@@ -409,6 +410,35 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
+// Desktop-side port forwards: the main process binds the local listener
+// and dials the server relay, so the renderer never holds a Bearer token.
+// The relay route is Bearer-only, and the session cookie's value IS the
+// same JWT the server accepts as a Bearer token — read it from the
+// default session's cookie jar, the jar the main windows sign in with.
+const portForwards = createPortForwards({
+  getBearerToken: async (serverUrl) => {
+    for (const name of ["__Host-ap_session", "ap_session"]) {
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- Cookie names are tried in order; the second is only read when the first has no cookie.
+        const cookies = await session.defaultSession.cookies.get({ url: serverUrl, name });
+        if (cookies.length > 0) return cookies[0].value;
+      } catch {
+        /* No cookie under this name; try the next. */
+      }
+    }
+    return null;
+  },
+});
+portForwards.onChanged((forwards) => {
+  for (const win of windows.keys()) {
+    if (win.isDestroyed()) continue;
+    try {
+      win.webContents.send("omnigent:port-forwards-changed", forwards);
+    } catch {
+      /* Window torn down between the check and the send; ignore. */
+    }
+  }
+});
 const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
@@ -3349,6 +3379,8 @@ function createWindow(targetUrl, opts = {}) {
     cancelReconnect(win);
     databricksAuth?.reset(win);
     oidcAuth?.detach(win);
+    // Stop this window's port forwards: their local listeners die with it.
+    portForwards.stopForScope(String(win.id));
     // Destroy this window's embedded-browser views, else they leak webContents.
     try {
       windows.get(win)?.browserRegistry?.closeAll("window-closed");
@@ -6199,6 +6231,8 @@ function registerIpc() {
       chromeCookieImport: process.platform === "darwin",
       sshLocalhostPreview: process.platform !== "win32",
       trustedRemoteLocalhostPreview: true,
+      // This shell can forward a session sandbox's loopback port to 127.0.0.1.
+      portForwarding: true,
       // The floating New Agent panel is a macOS panel window.
       floatingComposer: process.platform === "darwin",
       // Settings can read and change the panel's shortcut by id.
@@ -6276,6 +6310,92 @@ function registerIpc() {
     settings.trusted_remote_hosts = result.entries;
     saveSettings(settings);
     return { ...trustedRemoteHostsResult(event), removed: true };
+  });
+
+  // SPA → forward a session sandbox's loopback port to this machine. The
+  // trusted-remote-host gate is re-checked here: the renderer is not
+  // trusted to have checked it. A missing host id refuses — the renderer
+  // resolves it fresh before starting.
+  const portForwardScope = (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return win ? String(win.id) : null;
+  };
+  const portForwardChecked = (event) => {
+    if (!isPinnedOriginSender(event)) {
+      return { ok: false, error: "Port forwarding is only available to a connected server page." };
+    }
+    const serverUrl = senderServerUrl(event);
+    if (!serverUrl) return { ok: false, error: "This window is not connected to a server." };
+    return { ok: true, serverUrl };
+  };
+  ipcMain.handle("omnigent:port-forward-list", (event) => {
+    const checked = portForwardChecked(event);
+    if (!checked.ok) return checked;
+    return { ok: true, forwards: portForwards.list() };
+  });
+  ipcMain.handle("omnigent:port-forward-start", async (event, args) => {
+    const checked = portForwardChecked(event);
+    if (!checked.ok) return checked;
+    const scope = portForwardScope(event);
+    if (!scope) return { ok: false, error: "Port forwarding needs a desktop window." };
+    const sessionId = typeof args?.sessionId === "string" ? args.sessionId : "";
+    const hostId = typeof args?.hostId === "string" ? args.hostId : "";
+    const remotePort = Number(args?.remotePort);
+    const relayUrl = typeof args?.relayUrl === "string" ? args.relayUrl : "";
+    if (!hostId) {
+      return {
+        ok: false,
+        error:
+          "Couldn't identify this session's host. Close and reopen the session, then try again.",
+      };
+    }
+    const trusted = (() => {
+      try {
+        return isTrustedRemoteContext(
+          readTrustedRemoteHosts(loadSettings({ strict: true }).trusted_remote_hosts),
+          { serverTarget: checked.serverUrl, sourceHostId: hostId },
+          checked.serverUrl,
+        );
+      } catch {
+        return false;
+      }
+    })();
+    if (!trusted) {
+      return {
+        ok: false,
+        needsTrust: true,
+        error:
+          "Trust this session's host for localhost previews first — the desktop asks you to confirm it.",
+      };
+    }
+    try {
+      const forward = await portForwards.start({
+        scope,
+        sessionId,
+        hostId,
+        remotePort,
+        relayUrl,
+        serverUrl: checked.serverUrl,
+      });
+      return { ok: true, forward };
+    } catch (error) {
+      return { ok: false, error: error?.message ?? "Couldn't start the forward." };
+    }
+  });
+  ipcMain.handle("omnigent:port-forward-stop", (event, id) => {
+    const checked = portForwardChecked(event);
+    if (!checked.ok) return checked;
+    return { ok: true, stopped: portForwards.stop(typeof id === "string" ? id : "") };
+  });
+  ipcMain.handle("omnigent:port-forward-stop-for-session", (event, sessionId) => {
+    const checked = portForwardChecked(event);
+    if (!checked.ok) return checked;
+    const scope = portForwardScope(event);
+    if (!scope) return { ok: false, error: "Port forwarding needs a desktop window." };
+    return {
+      ok: true,
+      stopped: portForwards.stopForSession(scope, typeof sessionId === "string" ? sessionId : ""),
+    };
   });
 
   // SPA → a workspace API call on a session host's local socket. The socket and
@@ -7337,6 +7457,7 @@ if (!gotLock) {
     globalShortcut.unregisterAll();
     void desktopOpenServer?.close();
     workspaceSshForwards.closeAll();
+    portForwards.closeAll();
   });
   app.on("window-all-closed", () => {
     // macOS apps typically stay alive until Cmd-Q.
@@ -7375,6 +7496,7 @@ if (!gotLock) {
     quitConfirmation.quitStarted();
     // Forced exits below skip will-quit, so SSH connections are torn down here first.
     workspaceSshForwards.closeAll();
+    portForwards.closeAll();
     if (quitCleanupDone) return;
     // A second quit (e.g. Cmd-Q again during the SIGKILL grace window) must not
     // re-enter shutdown() concurrently — just keep deferring until the first

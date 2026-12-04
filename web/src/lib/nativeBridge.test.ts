@@ -38,8 +38,10 @@ import {
   supportsNativeServerPicker,
   supportsArcaConnect,
   supportsBrowser,
+  supportsPortForward,
   supportsWidenWindowForRightSidebar,
   trustedRemoteHostsBridge,
+  portForwardBridge,
   switchServer,
   takeOnboardingRunner,
 } from "./nativeBridge";
@@ -423,6 +425,43 @@ describe("trustedRemoteHostsBridge", () => {
     expect(add).toHaveBeenCalledWith("https://server.example.com/", "example-host");
     await bridge!.remove("https://server.example.com/", "example-host");
     expect(remove).toHaveBeenCalledWith("https://server.example.com/", "example-host");
+  });
+});
+
+describe("portForwardBridge", () => {
+  it("is null in a plain browser and on a shell too old for the bridge", () => {
+    setElectron(false);
+    expect(portForwardBridge()).toBeNull();
+    expect(supportsPortForward()).toBe(false);
+    setElectron(true);
+    expect(portForwardBridge()).toBeNull();
+  });
+
+  it("exposes start, stop, list, stopForSession, and onChanged when the shell offers them", async () => {
+    const start = vi.fn().mockResolvedValue({ ok: true });
+    const stop = vi.fn();
+    const list = vi.fn().mockResolvedValue({ ok: true, forwards: [] });
+    const stopForSession = vi.fn();
+    const onChanged = vi.fn().mockReturnValue(() => {});
+    (window as unknown as Record<string, unknown>).omnigentDesktop = {
+      kind: "electron",
+      portForward: { start, stop, list, stopForSession, onChanged },
+    };
+    const bridge = portForwardBridge();
+    expect(bridge).not.toBeNull();
+    expect(supportsPortForward()).toBe(true);
+    await bridge!.start({
+      sessionId: "session-1",
+      hostId: "host-1",
+      remotePort: 3000,
+      relayUrl: "wss://server.example.com/v1/sessions/session-1/resources/ports/3000/connect",
+    });
+    expect(start).toHaveBeenCalledOnce();
+    await bridge!.list();
+    expect(list).toHaveBeenCalledOnce();
+    const unsubscribe = bridge!.onChanged(() => {});
+    expect(onChanged).toHaveBeenCalledOnce();
+    expect(typeof unsubscribe).toBe("function");
   });
 });
 

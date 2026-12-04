@@ -343,6 +343,28 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   removeTrustedRemoteHost: (serverUrl, hostId) =>
     ipcRenderer.invoke("omnigent:remove-trusted-remote-host", serverUrl, hostId),
   /**
+   * Forward a session sandbox's loopback port to this machine. The main
+   * process binds the local listener and dials the server relay; the
+   * renderer only names the session, port, host, and relay URL (which the
+   * main process re-validates against this window's server).
+   */
+  portForward: {
+    /** Start a forward; resolves `{ ok, forward?, error?, needsTrust? }`. */
+    start: (args) => ipcRenderer.invoke("omnigent:port-forward-start", args),
+    /** Stop one forward by id; resolves `{ ok, stopped? }`. */
+    stop: (id) => ipcRenderer.invoke("omnigent:port-forward-stop", id),
+    /** List this window's forwards; resolves `{ ok, forwards? }`. */
+    list: () => ipcRenderer.invoke("omnigent:port-forward-list"),
+    /** Stop every forward for one session; resolves `{ ok, stopped? }`. */
+    stopForSession: (sessionId) =>
+      ipcRenderer.invoke("omnigent:port-forward-stop-for-session", sessionId),
+    /** Subscribe to forward changes; returns an unsubscribe. */
+    onChanged: (listener) => {
+      ipcRenderer.on("omnigent:port-forwards-changed", listener);
+      return () => ipcRenderer.removeListener("omnigent:port-forwards-changed", listener);
+    },
+  },
+  /**
    * Desktop feature gates the server can't know about: currently
    * `{ databricksInternalFeatures }` from macOS Managed Preferences, scoped
    * to the window's server (true only on managed servers).
