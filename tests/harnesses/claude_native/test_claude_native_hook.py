@@ -254,10 +254,12 @@ def test_session_start_hook_maps_workspace_hosted_server_to_ui_mount(
     }
 
 
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    as_role: bool,
 ) -> None:
     """
     ``/clear`` SessionStart prints the URL for the replacement Omnigent session.
@@ -267,6 +269,15 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     regresses to the launch conversation URL after ``/clear``, or if the
     replacement loses the old session's title or project.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     requests: list[tuple[str, str, dict[str, object] | None]] = []
 
     class _FakeHttpxClient:
@@ -325,7 +336,10 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
                     "id": "conv_old",
                     "agent_id": "ag_claude",
                     "runner_id": "runner_one",
-                    "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                    "labels": {
+                        "omnigent.claude_native.bridge_id": "bridge_shared",
+                        **role_labels,
+                    },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
                 },
@@ -407,7 +421,10 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
             "http://127.0.0.1:8787/v1/sessions",
             {
                 "agent_id": "ag_claude",
-                "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                "labels": {
+                    "omnigent.claude_native.bridge_id": "bridge_shared",
+                    **role_labels,
+                },
                 "title": "Fix login flow",
                 "project_id": "proj_alpha",
                 "workspace": None,
@@ -2444,16 +2461,31 @@ def test_build_hook_settings_omits_model_overrides_when_empty(
     assert "modelOverrides" not in build_hook_settings(bridge_dir, model_overrides={})
 
 
-def test_evaluate_policy_retries_5xx_and_succeeds(
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, "upstream down"),
+        (
+            499,
+            '{"error":{"code":"upstream_cancelled",'
+            '"message":"The backing service cancelled the call; please retry."}}',
+        ),
+    ],
+    ids=["5xx", "upstream_cancelled"],
+)
+def test_evaluate_policy_retries_transient_server_errors_and_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    status: int,
+    body: str,
 ) -> None:
     """
-    A transient 5xx from the policy server is retried and the eventual 200 is used.
+    A transient 5xx or 499 from the policy server is retried and the eventual 200 is used.
 
     Regression guard for DB-hosted deployments where brief server hiccups
-    previously caused a spurious fail-closed deny on every affected tool call.
+    previously caused a spurious fail-closed ask on every affected tool call,
+    which an unattended session cannot answer.
     """
     call_count = 0
 
@@ -2473,7 +2505,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
             call_count += 1
             req = httpx.Request("POST", url)
             if call_count < 3:
-                return httpx.Response(503, text="upstream down", request=req)
+                return httpx.Response(status, text=body, request=req)
             return httpx.Response(
                 200,
                 text='{"result":"POLICY_ACTION_ALLOW"}',
@@ -2501,7 +2533,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
     assert exit_code == 0
     # ALLOW verdict → no hook output (hook defers to Claude's own permission system).
     assert captured.out == ""
-    # Two 503s then one 200 = 3 total attempts.
+    # Two transient failures then one 200 = 3 total attempts.
     assert call_count == 3
 
 

@@ -16,9 +16,9 @@ Callers consult the provider only while the ``factory`` release feature is on
 for the caller. With it off, project access stays owner-only, exactly as the
 project store scopes it, and the provider is never called.
 
-The default :class:`DefaultProjectAccessProvider` needs no table: it gives the
-owner MANAGE and nobody else a level. It can't share a project, so projects
-stay owner-only.
+Servers with a project store default to the ``project_shares`` table. The
+:class:`DefaultProjectAccessProvider` needs no table: it gives the owner MANAGE
+and nobody else a level. It can't share a project, so projects stay owner-only.
 """
 
 from __future__ import annotations

@@ -1,6 +1,7 @@
 """Tests for llms.adapters.gemini — translation logic."""
 
 import asyncio
+import hashlib
 import json
 
 import httpx
@@ -15,6 +16,7 @@ from omnigent.llms.adapters.gemini import (
     _gemini_stream_chunk_to_chat,
     _gemini_to_chat,
     _normalize_finish_reason,
+    _tool_call_id,
     _translate_part_to_gemini,
 )
 from omnigent.llms.errors import ContextWindowExceededError
@@ -213,6 +215,43 @@ def test_gemini_empty_candidates_returns_empty_response() -> None:
     chat = _gemini_to_chat(resp, "gemini-test")
     assert chat["choices"][0]["message"]["content"] is None
     assert chat["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_call_ids_deterministic_sha256() -> None:
+    """
+    Tool-call ids derive from the functionCall content via SHA-256:
+    stable across invocations, identical between the streaming and
+    non-streaming translators, and 12 hex chars long.
+    """
+    fc = {"name": "get_weather", "args": {"city": "London"}}
+    expected = hashlib.sha256(json.dumps(fc, sort_keys=True).encode()).hexdigest()[:12]
+
+    resp = {
+        "candidates": [
+            {
+                "content": {"parts": [{"functionCall": fc}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {},
+    }
+    non_stream_id = _gemini_to_chat(resp, "gemini-test")["choices"][0]["message"]["tool_calls"][0][
+        "id"
+    ]
+    stream_id = next(iter(_gemini_stream_chunk_to_chat(resp)))["choices"][0]["delta"][
+        "tool_calls"
+    ][0]["id"]
+
+    assert non_stream_id == f"call_{expected}"
+    assert stream_id == non_stream_id
+
+
+def test_tool_call_ids_vary_by_content() -> None:
+    """Distinct function calls get distinct ids; equal calls get equal ids."""
+    fc_a = {"name": "get_weather", "args": {"city": "London"}}
+    fc_b = {"name": "get_weather", "args": {"city": "Paris"}}
+    assert _tool_call_id(fc_a) != _tool_call_id(fc_b)
+    assert _tool_call_id(dict(fc_a)) == _tool_call_id(fc_a)
 
 
 @pytest.mark.parametrize(
