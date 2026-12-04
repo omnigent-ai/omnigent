@@ -618,6 +618,14 @@ class BwrapSandboxBackend(SandboxBackend):
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
 
+        from omnigent.sandbox.docker_paths import ensure_docker_control_root
+
+        control_root = ensure_docker_control_root()
+        # Pin writable ancestors so renames cannot move a reserved mask off its path.
+        for parent in reversed(control_root.parents):
+            if any(parent != root and parent.is_relative_to(root) for root in policy.write_roots):
+                bwrap_args += ["--bind", str(parent), str(parent)]
+
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any
         # symlink (at any depth) whose target escapes the sandbox mount set
@@ -674,10 +682,7 @@ class BwrapSandboxBackend(SandboxBackend):
         # (same deny-wins ordering as the dotfile mask above).
         bwrap_args.extend(_socket_mask_args(policy))
 
-        # Engine controls remain hidden even when a session grants broad /tmp access.
-        from omnigent.sandbox.docker_paths import ensure_docker_control_root
-
-        control_root = ensure_docker_control_root()
+        # Controls remain hidden even when a session grants their ancestors.
         bwrap_args += ["--tmpfs", str(control_root)]
         if policy.docker_client_dir is not None:
             client = Path(policy.docker_client_dir)

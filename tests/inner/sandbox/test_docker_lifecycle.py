@@ -24,6 +24,42 @@ from omnigent.sandbox import docker
 from tests._helpers.polling import poll_until
 
 
+@pytest.mark.parametrize("now,expected", [(100, 30), (179.75, 0.25), (180, None), (181, None)])
+def test_startup_budget_uses_one_absolute_deadline(monkeypatch, now, expected):
+    monkeypatch.setattr(docker, "time", SimpleNamespace(monotonic=lambda: now))
+    if expected is None:
+        with pytest.raises(TimeoutError, match="startup timed out"):
+            docker._startup_remaining(180, 30)
+    else:
+        assert docker._startup_remaining(180, 30) == expected
+
+
+def test_attestation_http_and_cli_calls_share_the_remaining_startup_budget(tmp_path, monkeypatch):
+    client = tmp_path / "client"
+    client.mkdir()
+    probe = tmp_path / "probe"
+    probe.write_bytes(b"probe fixture")
+    times = iter([10, 20, 30, 40, 50, 55, 60, 65, 70])
+    monkeypatch.setattr(docker, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    request = Mock(
+        side_effect=[
+            (200, b"{}"),
+            (201, b'{"Id":"example"}'),
+            (204, b""),
+            (200, b'{"StatusCode":0}'),
+            (204, b""),
+        ]
+    )
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(docker, "_engine_request", request)
+    monkeypatch.setattr(docker.subprocess, "run", run)
+
+    docker._prove_runtime(client / "api.sock", probe, "profile", "docker", os.defpath, 80)
+
+    assert [call.args[-1] for call in request.call_args_list] == [60, 60, 50, 40, 30]
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [25, 20, 15, 10]
+
+
 @pytest.fixture
 def supervisor(tmp_path, monkeypatch):
     short_directory = tempfile.TemporaryDirectory(prefix="docker-test-", dir="/tmp")

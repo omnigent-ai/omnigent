@@ -93,6 +93,12 @@ def docker_environment(
     environment = create_os_environment(spec, relaunch_when_stale=True)
     assert isinstance(environment, CallerProcessOSEnvironment)
     try:
+        if archive := os.environ.get("OMNIGENT_TEST_DOCKER_IMAGE_ARCHIVE"):
+            image = workspace / "base-image.tar"
+            shutil.copyfile(archive, image)
+            result = run_async(environment.shell("docker load -i base-image.tar", timeout=120))
+            assert result.get("exit_code") == 0, result
+            image.unlink()
         yield environment, workspace, readonly, outside
     finally:
         environment.close()
@@ -846,7 +852,7 @@ async def test_existing_docker_engine_cannot_reach_later_terminal_sockets(tmp_pa
         sandbox=OSEnvSandboxSpec(
             docker=True,
             write_paths=[str(tmp_path)],
-            read_paths=["/tmp", str(Path(executable).parent)],
+            read_paths=["/tmp", str(docker_control_root()), str(Path(executable).parent)],
         ),
     )
     terminals = TerminalRegistry()
@@ -856,6 +862,12 @@ async def test_existing_docker_engine_cannot_reach_later_terminal_sockets(tmp_pa
     )
     assert isinstance(environment, CallerProcessOSEnvironment)
     try:
+        if archive := os.environ.get("OMNIGENT_TEST_DOCKER_IMAGE_ARCHIVE"):
+            image = tmp_path / "base-image.tar"
+            shutil.copyfile(archive, image)
+            result = await environment.shell("docker load -i base-image.tar", timeout=120)
+            assert result.get("exit_code") == 0, result
+            image.unlink()
         # The engine's frozen policy predates both terminals and their socket denials.
         result = await environment.shell("docker run --rm busybox:1.37 true", timeout=120)
         assert result.get("exit_code") == 0, result
@@ -880,7 +892,11 @@ async def test_existing_docker_engine_cannot_reach_later_terminal_sockets(tmp_pa
                 "busybox:1.37 sh -c 'test ! -S /terminal/tmux.sock && echo SOCKET_HIDDEN'"
             )
             assert result.get("exit_code") == 0 and "SOCKET_HIDDEN" in result["stdout"], result
-            for source in (instance.socket_path, instance.socket_path.parent, Path("/tmp")):
+            for source in (
+                instance.socket_path,
+                instance.socket_path.parent,
+                docker_control_root().parent,
+            ):
                 result = await environment.shell(
                     f"docker run --rm -v {shlex.quote(str(source))}:/control:ro busybox:1.37 true"
                 )

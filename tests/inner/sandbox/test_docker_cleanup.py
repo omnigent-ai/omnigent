@@ -145,6 +145,14 @@ def test_helper_restart_retries_retained_docker_cleanup_before_replacement(
     )
     helper._docker_environment = environment
     helper._proc = Mock(poll=Mock(return_value=1))
+    private_dir = environment.cwd / "helper"
+    private_dir.mkdir()
+    (private_dir / "config").touch()
+    helper._tmpdir = private_dir
+    git_ssh, tcp_egress, containment = Mock(), Mock(), Mock()
+    helper._git_ssh_broker = git_ssh
+    helper._tcp_egress_broker = tcp_egress
+    helper._sandbox_handle = containment
     process = Mock(poll=Mock(return_value=None))
     process.stdout.readline.return_value = '{"content": "ready"}\n'
 
@@ -162,6 +170,11 @@ def test_helper_restart_retries_retained_docker_cleanup_before_replacement(
             assert helper._proc is None
             assert helper._docker_environment is environment
             assert environment.root == root and root.exists()
+            assert helper._tmpdir is None and not private_dir.exists()
+            assert helper._git_ssh_broker is helper._tcp_egress_broker is None
+            containment.close.assert_called_once_with()
+            git_ssh.stop.assert_called_once_with()
+            tcp_egress.stop.assert_called_once_with()
             factory.assert_not_called()
 
         assert helper.request({"op": "read", "path": "example.txt"}) == {"content": "ready"}

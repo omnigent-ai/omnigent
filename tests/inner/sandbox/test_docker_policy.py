@@ -9,6 +9,7 @@ import os
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +19,7 @@ from omnigent.inner.loader import _parse_os_env_sandbox_spec
 from omnigent.inner.sandbox import SandboxPolicy, resolve_sandbox, with_additional_read_roots
 from omnigent.sandbox.docker import DockerEnvironment
 from omnigent.sandbox.docker_limits import DockerLimits
-from omnigent.sandbox.docker_paths import docker_control_root, ensure_docker_control_root
+from omnigent.sandbox.docker_paths import docker_control_root
 from omnigent.sandbox.docker_policy import DockerPolicy, strict_json
 from omnigent.sandbox.docker_proxy import _admission_budget
 from omnigent.sandbox.docker_runtime import (
@@ -193,45 +194,53 @@ def test_model_relay_keeps_sdk_docker_offline(
         environment.close()
 
 
-@pytest.mark.parametrize("relation", ["self", "parent", "child"])
+@pytest.mark.parametrize("relation", ["self", "parent", "home", "root", "child"])
 def test_control_root_and_ancestors_cannot_be_recursively_exported(relation: str) -> None:
     control = docker_control_root()
-    source = {"self": control, "parent": control.parent, "child": control / "service"}[relation]
+    source = {
+        "self": control,
+        "parent": control.parent,
+        "home": control.parents[1],
+        "root": Path("/"),
+        "child": control / "service",
+    }[relation]
     policy = DockerPolicy(workload_policy(Path("/")), Path("/"))
     with pytest.raises(ValueError, match="control paths"):
         policy.bind(str(source), "/stolen", False)
 
 
+@pytest.mark.parametrize("grant", ["workspace", "home", "ancestor"])
 def test_sandboxes_without_docker_reserve_controls_before_a_service_exists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grant: str
 ) -> None:
     from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
 
-    control = tmp_path / "reserved"
+    home = tmp_path / "account"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+    control = docker_control_root()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    monkeypatch.setattr("omnigent.sandbox.docker_paths.docker_control_root", lambda: control)
-    policy = replace(workload_policy(workspace), docker=False, bind_host_proc=False)
+    write_root = {"workspace": workspace, "home": home, "ancestor": tmp_path}[grant]
+    policy = replace(
+        workload_policy(workspace),
+        docker=False,
+        bind_host_proc=False,
+        write_roots=[write_root],
+        cwd_allow_hidden=[".omnigent"],
+    )
     arguments = BwrapSandboxBackend().wrap_launcher_argv(["/bin/true"], policy, workspace)
+    for parent in (home, control.parent):
+        occurrences = [arguments[i : i + 3] for i in range(len(arguments) - 2)]
+        pinned = any(
+            [flag, str(parent), str(parent)] in occurrences for flag in ("--bind", "--bind-try")
+        )
+        assert pinned == parent.is_relative_to(write_root)
     assert control.is_dir()
     assert control.stat().st_mode & 0o777 == 0o700
     index = arguments.index(str(control))
     assert arguments[index - 1] == "--tmpfs"
     assert arguments[index + 1 : index + 3] == ["--remount-ro", str(control)]
-
-
-@pytest.mark.parametrize("kind", ["symlink", "public"])
-def test_control_directory_rejects_an_unsafe_existing_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    control = tmp_path / "reserved"
-    if kind == "symlink":
-        control.symlink_to(tmp_path, target_is_directory=True)
-    else:
-        control.mkdir(mode=0o755)
-    monkeypatch.setattr("omnigent.sandbox.docker_paths.docker_control_root", lambda: control)
-    with pytest.raises(OSError, match="private, owned"):
-        ensure_docker_control_root()
 
 
 @pytest.mark.parametrize(

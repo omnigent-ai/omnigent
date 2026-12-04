@@ -139,9 +139,9 @@ def _systemd_delegation(name: str) -> tuple[dict[str, str], subprocess.Popen[str
         ],
         cwd="/",
         env=environment,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
@@ -164,8 +164,9 @@ def _stop_delegation(process: subprocess.Popen[str]) -> None:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
-    if process.stdout is not None:
-        process.stdout.close()
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
 
 
 def _hold_delegation(owner: int) -> None:
@@ -184,7 +185,23 @@ def _hold_delegation(owner: int) -> None:
         (manager / "cgroup.procs").write_text(str(os.getpid()))
         (parent / "cgroup.subtree_control").write_text("+memory +pids")
         print(json.dumps({"unified": str(parent)}), flush=True)
-        select.select([descriptor], [], [])
+        ready, _, _ = select.select([descriptor, sys.stdin], [], [])
+        if descriptor in ready:
+            return
+        request = json.loads(sys.stdin.readline(65537))
+        directory = Path(request["directory"]).resolve(strict=True)
+        if directory.parent != parent or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", directory.name
+        ):
+            raise ValueError("Invalid Docker supervisor delegation")
+        if (directory / "memory.max").read_text().strip() != str(3 * 1024**3) or (
+            directory / "pids.max"
+        ).read_text().strip() != "512":
+            raise OSError("Docker supervisor requires enforced resource limits")
+        # Move within our delegated scope, never across the login session's ancestor.
+        (directory / "cgroup.procs").write_text(str(os.getpid()))
+        print("attached", flush=True)
+        os.execve(request["command"][0], request["command"], request["env"])
     finally:
         os.close(descriptor)
 
@@ -252,11 +269,42 @@ class DockerLimits:
             raise
 
     def attach(self, identifier: int) -> None:
+        if self._delegation_process is not None:
+            raise OSError("Automatic Docker delegation requires starting inside its scope")
         for directory in self.directories:
             (directory / "cgroup.procs").write_text(str(identifier))
 
+    def start_in_scope(
+        self, command: list[str], environment: dict[str, str]
+    ) -> subprocess.Popen[str] | None:
+        """Turn the delegated holder into the supervisor, keeping its pipes and PID."""
+        process = self._delegation_process
+        if process is None:
+            return None
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write(
+            json.dumps(
+                {"directory": str(self.directories[0]), "command": command, "env": environment}
+            )
+            + "\n"
+        )
+        process.stdin.flush()
+        if not select.select([process.stdout], [], [], 10)[0]:
+            raise OSError("Timed out starting the delegated Docker supervisor")
+        if process.stdout.readline().strip() != "attached":
+            raise OSError("The delegated Docker supervisor could not enter its resource limits")
+        self._delegation_process = None
+        return process
+
     def close(self) -> None:
         errors: list[OSError | subprocess.SubprocessError] = []
+        if self._delegation_process is not None:
+            try:
+                _stop_delegation(self._delegation_process)
+            except (OSError, subprocess.SubprocessError) as error:
+                errors.append(error)
+            else:
+                self._delegation_process = None
         for directory in reversed(self.directories[:]):
             try:
                 with contextlib.suppress(FileNotFoundError):
@@ -265,13 +313,6 @@ class DockerLimits:
                 errors.append(error)
             else:
                 self.directories.remove(directory)
-        if self._delegation_process is not None:
-            try:
-                _stop_delegation(self._delegation_process)
-            except (OSError, subprocess.SubprocessError) as error:
-                errors.append(error)
-            else:
-                self._delegation_process = None
         if errors:
             raise errors[0]
 

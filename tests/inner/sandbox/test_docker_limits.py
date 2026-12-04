@@ -143,8 +143,13 @@ def test_delegation_precedence_preserves_caps_attachment_and_cleanup(
     assert (directory / "memory.swap.max").read_text() == "0"
     assert (directory / "memory.oom.group").read_text() == "1"
     assert (directory / "pids.max").read_text() == "512"
-    owner.attach(12345)
-    assert (directory / "cgroup.procs").read_text() == "12345"
+    if source == "systemd":
+        with pytest.raises(OSError, match="starting inside its scope"):
+            owner.attach(12345)
+        assert not (directory / "cgroup.procs").exists()
+    else:
+        owner.attach(12345)
+        assert (directory / "cgroup.procs").read_text() == "12345"
     owner.close()
     assert not directory.exists()
     assert manifest.call_count == (source not in {"explicit", "environment"})
@@ -153,7 +158,8 @@ def test_delegation_precedence_preserves_caps_attachment_and_cleanup(
     assert process.terminate.call_count == (source == "systemd")
 
 
-def test_failed_cap_setup_releases_the_automatic_scope(fake_controller, monkeypatch):
+@pytest.mark.parametrize("control", ["memory.max", "memory.swap.max"])
+def test_failed_cap_setup_releases_the_automatic_scope(fake_controller, monkeypatch, control):
     process = Mock(stdout=io.StringIO(), poll=Mock(return_value=None))
     monkeypatch.setattr(limits, "_operator_delegation", lambda: None)
     monkeypatch.setattr(limits, "_discover_delegation", lambda: None)
@@ -161,7 +167,7 @@ def test_failed_cap_setup_releases_the_automatic_scope(fake_controller, monkeypa
     original = Path.write_text
 
     def refuse(path, value, *args, **kwargs):
-        if path.name == "memory.max":
+        if path.name == control:
             raise PermissionError("Controller is not delegated")
         return original(path, value, *args, **kwargs)
 
@@ -230,7 +236,7 @@ def test_scope_holder_enables_controllers_after_moving_only_itself(
     monkeypatch.setattr(limits.DockerLimits, "_verify_filesystem", lambda *_args: None)
     descriptor = os.open(os.devnull, os.O_RDONLY)
     monkeypatch.setattr(limits.os, "pidfd_open", lambda _owner: descriptor, raising=False)
-    wait = Mock()
+    wait = Mock(return_value=([descriptor], [], []))
     monkeypatch.setattr(limits.select, "select", wait)
     if controllers == "pids":
         with pytest.raises(OSError, match="memory and pids"):
@@ -252,6 +258,73 @@ def test_scope_holder_enables_controllers_after_moving_only_itself(
         assert (tmp_path / "cgroup.subtree_control").read_text() == "+memory +pids"
         # Domain controllers require an empty parent before they can be enabled.
         assert writes == [tmp_path / "manager/cgroup.procs", tmp_path / "cgroup.subtree_control"]
-        wait.assert_called_once_with([descriptor], [], [])
+        wait.assert_called_once_with([descriptor, limits.sys.stdin], [], [])
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("response", ["attached", "refused", "timeout"])
+def test_scope_supervisor_reuses_the_scoped_pid_instead_of_migrating_from_login(
+    tmp_path, monkeypatch, response
+):
+    owner = limits.DockerLimits.__new__(limits.DockerLimits)
+    owner.directories = [tmp_path / "service-example"]
+    process = Mock(stdin=io.StringIO(), stdout=io.StringIO(response + "\n"), stderr=io.StringIO())
+    owner._delegation_process = process
+    monkeypatch.setattr(
+        limits.select,
+        "select",
+        lambda *_args: ([], [], []) if response == "timeout" else ([process.stdout], [], []),
+    )
+    command = ["/usr/bin/python3", "-I", "supervisor.py"]
+    environment = {"PATH": "/usr/bin"}
+    if response == "attached":
+        assert owner.start_in_scope(command, environment) is process
+        assert owner._delegation_process is None
+        assert owner.start_in_scope(command, environment) is None
+    else:
+        with pytest.raises(OSError):
+            owner.start_in_scope(command, environment)
+        assert owner._delegation_process is process
+    assert json.loads(process.stdin.getvalue()) == {
+        "directory": str(owner.directories[0]),
+        "command": command,
+        "env": environment,
+    }
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_scope_executes_supervisor_only_after_entering_its_bounded_child(
+    tmp_path, monkeypatch, capsys, valid
+):
+    (tmp_path / "cgroup.controllers").write_text("memory pids")
+    service = tmp_path / "service-example"
+    service.mkdir()
+    (service / "memory.max").write_text(str(3 * 1024**3) if valid else "max")
+    (service / "pids.max").write_text("512")
+    command = ["/usr/bin/python3", "-I", "supervisor.py"]
+    environment = {"PATH": "/usr/bin"}
+    incoming = io.StringIO(
+        json.dumps({"directory": str(service), "command": command, "env": environment}) + "\n"
+    )
+    descriptor = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(limits.os, "pidfd_open", lambda _owner: descriptor)
+    monkeypatch.setattr(limits, "_cgroup_locations", lambda: {"unified": (tmp_path, tmp_path)})
+    monkeypatch.setattr(limits.DockerLimits, "_verify_filesystem", lambda *_args: None)
+    monkeypatch.setattr(limits.sys, "stdin", incoming)
+    monkeypatch.setattr(limits.select, "select", lambda *_args: ([incoming], [], []))
+    execute = Mock(side_effect=RuntimeError("exec replaces this process"))
+    monkeypatch.setattr(limits.os, "execve", execute)
+    if valid:
+        with pytest.raises(RuntimeError, match="exec replaces"):
+            limits._hold_delegation(12345)
+        execute.assert_called_once_with(command[0], command, environment)
+        assert (service / "cgroup.procs").read_text() == str(os.getpid())
+        assert capsys.readouterr().out.endswith("attached\n")
+    else:
+        with pytest.raises(OSError, match="enforced resource limits"):
+            limits._hold_delegation(12345)
+        execute.assert_not_called()
+        assert not (service / "cgroup.procs").exists()
     with pytest.raises(OSError):
         os.fstat(descriptor)

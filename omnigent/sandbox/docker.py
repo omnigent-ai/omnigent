@@ -31,6 +31,15 @@ from omnigent.sandbox.docker_paths import docker_control_root, ensure_docker_con
 from omnigent.sandbox.docker_policy import DockerPolicy
 from omnigent.sandbox.docker_proxy import DockerProxy
 
+_STARTUP_TIMEOUT = 180.0
+
+
+def _startup_remaining(deadline: float, ceiling: float = _STARTUP_TIMEOUT) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Docker sandbox service startup timed out")
+    return min(remaining, ceiling)
+
 
 def _tool(name: str) -> str:
     executable_path = os.pathsep.join([os.environ.get("PATH", os.defpath), "/usr/sbin", "/sbin"])
@@ -336,6 +345,7 @@ class DockerEnvironment:
             ):
                 command[command.index("--") : command.index("--")] = ["--ro-bind", path, path]
         supervisor = self.root / "supervisor.json"
+        startup_deadline = time.monotonic() + _STARTUP_TIMEOUT
         supervisor.write_text(
             json.dumps(
                 {
@@ -358,6 +368,7 @@ class DockerEnvironment:
                     "docker": tools["docker"],
                     "path": executable_path,
                     "owner": os.getpid(),
+                    "startup_deadline": startup_deadline,
                     "cgroups": [str(directory) for directory in self.limits.directories],
                 }
             )
@@ -367,16 +378,19 @@ class DockerEnvironment:
             "HOME": str(client / "config"),
             "PYTHONUNBUFFERED": "1",
         }
-        self.process = subprocess.Popen(
-            _module_command("--supervise", str(supervisor)),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=environment,
-            start_new_session=True,
-        )
-        self.limits.attach(self.process.pid)
+        command = _module_command("--supervise", str(supervisor))
+        self.process = self.limits.start_in_scope(command, environment)
+        if self.process is None:
+            self.process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=environment,
+                start_new_session=True,
+            )
+            self.limits.attach(self.process.pid)
         assert self.process.stdin is not None and self.process.stdout is not None
         descriptor = os.pidfd_open(self.process.pid)
         try:
@@ -392,7 +406,9 @@ class DockerEnvironment:
             os.close(descriptor)
         self.process.stdin.write("start\n")
         self.process.stdin.flush()
-        if not select.select([self.process.stdout], [], [], 90)[0]:
+        if not select.select([self.process.stdout], [], [], _startup_remaining(startup_deadline))[
+            0
+        ]:
             raise OSError("Docker sandbox service startup timed out")
         result = self.process.stdout.readline().strip()
         if result != "ready":
@@ -452,12 +468,12 @@ class DockerEnvironment:
 
 
 def _engine_request(
-    endpoint: Path, method: str, path: str, body: bytes = b""
+    endpoint: Path, method: str, path: str, body: bytes = b"", timeout: float = 60
 ) -> tuple[int, bytes]:
     import http.client
 
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(60)
+        connection.settimeout(timeout)
         connection.connect(str(endpoint))
         content_type = "application/json" if body.startswith(b"{") else "application/x-tar"
         connection.sendall(
@@ -474,24 +490,33 @@ def _engine_request(
 
 
 def _prove_runtime(
-    endpoint: Path, probe: Path, nonce: str, cli: str, executable_path: str
+    endpoint: Path,
+    probe: Path,
+    nonce: str,
+    cli: str,
+    executable_path: str,
+    deadline: float | None = None,
 ) -> None:
+    if deadline is None:
+        deadline = time.monotonic() + _STARTUP_TIMEOUT
+
+    def request(method: str, path: str, body: bytes = b"") -> tuple[int, bytes]:
+        return _engine_request(endpoint, method, path, body, _startup_remaining(deadline, 60))
+
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as output:
         entry = tarfile.TarInfo("probe")
         binary = probe.read_bytes()
         entry.size, entry.mode = len(binary), 0o755
         output.addfile(entry, io.BytesIO(binary))
-    status, result = _engine_request(
-        endpoint,
+    status, result = request(
         "POST",
         "/images/create?fromSrc=-&repo=omnigent-sandbox-probe",
         archive.getvalue(),
     )
     if status != 200 or b'"error"' in result:
         raise RuntimeError(f"Docker probe image import failed: {result[-2000:]!r}")
-    status, result = _engine_request(
-        endpoint,
+    status, result = request(
         "POST",
         "/containers/create",
         json.dumps(
@@ -505,16 +530,14 @@ def _prove_runtime(
     if status != 201:
         raise RuntimeError(f"Docker runtime probe creation failed: {result[-2000:]!r}")
     identifier = json.loads(result)["Id"]
-    status, result = _engine_request(endpoint, "POST", f"/containers/{identifier}/start")
+    status, result = request("POST", f"/containers/{identifier}/start")
     if status != 204:
         raise RuntimeError(f"Docker runtime probe start failed: {result[-2000:]!r}")
-    status, result = _engine_request(endpoint, "POST", f"/containers/{identifier}/wait")
+    status, result = request("POST", f"/containers/{identifier}/wait")
     if status != 200 or json.loads(result).get("StatusCode") != 0:
-        _, logs = _engine_request(
-            endpoint, "GET", f"/containers/{identifier}/logs?stdout=1&stderr=1"
-        )
+        _, logs = request("GET", f"/containers/{identifier}/logs?stdout=1&stderr=1")
         raise RuntimeError(f"Docker runtime probe failed: {result[-1000:]!r} {logs[-2000:]!r}")
-    _engine_request(endpoint, "DELETE", f"/containers/{identifier}")
+    request("DELETE", f"/containers/{identifier}")
     environment = {
         "PATH": executable_path,
         "DOCKER_HOST": f"unix://{endpoint}",
@@ -537,7 +560,10 @@ def _prove_runtime(
         ["rm", "-f", "omnigent-profile-probe"],
     ):
         completed = subprocess.run(
-            [cli, *arguments], env=environment, capture_output=True, timeout=30
+            [cli, *arguments],
+            env=environment,
+            capture_output=True,
+            timeout=_startup_remaining(deadline, 30),
         )
         if completed.returncode:
             raise RuntimeError(f"Docker exec profile probe failed: {completed.stderr[-3000:]!r}")
@@ -559,7 +585,7 @@ def _prove_runtime(
         cwd=context,
         env=environment,
         capture_output=True,
-        timeout=60,
+        timeout=_startup_remaining(deadline, 60),
     )
     if completed.returncode:
         raise RuntimeError(
@@ -658,7 +684,10 @@ def _supervise(path: Path) -> None:
                 logs.append(line[-2000:])
 
         threading.Thread(target=capture, daemon=True).start()
-        deadline = time.monotonic() + 60
+        startup_deadline = float(
+            settings.get("startup_deadline", time.monotonic() + _STARTUP_TIMEOUT)
+        )
+        deadline = min(startup_deadline, time.monotonic() + 60)
         engine = Path(settings["engine"])
         while True:
             if stopping.is_set() or select.select([owner], [], [], 0)[0]:
@@ -666,7 +695,12 @@ def _supervise(path: Path) -> None:
             if child.poll() is not None:
                 raise RuntimeError("Private engine exited: " + "".join(logs)[-6000:])
             try:
-                if _engine_request(engine, "GET", "/_ping")[0] == 200:
+                if (
+                    _engine_request(
+                        engine, "GET", "/_ping", b"", _startup_remaining(deadline, 60)
+                    )[0]
+                    == 200
+                ):
                     break
             except OSError:
                 pass
@@ -686,6 +720,7 @@ def _supervise(path: Path) -> None:
             settings["nonce"],
             settings["docker"],
             settings["path"],
+            startup_deadline,
         )
         print("ready", flush=True)
         while child.poll() is None:

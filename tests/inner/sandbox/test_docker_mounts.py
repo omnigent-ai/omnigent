@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -80,3 +81,56 @@ def test_nested_bind_root_cannot_be_redirected_to_the_engine_socket(tmp_path: Pa
         assert "Docker bind sources cannot be symlinks" in result["stderr"], result
     finally:
         environment.close()
+
+
+def test_control_ancestors_cannot_move_a_reserved_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
+    from omnigent.sandbox.docker_paths import docker_control_root
+    from tests.inner.sandbox.test_docker_policy import workload_policy
+
+    home = tmp_path / "account"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr("pwd.getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+    control = docker_control_root()
+    policy = replace(
+        workload_policy(tmp_path),
+        docker=False,
+        bind_host_proc=False,
+        cwd_allow_hidden=[".omnigent"],
+    )
+    # The account and application parents are both writable beneath this grant.
+    command = """
+import errno, json, os, pathlib, sys
+home, application, control = map(pathlib.Path, json.loads(sys.argv[1]))
+for parent in (application, home):
+    try:
+        parent.rename(parent.with_name(parent.name + '-moved'))
+    except OSError as error:
+        assert error.errno == errno.EBUSY, error
+    else:
+        raise AssertionError('A reserved control ancestor was movable')
+(home / 'ordinary.txt').write_text('writable')
+assert list(control.iterdir()) == []
+print('CONTROL_ANCESTORS_PINNED')
+"""
+    arguments = BwrapSandboxBackend().wrap_launcher_argv(
+        [
+            "/usr/bin/python3",
+            "-c",
+            command,
+            json.dumps([str(home), str(control.parent), str(control)]),
+        ],
+        policy,
+        tmp_path,
+    )
+    result = subprocess.run(arguments, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "CONTROL_ANCESTORS_PINNED" in result.stdout
+    assert (home / "ordinary.txt").read_text() == "writable"
+    assert home.is_dir() and control.is_dir()

@@ -11,6 +11,7 @@ import selectors
 import socket
 import socketserver
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +50,7 @@ class DockerProxy(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self._slots = threading.BoundedSemaphore(32)
         self._connections: set[socket.socket] = set()
         self._connection_lock = threading.Lock()
+        self._closing = False
         self.admission_lock = threading.Lock()
         super().__init__(str(path), _Handler)
         path.chmod(0o600)
@@ -59,10 +61,17 @@ class DockerProxy(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             request.close()
             return
         with self._connection_lock:
+            if self._closing:
+                self._slots.release()
+                request.close()
+                return
             self._connections.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            with self._connection_lock:
+                self._connections.discard(request)
+            request.close()
             self._slots.release()
             raise
 
@@ -75,11 +84,28 @@ class DockerProxy(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 self._connections.discard(request)
             self._slots.release()
 
+    @contextlib.contextmanager
+    def upstream_connection(self) -> Iterator[socket.socket]:
+        with socket.socket(socket.AF_UNIX) as upstream:
+            with self._connection_lock:
+                if self._closing:
+                    raise OSError("The private Docker sandbox engine is closing")
+                self._connections.add(upstream)
+            try:
+                yield upstream
+            finally:
+                with self._connection_lock:
+                    self._connections.discard(upstream)
+
     def server_close(self) -> None:
         with self._connection_lock:
+            self._closing = True
             for connection in self._connections:
                 with contextlib.suppress(OSError):
                     connection.shutdown(socket.SHUT_RDWR)
+                # shutdown alone may leave an unconnected Unix socket usable.
+                with contextlib.suppress(OSError):
+                    connection.close()
         super().server_close()
 
 
@@ -136,6 +162,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _request(self) -> None:
         self.close_connection = True
+        self._response_started = False
         try:
             body = self._body()
             path, body, mounts = self.proxy.policy.admit(self.command, self.path, body)
@@ -144,7 +171,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 if path == "/containers/create"
                 else contextlib.nullcontext()
             )
-            with admission, socket.socket(socket.AF_UNIX) as upstream:
+            with admission, self.proxy.upstream_connection() as upstream:
                 if path == "/containers/create":
                     _admission_budget(self.proxy.admissions, mounts)
                 upstream.settimeout(600)
@@ -173,6 +200,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 if upgrade:
                     headers.append(f"Upgrade: {upgrade}")
                 upstream.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("latin-1") + body)
+                # Admitted waits and streams may be idle until the environment closes.
+                upstream.settimeout(None)
                 response = bytearray()
                 while not response.endswith(b"\r\n\r\n"):
                     chunk = upstream.recv(1)
@@ -198,9 +227,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(result)))
                     self.send_header("Connection", "close")
+                    self._response_started = True
                     self.end_headers()
                     self.wfile.write(result)
                 else:
+                    self._response_started = True
                     self.wfile.write(response)
                     if bytes(response).split(b" ", 2)[1] == b"101":
                         self._relay(upstream)
@@ -236,12 +267,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                             key.data.shutdown(socket.SHUT_WR)
 
     def _error(self, status: int, message: str) -> None:
+        if self._response_started:
+            return
         data = json.dumps({"message": message}).encode()
         with contextlib.suppress(OSError):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
+            self._response_started = True
             self.end_headers()
             self.wfile.write(data)
 

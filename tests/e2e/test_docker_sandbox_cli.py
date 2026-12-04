@@ -159,9 +159,14 @@ def offline_image(tmp_path: Path) -> Iterator[tuple[Path, str, list[bool]]]:
         )
         assert environment is not None
         try:
+            archive = os.environ.get("OMNIGENT_TEST_DOCKER_IMAGE_ARCHIVE")
+            if archive:
+                shutil.copyfile(archive, workspace / "base-image.tar")
             result = run_async(
                 environment.shell(
-                    "docker pull busybox:1.37 && docker save -o base-image.tar busybox:1.37",
+                    "docker load -i base-image.tar"
+                    if archive
+                    else "docker pull busybox:1.37 && docker save -o base-image.tar busybox:1.37",
                     timeout=120,
                 )
             )
@@ -273,6 +278,8 @@ def test_full_cli_builds_and_runs_with_a_scripted_model(
     accepted: list[bool] = []
     if harness == "claude-sdk":
         archive, network_target, accepted = request.getfixturevalue("offline_image")
+        shutil.copyfile(archive, workspace / "base-image.tar")
+    elif archive := os.environ.get("OMNIGENT_TEST_DOCKER_IMAGE_ARCHIVE"):
         shutil.copyfile(archive, workspace / "base-image.tar")
     (workspace / "message.txt").write_text("docker CLI boundary\n")
     (workspace / ".secret").write_text("masked-workspace-canary")

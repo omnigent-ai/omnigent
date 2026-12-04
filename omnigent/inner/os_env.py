@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -427,6 +427,13 @@ class OSEnvironment(ABC):
         del access
         raise NotImplementedError("This OS environment cannot isolate model credentials")
 
+    def borrow_docker_environment(
+        self, *, model_access: ClaudeModelAccess | None = None
+    ) -> contextlib.AbstractContextManager[tuple[SandboxPolicy, dict[str, str]]]:
+        """Prepare the session engine and prevent automatic restart until released."""
+        del model_access
+        raise RuntimeError("This OS environment cannot lend a Docker engine")
+
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
         return None
@@ -530,23 +537,34 @@ class _HelperProcessClient:
         self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="os-env-helper")
         self._closed = False
         self._docker_environment: DockerEnvironment | None = None
+        self._docker_borrowers = 0
         self._model_access: ClaudeModelAccess | None = None
         atexit.register(self.close)
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> SandboxPolicy:
         with self._lock:
-            protected = access.protect_sources(self.sandbox, self.cwd)
-            if protected.docker:
-                # The model relay denies ordinary egress even without explicit rules.
-                protected = replace(protected, allow_network=False)
-            # Callbacks re-derive equal access; keep the running relay's placeholder.
-            if self._model_access != access:
-                self._stop_locked()
-                self._model_access = access
-            elif self._model_access is not None:
-                self._model_access._adopt_credential(access)
-            self.sandbox = protected
-            return protected
+            return self._isolate_model_credentials_locked(access)
+
+    def _isolate_model_credentials_locked(self, access: ClaudeModelAccess) -> SandboxPolicy:
+        protected = access.protect_sources(self.sandbox, self.cwd)
+        if protected.docker:
+            # The model relay denies ordinary egress even without explicit rules.
+            protected = replace(protected, allow_network=False)
+        # Callbacks re-derive equal access; keep the running relay's placeholder.
+        if self._model_access != access:
+            self._stop_locked()
+            self._model_access = access
+        elif self._model_access is not None:
+            self._model_access._adopt_credential(access)
+        self.sandbox = protected
+        return protected
+
+    def _require_restart_allowed_locked(self) -> None:
+        if self._docker_borrowers:
+            raise RuntimeError(
+                "The session's Docker engine cannot restart while terminals are using it. "
+                "Start a fresh session."
+            )
 
     def request(self, payload: OpRequest) -> OpResult:
         if payload.get("op") == "git":
@@ -861,6 +879,7 @@ class _HelperProcessClient:
         return fingerprint is None or recompute() != fingerprint
 
     def _start_locked(self) -> None:
+        self._require_restart_allowed_locked()
         try:
             self._start_unchecked_locked()
         except BaseException:
@@ -1125,6 +1144,9 @@ class _HelperProcessClient:
         return f"OS environment helper exited with code {returncode}"
 
     def _stop_locked(self) -> None:
+        # Explicit close retires the session even when terminals still hold borrows.
+        if not self._closed:
+            self._require_restart_allowed_locked()
         proc = self._proc
         self._proc = None
         self._launch = None
@@ -1166,23 +1188,25 @@ class _HelperProcessClient:
                     self._sandbox_handle.close()
                 self._sandbox_handle = None
             self._stop_egress_proxy_locked()
-            if self._docker_environment is not None:
-                self._docker_environment.close()
-                self._docker_environment = None
-            if self._git_ssh_broker is not None:
-                try:
-                    self._git_ssh_broker.stop()
-                except Exception:
-                    logger.exception("Git SSH broker stop failed")
-                self._git_ssh_broker = None
-            if self._tcp_egress_broker is not None:
-                try:
-                    self._tcp_egress_broker.stop()
-                except Exception:
-                    logger.exception("TCP egress broker stop failed")
-                self._tcp_egress_broker = None
-            cleanup_private_tmpdir(self._tmpdir)
-            self._tmpdir = None
+            try:
+                if self._docker_environment is not None:
+                    self._docker_environment.close()
+                    self._docker_environment = None
+            finally:
+                if self._git_ssh_broker is not None:
+                    try:
+                        self._git_ssh_broker.stop()
+                    except Exception:
+                        logger.exception("Git SSH broker stop failed")
+                    self._git_ssh_broker = None
+                if self._tcp_egress_broker is not None:
+                    try:
+                        self._tcp_egress_broker.stop()
+                    except Exception:
+                        logger.exception("TCP egress broker stop failed")
+                    self._tcp_egress_broker = None
+                cleanup_private_tmpdir(self._tmpdir)
+                self._tmpdir = None
 
     # ------------------------------------------------------------------
     # Egress proxy lifecycle
@@ -1351,6 +1375,33 @@ class CallerProcessOSEnvironment(OSEnvironment):
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
+
+    @contextlib.contextmanager
+    def borrow_docker_environment(
+        self, *, model_access: ClaudeModelAccess | None = None
+    ) -> Iterator[tuple[SandboxPolicy, dict[str, str]]]:
+        """Hold the session engine stable for a terminal, without owning its cleanup."""
+        helper = self._helper
+        with helper._lock:
+            if helper._closed:
+                raise RuntimeError(
+                    "The shared Docker environment is closed. Start a fresh session."
+                )
+            if model_access is not None:
+                self.sandbox = helper._isolate_model_credentials_locked(model_access)
+            helper._ensure_started_locked()
+            service = helper._docker_environment
+            if service is None:
+                raise RuntimeError(
+                    "The shared Docker engine is unavailable. Start a fresh session."
+                )
+            sandbox, env = service.prepare()
+            helper._docker_borrowers += 1
+        try:
+            yield sandbox, env
+        finally:
+            with helper._lock:
+                helper._docker_borrowers -= 1
 
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:

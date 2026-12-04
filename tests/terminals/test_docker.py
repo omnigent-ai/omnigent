@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from omnigent.inner import terminal
+from omnigent.inner.claude_model_access import ClaudeModelAccess
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import CallerProcessOSEnvironment, create_os_environment
 from omnigent.inner.sandbox import SandboxPolicy
@@ -40,7 +42,7 @@ def primary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service = Mock()
     service.prepare.return_value = (replace(policy, docker_client_dir=str(client)), settings)
     monkeypatch.setattr(environment._helper, "_docker_environment", service)
-    monkeypatch.setattr(environment._helper, "_ensure_started_locked", Mock())
+    environment._helper._proc = Mock(poll=Mock(return_value=None))
     monkeypatch.setattr(environment, "close", Mock(wraps=environment.close))
     monkeypatch.setattr(terminal, "_require_supported_tmux", lambda: None)
     monkeypatch.setattr(terminal.TerminalInstance, "_tmux", AsyncMock())
@@ -81,37 +83,217 @@ async def test_inherited_terminal_borrows_docker_without_owning_primary(
         assert instance.socket_path.resolve() in instance.sandbox_policy.deny_unix_socket_paths
         assert environment.sandbox.docker_client_dir is None
         assert instance.private_dir.resolve() not in environment.sandbox.write_roots
-        environment._helper._ensure_started_locked.assert_called_once()
+        assert environment._helper._docker_borrowers == 1
         service.prepare.assert_called_once()
         factory.assert_not_called()
     finally:
         await registry.close("session", "shell", "main")
     environment.close.assert_not_called()
     service.close.assert_not_called()
+    assert environment._helper._docker_borrowers == 0
     assert not instance.private_dir.exists()
     assert not instance.socket_path.exists()
 
 
-@pytest.mark.parametrize("failure", ["preparation", "launch"])
+@pytest.mark.parametrize("failure", ["preparation", "construction", "launch", "cancellation"])
 async def test_failed_inherited_terminal_does_not_close_primary(
     primary, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     environment, service, _settings = primary
     if failure == "preparation":
         service.prepare.side_effect = OSError("engine unavailable")
+    elif failure == "construction":
+        monkeypatch.setattr(
+            environment, "prepare_sandbox", Mock(side_effect=OSError("sandbox unavailable"))
+        )
     else:
         monkeypatch.setattr(
-            terminal.TerminalInstance, "launch", AsyncMock(side_effect=OSError("spawn failed"))
+            terminal.TerminalInstance,
+            "launch",
+            AsyncMock(
+                side_effect=asyncio.CancelledError()
+                if failure == "cancellation"
+                else OSError("spawn failed")
+            ),
         )
     registry = TerminalRegistry()
     registry.environment_resolver = Mock(return_value=environment)
-    with pytest.raises(OSError, match=r"engine unavailable|spawn failed"):
+    expected = asyncio.CancelledError if failure == "cancellation" else OSError
+    with pytest.raises(expected):
         await registry.launch(
             "session", "shell", "main", TerminalEnvSpec(), parent_os_env=environment.spec
         )
     environment.close.assert_not_called()
     service.close.assert_not_called()
+    assert environment._helper._docker_borrowers == 0
     assert registry.active_conversation_ids() == []
+
+
+@pytest.mark.parametrize("consumer", ["terminal", "sdk"])
+@pytest.mark.parametrize("change", ["dead-helper", "stale-env", "stale-mounts", "model-access"])
+async def test_borrowed_engine_rejects_restart_from_other_consumers(
+    primary, monkeypatch: pytest.MonkeyPatch, consumer: str, change: str
+) -> None:
+    environment, service, settings = primary
+    helper = environment._helper
+    previous_access = helper._model_access
+    first = terminal.create_terminal_instance(
+        "shell",
+        "first",
+        TerminalEnvSpec(),
+        parent_os_env_spec=environment.spec,
+        parent_environment=environment,
+    ).instance
+    process = helper._proc
+    start = Mock(side_effect=AssertionError("A borrowed engine must not be replaced"))
+    monkeypatch.setattr(helper, "_start_unchecked_locked", start)
+    access = None
+    if change == "dead-helper":
+        process.poll.return_value = 1
+    elif change == "stale-env":
+        helper._launch_env = {"TEST_HARMLESS_PASSTHROUGH": "obsolete"}
+    elif change == "stale-mounts":
+        helper._launch = (lambda: "current", "obsolete")
+    else:
+        access = ClaudeModelAccess("https://model.test", "authorization", lambda: "key")
+    try:
+        with pytest.raises(RuntimeError, match="Start a fresh session"):
+            if consumer == "terminal":
+                terminal.create_terminal_instance(
+                    "shell",
+                    "second",
+                    TerminalEnvSpec(),
+                    parent_os_env_spec=environment.spec,
+                    parent_environment=environment,
+                    model_access=access,
+                )
+            elif access is not None:
+                environment.isolate_model_credentials(access)
+            else:
+                await environment.read("example.txt")
+
+        assert helper._proc is process
+        assert helper._docker_environment is service
+        assert helper._model_access is previous_access
+        assert helper._docker_borrowers == 1
+        assert first.env == settings
+        service.close.assert_not_called()
+        service.prepare.assert_called_once_with()
+        process.terminate.assert_not_called()
+        start.assert_not_called()
+    finally:
+        await first.close()
+    assert helper._docker_borrowers == 0
+    service.close.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+@pytest.mark.parametrize("fault", ["broken-pipe", "eof"])
+async def test_helper_io_failure_cannot_retire_a_borrowed_engine(
+    primary, operation: str, fault: str
+) -> None:
+    environment, service, _settings = primary
+    process = environment._helper._proc
+    if fault == "broken-pipe":
+        process.stdin.write.side_effect = BrokenPipeError("helper disconnected")
+    else:
+        process.stdout.readline.return_value = ""
+    with environment.borrow_docker_environment():
+        with pytest.raises(RuntimeError, match="Start a fresh session"):
+            if operation == "read":
+                await environment.read("example.txt")
+            else:
+                await environment.write("example.txt", "content")
+        assert environment._helper._proc is process
+        service.close.assert_not_called()
+
+
+async def test_multiple_terminals_keep_engine_until_the_last_borrow_is_released(primary) -> None:
+    environment, service, settings = primary
+    first_access = ClaudeModelAccess("https://model.test", "authorization", lambda: "old-key")
+    refreshed_access = ClaudeModelAccess("https://model.test", "authorization", lambda: "new-key")
+    # Equal authority may refresh its credential without restarting the shared relay.
+    environment._helper._model_access = first_access
+    first = terminal.create_terminal_instance(
+        "shell",
+        "first",
+        TerminalEnvSpec(),
+        parent_os_env_spec=environment.spec,
+        parent_environment=environment,
+        model_access=first_access,
+    ).instance
+    second = terminal.create_terminal_instance(
+        "shell",
+        "second",
+        TerminalEnvSpec(),
+        parent_os_env_spec=environment.spec,
+        parent_environment=environment,
+        model_access=refreshed_access,
+    ).instance
+    try:
+        assert first.env == second.env == settings
+        assert first_access.credential() == "new-key"
+        assert environment._helper._docker_borrowers == 2
+        await first.close()
+        await first.close()
+        assert environment._helper._docker_borrowers == 1
+        environment._helper._proc.poll.return_value = 1
+        with pytest.raises(RuntimeError, match="Start a fresh session"):
+            await environment.read("example.txt")
+    finally:
+        await first.close()
+        await second.close()
+    assert environment._helper._docker_borrowers == 0
+    service.close.assert_not_called()
+    # Once every terminal is gone, the owner can apply a new model authority.
+    replacement_access = replace(refreshed_access, base_url="https://other-model.test")
+    environment.isolate_model_credentials(replacement_access)
+    service.close.assert_called_once_with()
+
+
+def test_explicit_session_close_retires_borrowed_engine_and_refuses_new_borrows(primary) -> None:
+    environment, service, _settings = primary
+    with environment.borrow_docker_environment():
+        environment.close()
+        service.close.assert_called_once_with()
+        with pytest.raises(RuntimeError, match="Start a fresh session"):
+            with environment.borrow_docker_environment():
+                pytest.fail("A retired session must not lend an engine")
+    assert environment._helper._docker_borrowers == 0
+
+
+def test_first_borrow_prepares_the_session_helper_and_engine(
+    primary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, service, settings = primary
+    helper = environment._helper
+    process = helper._proc
+    helper._proc = helper._docker_environment = None
+    factory = Mock(return_value=service)
+    monkeypatch.setattr("omnigent.sandbox.docker.DockerEnvironment", factory)
+
+    def start_helper():
+        helper._prepared = helper._prepare_locked()
+        helper._proc = process
+
+    monkeypatch.setattr(helper, "_start_unchecked_locked", start_helper)
+    with environment.borrow_docker_environment() as (policy, env):
+        assert env == settings
+        assert policy.docker_client_dir == str(environment.cwd / "service/client")
+        assert helper._docker_borrowers == 1
+        assert helper._proc is process
+        factory.assert_called_once_with(environment.sandbox, environment.cwd)
+    assert helper._docker_borrowers == 0
+    service.close.assert_not_called()
+
+
+def test_missing_engine_cannot_leave_an_active_borrow(primary) -> None:
+    environment, _service, _settings = primary
+    environment._helper._docker_environment = None
+    with pytest.raises(RuntimeError, match=r"unavailable\. Start a fresh session"):
+        with environment.borrow_docker_environment():
+            pytest.fail("A missing engine must not be borrowed")
+    assert environment._helper._docker_borrowers == 0
 
 
 @pytest.mark.parametrize("independent", ["explicit", "fork", "cwd_override", "sandbox_override"])

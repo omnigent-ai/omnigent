@@ -48,8 +48,9 @@ Omnigent discovers usable cgroup delegation automatically. It first reads an
 installed operator manifest, then looks for writable delegated ancestors of its
 current cgroups. On cgroup v2 hosts without an existing delegation, it requests
 a private delegated scope from the systemd user manager. The helper moves only
-itself into that scope, enables the memory and pids controllers, and holds it
-until the environment closes or its owner exits. The runner needs access to its
+itself into that scope and enables the memory and pids controllers. It then
+moves into the bounded service child and becomes the supervisor in place;
+no process moves across the login session's ancestor cgroup. The runner needs access to its
 user manager, normally through `/run/user/<uid>`; no user configuration is needed
 when the host already provides that manager and delegates the controllers.
 
@@ -103,7 +104,12 @@ credential and control-socket denials still apply.
 
 The agent sees only the admitted Unix endpoint and private writable Docker
 configuration. Active Linux sandboxes reserve and hide the control directory,
-including before any engine starts. Ambient host Docker Unix sockets are masked
+including before any engine starts. Controls live in the account's private
+`~/.omnigent/docker` directory, resolved from the account database independently
+of worker HOME overrides. Writable ancestors are pinned before masks are applied,
+so a broad grant cannot rename a parent and move the mask. Unsafe ownership,
+writable parents, or symlinks refuse startup. The home path must leave room for Docker's Unix socket names within the
+kernel's path limit. Ambient host Docker Unix sockets are masked
 for Docker-enabled policies. Bind sources must be explicitly granted paths;
 control directories and their ancestors are rejected. The runtime pins bind
 sources component by component without following symlinks, preserves recursive
@@ -119,7 +125,8 @@ and a reduced capability set without `CAP_NET_RAW` or `CAP_MKNOD`.
 Every new engine must actually run a fresh container, exec, and uncached build
 probe before becoming ready. These verify runtime admission, `no_new_privs`, and
 the mandatory socket filter before the probe installs any filters itself.
-An unavailable guard or incompatible builder fails startup.
+An unavailable guard or incompatible builder fails startup. Engine readiness and
+all enforcement probes share one 180-second startup deadline.
 
 The complete engine/proxy/helper subtree is bounded to 3 GiB memory and 512
 processes, with swap constrained where supported. Image layers, caches, logs,
@@ -138,6 +145,9 @@ environment. Environment closure, owner exit, and service failure revoke the
 endpoint and tear down the service. An independent pidfd-based reaper removes
 empty cgroups and private state after normal exit or a crash. A changed Docker
 OS policy replaces the session environment and discards its old state.
+While inherited terminals borrow an engine, automatic helper restarts refuse
+with an instruction to start a fresh session; they cannot silently replace the
+engine behind a terminal's endpoint. Closing a terminal releases its borrow.
 
 ## Compatibility and limits
 
@@ -241,6 +251,10 @@ permission to bind it, or pass an already listening inherited descriptor through
 `OMNIGENT_TEST_HTTPS_FD`. Run in an isolated test namespace without operator-managed
 Claude settings. Do not edit the machine's managed settings to run a test.
 Only model responses are mocked; Docker and worker processes remain real.
+To avoid registry quotas in these tests, the test operator may set
+`OMNIGENT_TEST_DOCKER_IMAGE_ARCHIVE` to an approved `docker save` archive containing
+`busybox:1.37`. The tests load it through the sandbox's ordinary Docker CLI.
+This input is only for test setup; feature users need no additional settings.
 
 Coverage instrumentation does not follow the isolated Python subprocesses and
 staged standalone runtime files. Use the actual process tests and deliberate

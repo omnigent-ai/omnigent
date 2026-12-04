@@ -52,7 +52,6 @@ from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
-    CallerProcessOSEnvironment,
     OSEnvironment,
     _copy_tree,
     build_helper_env,
@@ -1278,6 +1277,7 @@ class TerminalInstance:
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _owns_os_env: bool = field(default=True, init=False, repr=False)
+    _docker_borrow: contextlib.ExitStack | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
     _idle_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Threaded idle-watcher state. Mirrors :attr:`_idle_task` but for
@@ -2351,8 +2351,13 @@ class TerminalInstance:
                     try:
                         self.socket_path.unlink(missing_ok=True)
                     finally:
-                        if self.os_env is not None and self._owns_os_env:
-                            self.os_env.close()
+                        try:
+                            if self._docker_borrow is not None:
+                                self._docker_borrow.close()
+                                self._docker_borrow = None
+                        finally:
+                            if self.os_env is not None and self._owns_os_env:
+                                self.os_env.close()
             finally:
                 if self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
@@ -3321,6 +3326,7 @@ def create_terminal_instance(
 
     os_env: OSEnvironment | None = None
     owns_os_env = True
+    docker_borrow = contextlib.ExitStack()
     docker_env: dict[str, str] = {}
     cwd: Path
 
@@ -3389,21 +3395,10 @@ def create_terminal_instance(
                     effective_os_env_spec, cwd
                 )
                 if not owns_os_env:
-                    if not isinstance(os_env, CallerProcessOSEnvironment):
-                        raise RuntimeError(
-                            "Shared Docker terminals require a local OS environment"
-                        )
-                    if model_access is not None:
-                        os_env.isolate_model_credentials(model_access)
-                    # The session owns this helper and engine, including a terminal-first launch.
-                    with os_env._helper._lock:
-                        if os_env._helper._closed:
-                            raise RuntimeError("The shared Docker environment is closed")
-                        os_env._helper._ensure_started_locked()
-                        service = os_env._helper._docker_environment
-                        if service is None:
-                            raise RuntimeError("The shared Docker engine is unavailable")
-                        sandbox, docker_env = service.prepare()
+                    assert os_env is not None
+                    sandbox, docker_env = docker_borrow.enter_context(
+                        os_env.borrow_docker_environment(model_access=model_access)
+                    )
                 if sandbox.active:
                     if os_env is not None:
                         os_env.prepare_sandbox(sandbox)
@@ -3445,10 +3440,12 @@ def create_terminal_instance(
             keep_alive_after_exit=spec.keep_alive_after_exit,
         )
         instance._owns_os_env = owns_os_env
+        instance._docker_borrow = docker_borrow
         instance._clipboard_bridge = TerminalClipboardBridge(private_dir, socket_path)
 
         return TerminalCreateResult(instance=instance, cwd=cwd)
     except BaseException:
+        docker_borrow.close()
         with contextlib.suppress(Exception):
             if os_env is not None and owns_os_env:
                 os_env.close()
