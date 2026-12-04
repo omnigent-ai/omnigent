@@ -3338,6 +3338,10 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         user_id, conv = await _timer_session(request, session_id)
+        from omnigent.server.assistant_guards import refuse_outside_timer
+
+        # A timer's firing skips the event checks, so only an assistant times itself.
+        await refuse_outside_timer(request, conv)
         if conv.archived:
             raise OmnigentError(
                 "This session is archived, so it can't take timers",

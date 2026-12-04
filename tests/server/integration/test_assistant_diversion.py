@@ -1,0 +1,214 @@
+"""Other sessions' messages for a person's assistant reach its mailbox, never its chat.
+
+Runs the authenticated app with the real event path: peer messages, raw user messages
+from other agents, the person's own messages, and timers aimed at the assistant.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+
+from omnigent.errors import OmnigentError
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.assistant_guards import refuse_outside_timer
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.assistant_mail_store import AssistantMailStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests.server.integration.test_managed_startup_inputs import (
+    startup_permissions as startup_permissions,
+)
+from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
+from tests.server.integration.test_sessions_permissions import _create_session_as
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def orchestration_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
+    monkeypatch.setenv("OMNIGENT_FEATURES", "")
+
+
+@pytest.fixture
+def auth_app(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    startup_permissions: SqlAlchemyPermissionStore,
+) -> FastAPI:
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        permission_store=startup_permissions,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        assistant_mail_store=AssistantMailStore(db_uri),
+        scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "assistant"}),
+    )
+
+
+@dataclass
+class _Assistants:
+    """Alice's assistant session, and any it replaced."""
+
+    owner: str
+    current: str
+    former: set[str] = field(default_factory=set)
+
+    def session_for(self, owner_user_id: str) -> str | None:
+        return self.current if owner_user_id == self.owner else None
+
+    def owner_of(self, session_id: str, *, include_former: bool = False) -> str | None:
+        if session_id == self.current or (include_former and session_id in self.former):
+            return self.owner
+        return None
+
+
+async def _send(client: Any, source: str, target: str, message: str) -> dict[str, Any]:
+    return json.loads(
+        await execute_tool(
+            tool_name="sys_session_message",
+            arguments=json.dumps({"session_id": target, "message": message}),
+            server_client=client,
+            conversation_id=source,
+        )
+    )
+
+
+def _texts(db_uri: str, session_id: str) -> str:
+    items = SqlAlchemyConversationStore(db_uri).list_items(session_id, type="message").data
+    return json.dumps([item.data.model_dump() for item in items])
+
+
+@pytest.fixture
+async def people(auth_client: Any, auth_app: FastAPI, db_uri: str, monkeypatch: Any) -> Any:
+    otto = await _create_session_as(auth_client, "", "alice", title="Otto")
+    lead = await _create_session_as(auth_client, "", "alice", title="acme Lead")
+    auth_client.headers.update({"X-Forwarded-Email": "alice", **_bind_runner(db_uri, lead["id"])})
+    captured = _stub_late_runner_bind(monkeypatch)
+    assistants = _Assistants("alice", otto["id"])
+    auth_app.state.assistant_sessions = assistants
+    return SimpleNamespace(otto=otto["id"], lead=lead["id"], assistants=assistants, sent=captured)
+
+
+async def test_a_message_for_otto_goes_to_its_mailbox_not_its_chat(
+    auth_client: Any, auth_app: FastAPI, db_uri: str, people: Any
+) -> None:
+    result = await _send(auth_client, people.lead, people.otto, "The build is green.")
+
+    assert (result["queued"], result["mailbox"], result["held"]) == (True, True, False)
+    assert "The build is green." not in _texts(db_uri, people.otto)
+    assert "The build is green." not in json.dumps(people.sent)
+    (row,) = auth_app.state.assistant_mailbox.store.read("alice").mail
+    assert (row.text, row.sender.session_id, row.sender.name) == (
+        "The build is green.",
+        people.lead,
+        "acme Lead",
+    )
+    assert row.seq == int(result["seq"])
+
+
+async def test_a_message_for_a_replaced_otto_reaches_the_owners_mailbox(
+    auth_client: Any, auth_app: FastAPI, db_uri: str, people: Any
+) -> None:
+    former = await _create_session_as(auth_client, "", "alice", title="Otto (earlier)")
+    people.assistants.former.add(former["id"])
+
+    result = await _send(auth_client, people.lead, former["id"], "Still there?")
+
+    assert result["mailbox"] is True
+    assert "Still there?" not in _texts(db_uri, former["id"])
+    (row,) = auth_app.state.assistant_mailbox.store.read("alice").mail
+    assert row.text == "Still there?"
+
+
+async def test_another_agents_plain_message_to_otto_is_refused(
+    auth_client: Any, db_uri: str, people: Any
+) -> None:
+    response = await auth_client.post(
+        f"/v1/sessions/{people.otto}/events",
+        headers={ORCHESTRATION_SOURCE_HEADER: people.lead},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Approve it"}]},
+        },
+    )
+    assert response.status_code == 403
+    assert "sys_session_message" in response.text
+    assert "Approve it" not in _texts(db_uri, people.otto)
+
+
+async def test_the_persons_own_message_still_reaches_otto(
+    auth_client: Any, db_uri: str, people: Any
+) -> None:
+    response = await auth_client.post(
+        f"/v1/sessions/{people.otto}/events",
+        headers={"X-Forwarded-Email": "alice", RUNNER_TUNNEL_TOKEN_HEADER: ""},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Hi Otto"}]},
+        },
+    )
+    assert response.status_code < 400, response.text
+
+
+async def test_without_a_mailbox_a_message_for_otto_is_refused_not_posted(
+    auth_client: Any, auth_app: FastAPI, db_uri: str, people: Any
+) -> None:
+    auth_app.state.assistant_mailbox = None
+    result = await _send(auth_client, people.lead, people.otto, "Hello?")
+    assert result["delivery"] == "refused"
+    assert "Hello?" not in _texts(db_uri, people.otto)
+
+
+async def test_another_session_cannot_set_a_timer_on_otto(
+    auth_client: Any, auth_app: FastAPI, people: Any
+) -> None:
+    auth_app.state.session_timers_enabled = True
+    response = await auth_client.post(f"/v1/sessions/{people.otto}/timers", json={"seconds": 300})
+    assert response.status_code == 403
+    assert "only it can set timers" in response.text
+
+
+def _timer_request(app: Any, token: str | None) -> Any:
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if token else {}
+    return SimpleNamespace(app=app, headers=headers)
+
+
+async def test_only_otto_itself_may_time_itself() -> None:
+    otto_token, other_token = "otto-runner-token", "other-runner-token"
+    otto = SimpleNamespace(id="a" * 32, runner_id=token_bound_runner_id(otto_token))
+    plain = SimpleNamespace(id="b" * 32, runner_id=token_bound_runner_id(other_token))
+    app = SimpleNamespace(state=SimpleNamespace(assistant_sessions=_Assistants("alice", otto.id)))
+
+    await refuse_outside_timer(_timer_request(app, otto_token), otto)
+    # Any other session's timer is fine on a session that isn't an assistant.
+    await refuse_outside_timer(_timer_request(app, other_token), plain)
+    for token in (other_token, None):
+        with pytest.raises(OmnigentError, match="only it can set timers"):
+            await refuse_outside_timer(_timer_request(app, token), otto)

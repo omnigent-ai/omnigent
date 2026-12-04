@@ -1725,6 +1725,15 @@ def register_events_routes(
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
             else None
         )
+        if (
+            not peer_message
+            and isinstance(request, Request)
+            and body.type == "message"
+            and body.data.get("role", "user") == "user"
+        ):
+            from omnigent.server.assistant_guards import refuse_raw_input
+
+            await refuse_raw_input(request, conv)
         if peer_message:
             if not isinstance(request, Request):
                 raise OmnigentError(
@@ -1748,6 +1757,19 @@ def register_events_routes(
                 conversations=conversation_store,
                 projects=project_store,
             )
+            from omnigent.server.assistant_guards import divert_to_mailbox
+
+            # A person's assistant takes other sessions' messages as mail, never as turns.
+            diverted = await divert_to_mailbox(
+                request,
+                conv,
+                source,
+                body.data.get("message"),
+                user_id=user_id,
+                auth_provider=auth_provider,
+            )
+            if diverted is not None:
+                return diverted
             from omnigent.server.session_orchestration import orchestration_message
             from omnigent.server.slack_responder import (
                 calling_responder_lineage,
