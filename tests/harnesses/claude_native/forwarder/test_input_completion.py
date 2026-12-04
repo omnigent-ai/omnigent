@@ -55,6 +55,22 @@ def test_between_polls_a_stop_cannot_clear_the_next_input(tmp_path):
     confirmed = runner.claude_receipt("session", "c" * 32, forwarder.receipt(str(path), c))
     assert confirmed == [{"type": NATIVE_INPUT_END, "input_stable_id": own_end[0]["marker"]}]
 
+    runner.expect_claude("session", "c" * 32)
+    runner.claude_receipt("session", "c" * 32, forwarder.receipt(str(path), c))
+    append(path, "assistant", "C done")
+    anchor = bridge._offset_after_last_main_reply(str(path))
+    [candidate] = runner.claude_candidate("session", forwarder.candidate(str(path), anchor))
+    assert candidate["input_ids"] == ["c" * 32]
+    # A task notification is a user line but has no exact consumed-input receipt.
+    append(path, "user", "<task-notification>Finished</task-notification>")
+    assert runner.claude_candidate("session", forwarder.candidate(str(path), anchor)) == []
+    assert runner.pending("session")
+    later_input = append(path, "user", "Next prompt")
+    assert (
+        runner.claude_receipt("session", "d" * 32, forwarder.receipt(str(path), later_input)) == []
+    )
+    assert runner.pending("session")
+
 
 @pytest.mark.parametrize("feedback_before_stop", [True, False])
 def test_parallel_blocking_feedback_prevents_confirmation(tmp_path, feedback_before_stop):

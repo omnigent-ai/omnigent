@@ -392,10 +392,11 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
     monkeypatch,
     harness,
 ):
+    from unittest.mock import Mock
+
     from omnigent.server.routes._sessions import helpers, orchestration
 
     store, sid = capped_input
-    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
     monkeypatch.setattr(
         app.state,
         "factory",
@@ -403,11 +404,20 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
     )
     monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: True)
     monkeypatch.setattr(app.state.runner_router, "runner_owner", lambda _runner: None)
-    monkeypatch.setattr(helpers, "_resolve_harness", lambda *args, **kwargs: harness)
+    hydrate = Mock(wraps=store.get_conversation)
+    resolve = Mock(return_value=harness)
+    monkeypatch.setattr(store, "get_conversation", hydrate)
+    monkeypatch.setattr(helpers, "_resolve_harness", resolve)
     hook = orchestration._relay_input_terminal_hook
     assert hook is not None
     receipt = {"type": "response.completed", "input_stable_id": "a" * 32}
     await hook(sid, receipt, store, "runner")
+    hydrate.assert_not_called()
+    resolve.assert_not_called()
+    reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
+    await hook(sid, receipt, store, "runner")
+    hydrate.assert_called_once()
+    resolve.assert_called_once()
     assert bool(store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))) is (harness != "claude-sdk")
     reserve_input(store, sid, "a" * 32, LEVEL_EDIT)
     monkeypatch.setattr(app.state, "factory_forwarded_caps_enabled_for", lambda _owner: False)
@@ -448,6 +458,20 @@ async def test_the_installed_relay_hook_distinguishes_native_receipts_and_does_n
         "runner",
     )
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
+
+    store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "unreadable"})
+    with pytest.raises(OmnigentError, match="cannot be saved or read"):
+        await hook(
+            sid,
+            receipt
+            if harness == "claude-sdk"
+            else {"type": "input.native_turn_ended", "input_stable_id": "a" * 32},
+            store,
+            "runner",
+        )
+    assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {
+        FORWARDED_INPUT_CAP_LABEL: "unreadable"
+    }
 
 
 @pytest.mark.asyncio

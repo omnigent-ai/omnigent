@@ -5564,7 +5564,13 @@ def create_app(
         owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
         if enabled(app, owner):
             from omnigent.server.routes._sessions.helpers import _resolve_harness
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 
+            labels = await asyncio.to_thread(
+                store.get_labels, session_id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+            if FORWARDED_INPUT_CAP_LABEL not in labels:
+                return
             conv = await asyncio.to_thread(store.get_conversation, session_id, label_keys=())
             harness = await asyncio.to_thread(
                 _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache

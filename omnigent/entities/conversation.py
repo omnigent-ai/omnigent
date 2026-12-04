@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.inner.native_attachments import (
@@ -356,7 +357,7 @@ class StartupInputOptions(BaseModel):
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
     #: Server-only cap retained with a forwarded input, never copied from client options.
-    factory_level_cap: int | None = None
+    factory_level_cap: SkipJsonSchema[int | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
