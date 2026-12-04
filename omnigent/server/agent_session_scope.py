@@ -11,6 +11,7 @@ their own same-owner rule) are unaffected.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 from starlette.requests import HTTPConnection
@@ -48,6 +49,40 @@ def _project_of(lineage: list[Any]) -> str | None:
     return next((item.project_id for item in lineage if item.project_id), None)
 
 
+def _projects_of(conversations: ConversationStore, sessions: Sequence[Any]) -> list[str | None]:
+    """Each session's ``_project_of(_lineage(...))``, read one level of parents at a time.
+
+    A chain stops at its first project, and each level is one batched read, so the reads
+    grow with the deepest chain rather than with the number of sessions.
+    """
+    projects: list[str | None] = [session.project_id or None for session in sessions]
+    chains = {index: [session] for index, session in enumerate(sessions) if not session.project_id}
+    while True:
+        climbing = {
+            index: chain
+            for index, chain in chains.items()
+            if len(chain) < _MAX_LINEAGE and chain[-1].parent_conversation_id
+        }
+        if not climbing:
+            return projects
+        parent_ids = list({chain[-1].parent_conversation_id for chain in climbing.values()})
+        parents = conversations.get_conversations(parent_ids)
+        chains = {}
+        for index, chain in climbing.items():
+            parent_id = chain[-1].parent_conversation_id
+            parent = parents.get(parent_id)
+            if parent is None:
+                # A miss falls back to the single read, so a chain ends exactly where it did.
+                parent = conversations.get_conversation(parent_id)
+            if parent is None or any(parent.id == seen.id for seen in chain):
+                continue
+            if parent.project_id:
+                projects[index] = parent.project_id
+                continue
+            chain.append(parent)
+            chains[index] = chain
+
+
 def is_agent_connection(connection: HTTPConnection) -> bool:
     """Whether an agent's runner made the call: it names a source session or carries a token."""
     return (
@@ -76,11 +111,7 @@ def agent_source(
     bound to that runner, so leaving the header off reaches no further.
     """
     sessions = _calling_sessions(connection, conversations)
-    projects = {
-        project
-        for session in sessions
-        if (project := _project_of(_lineage(conversations, session)))
-    }
+    projects = {project for project in _projects_of(conversations, sessions) if project}
     if not projects:
         return None
     return frozenset(session.id for session in sessions), frozenset(projects)
