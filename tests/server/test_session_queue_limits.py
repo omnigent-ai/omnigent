@@ -50,18 +50,27 @@ def test_messages_a_runner_buffered_count_toward_the_caps(monkeypatch) -> None:
             return {"status": "buffered"}
 
     monkeypatch.setattr(orchestration, "_native_coding_agent_for_session", lambda _conv: None)
+
+    def note(input_class: str | None) -> None:
+        token = session_queue_limits.sending_class.set(input_class)
+        try:
+            orchestration._note_runner_buffered(session_id, conv, Buffered(), "ann")  # type: ignore[arg-type]
+        finally:
+            session_queue_limits.sending_class.reset(token)
+
     try:
-        orchestration._note_runner_buffered(session_id, conv, Buffered(), "ann")  # type: ignore[arg-type]
-        token = session_queue_limits.sending_class.set("peer")
-        orchestration._note_runner_buffered(session_id, conv, Buffered(), "ann")  # type: ignore[arg-type]
-        session_queue_limits.sending_class.reset(token)
+        # An automatic delivery runs outside the events route and sets no class.
+        note(None)
+        assert session_queue_stats.buffered(session_id) == []
+        note("person")
+        note("peer")
         waiting = count_waiting(conv, None)  # type: ignore[arg-type]
         assert (waiting.person_by_sender, waiting.peer) == ({"ann": 1}, 1)
         # A native session's waiting messages are counted through the pending index instead.
         monkeypatch.setattr(
             orchestration, "_native_coding_agent_for_session", lambda _conv: object()
         )
-        orchestration._note_runner_buffered(session_id, conv, Buffered(), "ann")  # type: ignore[arg-type]
+        note("person")
         assert len(session_queue_stats.buffered(session_id)) == 2
     finally:
         session_queue_stats.forget(session_id)

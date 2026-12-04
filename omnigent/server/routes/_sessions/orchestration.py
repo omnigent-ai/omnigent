@@ -8295,9 +8295,12 @@ def _note_runner_buffered(
 ) -> None:
     """Count a message a non-native runner buffered for its next turn toward the caps.
 
-    Native sessions' waiting messages are already counted through the pending index.
+    Only sends a person or another session made through the events route count: they
+    set the sending class there. Automatic inputs are bounded by their own hold, and
+    native sessions' waiting messages are counted through the pending index.
     """
-    if _native_coding_agent_for_session(conv) is not None:
+    input_class = session_queue_limits.sending_class.get()
+    if input_class is None or _native_coding_agent_for_session(conv) is not None:
         return
     try:
         answer = response.json()
@@ -8305,9 +8308,7 @@ def _note_runner_buffered(
         return
     if isinstance(answer, dict) and answer.get("status") == "buffered":
         session_queue_stats.note_buffered(
-            session_id,
-            created_by or RESERVED_USER_LOCAL,
-            from_peer=session_queue_limits.sending_class.get() == "peer",
+            session_id, created_by or RESERVED_USER_LOCAL, from_peer=input_class == "peer"
         )
 
 
