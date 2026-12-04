@@ -203,6 +203,7 @@ class FactoryNotifications:
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
     :param owner_scope: Binds a project owner's account scope.
+    :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     """
 
     def __init__(
@@ -214,11 +215,13 @@ class FactoryNotifications:
             owner_account_scope
         ),
         clock: Callable[[], float] = time.time,
+        batch_writes_enabled: Callable[[], bool] = lambda: False,
     ) -> None:
         self._runtime = runtime
         self._deliver = deliver
         self._owner_scope = owner_scope
         self._clock = clock
+        self._batch_writes_enabled = batch_writes_enabled
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
         self._next_lane = 0
@@ -286,9 +289,17 @@ class FactoryNotifications:
                 return again
             lane = available[0]
             self._next_lane = (lane + 1) % len(_LANES)
+            states = _LANES[lane]
+            if not await asyncio.to_thread(self._batch_writes_enabled):
+                if lane == 2:
+                    exhausted.add(lane)
+                    continue
+                if lane == 1:
+                    # Drain frozen reservations without admitting new manifests.
+                    states = (NOTIFICATION_BATCH_PENDING, NOTIFICATION_SINGLETON_PENDING)
             page = await asyncio.to_thread(
                 self._runtime.tickets.pending_notifications,
-                _LANES[lane],
+                states,
                 after=self._lane_cursors.get(lane),
             )
             for (workspace_id, project_id), events in groupby(
@@ -457,6 +468,9 @@ class FactoryNotifications:
                 key = (event.actor.user_id, person, event.created_at // window)
                 groups.setdefault(key, []).append(event)
         for group in groups.values():
+            if not await asyncio.to_thread(self._batch_writes_enabled):
+                again = True
+                continue
             actor = TurnActor(group[0].actor.user_id)
             if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
                 await self._settle_all(group, NOTIFICATION_SKIPPED)
@@ -476,6 +490,8 @@ class FactoryNotifications:
     async def _reserve_digest(
         self, project: Project, events: list[TicketEvent], session_id: str
     ) -> bool:
+        if not await asyncio.to_thread(self._batch_writes_enabled):
+            return True
         try:
             batch = await asyncio.to_thread(
                 self._runtime.tickets.reserve_notification_batch,

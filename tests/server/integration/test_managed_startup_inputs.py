@@ -1114,23 +1114,14 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         texts.append(text)
     from starlette.datastructures import Headers
 
-    from omnigent.factory.ticket_store import NotificationBatch
-
-    batch = NotificationBatch(
-        0,
-        uuid4().hex,
-        "local",
-        session_id,
-        ((uuid4().hex, uuid4().hex),),
-        "Ticket snapshots",
-        1000,
-    )
+    stable_id = "a" * 32
+    automatic_text = "Automatic ticket activity"
     automatic = SessionEventInput(
         type="message",
         data={
             "role": "user",
-            "stable_id": batch.input_id,
-            "content": [{"type": "input_text", "text": batch.text}],
+            "stable_id": stable_id,
+            "content": [{"type": "input_text", "text": automatic_text}],
         },
     )
     for _ in range(2):
@@ -1142,10 +1133,10 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
             first=False,
             automatic="ticket_update",
         )
-    texts.append(batch.text)
+    texts.append(automatic_text)
     pending = env.conv_store.list_pending_inputs(session_id)
     assert len(pending) == len(texts)
-    assert pending[-1].id == batch.input_id and pending[-1].created_by == "local"
+    assert pending[-1].id == stable_id and pending[-1].created_by == "local"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
     assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts

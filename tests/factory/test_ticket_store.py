@@ -50,10 +50,11 @@ def test_digest_reservations_do_not_overlap_and_settle_once(
     monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
 
     ticket = _create(store, project, "Batch")
+    deleted_ticket = _create(store, project, "Deleted member")
     events = [
         store.append_event(
             project,
-            ticket.id,
+            deleted_ticket.id if number == 1 else ticket.id,
             kind="execution",
             actor=PERSON,
             payload={"number": number},
@@ -66,7 +67,9 @@ def test_digest_reservations_do_not_overlap_and_settle_once(
 
     def reserve(selected):
         started.wait(timeout=20)
-        return store.reserve_notification_batch(selected, session_id="recipient", text="Snapshots")
+        return store.reserve_notification_batch(
+            selected, session_id="recipient", text="Snapshots: kept text and deleted member text"
+        )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(reserve, events[:2])
@@ -90,7 +93,17 @@ def test_digest_reservations_do_not_overlap_and_settle_once(
         opened = store.notification_event(member)
         assert opened is not None
         assert ticket_store.notification_batch(opened) == batch
+    deleted_member = next(member for member in pending if member.ticket_id == deleted_ticket.id)
+    assert store.delete_ticket(project, deleted_ticket.id)
+    assert store.notification_event(deleted_member) is None
+    survivor = next(member for member in pending if member.ticket_id != deleted_ticket.id)
+    opened = store.notification_event(survivor)
+    assert opened is not None
+    assert ticket_store.notification_batch(opened) == batch
+    assert "deleted member text" in opened.payload[ticket_store.BATCH_PAYLOAD_KEY]["text"]
     assert store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
+    settled = store.notification_event(survivor)
+    assert settled is not None and ticket_store.notification_batch(settled) == batch
     assert not store.settle_notification_batch(batch, NOTIFICATION_SKIPPED)
     [remaining] = store.pending_notifications([ticket_store.NOTIFICATION_DIGEST_PENDING]).items
     extra = store.append_event(
@@ -161,15 +174,78 @@ def test_digest_reservations_enforce_scope_author_page_and_envelope_limits(
     assert large is not None
     with pytest.raises(TicketValueTooLargeError):
         store.reserve_notification_batch(
-            [large],
+            [event, large],
             session_id="recipient",
             text=base64.b64encode(random.Random(1).randbytes(6000)).decode(),
         )
-    # A failed seal rolls the entire reservation back; normal members remain available.
-    assert (
-        store.notification_event(large).notification_state
-        == ticket_store.NOTIFICATION_DIGEST_PENDING
-    )
+    # A failed seal rolls the entire reservation back, including the normal member.
+    for member in (event, large):
+        opened = store.notification_event(member)
+        assert opened is not None
+        assert opened.notification_state == ticket_store.NOTIFICATION_DIGEST_PENDING
+        assert ticket_store.BATCH_PAYLOAD_KEY not in opened.payload
+
+
+def test_rollback_cleanup_is_bounded_scoped_and_requires_fenced_settled_writers(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    selected = []
+    elsewhere = []
+    for workspace, scope in ((0, project), (0, uuid.uuid4().hex), (7, project)):
+        with workspace_scope(workspace):
+            ticket = _create(store, scope, "Cleanup")
+            for number in range(3):
+                event = store.append_event(
+                    scope,
+                    ticket.id,
+                    kind="execution",
+                    actor=PERSON,
+                    payload={"number": number},
+                    notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+                )
+                assert event is not None
+                batch = store.reserve_notification_batch(
+                    [event], session_id="recipient", text=f"Frozen {number}"
+                )
+                assert batch is not None
+                if workspace == 0 and scope == project:
+                    selected.append((event, batch))
+                else:
+                    assert store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
+                    elsewhere.append(event)
+    with _statements(store) as statements, pytest.raises(TicketStoreError, match="fenced"):
+        store.cleanup_notification_batches(project)
+    assert statements == []
+    with pytest.raises(TicketStoreError, match="settle pending"):
+        store.cleanup_notification_batches(project, writers_fenced=True)
+    for event, batch in selected:
+        assert (
+            store.notification_event(event).payload[ticket_store.BATCH_PAYLOAD_KEY]
+            == batch.metadata
+        )
+        assert store.settle_notification_batch(batch, NOTIFICATION_QUEUED)
+    for dry_run, expected in ((True, 3), (False, 3), (True, 0)):
+        cursor = None
+        scanned = manifests = 0
+        while True:
+            page = store.cleanup_notification_batches(
+                project, writers_fenced=True, after=cursor, limit=1, dry_run=dry_run
+            )
+            assert page.scanned <= 1
+            scanned += page.scanned
+            manifests += page.manifests
+            cursor = page.next_cursor
+            if cursor is None:
+                break
+        assert scanned == 4 and manifests == expected
+    for event, _ in selected:
+        opened = store.notification_event(event)
+        assert opened is not None and ticket_store.BATCH_PAYLOAD_KEY not in opened.payload
+        assert opened.notification_state == NOTIFICATION_QUEUED
+        assert opened.payload == event.payload
+    for event in elsewhere:
+        with workspace_scope(event.workspace_id):
+            assert ticket_store.BATCH_PAYLOAD_KEY in store.notification_event(event).payload
 
 
 @pytest.fixture

@@ -120,7 +120,9 @@ class _Board:
             session_owner=lambda session: self.owners.get(session.id, OWNER),
         )
         self.sent = _Sessions()
-        self.worker = FactoryNotifications(self.factory, self.sent)
+        self.worker = FactoryNotifications(
+            self.factory, self.sent, batch_writes_enabled=lambda: True
+        )
 
     def _enabled(self, owner: str | None) -> bool:
         self.flag_reads.append((owner, current_workspace_id(), current_account_user()))
@@ -261,7 +263,9 @@ async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     async def uncertain(session: Any, text: str, **options: Any) -> None:
         await board.sent(session, text, **options)
 
-    replica = FactoryNotifications(board.factory, uncertain, clock=lambda: clock + 180)
+    replica = FactoryNotifications(
+        board.factory, uncertain, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
+    )
     await replica.run_pass()
     first = list(board.sent.turns)
     assert len(first) > 1
@@ -278,7 +282,9 @@ async def test_large_snapshots_split_into_frozen_parts_without_losing_members(
     assert set(members) == {(event.ticket_id, event.id) for event in events}
     assert {batch.input_id for batch in batches} == {turn.stable_id for turn in first}
     board.sent.turns.clear()
-    retry = FactoryNotifications(board.factory, board.sent, clock=lambda: clock + 180)
+    retry = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: clock + 180, batch_writes_enabled=lambda: True
+    )
     await retry.run_pass()
     assert {(turn.stable_id, turn.text) for turn in board.sent.turns} == {
         (turn.stable_id, turn.text) for turn in first
@@ -430,7 +436,9 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
                 return None
             return await board.sent(session, text, **options)
 
-        board.worker = FactoryNotifications(board.factory, partial)
+        board.worker = FactoryNotifications(
+            board.factory, partial, batch_writes_enabled=lambda: True
+        )
         await board.worker.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
         reply = board.comment(project, ticket, "My part is done.", by=builder.active_session_id)
@@ -446,7 +454,9 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         await board.worker.run_pass()
         assert board.states(project, ticket)[0] == NOTIFICATION_HANDOFF_PENDING
         board.sent.turns.clear()
-        board.worker = FactoryNotifications(board.factory, board.sent)
+        board.worker = FactoryNotifications(
+            board.factory, board.sent, batch_writes_enabled=lambda: True
+        )
         await board.worker.run_pass()
         assert board.sent.to() == [builder.active_session_id, lead]
         assert MENTIONED in board.sent.turns[0].text
@@ -660,7 +670,10 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
         assert await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_HANDOFF_PENDING
         board.worker = FactoryNotifications(
-            board.factory, reply_during_delivery, clock=board.worker._clock
+            board.factory,
+            reply_during_delivery,
+            clock=board.worker._clock,
+            batch_writes_enabled=lambda: True,
         )
     await board.worker.run_pass()
     assert replies == ["human"]
@@ -1023,8 +1036,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         delivered.set()
         return accepted
 
-    writer = FactoryNotifications(board.factory, remote)
-    receiver = FactoryNotifications(other.factory, local)
+    writer = FactoryNotifications(board.factory, remote, batch_writes_enabled=lambda: True)
+    receiver = FactoryNotifications(other.factory, local, batch_writes_enabled=lambda: True)
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
@@ -1303,6 +1316,19 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
     second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    for event in board.factory.tickets.list_events(project.id, first["id"]).items:
+        # Fixed references to the pre-prerequisite activity and attachment readers.
+        old_activity_payload = {
+            key: value for key, value in event.payload.items() if key != "notification_handoff"
+        }
+        old_attachment_payload = dict(event.payload)
+        assert "notification_batch" not in old_activity_payload
+        assert "notification_batch" not in old_attachment_payload
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: True)
     await board.worker.run_pass()
     assert board.sent.to() == [router.active_session_id]
     turn = board.sent.turns[0]
@@ -1402,6 +1428,14 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
     clock[0] = 1_800_000_015
     await board.worker.run_pass()
     assert {turn.user_id for turn in board.sent.turns} == {OWNER, EDITOR}
+    owner_text = "\n".join(turn.text for turn in board.sent.turns if turn.user_id == OWNER)
+    editor_text = "\n".join(turn.text for turn in board.sent.turns if turn.user_id == EDITOR)
+    for number in range(35):
+        snapshot = f'"title": "Edit {number}"'
+        assert snapshot in owner_text and snapshot not in editor_text
+    assert '"title": "Editor edit"' in editor_text
+    assert '"title": "Editor edit"' not in owner_text
+    assert "Background activity" not in owner_text + editor_text
     assert all(turn.session_id == lead for turn in board.sent.turns)
     assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
     assert all(turn.text.count("Ticket `") <= 32 for turn in board.sent.turns)
@@ -1470,7 +1504,9 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
         raise ValueError("private damaged receipt")
 
     monkeypatch.setattr(board.factory, "notification_input_saved", damaged_receipt)
-    replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    replica = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
+    )
     await replica.run_pass()
     assert board.states(project, old["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.states(project, new["id"], "created") == [NOTIFICATION_QUEUED]
@@ -1503,6 +1539,10 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     second = tickets.create_ticket(board.factory, board.person(project), title="Second")
     monkeypatch.setattr(board.factory.tickets, "settle_notification_batch", settle)
     replica = FactoryNotifications(board.factory, board.sent)
+    await replica.run_pass()
+    assert all(second["id"] not in turn.text for turn in board.sent.turns)
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
+    monkeypatch.setattr(replica, "_batch_writes_enabled", lambda: True)
     await replica.run_pass()
     first_turns = [turn for turn in board.sent.turns if first["id"] in turn.text]
     second_turns = [turn for turn in board.sent.turns if second["id"] in turn.text]
@@ -1546,9 +1586,13 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
         return
 
     board.sent.refused.clear()
-    first_replica = FactoryNotifications(board.factory, uncertain)
+    first_replica = FactoryNotifications(
+        board.factory, uncertain, batch_writes_enabled=lambda: True
+    )
     await first_replica.run_pass()
-    second_replica = FactoryNotifications(board.factory, board.sent)
+    second_replica = FactoryNotifications(
+        board.factory, board.sent, batch_writes_enabled=lambda: True
+    )
     await second_replica.run_pass()
     assert len(board.sent.turns) == 2
     assert {turn.stable_id for turn in board.sent.turns} == set(saved_ids)

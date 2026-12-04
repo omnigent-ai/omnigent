@@ -589,7 +589,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             project_id=project_id, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
         )
         assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
-        factory.tickets.create_ticket(
+        ticket = factory.tickets.create_ticket(
             project_id,
             title="Check the fix",
             description="",
@@ -605,6 +605,14 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             await worker.run_pass()
         assert statements == [] and delivered == []
         app.state.factory_background_gate = True
+        await worker.run_pass()
+        assert len(delivered) == 1 and delivered[0][1] is None
+        assert "@Lead please check" in delivered[0][2]
+        assert all(
+            "notification_batch" not in event.payload
+            for event in factory.tickets.list_events(project_id, ticket.id).items
+        )
+        app.state.feature_flags = OwnerFlags(frozenset({Feature.FACTORY_DIGEST_WRITES}))
         await worker.run_pass()
         mention_handoff, creation_digest = delivered
         assert mention_handoff[:2] == (session.id, None)

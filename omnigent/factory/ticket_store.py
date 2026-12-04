@@ -188,6 +188,15 @@ class Page(Generic[_ItemT]):
 
 
 @dataclass(frozen=True)
+class BatchCleanupProgress:
+    """One bounded rollback-cleanup page in the current workspace and project."""
+
+    scanned: int
+    manifests: int
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
 class DeleteProgress:
     """Tickets deleted by this call and whether project cleanup has another page."""
 
@@ -1671,6 +1680,8 @@ class SqlAlchemyProjectTicketStore:
 
         Every member holds the same encrypted manifest. Deleting one ticket cannot
         strand the other members, and a retry never adds newly arrived events.
+        A deleted member's snapshot remains in surviving manifests until those
+        tickets are deleted or an explicit rollback cleanup removes the metadata.
         """
         if not events or len(events) > OUTBOX_PAGE_MAX:
             raise TicketStoreError("notification batch exceeds its bound")
@@ -1761,6 +1772,73 @@ class SqlAlchemyProjectTicketStore:
 
         return run_write_transaction(
             self._session_immediate, "settle_ticket_notification_batch", write
+        )
+
+    def cleanup_notification_batches(
+        self,
+        project_id: str,
+        *,
+        writers_fenced: bool = False,
+        after: str | None = None,
+        limit: int = OUTBOX_PAGE_MAX,
+        dry_run: bool = False,
+    ) -> BatchCleanupProgress:
+        """Remove private manifests before rolling back below compatible readers.
+
+        The operator must fence all metadata writers, including API-side handoff
+        settlement, finish in-flight writes, and settle pending batches first.
+        This acknowledgement does not fence another server. Read every page
+        again with ``dry_run=True`` before admitting an older reader; every
+        manifest count must then be zero.
+        """
+        if writers_fenced is not True:
+            raise TicketStoreError("notification writers must be fenced before cleanup")
+        project = _require_id(project_id, "project")
+        if type(limit) is not int or not 1 <= limit <= OUTBOX_PAGE_MAX:
+            raise TicketStoreError("invalid notification cleanup page size")
+        cursor = None
+        if after is not None:
+            ticket, event = _split_cursor(after, 2)
+            cursor = (_require_id(ticket, "ticket"), _require_id(event, "event"))
+        table = SqlProjectTicketEvent
+        order = (table.ticket_id, table.id)
+        statement = (
+            select(table)
+            .where(table.workspace_id == current_workspace_id(), table.project_id == project)
+            .order_by(table.workspace_id, table.project_id, *order)
+            .with_hint(table, "FORCE INDEX (PRIMARY)", "mysql")
+            .limit(limit + 1)
+            .with_for_update()
+        )
+        if cursor is not None:
+            statement = statement.where(keyset_after(self._dialect, order, cursor))
+
+        def write(session: Session) -> BatchCleanupProgress:
+            rows = select_envelope_rows(session, statement, table)
+            more = len(rows) > limit
+            rows = rows[:limit]
+            if any(
+                row.notification_state
+                in (NOTIFICATION_BATCH_PENDING, NOTIFICATION_SINGLETON_PENDING)
+                for row in rows
+            ):
+                raise TicketStoreError("settle pending digest reservations before cleanup")
+            manifests = sum(BATCH_PAYLOAD_KEY in row.payload for row in rows)
+            if not dry_run:
+                for row in rows:
+                    if BATCH_PAYLOAD_KEY in row.payload:
+                        row.payload = {
+                            key: value
+                            for key, value in row.payload.items()
+                            if key != BATCH_PAYLOAD_KEY
+                        }
+                flush_envelope_rows(session)
+            return BatchCleanupProgress(
+                len(rows), manifests, f"{rows[-1].ticket_id}:{rows[-1].id}" if more else None
+            )
+
+        return run_write_transaction(
+            self._session_immediate, "cleanup_ticket_notification_batches", write
         )
 
     def _set_notification_handoff(
