@@ -14,6 +14,7 @@ import {
   listSlackLinks,
   unlinkSlackChannel,
   writeErrorMessage,
+  type FactorySettings,
   type SlackLinkInput,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
@@ -43,7 +44,14 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const [draft, setDraft] = useState({ channel_id: "", team_id: "", channel_name: "" });
   const links = useInfiniteQuery({
     queryKey: factoryKeys.slackLinks(projectId),
-    queryFn: ({ pageParam }) => listSlackLinks(projectId, pageParam),
+    queryFn: ({ pageParam }) => {
+      const current = queryClient.getQueryData<FactorySettings | null>(
+        factoryKeys.optIn(projectId),
+      );
+      if (current?.enabled !== true || current.beta_available !== true)
+        return { data: [], next_cursor: null };
+      return listSlackLinks(projectId, pageParam);
+    },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     retry: false,

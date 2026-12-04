@@ -65,6 +65,7 @@ function serve({
   const recorded: Recorded[] = [];
   let links = [...initial];
   let linkReads = 0;
+  let factoryEnabled = enabled;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -74,9 +75,18 @@ function serve({
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
       if (url.pathname === FACTORY && factoryMissing)
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
+      if (url.pathname === FACTORY && method === "PUT") {
+        factoryEnabled = (body as { enabled: boolean }).enabled;
+        return json({
+          enabled: factoryEnabled,
+          ...(betaAvailable === null ? {} : { beta_available: betaAvailable }),
+          stages: { stages: [] },
+          permission_level: 4,
+        });
+      }
       if (url.pathname === FACTORY)
         return json({
-          enabled,
+          enabled: factoryEnabled,
           ...(betaAvailable === null ? {} : { beta_available: betaAvailable }),
           stages: { stages: [] },
           permission_level: 4,
@@ -186,6 +196,21 @@ describe("Factory Slack link settings", () => {
     expect(recorded.some((call) => call.path.startsWith(LINKS))).toBe(false);
     expect(screen.queryByText("Slack channels")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("starts no Slack request when Factory is disabled with the links mounted", async () => {
+    const recorded = serve({ initial: [slackLink("link_one", "C0FIRST", "project-updates")] });
+    renderSettings(undefined, true);
+    await screen.findByText("#project-updates");
+    const slackReads = () =>
+      recorded.filter((call) => call.method === "GET" && call.path.startsWith(LINKS));
+    expect(slackReads()).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Factory" })).not.toBeChecked());
+    await waitFor(() => expect(screen.queryByText("Slack channels")).toBeNull());
+    expect(recorded.some((call) => call.method === "PUT" && call.path === FACTORY)).toBe(true);
+    expect(slackReads()).toHaveLength(1);
   });
 
   it("lists, links and unlinks channels, refreshing after each success", async () => {
