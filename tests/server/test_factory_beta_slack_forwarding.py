@@ -650,7 +650,7 @@ async def test_manual_manager_unlink_pauses_instead_of_deleting(manager: Any) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "replacement", ["active_manual", "paused_manual", "paused_shared_automatic"]
+    "replacement", ["active_manual", "paused_manual", "paused_shared_automatic", "lost_binding"]
 )
 async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     manager: Any, replacement: str, monkeypatch: pytest.MonkeyPatch
@@ -671,15 +671,26 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         task_id = automatic["manager_task_id"]
         env.app.state.permission_store.ensure_user(BOB)
         env.app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
-    if replacement != "active_manual":
+    if replacement not in ("active_manual", "lost_binding"):
         env.tasks.update(task_id, state="paused")
     original = env.tasks.get(task_id)
 
     def refuse_creation(*args: Any, **kwargs: Any) -> Any:
         raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
 
+    cleanup = env.app.state.factory.beta.cleanup_claim_metadata
+
+    def refuse_binding_restore(*args: Any, **kwargs: Any) -> bool:
+        if "manager_task_id" in args[3]:
+            return False
+        return cleanup(*args, **kwargs)
+
     with monkeypatch.context() as fault:
         fault.setattr(env.tasks, "create", refuse_creation)
+        if replacement == "lost_binding":
+            fault.setattr(
+                env.app.state.factory.beta, "cleanup_claim_metadata", refuse_binding_restore
+            )
         with pytest.raises(OmnigentError, match="Replacement failed"):
             ensure_manager(
                 env.app.state.factory,
@@ -687,6 +698,16 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
                 env.binding,
                 original.agent_id,
             )
+    if replacement == "lost_binding":
+        assert env.tasks.get(task_id).state == "paused"
+        saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
+        assert saved.payload["manager_task_id"] != task_id
+        assert env.tasks.get(saved.payload["manager_task_id"]) is None
+        assert (
+            await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+        ).status_code == 200
+        assert env.tasks.get(task_id).state == "paused"
+        return
     assert env.tasks.get(task_id).state == original.state
     saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
     assert saved.payload["manager_task_id"] == task_id

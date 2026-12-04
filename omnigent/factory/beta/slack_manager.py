@@ -254,7 +254,7 @@ def ensure_manager(
                                 replacement_id,
                                 guard=lambda task: _require_owner(task, project.user_id),
                             )
-                            factory.beta.cleanup_claim_metadata(
+                            if not factory.beta.cleanup_claim_metadata(
                                 project.id,
                                 BINDING_KIND,
                                 binding_id,
@@ -271,7 +271,11 @@ def ensure_manager(
                                     "manager_operation": payload["manager_operation"],
                                     "manager_task_id": replacement_id,
                                 },
-                            )
+                            ):
+                                # Keep the old task stopped unless its binding was restored.
+                                raise OmnigentError(
+                                    "The Slack link changed during repair", code=ErrorCode.CONFLICT
+                                )
                         current_task = tasks.get(previous.id)
                         if current_task is not None and current_task.state != previous.state:
                             tasks.update(
