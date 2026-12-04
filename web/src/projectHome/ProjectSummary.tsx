@@ -242,51 +242,57 @@ function HeadlineNumbers({
 }) {
   const { totals, sources, window: range } = summary;
   return (
-    <dl
-      className={cn(
-        "grid grid-cols-2 gap-3",
-        totals.changes_landed != null ? "sm:grid-cols-3 lg:grid-cols-5" : "sm:grid-cols-4",
-      )}
-    >
-      <StatTile
-        label="PRs merged"
-        value={totals.prs_merged === null ? "—" : String(totals.prs_merged)}
-        note={
-          sources.prs_merged === "unavailable"
-            ? "Not tracked on this server"
-            : prsMergedZeroNote(totals.prs_merged, totals.tickets_done)
-        }
-        onOpen={
-          totals.prs_merged === null
-            ? undefined
-            : () => onDrill({ label: "PRs merged", metric: "merged_prs", range })
-        }
-      />
-      {totals.changes_landed != null && (
+    // Columns follow the Summary's own width, which a side chat beside it narrows.
+    <div className="@container/status">
+      <dl
+        data-testid="status-numbers"
+        className={cn(
+          "grid grid-cols-2 gap-3",
+          totals.changes_landed != null
+            ? "@lg/status:grid-cols-3 @4xl/status:grid-cols-5"
+            : "@xl/status:grid-cols-4",
+        )}
+      >
         <StatTile
-          label="Changes landed"
-          value={String(totals.changes_landed)}
-          note={landedLinesNote(totals)}
-          onOpen={() => onDrill({ label: "Changes landed", metric: "changes_landed", range })}
+          label="PRs merged"
+          value={totals.prs_merged === null ? "—" : String(totals.prs_merged)}
+          note={
+            sources.prs_merged === "unavailable"
+              ? "Not tracked on this server"
+              : prsMergedZeroNote(totals.prs_merged, totals.tickets_done)
+          }
+          onOpen={
+            totals.prs_merged === null
+              ? undefined
+              : () => onDrill({ label: "PRs merged", metric: "merged_prs", range })
+          }
         />
-      )}
-      <StatTile
-        label="Spent"
-        value={formatCents(totals.spend_cents)}
-        note={sources.spend === "unavailable" ? "Not tracked on this server" : undefined}
-        onOpen={
-          totals.spend_cents === null
-            ? undefined
-            : () => onDrill({ label: "Spent", metric: "spend_usd", range })
-        }
-      />
-      <StatTile label="Team" value={<TeamValue members={summary.members} />} />
-      <StatTile
-        label="Tickets done"
-        value={String(totals.tickets_done)}
-        onOpen={() => onDrill({ label: "Tickets done", metric: "tickets_shipped", range })}
-      />
-    </dl>
+        {totals.changes_landed != null && (
+          <StatTile
+            label="Changes landed"
+            value={String(totals.changes_landed)}
+            note={landedLinesNote(totals)}
+            onOpen={() => onDrill({ label: "Changes landed", metric: "changes_landed", range })}
+          />
+        )}
+        <StatTile
+          label="Spent"
+          value={formatCents(totals.spend_cents)}
+          note={sources.spend === "unavailable" ? "Not tracked on this server" : undefined}
+          onOpen={
+            totals.spend_cents === null
+              ? undefined
+              : () => onDrill({ label: "Spent", metric: "spend_usd", range })
+          }
+        />
+        <StatTile label="Team" value={<TeamValue members={summary.members} />} />
+        <StatTile
+          label="Tickets done"
+          value={String(totals.tickets_done)}
+          onOpen={() => onDrill({ label: "Tickets done", metric: "tickets_shipped", range })}
+        />
+      </dl>
+    </div>
   );
 }
 
@@ -307,14 +313,17 @@ export function teamCount(members: readonly ProjectStatusMember[]): string {
     .join(" · ");
 }
 
-/** The team tile's value: big numbers, small words, on one line in a quarter-width tile. */
+/** The team tile's value: big numbers, small words; in a narrow tile, one count per line. */
 function TeamValue({ members }: { members: readonly ProjectStatusMember[] }) {
   const words = "text-sm font-medium text-muted-foreground";
   return (
-    <span className="whitespace-nowrap">
+    <span
+      data-testid="team-value"
+      className="flex items-baseline whitespace-nowrap @max-[12rem]/tile:flex-col @max-[12rem]/tile:items-start"
+    >
       {teamParts(members).map((part, index) => (
         <span key={part.noun}>
-          {index > 0 && <span className={words}> · </span>}
+          {index > 0 && <span className={cn(words, "mx-1.5 @max-[12rem]/tile:hidden")}>·</span>}
           {part.count}
           <span className={words}>
             {" "}

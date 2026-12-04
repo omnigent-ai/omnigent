@@ -244,6 +244,40 @@ describe("ProjectSummary", () => {
     expect(within(headline).getByText("—")).toBeTruthy();
   });
 
+  it("fits the Status tiles to the Summary's own width, as when a side chat narrows it", async () => {
+    const member = (key: string, kind: "human" | "identity", name: string) => ({
+      key,
+      kind,
+      name,
+      user_id: kind === "human" ? `${key}@example.com` : null,
+      identity_id: kind === "identity" ? key : null,
+      tickets_done: 0,
+      prs_merged: null,
+      spend_cents: null,
+      cost_per_merged_pr_cents: null,
+    });
+    vi.mocked(statusApi.getProjectStatusSummary).mockResolvedValue(
+      summary({
+        members: [
+          member("ann", "human", "Ann"),
+          member("lead", "identity", "Lead"),
+          member("docs", "identity", "Docs Writer"),
+        ],
+      }),
+    );
+    renderSummary();
+    const headline = await screen.findByRole("region", { name: "Headline numbers" });
+    const grid = await within(headline).findByTestId("status-numbers");
+    // Columns follow the Summary's container, not the window.
+    expect(grid.parentElement).toHaveClass("@container/status");
+    expect(grid).toHaveClass("grid-cols-2", "@xl/status:grid-cols-4");
+    expect(grid.className).not.toMatch(/(^| )sm:grid-cols/);
+    // A narrow Team tile puts each count on its own line instead of running into the next tile.
+    const team = within(headline).getByTestId("team-value");
+    expect(team).toHaveClass("@max-[12rem]/tile:flex-col");
+    expect(team).toHaveTextContent("1 person·2 team members");
+  });
+
   it("shows changes landed only once the project has landed a commit", async () => {
     renderSummary();
     const headline = await screen.findByRole("region", { name: "Headline numbers" });
