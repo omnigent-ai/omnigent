@@ -2,8 +2,10 @@
 
 Session PRs count once their stored state is MERGED. Older session documents have
 no merge date, so these entries remain undated until a completed ticket supplies
-one. Only tickets in a done end stage count; their PR output events are dated by
-the latest recorded move into that stage. URLs are canonicalized and deduplicated.
+one. Attribution stores the earliest 20 ticket IDs by recorded move time, with
+ties ordered by ticket ID, and a total ticket count. Only tickets in a done end
+stage count; their PR output events are dated by the latest recorded move into
+that stage. URLs are canonicalized and deduplicated.
 
 A refresh uses bounded source reads and reconciles documents through the beta
 store's normal caps and rate limits. A refused refresh leaves its marker incomplete
@@ -14,6 +16,7 @@ is no timer, status cache, forge client or server-side Git operation here.
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 import uuid
@@ -25,12 +28,14 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
 
+from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.db_models import (
     DEFAULT_WORKSPACE_ID,
     SqlConversationMetadata,
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, seal
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
@@ -39,6 +44,7 @@ from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
+    BetaValueTooLargeError,
     Doc,
 )
 from omnigent.factory.project_settings import factory_settings
@@ -60,9 +66,36 @@ if TYPE_CHECKING:
 SOURCE_MAX = 2_000
 EVENT_MAX = 10_000
 LINE_STATS_BATCH_MAX = 50
+TICKET_SAMPLE_MAX = 20
+#: Reserve room for envelope framing and cipher metadata.
+MERGED_PR_PAYLOAD_MAX_BYTES = 8_192
 _PR_PATH = re.compile(
     r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|merge_requests|-/merge_requests)/[0-9]+"
 )
+
+
+class MergedPr(BaseModel):
+    """A merged PR with bounded ticket attribution."""
+
+    v: int
+    url: str
+    merged_at: int | None
+    session_id: str | None
+    ticket_ids: list[str] = Field(
+        max_length=TICKET_SAMPLE_MAX,
+        description="A sample of at most 20 ticket IDs, earliest by recorded move time, "
+        "with ties ordered by ticket ID.",
+    )
+    ticket_count: int = Field(
+        ge=0, description="The total number of qualifying tickets for this PR."
+    )
+
+
+class MergedPrPage(BaseModel):
+    items: list[MergedPr]
+    next_cursor: str | None
+    refresh: dict[str, Any] | None
+    unreadable: int
 
 
 def canonical_pr_url(url: str) -> str:
@@ -143,6 +176,7 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
                     "merged_at": None,
                     "session_id": session_id,
                     "ticket_ids": [],
+                    "ticket_count": 0,
                 }
 
     done = {
@@ -179,11 +213,22 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
             for url in sorted(urls):
                 item = items.setdefault(
                     url,
-                    {"v": 1, "url": url, "merged_at": None, "session_id": None, "ticket_ids": []},
+                    {
+                        "v": 1,
+                        "url": url,
+                        "merged_at": None,
+                        "session_id": None,
+                        "ticket_ids": [],
+                        "ticket_count": 0,
+                    },
                 )
                 if item["merged_at"] is None or moved_at < item["merged_at"]:
                     item["merged_at"] = moved_at
-                item["ticket_ids"].append(ticket.id)
+                item["ticket_count"] += 1
+                sample = item["ticket_ids"]
+                sample.append((moved_at, ticket.id))
+                sample.sort()
+                del sample[TICKET_SAMPLE_MAX:]
         cursor = page.next_cursor
         if cursor is None:
             break
@@ -192,9 +237,23 @@ def derive(runtime: "FactoryRuntime", project: "Project") -> dict[str, dict[str,
     if len(items) > DOC_KINDS["merged_prs"].cap:
         raise BetaCapError("merged_prs", DOC_KINDS["merged_prs"].cap)
     return {
-        pr_key(url): {**item, "ticket_ids": sorted(item["ticket_ids"])}
+        pr_key(url): {**item, "ticket_ids": [ticket for _, ticket in item["ticket_ids"]]}
         for url, item in items.items()
     }
+
+
+def _check_payload(payload: dict[str, Any]) -> None:
+    """Check decoded and stored size before reconciliation removes any rows."""
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MERGED_PR_PAYLOAD_MAX_BYTES:
+        raise BetaValueTooLargeError(
+            f"A merged PR payload is at most {MERGED_PR_PAYLOAD_MAX_BYTES} JSON bytes"
+        )
+    if (
+        len(seal(payload, domain=FACTORY_ENVELOPE_DOMAIN))
+        > BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+    ):
+        raise BetaValueTooLargeError("A merged PR payload exceeds its storage envelope limit")
 
 
 def _stored(runtime: "FactoryRuntime", project_id: str) -> tuple[dict[str, Doc], set[bytes]]:
@@ -249,6 +308,9 @@ def _refresh(
     if not store.put_doc(project_id, "merged_prs_refresh", "refresh", pending):
         raise BetaStoreError("Factory is off for this project")
     wanted = derive(runtime, project)
+    for payload in wanted.values():
+        check()
+        _check_payload(payload)
     stored, raw_keys = _stored(runtime, project_id)
     for key in sorted(raw_keys - {key.encode() for key in wanted}):
         check()
@@ -325,7 +387,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Mount JSON reads for viewers and rebuilds and reports for editors."""
     path = "/v1/projects/{project_id}/factory/beta"
 
-    @router.get(path + "/merged-prs")
+    @router.get(path + "/merged-prs", responses={200: {"model": MergedPrPage}})
     async def merged_prs(
         request: Request,
         caller: Annotated[BetaCaller, Depends(gate.project())],
@@ -340,7 +402,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             status = dict(marker.payload) if marker else None
             if status is not None and status.get("complete") is True:
                 generation = status.get("generation")
-                # Legacy markers cannot prove that no refresh changed the page.
+                # A marker without a generation cannot prove the page is unchanged.
                 if (
                     not generation
                     or latest is None

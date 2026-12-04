@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import random
+import string
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
@@ -12,7 +15,11 @@ from urllib.parse import urlsplit
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db import compression, envelope
+from omnigent.db.beta_factory_models import (
+    BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+    SqlBetaFactoryDoc,
+)
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
@@ -25,10 +32,11 @@ from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
+    BetaValueTooLargeError,
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.ticket_store import EventActor
+from omnigent.factory.ticket_store import EventActor, Page
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -38,6 +46,7 @@ from omnigent.stores.session_pull_request_store import (
     PullRequestReport,
     SessionPullRequestStore,
 )
+from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
 
 URL = "https://example.com/team/repo/pull/7"
@@ -142,14 +151,15 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     item = items[pr_key(url)]
     assert item["url"] == url
     assert item["session_id"] == created != attached
-    assert item["ticket_ids"] == sorted([first, second])
+    assert set(item["ticket_ids"]) == {first, second}
+    assert item["ticket_count"] == 2
     assert item["merged_at"] == min(
         event.created_at
         for ticket in (first, second)
         for event in runtime.tickets.list_events(project, ticket).items
         if event.kind == "updated" and event.payload.get("changes", {}).get("stage_id") == "done"
     )
-    # Refresh also removes keys derived from the old case-sensitive identity.
+    # Refresh deletes noncanonical stored keys before writing the canonical entry.
     old_key = hashlib.sha256(output_url.encode()).hexdigest()[:32]
     runtime.beta.put_doc(project, "merged_prs", old_key, {"v": 1, "url": output_url})
     assert refresh(runtime, entity)["count"] == 1
@@ -173,7 +183,7 @@ def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_n
 def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
     runtime: FactoryRuntime, project: str
 ) -> None:
-    _ticket(runtime, project)
+    expected = _ticket(runtime, project)
     raw = runtime.tickets.create_ticket(
         project, title="Imported", description="", stage_id="done", actor=EventActor()
     )
@@ -192,7 +202,9 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
         actor=EventActor(),
         payload={"type": "link", "url": URL + "9"},
     )
-    assert len(derive(runtime, _project(runtime, project))) == 1
+    items = derive(runtime, _project(runtime, project))
+    assert set(items) == {pr_key(URL)}
+    assert items[pr_key(URL)]["ticket_ids"] == [expected]
 
 
 def test_refresh_replaces_stale_rows_and_keeps_a_marker(
@@ -291,9 +303,10 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     monkeypatch.setattr(pr_metrics, "PAGE_MAX", 1)
     first = _ticket(runtime, project)
     second = _ticket(runtime, project)
-    assert derive(runtime, _project(runtime, project))[pr_key(URL)]["ticket_ids"] == sorted(
-        [first, second]
-    )
+    assert set(derive(runtime, _project(runtime, project))[pr_key(URL)]["ticket_ids"]) == {
+        first,
+        second,
+    }
     _ticket(runtime, project)
     with pytest.raises(BetaCapError, match="tickets"):
         refresh(runtime, _project(runtime, project))
@@ -314,6 +327,147 @@ def test_event_budget_refuses_before_mutating_derived_rows(
     with pytest.raises(BetaCapError, match="events"):
         refresh(runtime, _project(runtime, project))
     assert runtime.beta.list_docs(project, "merged_prs").items == existing
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_refresh_accepts_many_tickets_for_one_pr(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    if encrypted:
+        monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
+    session = _session(runtime, project)
+    template = runtime.tickets.create_ticket(
+        project, title="Shared change", description="", stage_id="done", actor=EventActor()
+    )
+    event = runtime.tickets.list_events(project, template.id).items[0]
+    rng = random.Random(5)
+    ticket_ids = sorted(uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(1_100))
+    moved = {ticket: (len(ticket_ids) - index) // 2 for index, ticket in enumerate(ticket_ids)}
+    sources = [replace(template, id=ticket) for ticket in ticket_ids]
+    pages: list[int] = []
+
+    def list_tickets(_project: str, *, after: str | None = None, limit: int) -> Any:
+        first = int(after or 0)
+        pages.append(first)
+        return Page(
+            sources[first : first + limit],
+            str(first + limit) if first + limit < len(sources) else None,
+        )
+
+    def list_events(_project: str, ticket: str, **_kwargs: Any) -> Any:
+        return Page(
+            [
+                replace(event, ticket_id=ticket),
+                replace(
+                    event,
+                    ticket_id=ticket,
+                    kind="output",
+                    payload={"type": "pull_request", "url": URL},
+                ),
+                replace(
+                    event,
+                    ticket_id=ticket,
+                    kind="updated",
+                    created_at=moved[ticket],
+                    payload={"changes": {"stage_id": "done"}},
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(runtime.tickets, "list_tickets", list_tickets)
+    monkeypatch.setattr(runtime.tickets, "list_events", list_events)
+    assert refresh(runtime, _project(runtime, project))["complete"] is True
+    docs = runtime.beta.list_docs(project, "merged_prs").items
+    assert len(docs) == 1 and docs[0].key == pr_key(URL)
+    payload = docs[0].payload
+    assert payload["url"] == URL and payload["session_id"] == session
+    assert payload["merged_at"] == min(moved.values())
+    assert payload["ticket_count"] == 1_100
+    assert (
+        payload["ticket_ids"]
+        == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
+    )
+    assert pages == list(range(0, 1_100, pr_metrics.PAGE_MAX))
+    sources.reverse()
+    assert derive(runtime, _project(runtime, project)) == {pr_key(URL): payload}
+
+
+def test_refresh_checks_every_payload_before_deleting_stale_rows(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session(runtime, project)
+    entity = _project(runtime, project)
+    assert refresh(runtime, entity)["complete"] is True
+    previous = runtime.beta.list_docs(project, "merged_prs").items
+    rng = random.Random(6)
+    oversized_url = (
+        "https://example.com/"
+        + "".join(rng.choices(string.ascii_letters + string.digits, k=40_000))
+        + "/pull/7"
+    )
+    wanted = {
+        pr_key(url): {
+            "v": 1,
+            "url": url,
+            "merged_at": None,
+            "session_id": None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        }
+        for url in (URL + "8", oversized_url)
+    }
+    monkeypatch.setattr(pr_metrics, "derive", lambda *_args: wanted)
+    with pytest.raises(BetaValueTooLargeError):
+        refresh(runtime, entity)
+    assert runtime.beta.list_docs(project, "merged_prs").items == previous
+
+    class OversizeCipher(_XorCipher):
+        def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+            metadata, ciphertext = super().encrypt(plaintext)
+            if json.loads(compression.decode(plaintext) or "{}").get("url") == URL + "8":
+                ciphertext += b"x" * BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+            return metadata, ciphertext
+
+    monkeypatch.setitem(envelope._ciphers, "factory", OversizeCipher())
+    monkeypatch.setattr(
+        pr_metrics, "derive", lambda *_args: {pr_key(URL + "8"): wanted[pr_key(URL + "8")]}
+    )
+    with pytest.raises(BetaValueTooLargeError, match="envelope"):
+        refresh(runtime, entity)
+    assert runtime.beta.list_docs(project, "merged_prs").items == previous
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    if encrypted:
+        monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
+    rng = random.Random(7)
+    payload = {
+        "v": 1,
+        "url": "https://example.com/",
+        "merged_at": 2**63 - 1,
+        "session_id": uuid.UUID(int=rng.getrandbits(128)).hex,
+        "ticket_ids": [uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(20)],
+        "ticket_count": pr_metrics.SOURCE_MAX,
+    }
+    remaining = pr_metrics.MERGED_PR_PAYLOAD_MAX_BYTES - len(
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+    )
+    payload["url"] += "".join(rng.choices(string.ascii_letters + string.digits, k=remaining))
+    assert (
+        len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
+        == pr_metrics.MERGED_PR_PAYLOAD_MAX_BYTES
+    )
+    pr_metrics.MergedPr.model_validate(payload)
+    pr_metrics._check_payload(payload)
+    [sealed] = envelope.seal_envelopes(
+        0, [payload], max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES, domain="factory"
+    )
+    assert len(sealed) < BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES - 4_096
+    assert runtime.beta.put_doc(project, "merged_prs", pr_key(payload["url"]), payload)
+    assert runtime.beta.get_doc(project, "merged_prs", pr_key(payload["url"])).payload == payload
 
 
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
