@@ -10423,6 +10423,34 @@ def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
                 assert "TEMP B-TREE" not in plan, plan
 
 
+def test_spawn_tree_usage_on_a_split_store_reads_usage_in_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'main.db'}",
+        conversation_storage_location=f"sqlite:///{tmp_path / 'conversations.db'}",
+    )
+    assert store._conv_engine is not store._engine
+    root = store.create_conversation()
+    children = [
+        store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+        for _ in range(4)
+    ]
+    for index, child in enumerate(children):
+        store.set_session_usage(child.id, {"total_cost_usd": float(index)})
+    tree = store.list_spawn_tree_usage(root.id, limit=10)
+    by_id = {row.id: row for row in tree.data}
+    assert set(by_id) == {root.id, *(child.id for child in children)} and not tree.has_more
+    assert by_id[root.id].session_usage == {}
+    assert [by_id[child.id].session_usage for child in children] == [
+        {"total_cost_usd": float(index)} for index in range(4)
+    ]
+    assert by_id[children[2].id].parent_conversation_id == root.id
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("split_database", [False, True])
 @pytest.mark.parametrize("user_id", ["alice", "a" * 112])

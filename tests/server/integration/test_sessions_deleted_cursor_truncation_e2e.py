@@ -147,7 +147,7 @@ class _DeleteCursorBetweenPages:
 
 
 def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
-    db_uri: str,
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A concurrent delete must not silently under-count the spend seed.
 
@@ -172,6 +172,11 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
         )
         store.set_session_usage(child.id, {"total_cost_usd": 1.0})
 
+    # The tree reads ids and usage in one go up to a size limit; below it, the full
+    # paged listing (and its restart on a dead cursor) is what's under test.
+    from omnigent.runtime.policies import builder
+
+    monkeypatch.setattr(builder, "_USAGE_TREE_READ_LIMIT", 10)
     proxy = _DeleteCursorBetweenPages(store)
     usage = load_session_usage(root.id, proxy)
 

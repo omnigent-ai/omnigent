@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.entities import Conversation
-from omnigent.runtime.policies.builder import build_policy_engine
+from omnigent.runtime.policies.builder import build_policy_engine, load_session_usage
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -1142,6 +1142,27 @@ def _count_sql(store: SqlAlchemyConversationStore) -> Iterator[list[str]]:
     finally:
         for engine in engines:
             sa_event.remove(engine, "before_cursor_execute", _on)
+
+
+def test_session_usage_reads_the_same_statements_however_big_the_tree(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A usage total reads only ids, parents and usage, so a bigger tree costs no more queries."""
+    root = conversation_store.create_conversation()
+    conversation_store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    counts, totals = [], []
+    for _ in range(2):
+        for _ in range(30):
+            child = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+            )
+            conversation_store.set_session_usage(child.id, {"total_cost_usd": 0.5})
+        with _count_sql(conversation_store) as statements:
+            usage = load_session_usage(root.id, conversation_store, root_conversation_id=root.id)
+        counts.append(len([q for q in statements if not q.startswith("PRAGMA")]))
+        totals.append(usage["total_cost_usd"])
+    assert counts[0] == counts[1] <= 2, counts
+    assert totals == [pytest.approx(16.0), pytest.approx(31.0)]
 
 
 @pytest.mark.parametrize("preloaded", [False, True], ids=["no-preload", "preload"])

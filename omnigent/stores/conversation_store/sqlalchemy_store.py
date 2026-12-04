@@ -5084,33 +5084,58 @@ class SqlAlchemyConversationStore(ConversationStore):
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
-        """Walk the root index for ids and parents, then read usage by those ids."""
-        with self._conv_session("list_spawn_tree_usage") as session:
-            members = session.execute(
-                select(SqlConversation.id, SqlConversation.parent_conversation_id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.root_conversation_id == root_conversation_id,
-                )
-                .order_by(SqlConversation.id)
-                .limit(limit + 1)
-            ).all()
+        """Read the tree's ids, parents and usage: one joined query when both tables share a
+        database, else the ids from the root index and their usage in batches."""
+        in_tree = (
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.root_conversation_id == root_conversation_id,
+        )
+        usage_by_id: dict[str, str | None] = {}
+        if self._conv_engine is self._engine:
+            with self._conv_session("list_spawn_tree_usage") as session:
+                members = session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.parent_conversation_id,
+                        SqlConversationMetadata.session_usage,
+                    )
+                    .outerjoin(
+                        SqlConversationMetadata,
+                        (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                        & (SqlConversationMetadata.id == SqlConversation.id),
+                    )
+                    .where(*in_tree)
+                    .order_by(SqlConversation.id)
+                    .limit(limit + 1)
+                ).all()
+            usage_by_id = {str(row.id): row.session_usage for row in members}
+        else:
+            with self._conv_session("list_spawn_tree_usage") as session:
+                members = session.execute(
+                    select(SqlConversation.id, SqlConversation.parent_conversation_id)
+                    .where(*in_tree)
+                    .order_by(SqlConversation.id)
+                    .limit(limit + 1)
+                ).all()
+            if members:
+                with self._session("list_spawn_tree_usage") as session:
+                    for batch_ids in batched(
+                        [row.id for row in members[:limit]], _DELETE_METADATA_BATCH_SIZE
+                    ):
+                        usage_by_id.update(
+                            (str(row.id), row.session_usage)
+                            for row in session.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.session_usage,
+                                ).where(
+                                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                    SqlConversationMetadata.id.in_(batch_ids),
+                                )
+                            ).all()
+                        )
         has_more = len(members) > limit
         members = members[:limit]
-        usage_by_id: dict[str, str | None] = {}
-        if members:
-            with self._session("list_spawn_tree_usage") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_([row.id for row in members]),
-                        )
-                    ).all()
-                }
         rows = [
             SpawnTreeUsage(
                 id=str(row.id),
