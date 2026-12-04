@@ -194,6 +194,7 @@ from omnigent.server.runner_session_init import (
     is_session_agent_removed,
     runner_response_error_body,
 )
+from omnigent.server.runner_stop_fences import RunnerStopFenceEpoch, RunnerStopFences
 from omnigent.server.scheduled import ScheduledTaskScheduler
 from omnigent.server.scheduled.config import ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.dispatch_scheduler import (
@@ -2027,6 +2028,7 @@ def create_app(
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_stop_fence_epoch: RunnerStopFenceEpoch = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
@@ -2849,6 +2851,13 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
+    runner_stop_fences = RunnerStopFences(
+        conversation_store,
+        runner_stop_fence_epoch
+        if runner_stop_fence_epoch is not None
+        else resolved_server_config.get("runner_stop_fence_epoch"),
+    )
+    app.state.runner_stop_fences = runner_stop_fences
     from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
     # Only managed creates accept a durable first input, and only managed hosts
@@ -5163,6 +5172,9 @@ def create_app(
             ``RUNNER_IDLE_SHUTDOWN_CLOSE_REASON``. Its idle watchdog found no
             active work, so a stale mid-turn status is settled like a Stop.
         """
+        from omnigent.server.routes._sessions.orchestration import (
+            _clear_departed_runner_background_work,
+        )
         from omnigent.server.routes.sessions import (
             HOST_OFFLINE_HOLD_S,
             RUNNER_DISCONNECT_GRACE_S,
@@ -5253,10 +5265,6 @@ def create_app(
                 for conv in affected:
                     _relinquish_session_live_state(conv.id)
                 return
-            from omnigent.server.routes._sessions.orchestration import (
-                _clear_departed_runner_background_work,
-            )
-
             unsettled = []
             for conv in affected:
                 owner = held.session_owners.get(conv.id)
@@ -5302,6 +5310,25 @@ def create_app(
                             "Send the message again to retry."
                         ),
                     )
+        remaining = []
+        for conv in affected:
+            owner = _held_session_owner(conv.id)
+            if (
+                conv.runner_id == runner_id
+                and owner[2] != "failed"
+                and await runner_stop_fences.consume(conv.id, runner_id)
+            ):
+                if not _held_session_owner_changed(conv.id, owner):
+                    _clear_departed_runner_background_work(conv, interrupted_at)
+                    # A handoff discards queued writes, so finish this guarded clear first.
+                    await asyncio.wrap_future(
+                        session_live_state.submit("settle_confirmed_stop_background", lambda: None)
+                    )
+                    if not _held_session_owner_changed(conv.id, owner):
+                        _relinquish_session_live_state(conv.id)
+                continue
+            remaining.append(conv)
+        affected = remaining
         if idle_shutdown:
             # The sweep's stop path settles these to idle instead of failing them.
             _note_runner_idle_shutdown(runner_id, affected)
@@ -5739,6 +5766,8 @@ def create_app(
         convs = await asyncio.to_thread(
             conversation_store.list_conversations_by_runner_id, runner_id
         )
+        for conv in convs:
+            await runner_stop_fences.invalidate_accepted_input(conv.id)
         bound_ids = {conv.id for conv in convs}
 
         def is_independent(conv: Conversation) -> bool:

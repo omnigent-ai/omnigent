@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.inner.native_attachments import (
@@ -993,6 +993,8 @@ class NewConversationItem(BaseModel):
     stable_id: str | None = None
     status: Literal["completed", "in_progress", "incomplete", "failed"] = "completed"
     replaces_pending_id: str | None = Field(default=None, exclude=True)
+    # Generated records of a previously admitted input retain its Stop proof.
+    _preserves_runner_stop_fence: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def check_type_matches_data(self) -> NewConversationItem:

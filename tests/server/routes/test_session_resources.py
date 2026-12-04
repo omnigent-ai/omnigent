@@ -6654,6 +6654,7 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
 async def test_kiro_native_dispatch_forwards_without_persisting(
     caplog: pytest.LogCaptureFixture,
     agent_revision: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Kiro web-chat input is mirrored by Kiro's session forwarder."""
     from omnigent.runtime import pending_inputs
@@ -6664,6 +6665,16 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
     conv = store.get_conversation("823dbd1aab969b5a813fac59bb977a77")
     assert conv is not None
     client = _FakeRunnerClient()
+
+    def invalidate_before_accepting(session_id: str) -> bool:
+        assert session_id == conv.id
+        assert pending_inputs.snapshot_for(session_id) == []
+        assert not [call for call in client.post_json_calls if call[0].endswith("/events")]
+        return True
+
+    invalidated = Mock(side_effect=invalidate_before_accepting)
+    monkeypatch.setattr(store, "supports_runner_stop_fences", True, raising=False)
+    monkeypatch.setattr(store, "invalidate_runner_stop_fence", invalidated, raising=False)
     body = SessionEventInput(
         type="message",
         data={
@@ -6723,6 +6734,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             created_by="alice@example.com",
         )
         assert repeated.pending_id == result.pending_id
+        invalidated.assert_called_once_with(conv.id)
         assert len([call for call in client.post_json_calls if call[0].endswith("/events")]) == 1
         events = {getattr(r, "event_name", None): r for r in caplog.records}
         for event_name in (

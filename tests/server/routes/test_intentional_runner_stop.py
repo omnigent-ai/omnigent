@@ -6,17 +6,20 @@ import asyncio
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import Future
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.host.frames import HostHelloFrame, HostStopRunnerFrame, decode_host_frame
 from omnigent.runtime import session_stream
 from omnigent.server import session_live_state
 from omnigent.server.host_registry import HostRegistry, WebSocketLike
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, helpers, orchestration
+from omnigent.server.runner_stop_fences import RunnerStopFences
 from omnigent.server.schemas import ErrorDetail
 from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -63,20 +66,35 @@ def family(
 
 
 @pytest.mark.parametrize("handoff", ["stopped", "rebound", "failed"])
+@pytest.mark.parametrize("fenced", [False, True])
 async def test_host_stop_ack_settles_late_native_activity(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     handoff: str,
+    fenced: bool,
 ) -> None:
     store, ids = family
     child_id = ids["active"]
+    sessions._session_active_response_cache[child_id] = "stopped-response"
+    fences = RunnerStopFences(store, "00000000-0000-4000-8000-000000000001") if fenced else None
     session_live_state.configure(store)
+    caplog.set_level("INFO", logger="omnigent.server.runner_stop_fences")
+    pending_before_dispatch = False
 
     async def teardown(*_args, **_kwargs):
+        nonlocal pending_before_dispatch
+        _kwargs["attempt"].confirmed_stopped = True
+        assert sessions._session_active_response_cache[child_id] == "stopped-response"
+        if fenced:
+            pending = store.get_runner_stop_fence(child_id)
+            assert pending is not None and not pending.confirmed and pending.runner_id == _RUNNER
+            pending_before_dispatch = True
         # The relay ends before the native status forwarder finishes shutting down.
         sessions._intentional_stop_sessions.pop(child_id, None)
         helpers._publish_status(child_id, "idle")
         helpers._publish_status(child_id, "running")
+        assert child_id not in sessions._session_active_response_cache
         if handoff == "rebound":
             store.replace_runner_id(child_id, "runner-replacement")
         elif handoff == "failed":
@@ -86,12 +104,25 @@ async def test_host_stop_ack_settles_late_native_activity(
     monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
     try:
         assert await orchestration._stop_host_runner_intentionally(
-            ids["parent"], "host", _RUNNER, None, store
+            ids["parent"], "host", _RUNNER, None, store, runner_stop_fences=fences
         )
         await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        proof = store.get_runner_stop_fence(child_id)
+        diagnostics = {
+            "pending_before_dispatch": pending_before_dispatch,
+            "confirmed_after_drain": proof is not None and proof.confirmed,
+            "outcomes": [
+                record.attributes.get("outcome")
+                for record in caplog.records
+                if getattr(record, "event_name", None) == "runner_stop_fence"
+                and getattr(record, "session_id", None) == child_id
+            ],
+        }
+        if fenced and handoff == "stopped":
+            assert proof is not None and proof.confirmed, diagnostics
         expected = {"stopped": "idle", "rebound": "running", "failed": "failed"}[handoff]
-        assert sessions._session_status_cache[child_id] == expected
-        assert store.get_conversation(child_id).live_status == expected
+        assert sessions._session_status_cache[child_id] == expected, diagnostics
+        assert store.get_conversation(child_id).live_status == expected, diagnostics
         if handoff == "stopped":
             await sessions._mark_runner_sessions_offline(
                 [store.get_conversation(child_id)],
@@ -104,6 +135,237 @@ async def test_host_stop_ack_settles_late_native_activity(
             )
     finally:
         await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        session_live_state.configure(None)
+
+
+@pytest.mark.parametrize(
+    "during_stop", ["accepted_input", "same_runner_binding", "local_failure", "new_response"]
+)
+async def test_confirmed_stop_does_not_settle_work_that_superseded_its_dispatch(
+    family, monkeypatch, during_stop
+) -> None:
+    store, ids = family
+    session_id = ids["active"]
+    fences = RunnerStopFences(store, "00000000-0000-4000-8000-000000000001")
+    session_live_state.configure(store)
+
+    async def teardown(*args, **kwargs):
+        kwargs["attempt"].confirmed_stopped = True
+        pending = store.get_runner_stop_fence(session_id)
+        assert pending is not None and not pending.confirmed
+        if during_stop == "accepted_input":
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="new-response",
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "continue"}]
+                        ),
+                    )
+                ],
+            )
+        elif during_stop == "same_runner_binding":
+            store.replace_runner_id(session_id, _RUNNER)
+        elif during_stop == "new_response":
+            sessions._session_active_response_cache[session_id] = "new-response"
+        else:
+            # The durable status writer has not caught up with this real outcome.
+            sessions._session_status_cache[session_id] = "failed"
+        return True
+
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+    try:
+        assert await orchestration._stop_host_runner_intentionally(
+            ids["parent"], "host", _RUNNER, None, store, runner_stop_fences=fences
+        )
+        assert store.get_runner_stop_fence(session_id) is None
+        assert store.get_conversation(session_id).live_status == "running"
+        assert sessions._session_status_cache[session_id] == (
+            "failed" if during_stop == "local_failure" else "running"
+        )
+        assert not await fences.consume(session_id, _RUNNER)
+        other = store.get_runner_stop_fence(ids["grandchild"])
+        assert other is not None and other.confirmed
+    finally:
+        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        session_live_state.configure(None)
+
+
+async def test_confirmed_stop_orders_idle_after_an_already_dispatched_old_status(
+    family, monkeypatch
+) -> None:
+    store, ids = family
+    session_id = ids["active"]
+    fences = RunnerStopFences(store, "00000000-0000-4000-8000-000000000001")
+    started, release = threading.Event(), threading.Event()
+    old_write: Future[None] = Future()
+    released_by: list[str] = []
+    write_status = store.set_session_live_status
+    replace_fence = store.replace_runner_stop_fence
+
+    def held_status_write(related_id, status):
+        if related_id != session_id or status != "running" or started.is_set():
+            return write_status(related_id, status)
+        started.set()
+        release.wait()
+        try:
+            write_status(related_id, status)
+        except BaseException as error:
+            old_write.set_exception(error)
+            raise
+        else:
+            old_write.set_result(None)
+
+    def observe_direct_ack(related_id, expected, replacement, **kwargs):
+        changed = replace_fence(related_id, expected, replacement, **kwargs)
+        if (
+            changed
+            and related_id == session_id
+            and replacement is not None
+            and replacement.confirmed
+            and kwargs.get("settle_idle")
+            and not release.is_set()
+        ):
+            released_by.append("direct_ack_committed")
+            release.set()
+        return changed
+
+    submit_required = getattr(session_live_state, "submit_required", None)
+    if callable(submit_required):
+
+        def observe_required_enqueue(description, callback, *args):
+            queued = submit_required(description, callback, *args)
+            if description == "acknowledge_runner_stop" and not release.is_set():
+                released_by.append("required_ack_enqueued")
+                release.set()
+            return queued
+
+        monkeypatch.setattr(session_live_state, "submit_required", observe_required_enqueue)
+
+    async def stopped(*args, **kwargs):
+        kwargs["attempt"].confirmed_stopped = True
+        helpers._publish_status(session_id, "idle")
+        helpers._publish_status(session_id, "running")
+        return True
+
+    monkeypatch.setattr(store, "set_session_live_status", held_status_write)
+    monkeypatch.setattr(store, "replace_runner_stop_fence", observe_direct_ack)
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", stopped)
+    session_live_state.configure(store)
+    before = store.get_conversation(session_id)
+    try:
+        session_live_state.persist_live_status(session_id, "running")
+        assert await asyncio.to_thread(started.wait, 5), "Old write must be dispatched first"
+        assert await asyncio.wait_for(
+            orchestration._stop_host_runner_intentionally(
+                ids["parent"], "host", _RUNNER, None, store, runner_stop_fences=fences
+            ),
+            timeout=10,
+        )
+        await asyncio.wrap_future(old_write)
+        await asyncio.wrap_future(session_live_state.submit("drain_old_status", lambda: None))
+        proof = store.get_runner_stop_fence(session_id)
+        assert proof is not None and proof.confirmed
+        after = store.get_conversation(session_id)
+        assert after.runner_id == before.runner_id and after.next_position == before.next_position
+        assert sessions._session_status_cache[session_id] == "idle"
+        assert after.live_status == "idle", released_by
+    finally:
+        release.set()
+        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        session_live_state.configure(None)
+        if old_write.done():
+            old_write.result()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["confirmed", "cancelled_metadata_error", "active_metadata_error"]
+)
+async def test_host_ack_batch_retains_proof_and_error_semantics(
+    family, monkeypatch, caplog, outcome
+) -> None:
+    store, ids = family
+    targets = {ids[name] for name in ("parent", "active", "cold", "finished", "grandchild")}
+    fences = RunnerStopFences(store, "00000000-0000-4000-8000-000000000001")
+    entered, release = threading.Event(), threading.Event()
+    queued = asyncio.Event()
+    submit_required = session_live_state.submit_required
+
+    def hold_writer() -> None:
+        entered.set()
+        release.wait()
+
+    def observe_ack_queue(description, callback, *args):
+        future = submit_required(description, callback, *args)
+        if description == "acknowledge_runner_stop":
+            queued.set()
+        return future
+
+    async def stopped(*args, **kwargs):
+        kwargs["attempt"].confirmed_stopped = True
+        return True
+
+    monkeypatch.setattr(session_live_state, "submit_required", observe_ack_queue)
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", stopped)
+    session_live_state.configure(store)
+    held = submit_required("hold_family_before_ack", hold_writer)
+    caller = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        caller = asyncio.create_task(
+            orchestration._stop_host_runner_intentionally(
+                ids["parent"], "host", _RUNNER, None, store, runner_stop_fences=fences
+            )
+        )
+        await asyncio.wait_for(queued.wait(), timeout=5)
+        assert all(store.get_runner_stop_fence(session_id) is not None for session_id in targets)
+        if outcome != "confirmed":
+            monkeypatch.setattr(
+                store,
+                "replace_runner_stop_fence",
+                Mock(side_effect=RuntimeError("sensitive batch metadata error")),
+            )
+        if outcome == "active_metadata_error":
+            release.set()
+            with pytest.raises(RuntimeError, match="sensitive batch metadata error"):
+                await caller
+        else:
+            assert caller.cancel()
+            cancelled_caller = caller
+
+            def cancel_again_then_release() -> None:
+                cancelled_caller.cancel()
+                release.set()
+
+            asyncio.get_running_loop().call_soon(cancel_again_then_release)
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        await asyncio.wrap_future(held)
+        await asyncio.wrap_future(submit_required("drain_family_ack", lambda: None))
+        proofs = [store.get_runner_stop_fence(session_id) for session_id in targets]
+        confirmed = sum(proof is not None and proof.confirmed for proof in proofs)
+        if outcome == "confirmed":
+            assert confirmed == len(targets), {"confirmed": confirmed, "selected": len(targets)}
+        else:
+            assert confirmed == 0 and all(proof is not None for proof in proofs)
+        unavailable = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "runner_stop_fence"
+            and record.attributes.get("operation") == "acknowledge_batch_after_cancellation"
+        ]
+        assert len(unavailable) == (1 if outcome == "cancelled_metadata_error" else 0)
+        if unavailable:
+            assert unavailable[0].attributes["error_type"] == "RuntimeError"
+        assert "sensitive batch metadata error" not in caplog.text
+    finally:
+        release.set()
+        if caller is not None:
+            await asyncio.gather(caller, return_exceptions=True)
+        await asyncio.wrap_future(held)
+        await asyncio.wrap_future(submit_required("drain_family_test", lambda: None))
         session_live_state.configure(None)
 
 
@@ -146,13 +408,18 @@ async def test_stop_marks_only_affected_active_sessions_and_rolls_back(
     assert sessions._session_status_cache[ids["elsewhere"]] == "running"
 
 
-@pytest.mark.parametrize("outcome", ["cancelled", "timeout", "rejected", "replaced", "stopped"])
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize(
+    "outcome", ["cancelled", "timeout", "rejected", "replaced", "stopped", "unknown_status"]
+)
 async def test_stop_intent_tracks_actual_host_frame_handoff(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
+    fenced: bool,
 ) -> None:
     store, ids = family
+    fences = RunnerStopFences(store, "00000000-0000-4000-8000-000000000001") if fenced else None
     registry = HostRegistry()
     conn = registry.register(
         "host",
@@ -172,7 +439,7 @@ async def test_stop_intent_tracks_actual_host_frame_handoff(
         monkeypatch.setattr(registry, "send_text", reject_stale_connection)
     stop = asyncio.create_task(
         orchestration._stop_host_runner_intentionally(
-            ids["parent"], "host", _RUNNER, registry, store
+            ids["parent"], "host", _RUNNER, registry, store, runner_stop_fences=fences
         )
     )
     try:
@@ -186,16 +453,23 @@ async def test_stop_intent_tracks_actual_host_frame_handoff(
             assert frame.runner_id == _RUNNER
             if outcome == "cancelled":
                 stop.cancel()
-            elif outcome in {"rejected", "stopped"}:
+            elif outcome in {"rejected", "stopped", "unknown_status"}:
                 conn.pending_stops.pop(frame.request_id).set_result(
-                    {"status": "failed" if outcome == "rejected" else "stopped"}
+                    {"status": "failed" if outcome == "rejected" else outcome}
                 )
         if outcome == "cancelled":
             with pytest.raises(asyncio.CancelledError):
                 await stop
         else:
-            assert await asyncio.wait_for(stop, timeout=10) is (outcome == "stopped")
-        expected_stop = outcome in {"cancelled", "timeout", "stopped"}
+            assert await asyncio.wait_for(stop, timeout=10) is (
+                outcome in {"stopped", "unknown_status"}
+            )
+        expected_stop = outcome in {"cancelled", "timeout", "stopped", "unknown_status"}
+        proof = store.get_runner_stop_fence(ids["active"])
+        if fenced:
+            assert proof is not None and proof.confirmed is (outcome == "stopped")
+        else:
+            assert proof is None
         expected_markers = {
             ids[name] for name in ("parent", "active", "cold", "finished", "grandchild")
         }

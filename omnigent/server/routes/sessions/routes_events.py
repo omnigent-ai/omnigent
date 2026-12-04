@@ -2504,6 +2504,7 @@ def register_events_routes(
                     host_session_recoverer=getattr(
                         request.app.state, "host_session_recoverer", None
                     ),
+                    runner_stop_fences=getattr(request.app.state, "runner_stop_fences", None),
                 )
                 if not host_stopped:
                     host_conn = (
@@ -2586,7 +2587,7 @@ def register_events_routes(
                             request.app.state, "host_session_recoverer", None
                         ),
                     )
-            # Stop is non-sticky: no persistent marker is written. The
+            # Stop is non-sticky: a later input invalidates its optional proof. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
             # its (still-online) host via the normal message-dispatch

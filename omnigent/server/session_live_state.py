@@ -218,6 +218,22 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
         publish instead of being swallowed.
     :returns: Future containing the result, or ``None`` after a logged write failure.
     """
+    return _enqueue_store_write(description, fn, args, on_failure=on_failure, required=False)
+
+
+def submit_required(description: str, fn: Callable[..., Any], *args: object) -> Future[Any]:
+    """Order a required lifecycle write with display writes and preserve its exception."""
+    return _enqueue_store_write(description, fn, args, required=True)
+
+
+def _enqueue_store_write(
+    description: str,
+    fn: Callable[..., Any],
+    args: tuple[object, ...],
+    *,
+    on_failure: Callable[[], None] | None = None,
+    required: bool,
+) -> Future[Any]:
     global _executor
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
@@ -227,7 +243,9 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
     def _run() -> Any:
         try:
             return fn(*args)
-        except Exception:  # best-effort display state
+        except Exception:
+            if required:
+                raise
             with contextlib.suppress(Exception):
                 _logger.warning(
                     "session live-state write failed (%s): session=%s status=%s",

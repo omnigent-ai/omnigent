@@ -1358,8 +1358,8 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     )
     if recovering:
         assert store.replace_session_recovery(conv.id, None, recovery)
-    retrying_maker = RetryOnceMaker(store._conv_session_immediate)
-    store._conv_session_immediate = retrying_maker
+    retrying_maker = RetryOnceMaker(store._session_immediate)
+    store._session_immediate = retrying_maker
     statements: list[str] = []
 
     def capture_statement(
@@ -1399,7 +1399,14 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     if store._conv_engine.dialect.name == "sqlite":
         assert statements.count("BEGIN IMMEDIATE") == 2
     else:
-        assert sum(statement.endswith("FOR UPDATE") for statement in statements) == 2
+        for table in ("OMNIGENT_CONVERSATION_METADATA", "CONVERSATIONS"):
+            assert (
+                sum(
+                    statement.endswith("FOR UPDATE") and f"FROM {table}" in statement
+                    for statement in statements
+                )
+                == 2
+            )
     assert id_calls == 1
     assert store.encode_calls == 1
     assert persisted.id == item_id

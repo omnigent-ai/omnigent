@@ -15,6 +15,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.runner_stop import RunnerStopFence
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -636,6 +637,34 @@ class ConversationStore(ABC):
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError
+
+    @property
+    def supports_runner_stop_fences(self) -> bool:
+        """Concrete adapters must opt in after preserving their identity mapping."""
+        return False
+
+    def get_runner_stop_fence(self, conversation_id: str) -> RunnerStopFence | None:
+        """Read a private Stop fence; unsupported stores do not opt in."""
+        del conversation_id
+        return None
+
+    def replace_runner_stop_fence(
+        self,
+        conversation_id: str,
+        expected: RunnerStopFence | None,
+        replacement: RunnerStopFence | None,
+        *,
+        expected_runner_id: str,
+        settle_idle: bool = False,
+    ) -> bool:
+        """Compare a fence and runner binding, optionally settling a confirmed Stop."""
+        del conversation_id, expected, replacement, expected_runner_id, settle_idle
+        return False
+
+    def invalidate_runner_stop_fence(self, conversation_id: str) -> bool:
+        """Remove any raw fence before accepted work, independently of rollout state."""
+        del conversation_id
+        return False
 
     supports_session_recovery = False
 
