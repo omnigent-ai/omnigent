@@ -1,25 +1,4 @@
-"""Merged PRs derived on request, and line counts reported by a host or agent.
-
-Session PRs count once their stored state is MERGED. Older session documents have
-no merge date, so these entries remain undated until a completed ticket supplies
-one. Attribution stores the earliest 20 ticket IDs by recorded move time, with
-ties ordered by ticket ID, and a total ticket count. Only tickets in a done end
-stage count; their PR output events are dated by the latest recorded move into
-that stage. URLs are canonicalized and deduplicated.
-
-A refresh uses bounded source reads and reconciles documents through the beta
-store's normal caps and rate limits: an initial burst of 20 changed PR rows, then
-two per second. A rate refusal retains persisted progress. The caller waits for
-Retry-After and requests the rebuild again; unchanged rows need no further write.
-The marker stays incomplete until a rebuild succeeds. This is a bounded, on-demand
-Editor beta feature, with no automatic retry loop or increased write budget.
-
-Readers validate cached URL identities against the current provider configuration.
-Adding a provider can hide old mixed-case rows until an Editor refresh rebuilds
-their canonical identities. Reads expose the marker so an incomplete rebuild never
-looks like a completed snapshot. There is no timer, status cache, forge client or
-server-side Git operation here.
-"""
+"""Bounded, explicit merged-PR refreshes and caller-reported commit line counts."""
 
 import asyncio
 import hashlib
@@ -237,6 +216,11 @@ def derive(
 ) -> dict[str, dict[str, Any]]:
     """Read bounded project sources and return one encrypted payload per canonical URL.
 
+    Sessions count when MERGED; missing merge dates stay unknown unless a completed
+    ticket supplies one. Only tickets in a done end stage count, dated by their latest
+    recorded move into that stage. Keep the earliest 20 ticket IDs by move time, with
+    ticket-ID ties, and the full ticket count.
+
     Choose the strongest source globally, then filter for the reader. A session-only
     PR is omitted when its representative is unreadable, even if a weaker readable
     claim exists. A ticket-backed PR remains visible with a null session ID. Reads
@@ -433,7 +417,16 @@ def _writer(
 
 
 def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
-    """Reconcile the derived rows; a refusal leaves the refresh marker incomplete."""
+    """Rebuild canonical PR rows on demand for an Editor, within the beta store's caps.
+
+    PR writes have a burst of 20, then two per second. A rate refusal keeps persisted
+    progress and leaves the marker incomplete. Wait for Retry-After, then request the
+    rebuild again until it succeeds; unchanged rows need no further write. There is
+    no automatic retry loop or increased write budget.
+
+    Readers validate identities against the current provider configuration. A config
+    change can hide old mixed-case cached rows until an Editor refresh rebuilds them.
+    """
     with _writer(runtime, project.id) as (check, lease):
         return _refresh(runtime, project, check, lease)
 
