@@ -31,6 +31,7 @@ from omnigent.repl._repl import (
     _is_recoverable_sse_transport_error,
     _parse_sub_agent_handle,
     _parse_terminal_tool_output,
+    _plan_output_item_render,
     _reconstruct_terminals_from_items,
     _render_history_item,
     _render_startup_banner_ansi,
@@ -2455,6 +2456,28 @@ def test_render_history_item_renders_slash_command_metadata() -> None:
 
     rendered = "\n".join(str(item) for item in host.output_calls)
     assert "/grill-me review this plan" in rendered
+
+
+def test_render_history_item_shows_an_a2ui_surface_placeholder_once() -> None:
+    """The terminal can't draw surfaces, so their creation points to the web UI."""
+    host = _StubHost()
+    item = {
+        "id": "item_1",
+        "type": "a2ui_surface_mutation",
+        "status": "completed",
+        "response_id": "a2ui_x",
+        "surface_id": "booking",
+        "title": "Booking form",
+        "revision": 1,
+    }
+
+    _render_history_item(item, host)  # type: ignore[arg-type]
+    _render_history_item({**item, "revision": 2}, host)  # type: ignore[arg-type]
+
+    assert [str(line) for line in host.output_calls] == [
+        "  [A2UI surface: Booking form — open in web]"
+    ]
+    assert _plan_output_item_render("a2ui_surface_mutation", None, False).render_item is True
 
 
 class _StubSkillSession(_SessionsChatReplAdapter):
