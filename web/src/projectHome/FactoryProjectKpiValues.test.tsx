@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
 import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
@@ -219,9 +219,18 @@ it.each([401, 403, 404])(
       });
     });
     await waitFor(() => expect(olderSignal).toBeDefined());
-    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(olderSignal?.aborted).toBe(true);
+    const retained = new QueryObserver(client, {
+      queryKey: factoryKeys.kpiValues(PROJECT, 7),
+      enabled: false,
+    });
+    const release = retained.subscribe(() => {});
+    try {
+      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(olderSignal?.aborted).toBe(true);
+    } finally {
+      release();
+    }
     await act(async () => {
       finishOlder([200, values([metric({ name: "Late value" })])]);
       await olderRead;
@@ -246,16 +255,18 @@ it.each([401, 403, 404])(
 
 it("shows a lifetime-history refusal distinctly and hides cached metrics", async () => {
   let failed = true;
+  let transient = false;
   let finishOlder: (reply: Reply) => void = () => {};
   const older = new Promise<Reply>((resolve) => {
     finishOlder = resolve;
   });
   let olderSignal: AbortSignal | null | undefined;
-  const { client } = setup((url, signal) => {
+  const { client, unmount, mount } = setup((url, signal) => {
     if (failed && url.searchParams.get("days") === "7" && !olderSignal) {
       olderSignal = signal;
       return older;
     }
+    if (transient) return [503, { error: { message: "Retry later" } }];
     return failed
       ? [
           409,
@@ -278,12 +289,21 @@ it("shows a lifetime-history refusal distinctly and hides cached metrics", async
     });
   });
   await waitFor(() => expect(olderSignal).toBeDefined());
-  fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "history is too large to calculate KPI values yet",
-  );
+  const retained = new QueryObserver(client, {
+    queryKey: factoryKeys.kpiValues(PROJECT, 7),
+    enabled: false,
+  });
+  const release = retained.subscribe(() => {});
+  try {
+    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "history is too large to calculate KPI values yet",
+    );
+    expect(olderSignal?.aborted).toBe(true);
+  } finally {
+    release();
+  }
   expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
-  expect(olderSignal?.aborted).toBe(true);
   await act(async () => {
     finishOlder([200, values([metric({ name: "Late value" })])]);
     await olderRead;
@@ -296,6 +316,22 @@ it("shows a lifetime-history refusal distinctly and hides cached metrics", async
   expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
   expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
   await waitFor(() => expect(screen.getByRole("button", { name: "Refresh values" })).toBeEnabled());
+  transient = true;
+  unmount();
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "a shorter window will not resolve it",
+  );
+  await waitFor(() =>
+    expect(client.getQueryState(factoryKeys.kpiValues(PROJECT, 7))?.error).toMatchObject({
+      status: 503,
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("a shorter window will not resolve it");
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Late value" })).toBeNull();
+  transient = false;
   failed = false;
   fireEvent.click(screen.getByRole("button", { name: "Refresh values" }));
   expect(await screen.findByRole("region", { name: "Recovered" })).toBeInTheDocument();
