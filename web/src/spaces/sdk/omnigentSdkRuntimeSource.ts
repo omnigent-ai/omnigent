@@ -130,11 +130,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Promise.reject(new OmnigentError(code, message, false, operationId));
   }
 
-  // Only these values reach the page's stylesheet: printable ASCII with no braces, semicolons or
-  // angle brackets, and no url(), so a value cannot end its declaration or load anything.
+  // Values keep non-ASCII text (font family names) but no control characters, escapes, braces,
+  // semicolons or angle brackets, and no url(), so a value cannot end its declaration or name a resource.
   function themeValueAllowed(value) {
-    return typeof value === 'string' && value.length > 0 && value.length <= 300 &&
-      /^[ -~]+$/.test(value) && !/[;{}<>]/.test(value) && value.toLowerCase().indexOf('url(') === -1;
+    if (typeof value !== 'string' || value.length === 0 || value.length > 300) return false;
+    for (var index = 0; index < value.length; index += 1) {
+      var code = value.charCodeAt(index);
+      if (code < 32 || code === 127 || code === 92 || ';{}<>'.indexOf(value.charAt(index)) !== -1) return false;
+    }
+    return value.toLowerCase().indexOf('url(') === -1;
   }
 
   // The token values sit in a stylesheet before the page's own styles, so a page's :root rule wins.

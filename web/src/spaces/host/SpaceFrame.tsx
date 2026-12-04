@@ -151,7 +151,10 @@ export function currentSpaceTheme(): SpaceTheme {
   });
 }
 
-/** Calls `onChange` when a theme root or the document's own look changes. Returns a stop function. */
+/**
+ * Calls `onChange` when a theme root or the document's own look changes, including the app's
+ * text size crossing its desktop/mobile breakpoint. Returns a stop function.
+ */
 export function watchSpaceTheme(onChange: () => void): () => void {
   const observer = new MutationObserver(onChange);
   const targets = new Set<Element>([document.documentElement, ...getThemeRoots()]);
@@ -161,7 +164,14 @@ export function watchSpaceTheme(onChange: () => void): () => void {
       attributeFilter: ["class", "data-theme", "style"],
     });
   }
-  return () => observer.disconnect();
+  // The app's mobile breakpoint (index.css `--breakpoint-md`) changes the body's text size.
+  const mobileQuery =
+    typeof window.matchMedia === "function" ? window.matchMedia("(width < 73.8125rem)") : null;
+  mobileQuery?.addEventListener("change", onChange);
+  return () => {
+    observer.disconnect();
+    mobileQuery?.removeEventListener("change", onChange);
+  };
 }
 
 /**

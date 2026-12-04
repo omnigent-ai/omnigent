@@ -2577,11 +2577,31 @@ describe("space design theme", () => {
           "--omni-link": "<b>",
           "--omni-evil": "#000000",
           "--omni-danger": "#c8324c",
+          // Escapes can spell url( without the characters, so a backslash is refused outright.
+          "--omni-hover": "u\\72l(https://example.test/x.png)",
         },
       },
     });
     await settle();
 
     expect(style.textContent).toBe(":root{--omni-danger:#c8324c;--omni-scheme:dark;}");
+  });
+
+  it("keeps a non-ASCII font family name the app uses", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { hostPort } = await connected(runtime);
+
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "ui.theme",
+      theme: { colorScheme: "light", tokens: { "--omni-font": '"游ゴシック", sans-serif' } },
+    });
+    await settle();
+
+    expect(style.textContent).toBe(
+      ':root{--omni-font:"游ゴシック", sans-serif;--omni-scheme:light;}',
+    );
   });
 });

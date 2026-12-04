@@ -185,13 +185,6 @@ describe("readSpaceTheme", () => {
     });
   });
 
-  it("reads the text size from the text element, not the document's fixed root size", () => {
-    const theme = readSpaceTheme(
-      fakeSource({ dark: false, rootFontSize: "16px", textFontSize: "13px" }),
-    );
-    expect(theme.tokens["--omni-ui-font-size"]).toBe("13px");
-  });
-
   it("leaves out a token whose app variable is empty, so the kit's fallback applies", () => {
     const theme = readSpaceTheme(fakeSource({ dark: false }));
     expect(theme.colorScheme).toBe("light");

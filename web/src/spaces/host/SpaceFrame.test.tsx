@@ -1517,3 +1517,28 @@ describe("app theme in an embedded app", () => {
     stop();
   });
 });
+
+describe("watchSpaceTheme", () => {
+  afterEach(() => {
+    delete (window as Partial<Window>).matchMedia;
+  });
+
+  it("reports a crossing of the mobile breakpoint and stops listening once stopped", () => {
+    const listeners = new Set<() => void>();
+    const query = {
+      addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+    };
+    const matchMedia = vi.fn().mockReturnValue(query);
+    window.matchMedia = matchMedia as unknown as typeof window.matchMedia;
+    const onChange = vi.fn();
+
+    const stop = watchSpaceTheme(onChange);
+    expect(matchMedia).toHaveBeenCalledWith("(width < 73.8125rem)");
+    for (const listener of listeners) listener();
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    stop();
+    expect(listeners.size).toBe(0);
+  });
+});
