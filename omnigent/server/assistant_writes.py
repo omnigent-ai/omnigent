@@ -11,11 +11,11 @@ import contextlib
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.requests import Request
 
 from omnigent.entities.project import Project
-from omnigent.entities.project_ticket import CreateTicket, TicketActor, TicketLabel
+from omnigent.entities.project_ticket import CreateTicket, TicketActor, TicketLabel, UpdateTicket
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets as factory_tickets
 from omnigent.factory.access import FactoryCaller
@@ -247,6 +247,140 @@ async def create_owned_ticket(
                 description=body.description,
                 labels=[TicketLabel(**label) for label in labels],
             ),
+            TicketActor(user_id=user_id, session_id=source_session_id),
+        )
+        board = "tickets"
+    return {
+        "object": "assistant.ticket",
+        "id": ticket["id"],
+        "project_id": project.id,
+        "board": board,
+    }
+
+
+class AssistantTicketUpdate(BaseModel):
+    """The arguments of ``assistant_ticket_update``: title, description, stage and labels.
+
+    Labels change by add and remove lists, never a whole list, so concurrent edits survive.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    ticket_id: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    title: str | None = Field(default=None, min_length=1, max_length=TICKET_TITLE_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=TICKET_DESCRIPTION_MAX_CHARS)
+    stage_id: str | None = Field(default=None, min_length=1, max_length=ID_MAX_CHARS)
+    add_labels: list[AssistantTicketLabel] | None = Field(
+        default=None, max_length=TICKET_LABELS_MAX
+    )
+    remove_labels: list[str] | None = Field(default=None, max_length=TICKET_LABELS_MAX)
+    requested_by: str | None = Field(default=None, max_length=REQUESTED_BY_MAX_CHARS)
+
+    @field_validator("title")
+    @classmethod
+    def trim_title(cls, value: str | None) -> str | None:
+        """Trim the title, and refuse one that is only whitespace."""
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("title must not be empty")
+        return trimmed
+
+    @field_validator("remove_labels")
+    @classmethod
+    def bounded_remove_keys(cls, keys: list[str] | None) -> list[str] | None:
+        """Each label key to remove is a non-empty key of at most the label key's length."""
+        if keys is not None and any(not key or len(key) > LABEL_KEY_MAX_CHARS for key in keys):
+            raise ValueError("remove_labels takes label keys")
+        return keys
+
+    @model_validator(mode="after")
+    def check_changes(self) -> AssistantTicketUpdate:
+        """Refuse an update with nothing to change, and a key both added and removed."""
+        changed = (
+            self.title is not None
+            or self.description is not None
+            or self.stage_id is not None
+            or self.add_labels is not None
+            or self.remove_labels is not None
+        )
+        if not changed:
+            raise ValueError("Name at least one field to change")
+        added = [label.key for label in self.add_labels or []]
+        if len(set(added)) != len(added):
+            raise ValueError("add_labels keys must be unique")
+        if set(added) & set(self.remove_labels or []):
+            raise ValueError("a label key can't be both added and removed")
+        return self
+
+
+async def update_owned_ticket(
+    request: Request,
+    user_id: str | None,
+    owner: str,
+    source_session_id: str,
+    body: AssistantTicketUpdate,
+    *,
+    project_store: ProjectStore,
+    ticket_store: ProjectTicketStore,
+    auth_provider: AuthProvider | None,
+) -> dict[str, Any]:
+    """Change one ticket in the owner's project, on the board that project uses.
+
+    Sign-off labels and needs-human are refused before any write. Only the fields *body* names
+    change. Review-stage activity, wake-ups and mention delivery that a person's edit runs are
+    skipped, so the edit messages no one.
+
+    :raises OmnigentError: ``NOT_FOUND``, ``FORBIDDEN`` for a shared project or a protected label,
+        or the board's own refusal.
+    """
+    project = await asyncio.to_thread(
+        owned_project,
+        project_store,
+        body.project,
+        user_id=user_id,
+        owner=owner,
+        auth_provider=auth_provider,
+    )
+    refuse_protected_labels(
+        [label.key for label in body.add_labels or []] + list(body.remove_labels or [])
+    )
+    add_labels = [label.model_dump(exclude_none=True) for label in body.add_labels or []]
+    factory = getattr(request.app.state, "factory", None)
+    if factory is not None and runs_factory(project, factory):
+        caller = FactoryCaller(
+            user_id=user_id,
+            project=project,
+            level=LEVEL_MANAGE,
+            source_session_id=source_session_id,
+        )
+        ticket = await asyncio.to_thread(
+            factory_tickets.update_ticket,
+            factory,
+            caller,
+            body.ticket_id,
+            title=body.title,
+            description=body.description,
+            stage_id=body.stage_id,
+            add_labels=add_labels,
+            remove_labels=body.remove_labels or [],
+        )
+        board = "factory"
+    else:
+        changes = UpdateTicket(
+            title=body.title,
+            description=body.description,
+            stage_id=body.stage_id,
+            add_labels=[TicketLabel(**label) for label in add_labels] or None,
+            remove_labels=body.remove_labels,
+        )
+        ticket = await asyncio.to_thread(
+            ticket_store.update,
+            project.id,
+            body.ticket_id,
+            changes,
             TicketActor(user_id=user_id, session_id=source_session_id),
         )
         board = "tickets"

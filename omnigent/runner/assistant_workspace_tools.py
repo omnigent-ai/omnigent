@@ -47,6 +47,20 @@ _ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "/v1/assistant/agent/tickets",
         ("project", "title", "description", "labels", "requested_by"),
     ),
+    "assistant_ticket_update": (
+        "POST",
+        "/v1/assistant/agent/tickets/update",
+        (
+            "project",
+            "ticket_id",
+            "title",
+            "description",
+            "stage_id",
+            "add_labels",
+            "remove_labels",
+            "requested_by",
+        ),
+    ),
 }
 ASSISTANT_WORKSPACE_ROUTE_NAMES: frozenset[str] = frozenset(_ROUTES)
 

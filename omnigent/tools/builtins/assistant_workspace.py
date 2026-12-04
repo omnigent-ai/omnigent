@@ -336,6 +336,15 @@ class AssistantProjectCreateTool(_AssistantWorkspaceTool):
     )
 
 
+_TICKET_LABEL = _object(
+    {
+        "key": {"type": "string", "minLength": 1, "maxLength": LABEL_KEY_MAX_CHARS},
+        "value": {"type": "string", "maxLength": LABEL_VALUE_MAX_CHARS},
+    },
+    required=("key",),
+)
+
+
 class AssistantTicketCreateTool(_AssistantWorkspaceTool):
     """File a ticket in one of the person's projects. Asks first."""
 
@@ -354,24 +363,40 @@ class AssistantTicketCreateTool(_AssistantWorkspaceTool):
             },
             "title": {"type": "string", "minLength": 1, "maxLength": TICKET_TITLE_MAX_CHARS},
             "description": {"type": "string", "maxLength": TICKET_DESCRIPTION_MAX_CHARS},
-            "labels": {
-                "type": "array",
-                "maxItems": TICKET_LABELS_MAX,
-                "items": _object(
-                    {
-                        "key": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": LABEL_KEY_MAX_CHARS,
-                        },
-                        "value": {"type": "string", "maxLength": LABEL_VALUE_MAX_CHARS},
-                    },
-                    required=("key",),
-                ),
-            },
+            "labels": {"type": "array", "maxItems": TICKET_LABELS_MAX, "items": _TICKET_LABEL},
             "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
         },
         required=("project", "title"),
+    )
+
+
+class AssistantTicketUpdateTool(_AssistantWorkspaceTool):
+    """Edit a ticket's title, description, stage and labels. Asks first."""
+
+    tool_name = "assistant_ticket_update"
+    tool_description = (
+        "Edit one ticket in a project the person owns: its title, description, stage, and labels "
+        "added or removed. The person sees every change on a card and approves it first. Sign-off "
+        "labels and needs-human are the person's to set, so they are refused here. Name at least "
+        "one change. Pass requested_by when someone asked for the edit; it records nothing."
+    )
+    parameters = _object(
+        {
+            "project": {**_ID, "description": "The project's ID."},
+            "ticket_id": {**_ID, "description": "The ticket's ID, in that project."},
+            "title": {"type": "string", "minLength": 1, "maxLength": TICKET_TITLE_MAX_CHARS},
+            "description": {"type": "string", "maxLength": TICKET_DESCRIPTION_MAX_CHARS},
+            "stage_id": {**_ID, "description": "A stage ID from the project's board."},
+            "add_labels": {"type": "array", "maxItems": TICKET_LABELS_MAX, "items": _TICKET_LABEL},
+            "remove_labels": {
+                "type": "array",
+                "maxItems": TICKET_LABELS_MAX,
+                "items": {"type": "string", "minLength": 1, "maxLength": LABEL_KEY_MAX_CHARS},
+                "description": "Label keys to remove.",
+            },
+            "requested_by": {"type": "string", "maxLength": REQUESTED_BY_MAX_CHARS},
+        },
+        required=("project", "ticket_id"),
     )
 
 
@@ -386,6 +411,7 @@ ASSISTANT_WORKSPACE_TOOLS: tuple[type[Tool], ...] = (
     AssistantProposeTool,
     AssistantProjectCreateTool,
     AssistantTicketCreateTool,
+    AssistantTicketUpdateTool,
 )
 ASSISTANT_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
     tool.name() for tool in ASSISTANT_WORKSPACE_TOOLS

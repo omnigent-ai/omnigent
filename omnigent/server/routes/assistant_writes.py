@@ -13,9 +13,11 @@ from fastapi import APIRouter, Depends, Request
 from omnigent.server.assistant_writes import (
     AssistantProjectCreate,
     AssistantTicketCreate,
+    AssistantTicketUpdate,
     create_owned_project,
     create_owned_ticket,
     project_create_response,
+    update_owned_ticket,
 )
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._assistant_authority import agent_assistant, assistant_feature_gate
@@ -72,6 +74,26 @@ def create_assistant_writes_router(
             permissions=permissions,
         )
         return await create_owned_ticket(
+            request,
+            user_id,
+            owner,
+            source,
+            body,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            auth_provider=auth_provider,
+        )
+
+    @router.post("/assistant/agent/tickets/update")
+    async def agent_ticket_update(request: Request, body: AssistantTicketUpdate) -> dict[str, Any]:
+        user_id, owner, source = await agent_assistant(
+            request,
+            "Editing tickets",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await update_owned_ticket(
             request,
             user_id,
             owner,

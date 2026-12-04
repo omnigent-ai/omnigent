@@ -337,3 +337,165 @@ async def test_a_bad_ticket_body_is_refused_and_files_nothing(
     assert response.status_code == 422, response.text
     listed = await writes.client.get(f"/v1/projects/{project}/tickets", headers=_as(ALICE))
     assert "Docs" not in listed.text
+
+
+# Ticket update
+
+AGENT_TICKET_UPDATE_PATH = "/v1/assistant/agent/tickets/update"
+
+
+async def _file_ticket(writes: Writes, project: str, title: str) -> str:
+    filed = await writes.client.post(
+        AGENT_TICKETS_PATH,
+        json={"project": project, "title": title},
+        headers=_as(ALICE, writes.otto),
+    )
+    assert filed.status_code == 200, filed.text
+    return filed.json()["id"]
+
+
+async def test_otto_edits_a_feature_board_ticket(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _file_ticket(writes, project, "Export drops rows")
+
+    response = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={
+            "project": project,
+            "ticket_id": ticket,
+            "title": "Export drops rows (fixed)",
+            "add_labels": [{"key": "area", "value": "export"}],
+        },
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["board"] == "tickets"
+    read = await writes.client.get(f"/v1/projects/{project}/tickets/{ticket}", headers=_as(ALICE))
+    assert "Export drops rows (fixed)" in read.text
+    assert '"area"' in read.text
+
+
+async def test_otto_edits_a_factory_ticket_through_factory(writes_factory: Writes) -> None:
+    project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
+    ticket = await _file_ticket(writes_factory, project, "Export drops rows")
+
+    response = await writes_factory.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": ticket, "title": "Export drops rows (fixed)"},
+        headers=_as(ALICE, writes_factory.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["board"] == "factory"
+    read = await writes_factory.client.get(
+        f"/v1/projects/{project}/factory/tickets/{ticket}", headers=_as(ALICE)
+    )
+    assert "Export drops rows (fixed)" in read.text
+
+
+async def test_a_ticket_in_a_shared_project_is_not_edited(writes: Writes) -> None:
+    shared = await _feature_project(writes.client, BOB, "Bob's board")
+    filed = await writes.client.post(
+        f"/v1/projects/{shared}/tickets", json={"title": "Bob's ticket"}, headers=_as(BOB)
+    )
+    assert filed.status_code in (200, 201), filed.text
+    ticket = filed.json()["id"]
+    await writes.client.post(
+        f"/v1/projects/{shared}/shares",
+        json={"user_id": ALICE, "role": "manager"},
+        headers=_as(BOB),
+    )
+
+    response = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": shared, "ticket_id": ticket, "title": "Changed by Otto"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 403
+    assert "An agent can only change a project its owner owns" in response.text
+    read = await writes.client.get(f"/v1/projects/{shared}/tickets/{ticket}", headers=_as(BOB))
+    assert "Changed by Otto" not in read.text
+
+
+@pytest.mark.parametrize(
+    "label_key", ["product-ok", "risk-ok", "owner-ok", "push-ok", "needs-human"]
+)
+async def test_otto_cannot_add_or_remove_a_sign_off_or_needs_human(
+    writes: Writes, label_key: str
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _file_ticket(writes, project, "Export drops rows")
+
+    added = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": ticket, "add_labels": [{"key": label_key}]},
+        headers=_as(ALICE, writes.otto),
+    )
+    removed = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": ticket, "remove_labels": [label_key]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert added.status_code == 403, added.text
+    assert removed.status_code == 403, removed.text
+    assert "Otto can't set" in added.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"add_labels": [{"key": "kind"}, {"key": "kind"}]},
+        {"add_labels": [{"key": "kind"}], "remove_labels": ["kind"]},
+        {"title": "   "},
+        {"owner_id": BOB},
+        {"comment": "Nudging the ticket"},
+    ],
+)
+async def test_a_contradictory_or_empty_update_is_refused(
+    writes: Writes, body: dict[str, Any]
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _file_ticket(writes, project, "Export drops rows")
+
+    response = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": ticket, **body},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 422, response.text
+    read = await writes.client.get(f"/v1/projects/{project}/tickets/{ticket}", headers=_as(ALICE))
+    assert "Export drops rows" in read.text
+
+
+@pytest.mark.parametrize("source", [None, "other"])
+async def test_a_person_or_another_session_cannot_edit_through_otto(
+    writes: Writes, source: str | None
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _file_ticket(writes, project, "Export drops rows")
+    source_id = writes.other if source == "other" else None
+
+    response = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": ticket, "title": "Changed"},
+        headers=_as(ALICE, source_id),
+    )
+
+    assert response.status_code == 403
+
+
+async def test_an_unknown_ticket_is_not_found(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+
+    response = await writes.client.post(
+        AGENT_TICKET_UPDATE_PATH,
+        json={"project": project, "ticket_id": "0" * 32, "title": "Changed"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 404
