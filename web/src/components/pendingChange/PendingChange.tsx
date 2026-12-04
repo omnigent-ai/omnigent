@@ -1,5 +1,4 @@
-// How a change in flight and a refused one look, everywhere a change renders before its
-// answer: see README.md beside this file.
+// How a change in flight and a refused one look, everywhere a change renders before its answer.
 
 import { Loader2Icon, TriangleAlertIcon } from "lucide-react";
 

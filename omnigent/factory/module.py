@@ -9,7 +9,7 @@ public API reference while Factory is in beta.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
@@ -74,9 +74,14 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> dict[str, Any]:
+def settings_view(
+    snapshot: FactorySettingsSnapshot,
+    caller: FactoryCaller,
+    filter_groups: Callable[[], Sequence[str]],
+) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
-    owner-only board readers."""
+    owner-only board readers. *filter_groups* names the ticket filters this database
+    compares exactly."""
     settings = snapshot.settings
     mandate = settings.get("mandate")
     stages = project_stages(settings)
@@ -85,9 +90,13 @@ def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> d
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
         "mandate": mandate if isinstance(mandate, str) else "",
-        "stages": stages.document(),
+        "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
         "permission_level": caller.level,
+        # This server filters tickets; ticket_filter_groups names the fields it compares
+        # exactly here, which leaves out owner on MySQL until that column is exact.
+        "ticket_filters": True,
+        "ticket_filter_groups": list(filter_groups()),
     }
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
@@ -135,7 +144,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(
-            settings_view, factory.settings.snapshot(caller.project), caller
+            settings_view,
+            factory.settings.snapshot(caller.project),
+            caller,
+            factory.tickets.filter_groups,
         )
 
     @router.put("/projects/{project_id}/factory")
@@ -153,7 +165,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+        )
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
@@ -165,7 +182,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(
-                settings_view, factory.settings.snapshot(caller.project), caller
+                settings_view,
+                factory.settings.snapshot(caller.project),
+                caller,
+                factory.tickets.filter_groups,
             )
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -176,11 +196,20 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+        )
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
-        """Replace the project's stages, moving removed stages' tickets (Editor or more)."""
+        """Replace the project's stages, moving removed stages' tickets (Editor or more).
+
+        End stages change only in an edit that sends ``outcome``, as
+        :func:`~omnigent.factory.stages.stage_change` describes.
+        """
         factory = factory_for(request, caller.project.user_id)
         await asyncio.to_thread(
             factory.require_coordination, caller.source_session_id, "Editing stages"
@@ -190,12 +219,13 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
-            document=body.model_dump(mode="json", exclude={"moves"}),
+            # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
+            document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,
         )
         if stages is None:
             raise not_found()
-        return stages.document()
+        return stages.view()
 
     @router.put("/projects/{project_id}/factory/shares/{user_id}")
     async def grant_share(
@@ -293,13 +323,17 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 def register(app: FastAPI, access: FactoryAccess) -> None:
     """Mount Factory's routes on *app*; each refuses with 404 while Factory is gated off."""
     # Route modules build on this one's gate, so they're imported once it's defined.
+    from omnigent.factory.file_routes import create_file_router
     from omnigent.factory.identity_routes import create_identity_router
     from omnigent.factory.identity_sessions import create_identity_session_router
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.ticket_routes import create_ticket_router
+    from omnigent.factory.ticket_updates import socket_tickets
 
+    app.state.session_updates_extension = socket_tickets
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_session_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_ticket_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_project_agent_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_file_router(access), prefix="/v1", tags=["factory"])

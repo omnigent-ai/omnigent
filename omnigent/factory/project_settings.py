@@ -10,7 +10,7 @@ Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
 (``router_identity``, ``retired_roles``) against the identities under the project
-row's lock. ``stages`` changes only through
+row's lock. ``stages`` and the end stages' ``stage_outcomes`` change only through
 :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
 removed stages.
 """
@@ -35,6 +35,7 @@ from omnigent.db.db_models import (
     SqlProjectTicket,
     current_workspace_id,
 )
+from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -43,6 +44,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
@@ -56,10 +58,12 @@ from omnigent.factory.identity_store import (
     insert_lead_if_missing,
     retired_identities,
 )
+from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.stages import (
     REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
+    STAGE_OUTCOMES_SETTING,
     STAGES_SETTING,
     Stages,
     project_stages,
@@ -79,6 +83,9 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     encode_config,
     project_entity,
 )
+
+# The Lead check reads only the supplied projects' primary keys.
+LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
@@ -354,7 +361,18 @@ class SqlAlchemyFactorySettingsStore:
         with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(
-                    select(SqlProjectIdentity.project_id).where(
+                    select(SqlProjectIdentity.project_id)
+                    .prefix_with(
+                        f"/*+ MAX_EXECUTION_TIME({LEAD_LOOKUP_MAX_EXECUTION_MS}) */",
+                        dialect="mysql",
+                    )
+                    .prefix_with(
+                        "/* queryName=omnigent.factory.project_settings."
+                        "select_projects_with_lead */",
+                        dialect="mysql",
+                    )
+                    .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
                         SqlProjectIdentity.workspace_id == current_workspace_id(),
                         SqlProjectIdentity.project_id.in_(candidates),
                         SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
@@ -411,8 +429,15 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
-            lead = session.get(
-                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            if settings.get(FILES_DELETING):
+                raise OmnigentError(
+                    "Project deletion is in progress; retry deletion before changing settings",
+                    code=ErrorCode.CONFLICT,
+                )
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
             )
             if lead is None:
                 if enabled is not True:
@@ -440,10 +465,32 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             if enabled:
                 insert_lead_if_missing(session, project_id)
-            session.flush()
+            flush_envelope_rows(session)
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
+
+    def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
+        """Disable an owned project even when partial deletion already removed its Lead."""
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return None
+
+        def write(session: Session) -> Project | None:
+            require_active_account(session, actor_user_id)
+            row = session.get(SqlProject, (current_workspace_id(), parsed), with_for_update=True)
+            if row is None:
+                return None
+            _require_allowed(row, ["enabled"], actor_user_id, None)
+            config = decode_config(row.config)
+            settings = factory_settings(config)
+            if settings.get("enabled") is True:
+                config[FACTORY_CONFIG_KEY] = {**settings, "enabled": False}
+                row.config = encode_config(config)
+                row.updated_at = now_epoch()
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "disable_factory_for_cleanup", write)
 
     def set_retired(
         self,
@@ -533,8 +580,11 @@ class SqlAlchemyFactorySettingsStore:
 
         Each key of *moves* is a removed stage and its value the remaining stage its
         tickets move to; a removed stage that still holds tickets must be listed. The
-        moves, their ``updated`` events and the new document commit together, under the
-        project row's lock, and at most :data:`STAGE_EDIT_TICKET_MAX` tickets move.
+        moves, their ``updated`` events, the new document and its end stages' outcomes
+        commit together, under the project row's lock, and at most
+        :data:`STAGE_EDIT_TICKET_MAX` tickets move. End stages change only in an edit
+        that sends ``outcome``, as :func:`~omnigent.factory.stages.stage_change`
+        describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
 
@@ -549,7 +599,10 @@ class SqlAlchemyFactorySettingsStore:
             return None
         project_id = parsed
 
+        found: list[dict[str, Any]] = []
+
         def write(session: Session) -> Stages | None:
+            found.clear()
             require_active_account(session, actor.user_id)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
@@ -561,6 +614,13 @@ class SqlAlchemyFactorySettingsStore:
             settings = factory_settings(config)
             before = project_stages(settings)
             change = stage_change(before, document, moves)
+            if actor.session_id is not None:
+                scanned = change.stages.view()
+                for index, stage in enumerate(scanned["stages"]):
+                    for field in ("name", "instructions"):
+                        stage[field] = scan_text(stage[field], f"stage:{index}.{field}", found)
+                # Recheck size limits after replacements, before moving any tickets.
+                change = stage_change(before, scanned, moves)
             previous = {stage.id: stage for stage in before.stages}
             removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
             moving: list[tuple[str, SqlProjectTicket]] = []
@@ -599,11 +659,21 @@ class SqlAlchemyFactorySettingsStore:
                     session_ids=self._session_ids,
                 )
             settings[STAGES_SETTING] = change.stages.document()
+            # Outside the document, which an older server's format-1 reader must still parse.
+            outcomes = change.stages.outcomes()
+            if outcomes:
+                settings[STAGE_OUTCOMES_SETTING] = outcomes
+            else:
+                settings.pop(STAGE_OUTCOMES_SETTING, None)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = _encode_within_room(config, "these stages", "them or the mandate")
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
+            flush_envelope_rows(session)
             return change.stages
 
-        return run_write_transaction(self._session, "update_factory_stages", write)
+        stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            log_stored_redactions(project_id, found)
+        return stages

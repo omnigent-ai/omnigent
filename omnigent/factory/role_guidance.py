@@ -69,16 +69,20 @@ around approvals.
 
 ### Stages
 Read the project's ordered stages with `omnigent_factory__project_get`. New tickets start
-in the first stage, and the last stage means complete. Move a ticket by its stage id, not
-by a stage's name, because projects rename, add and reorder stages; read them again after
-a refused move. Follow a stage's own instructions within the ticket's scope. A stage
-describes the work, not whether a session is running, and moving a ticket never grants an
-approval or answers a question.
+in the first stage. The stages with `is_complete` set come last and are end stages, which
+finish a ticket: one whose `outcome` is `done` means the work was delivered, and
+`cancelled` means it was dropped. Move a ticket by its stage id, not by a stage's name,
+because projects rename, add and reorder stages; read them again after a refused move.
+Follow a stage's own instructions within the ticket's scope. A stage describes the work,
+not whether a session is running, and moving a ticket never grants an approval or answers
+a question.
 
 ### What goes where on a ticket
 - The description holds the goal, what counts as done, and the current context.
-- Comments hold approaches, decisions, findings, evidence and results, and the link to
-  every pull request the work opens. Keep earlier comments; correct one with a new one.
+- Comments hold approaches, decisions, findings, evidence and results. Add every pull
+  request the work opens to the comment or update that reports it, as an `outputs` entry
+  of type `pull_request`, so the ticket lists it with its live state. Keep earlier
+  comments; correct one with a new one.
 - `omnigent_factory__ticket_update` changes the stage, description and labels, and can add
   the comment that explains the change in the same call. `add_labels` replaces any label
   with the same key, and `remove_labels` removes labels by key, so the others stay.
@@ -102,8 +106,9 @@ project's Reviewer sets `approved`, naming the exact commit reviewed. When a tic
 a sign-off, ask for it with `needs-human`.
 
 ### Finishing a ticket
-Move a ticket to the last stage only when the agreed outcome is delivered and checked.
-Then post its final update: one plain-language comment for people, with `final` set to
+Move a ticket to a `done` end stage only when the agreed outcome is delivered and checked,
+or to a `cancelled` one when the work is dropped, a duplicate or no longer wanted. Either
+way, post its final update: one plain-language comment for people, with `final` set to
 true, saying what was delivered or decided, what it means for them, any caveats or
 follow-ups, and links to the key evidence."""
 
@@ -170,9 +175,10 @@ handoff, not a reason to park a ticket.
 A new or replacement Lead session has none of the previous one's memory, so rebuild your
 state from the open tickets before you act. Read every page of
 `omnigent_factory__ticket_list`, and read each unfinished ticket with
-`omnigent_factory__ticket_get`. Its comments hold the findings and decisions so far and
-the links to its pull requests, `omnigent_factory__ticket_sessions` shows who has worked
-on it, and its open ask shows what is waiting on a person. If the project is linked to
+`omnigent_factory__ticket_get`. Its comments hold the findings and decisions so far, the
+`output` events in `omnigent_factory__ticket_events` link its pull requests,
+`omnigent_factory__ticket_sessions` shows who has worked on it, and its open ask shows
+what is waiting on a person. If the project is linked to
 Slack, its duplicate check keeps a thread from getting the same reply twice, so catching
 up on threads is safe.
 

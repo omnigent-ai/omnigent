@@ -20,8 +20,13 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import SqlProject, workspace_scope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectTicketEvent,
+    current_workspace_id,
+    workspace_scope,
+)
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopedJSON, EnvelopedText
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
@@ -36,6 +41,13 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_PENDING,
+    NOTIFICATION_QUEUED,
+    EventActor,
+    SqlAlchemyProjectTicketStore,
+)
+from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock, _docs, _statements
 
@@ -260,7 +272,7 @@ def test_failed_items_back_off_then_become_dead_letters(
         assert store.claim("jobs") == []
         clock.now += 61
     store.retry(last_claim)
-    assert "ValueError" in caplog.text and project in caplog.text
+    assert "EnvelopeDecodeError" in caplog.text and project in caplog.text
     assert stuck in caplog.text and "BetaUnreadableCounterError" in caplog.text
     assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
 
@@ -288,7 +300,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         docs = SqlBetaFactoryDoc
         key = DEAD_LETTER_KIND_CODE.to_bytes(2, "big") if failure == "kind-counter" else b"total"
         with monkeypatch.context() as patch:
-            patch.setattr(envelope, "_cipher", cipher)
+            patch.setitem(envelope._ciphers, "factory", cipher)
             with store._engine.begin() as connection:
                 connection.execute(
                     sa.update(docs)
@@ -311,7 +323,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         raise EnvelopeCipherUnavailableError("private cipher details")
 
     with monkeypatch.context() as patch:
-        patch.setattr(envelope, "_cipher", cipher if failure == "write" else None)
+        patch.setitem(envelope._ciphers, "factory", cipher if failure == "write" else None)
         if failure == "write":
             patch.setattr(cipher, "encrypt", unavailable)
         if via_claim:
@@ -335,7 +347,7 @@ def test_dead_letters_remain_retryable_while_the_cipher_is_unavailable(
         "private queue payload" not in caplog.text and "private cipher details" not in caplog.text
     )
 
-    monkeypatch.setattr(envelope, "_cipher", cipher if failure != "write" else None)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher if failure != "write" else None)
     store.retry(item)
     assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
     letters = _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
@@ -417,7 +429,7 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     assert "private" not in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
     if failure == "unreadable":
-        assert pending is None and "ValueError" in caplog.text
+        assert pending is None and "EnvelopeDecodeError" in caplog.text
         return
     assert pending is not None
     assert pending.attempts == (3 if failure == "dead_letter_work" else 1)
@@ -451,7 +463,7 @@ def test_claims_keep_items_while_the_cipher_is_unavailable(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     queued = []
     for n in range(3):
         queued.append(store.enqueue("jobs", project, {"v": 1, "n": n, "secret": "private"}))
@@ -502,7 +514,7 @@ def test_dead_letters_retry_after_a_counter_cipher_outage(
     readable_count: int,
 ) -> None:
     cipher = _XorCipher()
-    monkeypatch.setattr(envelope, "_cipher", cipher)
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     # Seed both counters so dead-letter creation must decrypt them.
     seeded = store.enqueue("jobs", project, {"v": 1})
     for _ in range(3):
@@ -948,7 +960,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                     ).all()
                     == before
                 )
-        assert damaged in caplog.text and "ValueError" in caplog.text
+        assert damaged in caplog.text and "EnvelopeDecodeError" in caplog.text
         assert "private damaged counter" not in caplog.text
 
         while store.delete_project(damaged):
@@ -1580,3 +1592,163 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     # A completed walk wraps and reaches a new orphan before the former cursor.
     store.enqueue("jobs", queue_only, {"v": 1})
     assert run_sweep(store, holder="worker", sleep=_no_sleep) == 1
+
+
+def test_cross_workspace_queries_never_select_envelope_columns(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+) -> None:
+    tickets = SqlAlchemyProjectTicketStore(db_uri)
+    ticket = tickets.create_ticket(
+        project, title="Delivery", description="", stage_id="open", actor=EventActor()
+    )
+    store.put_doc(project, "note", "retained", {"v": 1})
+    store.enqueue("jobs", project, {"v": 1})
+    with recorded_statements(db_uri, engines=[store._engine]) as statements:
+        page = tickets.pending_notifications([NOTIFICATION_PENDING])
+        event = next(event for event in page.items if event.ticket_id == ticket.id)
+        assert not hasattr(event, "payload")
+        assert tickets.set_notification_state(
+            event, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING
+        )
+        assert not tickets.set_notification_state(
+            event, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING
+        )
+        outbox_statements = list(statements)
+        assert store.acquire_lease("query-audit", "worker", 60) == {}
+        store.release_lease("query-audit", "worker", completed=True)
+        run_purge(store, holder="worker", sleep=_no_sleep)
+        run_sweep(store, holder="worker", sleep=_no_sleep)
+
+    # Outbox discovery and compare-and-set must not even select the payload.
+    assert any(statement.lstrip().upper().startswith("UPDATE") for statement in outbox_statements)
+    assert all("payload" not in statement.lower() for statement in outbox_statements)
+    models = (SqlProjectTicketEvent, SqlBetaFactoryDoc, SqlBetaFactoryEvent, SqlBetaFactoryQueue)
+    envelope_columns = {
+        f"{model.__tablename__}.{column.name}"
+        for model in models
+        for column in model.__table__.columns
+        if isinstance(column.type, (EnvelopedJSON, EnvelopedText))
+    }
+    scoped_payload_reads = []
+    for statement in statements:
+        normalized = statement.lower().replace('"', "").replace("`", "")
+        if not normalized.lstrip().startswith("select"):
+            continue
+        projection, _, remainder = normalized.partition("from")
+        for column in envelope_columns:
+            if column in projection:
+                table = column.split(".")[0]
+                assert re.search(rf"\b{table}\.workspace_id\s*=", remainder), statement
+                scoped_payload_reads.append(statement)
+    assert scoped_payload_reads, "exercise workspace-bound lease reads as well as global scans"
+
+
+@pytest.mark.parametrize("age,delay", [(86_399, 0), (86_400, 0), (86_402, 86_401)])
+def test_claims_drop_aged_unavailable_items_only(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    age: int,
+    delay: int,
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setitem(envelope._ciphers, "factory", _XorCipher())
+        old = store.enqueue("jobs", project, {"v": 1}, delay_seconds=delay)
+    clock.now += age - 1
+    good = store.enqueue("jobs", project, {"v": 1, "ok": True})
+    clock.now += 1
+    with monkeypatch.context() as patch:
+        patch.setitem(envelope._ciphers, "factory", _XorCipher())
+        young = store.enqueue("jobs", project, {"v": 1})
+    before = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    claimed = store.claim("jobs")
+    remaining = {row.id for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    if age < 86_400:
+        assert claimed == [] and old in remaining
+    else:
+        assert [item.id for item in claimed] == [good] and old not in remaining
+    assert young in remaining
+    after = {row.id: row for row in _raw_rows(store, SqlBetaFactoryQueue, project)}
+    assert after[young] == before[young]
+
+
+@pytest.mark.parametrize("phase", ["create", "enter"])
+def test_sweep_background_provider_outage_isolated_and_retried(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+) -> None:
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+
+    from omnigent.factory import background
+    from omnigent.factory.beta import workers
+
+    for workspace in (0, 7, 9):
+        with workspace_scope(workspace):
+            store.put_doc(project, "note", "x", {"v": 1})
+    other_project = uuid.uuid4().hex
+    with workspace_scope(7):
+        store.put_doc(other_project, "note", "x", {"v": 1})
+    principal: ContextVar[int | None] = ContextVar("test_principal", default=None)
+    acquire, release, delete_batch = (
+        store.acquire_lease,
+        store.release_lease,
+        workers.delete_project_batch,
+    )
+
+    def acquire_without_principal(*args, **kwargs):
+        assert principal.get() is None
+        return acquire(*args, **kwargs)
+
+    def release_without_principal(*args, **kwargs):
+        assert principal.get() is None
+        return release(*args, **kwargs)
+
+    def delete_with_principal(*args, **kwargs):
+        assert principal.get() == current_workspace_id()
+        return delete_batch(*args, **kwargs)
+
+    monkeypatch.setattr(store, "acquire_lease", acquire_without_principal)
+    monkeypatch.setattr(store, "release_lease", release_without_principal)
+    monkeypatch.setattr(workers, "delete_project_batch", delete_with_principal)
+    visited = []
+
+    @contextmanager
+    def scope(workspace):
+        assert current_workspace_id() == workspace
+        if workspace == 7 and phase == "enter":
+            raise EnvelopeCipherUnavailableError("private principal details")
+        token = principal.set(workspace)
+        try:
+            yield
+        finally:
+            principal.reset(token)
+
+    def provider(workspace):
+        visited.append(workspace)
+        if workspace == 7 and phase == "create":
+            raise EnvelopeCipherUnavailableError("private principal details")
+        return scope(workspace)
+
+    monkeypatch.setattr(background, "_provider", provider)
+    run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
+    assert set(visited) == {0, 7, 9}
+    assert visited.count(7) == 1
+    with workspace_scope(7):
+        assert store.get_doc(other_project, "note", "x") is not None
+    for workspace in (0, 7, 9):
+        with workspace_scope(workspace):
+            assert bool(store.get_doc(project, "note", "x")) == (workspace == 7)
+    assert "workspace 7" in caplog.text and "private principal details" not in caplog.text
+    monkeypatch.setattr(background, "_provider", scope)
+    phase = "recovered"
+    run_sweep(store, holder="scope-test", sleep=lambda _seconds: None)
+    with workspace_scope(7):
+        assert store.get_doc(project, "note", "x") is None
+        assert store.get_doc(other_project, "note", "x") is None

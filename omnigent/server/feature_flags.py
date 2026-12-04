@@ -352,7 +352,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.WORKFLOWS,
         description="Workflows and session journals across the API, UI and agent tools",
         owner="server",
-        review_by_release="0.24.0",
+        review_by_release="0.25.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_OVERVIEW,

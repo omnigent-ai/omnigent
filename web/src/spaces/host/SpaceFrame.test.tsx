@@ -14,10 +14,15 @@ import {
   SPACE_CONTENT_SECURITY_POLICY,
   SpaceFrame,
   buildSpaceFrameDocument,
+  buildSpaceHostDocument,
   selectionPopupPosition,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { SPACE_CONNECT_MESSAGE_TYPE, SPACE_HELLO_MESSAGE_TYPE } from "../sdk/spaceProtocol";
+import {
+  SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_HELLO_MESSAGE_TYPE,
+  SPACE_LEAVING_MESSAGE_TYPE,
+} from "../sdk/spaceProtocol";
 import { setOmnigentHostConfig, type SpaceFrameHostProps } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
@@ -103,11 +108,11 @@ function renderFrame(info: ServerInfo | "loading" = "loading") {
   return { ...view, frame };
 }
 
-/** The frame ID and nonce the bootstrap script in the frame's document carries. */
+/** The frame ID and nonce the app's host document for the space carries. */
 function mountOf(frame: HTMLIFrameElement): { frameId: string; nonce: string } {
   const srcDoc = frame.getAttribute("srcdoc") ?? "";
-  const frameId = /"frameId":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
-  const nonce = /"nonce":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const frameId = /data-frame-id="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+  const nonce = /data-nonce="([^"]+)"/.exec(srcDoc)?.[1] ?? "";
   return { frameId, nonce };
 }
 
@@ -125,6 +130,91 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   resetSpaceRailRequests();
+});
+
+describe("buildSpaceHostDocument", () => {
+  it("embeds the space document in a sandboxed frame under a frame-src policy", () => {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+
+    expect(hostDocument).toContain(`content="frame-src 'none'"`);
+    expect(hostDocument).toContain('data-frame-id="frame-1"');
+    expect(hostDocument).toContain('data-nonce="n-1"');
+    expect(hostDocument).toContain('sandbox="allow-scripts"');
+    expect(hostDocument).toContain('title="Space content"');
+    expect(hostDocument).toContain('srcdoc="&lt;p&gt;Hi&lt;/p&gt;"');
+  });
+
+  /** Runs the host document's relay with stub windows and returns the handles the tests drive. */
+  function runRelay() {
+    const hostDocument = buildSpaceHostDocument("<p>Hi</p>", { frameId: "frame-1", nonce: "n-1" });
+    const relayScript = /<script>([\s\S]*?)<\/script>/.exec(hostDocument)?.[1] ?? "";
+    const spaceLoadListeners: (() => void)[] = [];
+    const spaceWindow = { postMessage: vi.fn() };
+    const space = {
+      contentWindow: spaceWindow,
+      addEventListener: (type: string, listener: () => void) => {
+        if (type === "load") spaceLoadListeners.push(listener);
+      },
+    };
+    const parentWindow = { postMessage: vi.fn() };
+    const attributes: Record<string, string> = { "data-frame-id": "frame-1", "data-nonce": "n-1" };
+    const fakeDocument = {
+      getElementById: (id: string) => (id === "space" ? space : null),
+      body: { getAttribute: (name: string) => attributes[name] ?? null },
+    };
+    const messageListeners: ((event: unknown) => void)[] = [];
+    const fakeWindow = {
+      parent: parentWindow,
+      addEventListener: (type: string, listener: (event: unknown) => void) => {
+        if (type === "message") messageListeners.push(listener);
+      },
+    };
+    const run = new Function("window", "document", relayScript) as (
+      window: unknown,
+      document: unknown,
+    ) => void;
+    run(fakeWindow, fakeDocument);
+    const deliver = (event: unknown) => messageListeners.forEach((listener) => listener(event));
+    return { spaceLoadListeners, spaceWindow, parentWindow, deliver };
+  }
+
+  it("reports a second load of the space frame as leaving, and nothing on the first", () => {
+    const { spaceLoadListeners, parentWindow } = runRelay();
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
+
+    spaceLoadListeners.forEach((listener) => listener());
+    expect(parentWindow.postMessage).toHaveBeenCalledTimes(1);
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(
+      { type: SPACE_LEAVING_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" },
+      "*",
+    );
+  });
+
+  it("forwards the app's messages and their ports to the space, and the space's to the app", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const transferredPort = { name: "port2" };
+    const connectMessage = { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+
+    deliver({ source: parentWindow, data: connectMessage, ports: [transferredPort] });
+    expect(spaceWindow.postMessage).toHaveBeenCalledWith(connectMessage, "*", [transferredPort]);
+
+    const helloMessage = { type: SPACE_HELLO_MESSAGE_TYPE, frameId: "frame-1", nonce: "n-1" };
+    deliver({ source: spaceWindow, data: helloMessage, ports: [] });
+    expect(parentWindow.postMessage).toHaveBeenCalledWith(helloMessage, "*");
+  });
+
+  it("ignores messages from any window other than the app and the space frame", () => {
+    const { spaceWindow, parentWindow, deliver } = runRelay();
+    const unrelated = { postMessage: vi.fn() };
+
+    deliver({ source: unrelated, data: { type: SPACE_CONNECT_MESSAGE_TYPE }, ports: [{}] });
+    deliver({ source: unrelated, data: { type: SPACE_HELLO_MESSAGE_TYPE }, ports: [] });
+
+    expect(spaceWindow.postMessage).not.toHaveBeenCalled();
+    expect(parentWindow.postMessage).not.toHaveBeenCalled();
+  });
 });
 
 describe("buildSpaceFrameDocument", () => {
@@ -740,12 +830,14 @@ describe("SpaceFrame", () => {
     interface Counts {
       local: Record<string, number>;
       server: Record<string, number>;
+      /** When the server's rows last changed; a change reloads their snapshots. */
+      serverUpdatedAt?: number;
     }
-    const sidebarFor = ({ local, server }: Counts) =>
+    const sidebarFor = ({ local, server, serverUpdatedAt = 1_700_000_000 }: Counts) =>
       ({
         inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
         serverInboxRows: Object.entries(server).map(([id, count], index) =>
-          row(id, count, 1_700_000_000 + index),
+          row(id, count, serverUpdatedAt + index),
         ),
       }) as never;
 
@@ -818,6 +910,7 @@ describe("SpaceFrame", () => {
         eventsOf,
         allow,
         show,
+        queryClient,
         setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
       };
     }
@@ -902,6 +995,200 @@ describe("SpaceFrame", () => {
       await showsThePrompt("s1", "child");
     });
 
+    it("reports a child session whose prompt only its parent's row mirrors, and answers the child", async () => {
+      // Only the parent is a sidebar row; its snapshot carries the child's prompt.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([
+              expect.objectContaining({ sessionId: "parent", kind: "permission" }),
+              expect.objectContaining({ sessionId: "child", kind: "permission", count: 1 }),
+            ]),
+          },
+        }),
+      );
+      const token = await show("s1", "child");
+      expect(responseFor("s1")).toMatchObject({ ok: true });
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() => expect(popover).toHaveTextContent("Deploy to staging?"));
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      // The answer goes to the session that owns the prompt, not the row that mirrors it.
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      expect(vi.mocked(sessionsApi.approve).mock.calls[0][0]).toBe("child");
+      // Once the parent no longer mirrors it, the child counts as answered.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]),
+      );
+    });
+
+    it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
+      let rejectAnswer: (error: Error) => void = () => undefined;
+      vi.mocked(sessionsApi.approve).mockReturnValue(
+        new Promise((_resolve, reject) => {
+          rejectAnswer = reject;
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      await waitFor(() =>
+        expect(within(popover).getByTestId("space-pending-input-cards")).toHaveAttribute(
+          "data-armed",
+        ),
+      );
+      fireEvent.click(
+        await within(popover).findByRole("button", { name: /^(Accept|Approve|Allow)/ }),
+      );
+      await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
+      // The answer in flight drops the parent's local count; the server still counts it.
+      setCounts({ local: { parent: 0 }, server: { parent: 1 } });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      // The card stays on screen, showing the prompt rather than Loading.
+      const inFlightPopover = screen.getByTestId("space-pending-input-popover");
+      expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
+      expect(inFlightPopover).not.toHaveTextContent("Loading…");
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+
+      await act(async () => {
+        rejectAnswer(new Error("offline"));
+        await Promise.resolve();
+      });
+      setCounts({ local: { parent: 1 }, server: { parent: 1 } });
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
+            name: /^(Accept|Approve|Allow)/,
+          }),
+        ).toBeEnabled(),
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+    });
+
+    it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
+      const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [mirrored],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const { allow, show, eventsOf, responseFor, setCounts, queryClient } =
+        connectWithPendingInput({
+          local: { parent: 1 },
+          server: { parent: 1 },
+        });
+      await allow("p1");
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          result: {
+            items: expect.arrayContaining([expect.objectContaining({ sessionId: "child" })]),
+          },
+        }),
+      );
+      await show("s1", "child");
+      await screen.findByTestId("space-pending-input-popover");
+      // The parent's replacement snapshot is held until the test settles it.
+      const holdNextSnapshot = () => {
+        let hold!: { resolve: (snapshot: unknown) => void; reject: (error: Error) => void };
+        const pending = new Promise((resolve, reject) => {
+          hold = { resolve, reject };
+        });
+        vi.mocked(sessionsApi.getSession).mockReturnValueOnce(
+          pending as unknown as ReturnType<typeof sessionsApi.getSession>,
+        );
+        return hold;
+      };
+      const snapshotCalls = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+      // No report to the frame has dropped the child.
+      const reports = () =>
+        (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
+          (event) => event.items.map((item) => item.sessionId),
+        );
+
+      // The parent changed while it still waits: its snapshot reloads, and hasn't answered yet.
+      const reloading = holdNextSnapshot();
+      const callsBeforeReload = snapshotCalls();
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() => expect(snapshotCalls()).toBe(callsBeforeReload + 1));
+      expect(screen.getByTestId("space-pending-input-popover")).toHaveTextContent(
+        "Deploy to staging?",
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+      reloading.resolve({ pendingElicitations: [mirrored] });
+
+      // Nor does a reload that fails. The query retries once, so the retry fails too.
+      const failing = holdNextSnapshot();
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      const callsBeforeFailure = snapshotCalls();
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
+      await waitFor(() => expect(snapshotCalls()).toBe(callsBeforeFailure + 1));
+      failing.reject(new Error("offline"));
+      await waitFor(
+        () =>
+          expect(
+            queryClient.getQueryState(["inbox-elicitations", "parent", 1, null, 1_700_000_900])
+              ?.status,
+          ).toBe("error"),
+        { timeout: 3_000 },
+      );
+      expect(screen.getByTestId("space-pending-input-popover")).toHaveTextContent(
+        "Deploy to staging?",
+      );
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(reports().every((ids) => ids.includes("child"))).toBe(true);
+
+      // A loaded snapshot without the child's prompt answers it, and the report drops it.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_001_300 });
+      await waitFor(() => expect(reports().at(-1)).toEqual(["parent"]));
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ answered: true }),
+        ]),
+      );
+    });
+
     it("keeps the card open until the server confirms, and brings it back when the answer fails", async () => {
       let rejectAnswer: (error: Error) => void = () => undefined;
       vi.mocked(sessionsApi.approve).mockReturnValue(
@@ -932,7 +1219,10 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      expect(screen.getByTestId("space-pending-input-popover")).toBeInTheDocument();
+      // The card stays on screen, showing the prompt rather than Loading.
+      const inFlightPopover = screen.getByTestId("space-pending-input-popover");
+      expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
+      expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
 
       await act(async () => {
@@ -1025,7 +1315,23 @@ describe("SpaceFrame", () => {
     });
   });
 
-  // Teardown after the navigation, not prevention: its request has already left by then.
+  it("stops a frame that announces it is leaving its page, before it goes", () => {
+    const { frame } = renderFrame();
+    const first = mountOf(frame());
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
+
+    greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...first });
+
+    expect(FakeMessageChannel.created[0].port1.close).toHaveBeenCalled();
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(
+      screen.getByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeInTheDocument();
+  });
+
+  // Fallback for a document that loads without the leave notice: stopped on its second load.
   it("tears down a frame that navigated and says so, then reloads it on request", () => {
     const { frame } = renderFrame();
     const first = mountOf(frame());
@@ -1053,6 +1359,31 @@ describe("SpaceFrame", () => {
     // The old document's hello can't take over the new mount.
     greet(frame().contentWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...first });
     expect(posted).not.toHaveBeenCalled();
+  });
+
+  it("does not reload its document when the space is renamed", () => {
+    const view = renderFrame();
+    const frame = view.frame();
+    const srcDocBefore = frame.getAttribute("srcdoc");
+
+    view.rerender(
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame
+            app={{ ...APP, name: "Renamed board" }}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+
+    // Changing srcdoc reloads the document, and a reload counts as leaving the page.
+    expect(view.frame().getAttribute("srcdoc")).toBe(srcDocBefore);
+    expect(view.frame().getAttribute("title")).toBe("Space: Renamed board");
+    expect(
+      screen.queryByText("This space tried to leave its page, so Omnigent stopped it"),
+    ).toBeNull();
   });
 
   describe("Reply on a selection", () => {
@@ -1103,6 +1434,10 @@ describe("SpaceFrame", () => {
     it("opens the session's composer by the selection while the space fills the screen", async () => {
       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
       const { select } = selectInFrame("conv_story");
+      // The actions render outside the frame, so a screen reader hears them from this live region.
+      expect(screen.getByRole("status").textContent).toBe(
+        "Text selected. Actions: Reply, Ask in side chat.",
+      );
 
       fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
 

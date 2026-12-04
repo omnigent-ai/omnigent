@@ -20,7 +20,6 @@ from uuid import uuid4
 import httpx
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from fastapi import FastAPI
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session, undefer
@@ -29,7 +28,6 @@ from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlAgent, workspace_scope
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.utils import (
-    _build_alembic_config,
     _engine_cache,
     _engine_lock,
     generate_agent_id,
@@ -44,6 +42,7 @@ from omnigent.server.feature_flags import factory_enabled, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.migrations import scratch_migration_engine
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
@@ -64,33 +63,26 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     separately.
     """
     root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
-    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
-    if admin is not None and admin.dialect.name == "cockroachdb":
-        admin.dispose()
+    if root_uri and sa.make_url(root_uri).get_backend_name() == "cockroachdb":
         pytest.skip("CockroachDB builds new databases from metadata, not this migration chain")
-    uri = f"sqlite:///{tmp_path_factory.mktemp('no-project-column') / 'agents.db'}"
-    name = f"agents_{uuid4().hex}"
-    try:
-        if admin is not None:
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"CREATE DATABASE {name}"))
-            uri = admin.url.set(database=name).render_as_string(hide_password=False)
-        command.upgrade(_build_alembic_config(uri), _REVISION_WITHOUT_COLUMN)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(db_utils, "_initialize_or_verify_schema", lambda *_: None)
-            engine = get_or_create_engine(uri)
-        columns = {column["name"] for column in sa.inspect(engine).get_columns("agents")}
-        assert "project_id" not in columns
-        yield uri
-    finally:
-        with _engine_lock:
-            cached = _engine_cache.pop(normalize_database_url(uri), None)
-        if cached is not None:
-            cached.dispose()
-        if admin is not None:
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"DROP DATABASE IF EXISTS {name}"))
-            admin.dispose()
+    with scratch_migration_engine(
+        tmp_path_factory.mktemp("no-project-column") / "agents.db",
+        _REVISION_WITHOUT_COLUMN,
+        root_uri=root_uri,
+    ) as scratch:
+        uri = scratch.url.render_as_string(hide_password=False)
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(db_utils, "_initialize_or_verify_schema", lambda *_: None)
+                engine = get_or_create_engine(uri)
+            columns = {column["name"] for column in sa.inspect(engine).get_columns("agents")}
+            assert "project_id" not in columns
+            yield uri
+        finally:
+            with _engine_lock:
+                cached = _engine_cache.pop(normalize_database_url(uri), None)
+            if cached is not None:
+                cached.dispose()
 
 
 @pytest.fixture

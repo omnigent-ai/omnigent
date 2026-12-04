@@ -25,9 +25,13 @@ import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
   SharedSessionUpdates,
+  SERVER_MAX_WATCHED_TICKETS,
   type SharedUpdatesEnvironment,
   type TabChannel,
   type UpdatesTransport,
+  type TicketWatch,
+  type WatchOptions,
+  ticketWatchesKey,
 } from "@/lib/sharedSessionUpdates";
 
 /** A frame pushed by the server over the updates stream. */
@@ -39,7 +43,11 @@ export type SessionUpdatesFrame =
   | { type: "access_changed"; ids: string[] }
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
-  | { type: "heartbeat" };
+  | { type: "heartbeat" }
+  // Local control: a different socket now owns this tab's subscriptions.
+  | { type: "ticket_subscriptions_reset" }
+  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
+  | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -101,6 +109,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private ws: WebSocket | null = null;
   private watched: string[] = [];
   private watchedKey = "";
+  private tickets: TicketWatch[] = [];
+  private ticketsKey = "";
+  private ticketsEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
@@ -190,14 +201,32 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    *
    * @param ids - Conversation ids currently displayed.
    * @param options - `force` re-sends an unchanged set, which makes the server
-   *   restate it in a snapshot.
+   *   restate it in a snapshot. `tickets` is capped at SERVER_MAX_WATCHED_TICKETS
+   *   and updates in the same message; `forceTickets` re-acknowledges unchanged ticket interests.
    */
-  setWatched(ids: string[], options?: { force?: boolean }): void {
+  setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");
-    if (key === this.watchedKey && options?.force !== true) return;
+    const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
+    const ticketsKey = tickets === undefined ? this.ticketsKey : ticketWatchesKey(tickets);
+    if (
+      key === this.watchedKey &&
+      ticketsKey === this.ticketsKey &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
+      return;
     this.watchedKey = key;
     this.watched = ids;
+    if (tickets !== undefined) {
+      if (tickets.length > 0) this.ticketsEnabled = true;
+      this.tickets = tickets;
+      this.ticketsKey = ticketsKey;
+    }
     this.sendWatch();
+  }
+
+  setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
+    this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
 
   /**
@@ -333,7 +362,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private sendWatch(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "watch", session_ids: this.watched }));
+      this.ws.send(
+        JSON.stringify({
+          type: "watch",
+          session_ids: this.watched,
+          ...(this.ticketsEnabled ? { tickets: this.tickets } : {}),
+        }),
+      );
       this.unansweredWatches.push(this.watched);
     }
   }

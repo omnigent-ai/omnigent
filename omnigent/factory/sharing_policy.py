@@ -101,6 +101,14 @@ class SharingPolicyProvider:
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
+        reader = getattr(self.inner, "cleanup_level", self.inner.level)
+        level = reader(project, user_id)
+        if project.user_id == user_id:
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:

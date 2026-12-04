@@ -38,6 +38,7 @@ from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -309,13 +310,17 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 
 class ServerInfoResponse(BaseModel):
+    factory_available: bool = False
+    factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
     needs_setup: bool
     databricks_features: bool
     managed_sandboxes_enabled: bool
+    factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    ticket_activity_push: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -483,6 +488,9 @@ class ServerInfoResponse(BaseModel):
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     space_shared_listing: bool = True
+    # The server keeps a space's build description and reports unbuilt spaces as drafts
+    # (``draft`` on a space). Absent on older servers, where a client keeps its old cleanup.
+    space_drafts: bool = False
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
@@ -3024,6 +3032,9 @@ def create_app(
             project_store.storage_location,
             enabled_for=factory_enabled_for,
             may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
@@ -3034,6 +3045,8 @@ def create_app(
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
+            file_store=file_store,
+            comment_store=comment_store,
             beta_ready=lambda: deployment_gate_enabled(
                 app.state.factory_beta_ready, "factory_beta_ready"
             ),
@@ -3749,6 +3762,25 @@ def create_app(
             content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
         )
 
+    @app.exception_handler(EnvelopeCipherUnavailableError)
+    @app.exception_handler(EnvelopeDecodeError)
+    async def _handle_envelope_error(
+        request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
+    ) -> JSONResponse:
+        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
+        code = (
+            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
+        )
+        message = (
+            "Stored content is temporarily unavailable."
+            if unavailable
+            else "Stored content could not be read."
+        )
+        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
+        if unavailable:
+            response.headers["Retry-After"] = "1"
+        return response
+
     @app.exception_handler(StatementError)
     async def _handle_statement_error(
         request: Request,
@@ -3769,6 +3801,8 @@ def create_app(
         :param exc: The SQLAlchemy statement error.
         :returns: 404 for a malformed id, otherwise a 500 JSON response.
         """
+        if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
+            return await _handle_envelope_error(request, exc.orig)
         if isinstance(exc.orig, InvalidUuidError):
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
@@ -4440,13 +4474,22 @@ def create_app(
         )
         return ServerInfoResponse.model_validate(
             {
+                "factory_available": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
                 "needs_setup": needs_setup,
                 "databricks_features": databricks_features,
                 "managed_sandboxes_enabled": managed_sandboxes_enabled,
+                # Implementation support also applies to shared-project grantees.
+                "factory_ticket_events_newest_first": app.state.factory is not None
+                and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "ticket_activity_push": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -4514,6 +4557,7 @@ def create_app(
                 ),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
+                "space_drafts": bool(app.state.spaces_available()),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()

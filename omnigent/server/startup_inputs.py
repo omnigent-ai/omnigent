@@ -40,13 +40,13 @@ from omnigent.server.scheduled.telemetry import (
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
+    STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
 )
 from omnigent.stores.host_store import host_is_live
 
 _logger = logging.getLogger(__name__)
-STARTUP_LABEL = "omnigent.startup"
 # Terminal startup state of a launch withdrawn before it ran (a refused or
 # superseded move). Nothing queues behind it, and an input admitted just before
 # it was set settles itself when it sees it.
@@ -160,7 +160,7 @@ class StartupInputContext:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
         start_fire_stage("input_claim", session_id=session_id)
-        self.submitted = await asyncio.to_thread(
+        self.submitted = await to_thread_joined(
             store.transition_pending_input,
             session_id,
             self.input_id,
@@ -793,12 +793,7 @@ class ManagedStartupInputs:
 
     async def _finish(self, session_id: str) -> None:
         """Clear a drained session's startup state so later reads skip it."""
-        await asyncio.to_thread(self.conversations.delete_label, session_id, STARTUP_LABEL)
-        # An input saved while the label was being cleared must still be delivered.
-        if await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            await asyncio.to_thread(
-                self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
-            )
+        await to_thread_joined(self.conversations.settle_pending_inputs, session_id)
 
     async def _deliver(self, app: Any, session_id: str, item: ConversationItem) -> None:
         options = (
@@ -1046,33 +1041,24 @@ class ManagedStartupInputs:
 
     async def cancel(self, session_id: str) -> None:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if not items and (conv is None or conv.labels.get(STARTUP_LABEL) != "pending"):
-            return
-        await asyncio.to_thread(
-            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
+        labels = await asyncio.to_thread(
+            self.conversations.get_labels, session_id, (STARTUP_LABEL,)
         )
+        if not items and labels.get(STARTUP_LABEL) != "pending":
+            return
         key = (current_workspace_id(), session_id)
+        interrupted = await to_thread_joined(
+            self.conversations.settle_pending_inputs, session_id, cancel=True
+        )
         task = self._deliveries.get(key)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        for item in items:
-            if item.status == "incomplete":
-                pending_inputs.mark_interrupted(
-                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
-                )
-            else:
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected=item.status,
-                    status=None,
-                )
-
-        if not any(item.status == "incomplete" for item in items):
-            await self._finish(session_id)
+        for item_id in interrupted:
+            pending_inputs.mark_interrupted(
+                session_id, [pending_inputs.make_pending_id(session_id, item_id)]
+            )
+            self._watch_receipt(session_id, item_id)
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
 
