@@ -168,6 +168,7 @@ def test_intake_window_cap_rolls_back_admission(
     store: SqlAlchemyBetaFactoryStore,
     target: str,
     monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
 ) -> None:
     from dataclasses import replace
 
@@ -178,8 +179,12 @@ def test_intake_window_cap_rolls_back_admission(
         DOC_KINDS, "ticket_intake_window", replace(DOC_KINDS["ticket_intake_window"], cap=1)
     )
     assert store.record_ticket_intake(target, uuid.uuid4().hex, {"v": 1})
+    before = _audit(store, target, clock)
+    refused_source = uuid.uuid4().hex
     with pytest.raises(BetaCapError):
-        store.record_ticket_intake(target, uuid.uuid4().hex, {"v": 1})
+        store.record_ticket_intake(target, refused_source, {"v": 1})
+    assert store.get_doc(target, "ticket_intake_window", refused_source) is None
+    assert _audit(store, target, clock) == before
 
 
 def test_mysql_intake_seeks_use_primary_keys(

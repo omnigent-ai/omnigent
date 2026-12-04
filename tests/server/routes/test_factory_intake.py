@@ -31,9 +31,16 @@ from tests.server.routes.test_factory_board_reads import (
     Board,
     _grant,
 )
+from tests.server.routes.test_factory_board_reads import (
+    board as board,
+)
+from tests.server.routes.test_factory_identity_sessions import (
+    _agent_in,
+)
+from tests.server.routes.test_factory_identity_sessions import (
+    client_for as client_for,
+)
 from tests.server.test_factory_tools import _call, _rpc
-
-pytest_plugins = ["tests.server.routes.test_factory_board_reads"]
 
 pytestmark = pytest.mark.asyncio
 BODY = {
@@ -50,6 +57,46 @@ def _source(board: Board, db_uri: str) -> Any:
     source = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
     assert source is not None
     return source
+
+
+@pytest.mark.parametrize("separate_router", [False, True])
+async def test_only_the_live_lead_can_file_even_with_a_separate_router(
+    board: Board, db_uri: str, separate_router: bool
+) -> None:
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    before = board.factory.tickets.list_tickets(board.target).items
+    events_before = board.factory.tickets.list_events(board.target, board.ticket).items
+    if separate_router:
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        role = identities.create_identity(board.source, actor_user_id=ALICE, name="Coordinator")
+        chosen = await board.client.put(
+            f"/v1/projects/{board.source}/factory/router",
+            headers=AS_ALICE,
+            json={"identity_id": role.id},
+        )
+        assert chosen.status_code == 200, chosen.text
+        router = _agent_in(db_uri, board.source)
+        session_id = router[ORCHESTRATION_SOURCE_HEADER]
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id}
+        )
+        assert identities.set_active_session(board.source, role.id, session_id)
+        # Refusal precedes admission and ticket or event writes.
+        assert "beta" not in board.factory._stores
+        with recorded_statements(db_uri) as statements:
+            refused = await board.client.post(_url(board), headers=router, json=BODY)
+        assert refused.status_code == 403, refused.text
+        assert "beta" not in board.factory._stores
+        assert not any("factory_tickets" in sql or "beta_factory" in sql for sql in statements)
+        assert board.factory.tickets.list_tickets(board.target).items == before
+        assert board.factory.tickets.list_events(board.target, board.ticket).items == events_before
+    response = await board.client.post(_url(board), headers=board.agent, json=BODY)
+    assert response.status_code == 201, response.text
+    ticket = board.factory.tickets.get_ticket(board.target, response.json()["id"])
+    assert ticket is not None
+    assert len(board.factory.tickets.list_events(board.target, ticket.id).items) == 1
+    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
+    assert window is not None and len(window.payload["times"]) == 1
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp", "provider"])
@@ -302,6 +349,32 @@ async def test_core_failure_consumes_admission_without_retry(
     assert audit.status_code == 200 and len(audit.json()["data"]) == 1
 
 
+async def test_uncertain_tool_create_does_not_suggest_retry(
+    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    calls = []
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        raise RuntimeError("Commit outcome unknown")
+
+    monkeypatch.setattr(board.factory.tickets, "create_ticket", fail)
+    result = await FactoryTools(board.factory).call(
+        _source(board, db_uri),
+        "project_ticket_file",
+        {"project_id": board.target, **BODY},
+        {"run_as": ALICE},
+    )
+    assert result["isError"]
+    assert "outcome is unknown" in result["result"]["output"]
+    assert "may already exist" in result["result"]["output"]
+    assert "try again" not in result["result"]["output"]
+    assert calls == [1]
+    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
+    assert window is not None and len(window.payload["times"]) == 1
+
+
 async def test_audit_requires_a_person_with_manager_access(board: Board, db_uri: str) -> None:
     _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
     assert (
@@ -391,6 +464,7 @@ async def test_redaction_and_wrapped_size_limits(board: Board, db_uri: str, fiel
         _url(board), headers=board.agent, json={"title": "Too large", "description": "x" * 3000}
     )
     assert response.status_code == 400, response.text
+    assert "including its safety wrapper and escaped text" in response.text
     assert board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source) == window
 
 

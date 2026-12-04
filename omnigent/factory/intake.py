@@ -137,13 +137,17 @@ def file_ticket(
     )[: tickets.TITLE_MAX_CHARS]
     description = redaction.scan_text(arguments.description, "description", found)
     title = defuse_tags(title, WRAPPER_TAGS)
-    description = tickets._description(
-        fenced_data(
-            "FOREIGN_TICKET",
-            f"Request from project {own.id}",
-            description,
-        )
+    description = fenced_data(
+        "FOREIGN_TICKET",
+        f"Request from project {own.id}",
+        description,
     )
+    if len(description) > tickets.DESCRIPTION_MAX_CHARS:
+        raise OmnigentError(
+            "The description, including its safety wrapper and escaped text, "
+            f"can be at most {tickets.DESCRIPTION_MAX_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
     payload: dict[str, Any] = {
         "title": title,
         "description": description,

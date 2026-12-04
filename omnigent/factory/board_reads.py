@@ -14,6 +14,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -103,7 +104,7 @@ def authorize_lead(
     *,
     reading: bool = True,
 ) -> tuple[Project, Project, str | None]:
-    """Check the current Lead and live grants for a cross-project operation."""
+    """Check the live router for reads or the live Lead for filing, with current grants."""
     own, target = preflight(factory, source, target_id)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
@@ -124,11 +125,11 @@ def authorize_lead(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",
     )
-    router = router_identity(factory, own)
-    role = factory.identities.get_identity(own.id, router) if router else None
+    identity_id = router_identity(factory, own) if reading else LEAD_IDENTITY_UUID
+    role = factory.identities.get_identity(own.id, identity_id) if identity_id else None
     if (
         role is None
-        or factory.session_identity(source.id, own.id) != router
+        or factory.session_identity(source.id, own.id) != identity_id
         or factory.project_session(own, source.id) is None
         or factory.live_identity_session(own, role) is None
     ):

@@ -706,6 +706,11 @@ class FactoryTools:
             return _error(exc.message)
         except Exception:
             _logger.exception("Factory tool %s failed", name)
+            if isinstance(parsed, FileTicket):
+                return _error(
+                    "Ticket filing outcome is unknown; the ticket may already exist. "
+                    "Check the target board before submitting another request."
+                )
             return _error(f"{name} failed; try again")
         return _result(payload)
 
