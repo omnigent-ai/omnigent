@@ -114,6 +114,9 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
+#: Maximum admitted requests from one source project to one target in a rolling hour.
+TICKET_INTAKES_PER_HOUR = 10
+
 #: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
 #: Each user's scope id is these 8 reserved bytes followed by 8 random bytes.
@@ -1550,6 +1553,79 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("record_board_read", write)
+
+    def record_ticket_intake(
+        self, project_id: str, source_project_id: str, payload: dict[str, Any]
+    ) -> bool:
+        """Atomically reserve one of 10 intakes per hour and write its audit entry.
+
+        The target project row serializes writers across replicas, including the
+        first intake from a source project. Unlike usage events, these admissions cannot
+        be dropped: a quota, storage or encryption failure refuses the intake.
+        """
+        project, source = _project(project_id), _project(source_project_id)
+        spec = _doc_kind("ticket_intake_window", project)
+        stream = _stream("ticket_intakes")
+        key = _key(spec, source)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            exists = session.execute(
+                select(SqlProject.id)
+                .with_hint(SqlProject, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(SqlProject.workspace_id == workspace, SqlProject.id == project)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if exists is None:
+                return False
+            now = int(self._clock())
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(*_doc_pk(workspace, project, spec.code, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            previous = _payload(stored) if stored is not None else {"v": 1, "times": []}
+            times = previous.get("times")
+            if (
+                previous.get("v") != 1
+                or not isinstance(times, list)
+                or len(times) > TICKET_INTAKES_PER_HOUR
+                or any(type(value) is not int or value < 0 for value in times)
+            ):
+                raise BetaStoreError("the ticket intake quota cannot be read")
+            recent = [value for value in times if value > now - 3600]
+            if len(recent) >= TICKET_INTAKES_PER_HOUR:
+                raise BetaRateLimitError(
+                    f"{TICKET_INTAKES_PER_HOUR} ticket intakes per hour", retry_after_seconds=3600
+                )
+            self._upsert(
+                session,
+                workspace,
+                project,
+                spec,
+                key,
+                now,
+                {"v": 1, "times": [*recent, now]},
+                exists=stored is not None,
+            )
+            session.add(
+                SqlBetaFactoryEvent(
+                    workspace_id=workspace,
+                    project_id=project,
+                    stream=stream.code,
+                    day=day_of(now),
+                    id=f"{now * 1000:012x}{os.urandom(10).hex()}",
+                    created_at=now,
+                    payload=payload,
+                )
+            )
+            return True
+
+        return self._write("record_ticket_intake", write)
 
     def append_events(
         self,

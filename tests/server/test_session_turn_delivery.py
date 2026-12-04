@@ -22,6 +22,7 @@ from omnigent.server.startup_inputs import (
     StartupInputContext,
     deliver_turn,
 )
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_agent
@@ -349,6 +350,75 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
             app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32
         )
         await _settled(inputs)
+        entered = asyncio.Event()
+
+        async def hold(*_args):
+            entered.set()
+            await asyncio.Future()
+
+        inputs.dispatch = hold
+        queued = [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                stable_id=f"{number:032x}",
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Waiting"}]),
+            )
+            for number in range(100)
+        ]
+        conversations.append(session.id, queued)
+        fresh = "e" * 32
+        assert inputs.drains_here(app, session)
+        assert (
+            await deliver_turn(
+                app,
+                inputs,
+                session,
+                "Fresh digest",
+                user_id="editor@example.com",
+                stable_id=fresh,
+                automatic="ticket_update",
+            )
+            is None
+        )
+        assert conversations.get_item(session.id, fresh) is None
+        assert len(conversations.list_pending_inputs(session.id)) == 100
+        # A duplicate is accepted because its input exists, even while the queue is full.
+        assert await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Retry",
+            user_id="editor@example.com",
+            stable_id="0" * 32,
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        conversations.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="received",
+                    stable_id="0" * 32,
+                    replaces_pending_id="0" * 32,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Waiting"}]
+                    ),
+                )
+            ],
+        )
+        assert await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Fresh digest",
+            user_id="editor@example.com",
+            stable_id=fresh,
+            automatic="ticket_update",
+        )
+        saved = conversations.get_item(session.id, fresh)
+        assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
     finally:
         await inputs.shutdown()
     # The turn is the member's own, with the session access their project gives them.
