@@ -1280,8 +1280,15 @@ def register_events_routes(
         try:
             await refuse_running_capped_session(getattr(request.app.state, "factory", None), conv)
         except OmnigentError:
-            # Stop the live turn before refusing its report or input.
-            await _stop_session_via_runner(conv.id, runner_router)
+            # A failed stop must not turn this refusal into a retryable runner error.
+            try:
+                await _stop_session_via_runner(conv.id, runner_router)
+            except Exception:
+                _logger.warning(
+                    "Couldn't stop the capped session",
+                    extra={"session_id": conv.id},
+                    exc_info=True,
+                )
             raise
         if checked_caps is not None:
             checked_caps.add(conv.id)
@@ -1661,7 +1668,9 @@ def register_events_routes(
         if body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             refuse_capped_source(conv, "start other sessions")
         starts_turn = (
-            body.type not in _RUNNER_SESSION_EVENT_TYPES and body.type not in _STOPPING_EVENT_TYPES
+            body.type not in _RUNNER_SESSION_EVENT_TYPES
+            and body.type not in _STOPPING_EVENT_TYPES
+            and body.type != "compaction"
         )
         if starts_turn or body.type in _CHILD_REGISTRATION_EVENT_TYPES:
             origin = (

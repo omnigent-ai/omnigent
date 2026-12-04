@@ -20,11 +20,12 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import select
+from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.notifications import FactoryNotifications
@@ -35,6 +36,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.runner.transports.ws_tunnel.frames import EventBatchFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -524,18 +526,26 @@ async def test_a_capped_parent_refuses_each_child_registration(
     assert _all_session_ids(db_uri) == before
 
 
+@pytest.mark.parametrize("runner_history", ["capped", "overflow"])
 async def test_a_capped_runner_cannot_start_an_independent_session_it_hosts(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    runner_history: str,
 ) -> None:
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
-    capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    capped = await _created_session(
+        client, db_uri, project_id, LEVEL_EDIT if runner_history == "capped" else None
+    )
     other = await _created_session(client, db_uri, project_id, None)
     store = SqlAlchemyConversationStore(db_uri)
     other_id, _token = _session_of(other)
     store.replace_runner_id(other_id, store.get_conversation(_session_of(capped)[0]).runner_id)
+    if runner_history == "overflow":
+        runner_id = store.get_conversation(other_id).runner_id
+        for index in range(49):
+            store.create_conversation(conversation_id=f"{index:032x}", runner_id=runner_id)
     app, forwarded, runner = _deliveries(client, capped, monkeypatch)
     try:
         reported = await client.post(
@@ -545,13 +555,30 @@ async def test_a_capped_runner_cannot_start_an_independent_session_it_hosts(
         )
         assert reported.status_code in (200, 202), reported.text
         before = store.list_items(other_id).data
-        refused = await client.post(
+        compaction = {
+            "summary": "The session's compacted history",
+            "last_item_id": "previous-message",
+            "token_count": 12,
+        }
+        reported = await client.post(
             f"/v1/sessions/{other_id}/events",
-            json=_message("Use the owner's authority"),
+            json={"type": "compaction", "data": compaction},
             headers=_runner_of(capped),
         )
-        assert refused.status_code == 403 and REFUSED in refused.text, refused.text
-        assert store.list_items(other_id).data == before
+        assert reported.status_code == 202, reported.text
+        persisted = store.list_items(other_id).data
+        assert len(persisted) == len(before) + 1
+        assert persisted[-1].type == "compaction"
+        assert persisted[-1].data.summary == compaction["summary"]
+        assert persisted[-1].data.last_item_id == compaction["last_item_id"]
+        for payload in (_message("Use the owner's authority"), {"type": "compact", "data": {}}):
+            refused = await client.post(
+                f"/v1/sessions/{other_id}/events",
+                json=payload,
+                headers=_runner_of(capped),
+            )
+            assert refused.status_code == 403 and REFUSED in refused.text, refused.text
+            assert store.list_items(other_id).data == persisted
         assert "Use the owner's authority" not in json.dumps(forwarded)
     finally:
         await app.state.session_inputs.shutdown()
@@ -1168,14 +1195,19 @@ async def test_without_a_cap_sessions_run_as_before_while_factory_is_off(
 
 
 @pytest.mark.parametrize("off", ["server", "owner"])
-@pytest.mark.parametrize("report_shape", ["single", "array"])
+@pytest.mark.parametrize("report_shape", ["single", "array", "compaction", "tunnel"])
+@pytest.mark.parametrize("stop_fails", [False, True])
 async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
     client_for: Any,  # noqa: F811
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     off: str,
     report_shape: str,
+    stop_fails: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from omnigent.server.session_level_cap import FACTORY_OFF_REFUSAL
+
     client = client_for("factory")
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
     capped = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
@@ -1201,12 +1233,20 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
         await poll_until_async(
             lambda: "Start the capped turn" in json.dumps(forwarded), timeout_s=5
         )
+        if stop_fails:
+
+            async def fail_stop(url: str, **kwargs: Any) -> Any:
+                assert kwargs["json"] == {"type": "stop_session"}
+                forwarded.append(kwargs["json"])
+                raise httpx.ConnectError("runner disconnected")
+
+            monkeypatch.setattr(runner, "post", fail_stop)
         _turn_factory(client, factory, off)
         before = store.get_conversation(session_id)
         items = store.list_items(session_id).data
         owner_reads.clear()
         payload: Any = {"type": "external_background_work", "data": {"running": True}}
-        if report_shape == "array":
+        if report_shape in ("array", "tunnel"):
             payload = [
                 {
                     "type": "external_conversation_item",
@@ -1221,12 +1261,35 @@ async def test_a_capped_report_stops_the_turn_after_factory_is_disabled(
                     },
                 }
             ]
-        report = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=payload,
-            headers=_runner_of(capped),
-        )
-        assert report.status_code == 409, report.text
+        elif report_shape == "compaction":
+            payload = {
+                "type": "compaction",
+                "data": {
+                    "summary": "Late summary",
+                    "last_item_id": "previous-message",
+                    "token_count": 1,
+                },
+            }
+        if report_shape == "tunnel":
+            payload[0]["data"]["source_id"] = "late-report"
+            ack = await app.state.runner_event_ingest(
+                app=app,
+                headers=Headers(_runner_of(capped)),
+                owner=ALICE,
+                runner_id=before.runner_id,
+                batch=EventBatchFrame("disabled-report", session_id, payload),
+            )
+            assert ack.applied == 0 and ack.error == ErrorCode.CONFLICT, ack
+            assert not ack.retryable
+        else:
+            report = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=payload,
+                headers=_runner_of(capped),
+            )
+            assert report.status_code == 409 and FACTORY_OFF_REFUSAL in report.text, report.text
+        if stop_fails:
+            assert "Couldn't stop the capped session" in caplog.text
         assert {"type": "stop_session"} in forwarded
         assert store.get_conversation(session_id).labels == before.labels
         assert store.list_items(session_id).data == items
