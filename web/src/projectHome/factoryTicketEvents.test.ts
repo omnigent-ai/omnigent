@@ -37,6 +37,8 @@ describe("activity summaries", () => {
     [event("comment", { text: "Hi", audience: "human" }), "commented"],
     [event("comment", { text: "Plan", audience: "agents" }), "left a note for agents"],
     [event("execution", { text: "Tests pass" }), "posted an update"],
+    [event("output", { type: "pull_request" }), "linked a pull request"],
+    [event("output", { type: "file" }), "added output"],
     [event("ask", { reason: "question", question: "Which?" }), "asked a question"],
     [event("ask", { reason: "product-ok" }), "asked for a person"],
     [event("updated", { stage: { name: "Done" } }), "moved it to Done"],

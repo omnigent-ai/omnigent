@@ -150,6 +150,8 @@ export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketL
       return payload.audience === "agents" ? "left a note for agents" : "commented";
     case "execution":
       return "posted an update";
+    case "output":
+      return payload.type === "pull_request" ? "linked a pull request" : "added output";
     case "ask":
       return payload.reason === "question" ? "asked a question" : "asked for a person";
     case "updated": {

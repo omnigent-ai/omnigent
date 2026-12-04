@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
+import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -86,10 +87,50 @@ async function rows() {
 
 afterEach(() => {
   cleanup();
+  clearFactoryDraftsForTests();
   vi.unstubAllGlobals();
 });
 
 describe("FactoryTicketPullRequests", () => {
+  it("offers Attach PR in an empty section, and Cancel clears its URL and returns focus", async () => {
+    serve({ [`${TICKET}/pull-requests`]: () => linked([]) });
+    const submit = vi.fn().mockResolvedValue(true);
+    renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={{ pending: false, submit }}
+      />,
+    );
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    expect(section).toHaveTextContent("No pull requests attached.");
+    const button = within(section).getByRole("button", { name: "Attach PR" });
+    fireEvent.click(button);
+    const input = within(section).getByRole("textbox");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "not posted" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
+    expect(within(section).queryByRole("form")).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(within(section).getByRole("textbox")).toHaveValue("");
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
+  });
+
+  it("does not offer attachment when the server lacks the PR listing", async () => {
+    const { answered } = serve({ [`${TICKET}/pull-requests`]: () => [404, NOT_FOUND] });
+    renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={{ pending: false, submit: vi.fn() }}
+      />,
+    );
+    await settled(answered, `${TICKET}/pull-requests`);
+    expect(screen.queryByRole("region", { name: "Pull requests" })).not.toBeInTheDocument();
+  });
+
   it("keeps every link while status loads, then shows the state and CI GitHub showed", async () => {
     let answer: (reply: Reply) => void = () => undefined;
     serve({
@@ -221,9 +262,18 @@ describe("FactoryTicketPullRequests", () => {
         fail ? [500, { error: { message: "Database busy" } }] : linked([OPEN]),
       [`${TICKET}/pull-requests/status`]: () => [200, { object: "list", data: [] }],
     });
-    const client = renderSection();
+    const client = renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={{ pending: false, submit: vi.fn() }}
+      />,
+    );
     const [link] = await rows();
     expect(link).toHaveAttribute("href", OPEN);
+    const section = screen.getByRole("region", { name: "Pull requests" });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+    fireEvent.change(within(section).getByRole("textbox"), { target: { value: "kept draft" } });
     fail = true;
     await act(async () => {
       await client.refetchQueries({
@@ -234,6 +284,8 @@ describe("FactoryTicketPullRequests", () => {
     const [still] = await rows();
     expect(still).toHaveAttribute("href", OPEN);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(section).getByRole("textbox")).toHaveValue("kept draft");
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
   });
 
   it("pages older pull requests with their own statuses, retrying a failed page and showing a repeated link once", async () => {

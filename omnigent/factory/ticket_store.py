@@ -70,6 +70,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
+from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -589,7 +590,7 @@ class SqlAlchemyProjectTicketStore:
                 created_at=now,
                 updated_at=now,
             )
-            _keep_owner_filter(row)
+            _keep_filter_columns(session, row)
             session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
@@ -1057,7 +1058,7 @@ class SqlAlchemyProjectTicketStore:
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for name, value in changes.items():
                 setattr(row, name, value)
-            _keep_owner_filter(row)
+            _keep_filter_columns(session, row)
             _append(
                 session,
                 row,
@@ -1165,7 +1166,7 @@ class SqlAlchemyProjectTicketStore:
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
             if changed or events:
-                _keep_owner_filter(row)
+                _keep_filter_columns(session, row)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -2058,9 +2059,27 @@ def _cell(stmt: Any, project_id: str, lane: TicketFilter, stage_id: str) -> Any:
     )
 
 
-def _keep_owner_filter(row: SqlProjectTicket) -> None:
-    """Keep the owner filter aligned with the authenticated requester."""
+def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
+    """Derive filter values from current sources, preserving every encrypted label."""
+    # Import locally: assignee encoding also uses this store's id parser.
+    from omnigent.factory.assignees import assigned_identity
+
+    labels = {label["key"]: label.get("value", "") for label in row.labels}
     row.owner_id = owner_filter_id(row.requested_by)
+    row.assignee_id = assigned_identity(labels.get("assignee"))
+    kind = labels.get("kind")
+    config: dict[str, Any] = {}
+    if kind:
+        with session.no_autoflush:
+            project = session.get(
+                SqlProject,
+                (
+                    current_workspace_id() if row.workspace_id is None else row.workspace_id,
+                    row.project_id,
+                ),
+            )
+        config = project_entity(project).config if project is not None else {}
+    row.kind = kind if kind and kind in project_kinds(config) else None
 
 
 def _lock_project(session: Session, project_id: str) -> Project | None:
@@ -2312,7 +2331,7 @@ def move_locked_ticket(
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
-    _keep_owner_filter(ticket)
+    _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False

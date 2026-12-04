@@ -315,6 +315,30 @@ function factoryRequests(recorded: Recorded[]): string[] {
   return recorded.map((request) => request.path).filter((path) => FACTORY_ROUTE.test(path));
 }
 
+/**
+ * Leaves an unsent new ticket for this project and puts a draft in this window for another one,
+ * returning the drafts kept for a project.
+ */
+async function seedNewTicketDrafts() {
+  fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+    target: { value: "Add an audit log" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
+  sessionStorage.setItem(
+    `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
+    JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
+  );
+  const draftsFor = (projectId: string) =>
+    Object.keys(sessionStorage).filter(
+      (key) => key.includes("factory-tickets") && key.includes(projectId),
+    );
+  expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+  expect(draftsFor("other-project")).toHaveLength(1);
+  return draftsFor;
+}
+
 async function openTicketCard() {
   const lane = await screen.findByRole("region", { name: "Open" });
   const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
@@ -369,7 +393,7 @@ describe("Expanded Factory ticket", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     const description = within(panel).getByRole("textbox", { name: "Description" });
     fireEvent.change(description, { target: { value: "Keep unsaved edit" } });
     fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
@@ -427,7 +451,7 @@ describe("Expanded Factory ticket", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
     const description = within(panel).getByRole("textbox", { name: "Description" });
     expect(title.closest("header")).not.toBeNull();
@@ -1089,7 +1113,7 @@ describe("Factory ticket board levels", () => {
     const client = renderHome(true);
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Pending title draft" },
     });
@@ -1106,8 +1130,11 @@ describe("Factory ticket board levels", () => {
     denied = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     await within(panel).findByText("Seen on staging too.");
+    // An authoritative read refusal drops the ticket's stored drafts.
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
-      "Pending title draft",
+      "Fix the login redirect",
     );
   });
 
@@ -1142,7 +1169,7 @@ describe("Factory ticket board levels", () => {
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     const registrations = vi.mocked(watchTicketActivity).mock.calls.length;
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Pending title draft" },
     });
@@ -1183,7 +1210,7 @@ describe("Factory ticket board levels", () => {
     expect(vi.mocked(watchTicketActivity).mock.calls.length).toBe(registrations + 1);
     expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
     expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
       "Fix the login redirect",
     );
@@ -1214,11 +1241,22 @@ describe("Factory ticket board levels", () => {
     await waitFor(() => expect(reads).toBe(1));
     expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
     act(() => {
-      emitFrame({
-        type: "ticket_removed",
-        project_id: PROJECT_ID,
-        ticket_id: TICKET_ID,
+      const previousEvent = Object.getOwnPropertyDescriptor(window, "event");
+      Object.defineProperty(window, "event", {
+        configurable: true,
+        writable: true,
+        value: new MessageEvent("message"),
       });
+      try {
+        emitFrame({
+          type: "ticket_removed",
+          project_id: PROJECT_ID,
+          ticket_id: TICKET_ID,
+        });
+      } finally {
+        if (previousEvent) Object.defineProperty(window, "event", previousEvent);
+        else Reflect.deleteProperty(window, "event");
+      }
     });
     await within(panel).findByRole("alert");
     await act(async () => {
@@ -1269,7 +1307,7 @@ describe("Factory ticket board levels", () => {
     expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
     expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
     expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
-    expect(within(panel).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
     await waitFor(() =>
       expect(recorded).toContainEqual({
         method: "POST",
@@ -1328,10 +1366,11 @@ describe("Factory ticket board levels", () => {
     renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
-    // The ticket's first listing has no pull requests, so it shows no section.
+    // Editors can attach a PR even before any links arrive.
     await waitFor(() => expect(listingReads).toBe(1));
-    await act(async () => {});
-    expect(within(panel).queryByRole("region", { name: "Pull requests" })).toBeNull();
+    const emptySection = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(within(emptySection).getByRole("button", { name: "Attach PR" })).toBeEnabled();
+    expect(within(emptySection).queryByRole("link")).toBeNull();
     // The agent's output arrives live; its pull request shows without reopening the ticket.
     linked = true;
     act(() =>
@@ -1343,10 +1382,9 @@ describe("Factory ticket board levels", () => {
       }),
     );
     const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
-    expect(within(pullRequests).getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
-      "href",
-      pullRequest,
-    );
+    expect(
+      await within(pullRequests).findByRole("link", { name: /example\/repo #7/ }),
+    ).toHaveAttribute("href", pullRequest);
   });
 
   it.each([
@@ -1532,22 +1570,7 @@ describe("Factory ticket board levels", () => {
           : undefined,
     });
     const client = renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-      target: { value: "Add an audit log" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    // A draft this window keeps for another project.
-    const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
-    sessionStorage.setItem(
-      `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
-      JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
-    );
-    const draftsFor = (projectId: string) =>
-      Object.keys(sessionStorage).filter(
-        (key) => key.includes("factory-tickets") && key.includes(projectId),
-      );
-    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+    const draftsFor = await seedNewTicketDrafts();
     refused = true;
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
     await waitFor(() =>
@@ -1715,7 +1738,7 @@ describe("Factory ticket board levels", () => {
     expect(await within(panel).findByRole("alert")).toHaveTextContent(
       "You can't do this: This needs Editor access to the project",
     );
-    fireEvent.click(within(panel).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Keep my edit" },
     });
@@ -1913,10 +1936,10 @@ describe("Factory board cursor and draft handling", () => {
     renderHome(true);
     const panel = await openTicketCard();
     expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
-    expect(within(panel).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
     unavailable = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
-    expect(await within(panel).findByRole("button", { name: "Edit" })).toBeEnabled();
+    expect(await within(panel).findByRole("button", { name: "Edit description" })).toBeEnabled();
     expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Open");
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBeInTheDocument();
     expect(
@@ -2037,7 +2060,7 @@ describe("Factory board cursor and draft handling", () => {
     });
     renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     expect(within(panel).getByRole("textbox", { name: "Title" }).closest("header")).not.toBeNull();
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Keep my title draft" },
@@ -2054,11 +2077,13 @@ describe("Factory board cursor and draft handling", () => {
     save.focus();
     fireEvent.click(save);
     await waitFor(() => expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull());
-    await waitFor(() => expect(within(panel).getByRole("button", { name: "Edit" })).toHaveFocus());
+    await waitFor(() =>
+      expect(within(panel).getByRole("button", { name: "Edit description" })).toHaveFocus(),
+    );
     expect(recorded).toContainEqual({
       method: "PATCH",
       path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-      body: { title: "Keep my title draft", description: "It loops after sign-in." },
+      body: { title: "Keep my title draft" },
     });
     expect(
       await within(panel).findByRole("heading", { name: "Keep my title draft" }),
@@ -2264,22 +2289,7 @@ describe("Factory board background refresh", () => {
     });
     const client = renderHome(true, undefined, { client: new QueryClient() });
     await openTicketCard();
-    // An unsent new ticket for this project, and a draft this window keeps for another.
-    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-      target: { value: "Add an audit log" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
-    sessionStorage.setItem(
-      `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
-      JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
-    );
-    const draftsFor = (projectId: string) =>
-      Object.keys(sessionStorage).filter(
-        (key) => key.includes("factory-tickets") && key.includes(projectId),
-      );
-    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+    const draftsFor = await seedNewTicketDrafts();
     denied = true;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
