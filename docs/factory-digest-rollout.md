@@ -34,6 +34,13 @@ Do not enable the writer during a rolling upgrade that still has readers below
 this floor. The writing process's own serializer version is not sufficient.
 These instructions authorize no deployment or production change.
 
+## Reservation expiry
+
+A frozen reservation expires 24 hours after its oldest member was written. All
+members settle together, so atomic settlement shortens younger members' retry
+windows by less than 15 seconds for human activity and less than 180 seconds for
+background activity. This is the existing tradeoff for keeping settlement atomic.
+
 ## Rollback while manifests exist
 
 The normal supported rollback target is a release at or above the reader floor.

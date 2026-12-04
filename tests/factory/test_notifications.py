@@ -1016,7 +1016,7 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
-    monkeypatch.setattr(notifications, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
     responder = board.session(project)
@@ -1051,7 +1051,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     try:
         if recovery == "idle":
             receiver.start(turn_end_enabled=lambda: True)
-            await scanned.wait()
+            await asyncio.wait_for(scanned.wait(), 2)
         board.comment(project, ticket, "Please continue")
         assert await writer.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
@@ -1059,7 +1059,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         allow_recovery.set()
         if recovery == "startup":
             receiver.start(turn_end_enabled=lambda: True)
-        await delivered.wait()
+        await asyncio.wait_for(delivered.wait(), 2)
         assert other.sent.to() == [responder]
     finally:
         await receiver.stop()
