@@ -118,6 +118,24 @@ export function mergeSubAgentPullRequests(
 }
 
 /**
+ * The sub-agent whose link alone puts `prUrl` in the session's list, or null where the session
+ * links it itself or no sub-agent does. URLs match in any case and with a trailing slash.
+ *
+ * @param sources - The merge's sources, keyed by association URL.
+ * @param prUrl - The PR the view shows, e.g. `"https://github.com/acme/app/pull/7"`.
+ */
+export function subAgentLinkingPullRequest(
+  sources: ReadonlyMap<string, PullRequestSessionSource> | undefined,
+  prUrl: string,
+): SourceSession | null {
+  const wanted = canonicalPullRequestUrl(prUrl);
+  for (const [url, source] of sources ?? []) {
+    if (canonicalPullRequestUrl(url) === wanted) return source.session;
+  }
+  return null;
+}
+
+/**
  * A limiter that runs at most `limit` tasks at once. A queued task whose signal aborts leaves the
  * queue without starting, so a list that goes away stops its queued reads.
  *

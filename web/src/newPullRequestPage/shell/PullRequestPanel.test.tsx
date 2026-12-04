@@ -6021,7 +6021,7 @@ describe("pull request list", () => {
       return release;
     }
 
-    it("shows the loading state, then the details, when a sub-agent links it", async () => {
+    it("shows the loading state, then which sub-agent linked it, when only a sub-agent does", async () => {
       pageV2.set(true);
       const { prs, livePrFor } = linkThree();
       state.stored.conv_1 = prs.filter((pr) => pr.url !== OPEN);
@@ -6038,7 +6038,15 @@ describe("pull request list", () => {
         expect(screen.queryByText("Loading pull requests…")).not.toBeInTheDocument(),
       );
       expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
-      expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+      // This session's host won't read a PR it doesn't link, so the panel points to the sub-agent.
+      const pointer = screen.getByRole("status");
+      expect(pointer).toHaveTextContent("auth linked this pull request.");
+      expect(within(pointer).getByRole("button", { name: "Open auth" })).toBeInTheDocument();
+      expect(within(pointer).getByRole("link", { name: "Open on GitHub" })).toHaveAttribute(
+        "href",
+        OPEN,
+      );
+      expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     });
 
     it("shows loading, then not linked, once the tree is known and no sub-agent links it", async () => {

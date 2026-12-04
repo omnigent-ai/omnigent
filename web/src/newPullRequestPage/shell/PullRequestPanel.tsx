@@ -30,6 +30,7 @@ import {
   sessionPullRequestReads,
 } from "@/lib/pullRequestRecord";
 import { removalIncludes, removalPendingReason } from "@/pullRequestList/removalProgress";
+import { subAgentLinkingPullRequest } from "@/pullRequestList/subAgentPullRequests";
 import { listRemovalOf, unlinkPlan } from "@/pullRequestList/subAgentRemoval";
 import { useOwnsSessionTree } from "@/pullRequestList/useOwnsSessionTree";
 import { toast } from "sonner";
@@ -395,7 +396,10 @@ import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
-import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
+import {
+  SessionFreePullRequestState,
+  subAgentPullRequestTitle,
+} from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
 // Upstream's pull request page imports these from the panel.
@@ -1972,6 +1976,14 @@ export function PullRequestPanel({
   const openable = subAgentView?.merge.prs ?? cachedSubAgents?.prs ?? linked;
   // Resolving: the PR's sub-agent reads haven't answered, so it is neither linked nor unlinked yet.
   const openResolving = openNeeded && !!subAgentView && !subAgentView.settled;
+  // A PR only a sub-agent links: this session's host won't read it, so the panel points there.
+  const linkingSubAgent =
+    pageV2 && selected
+      ? subAgentLinkingPullRequest(
+          subAgentView?.merge.sources ?? cachedSubAgents?.sources,
+          selected,
+        )
+      : null;
   const associations: Associations | undefined =
     linked === undefined
       ? live
@@ -2619,6 +2631,12 @@ export function PullRequestPanel({
               <span>You need edit access to link pull requests to this session.</span>
             )}
           </PanelMessage>
+        ) : !showsList && linkingSubAgent && selected ? (
+          <SessionFreePullRequestState
+            linkingSession={linkingSubAgent}
+            title={subAgentPullRequestTitle(linkingSubAgent)}
+            githubUrl={selected}
+          />
         ) : showsList ? (
           <PullRequestListLayout
             conversationId={conversationId}

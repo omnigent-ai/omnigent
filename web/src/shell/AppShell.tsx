@@ -623,6 +623,11 @@ function AppShellImpl() {
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
+  // Opens a session on its own page, such as a pull request's sub-agent from a list.
+  const openSessionPage = useCallback(
+    (sessionId: string) => navigateTo(rebasePath(`/c/${encodeURIComponent(sessionId)}`)),
+    [navigateTo, rebasePath],
+  );
   const serverInfo = useServerInfo();
   const canvasMode =
     extensionId === undefined &&
@@ -3577,6 +3582,7 @@ function AppShellImpl() {
         filePath: selectedFilePath,
       }}
       fileViewer={fileViewerContextValue}
+      openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}

@@ -7,6 +7,7 @@ import {
   alsoInNote,
   createConcurrencyLimit,
   mergeSubAgentPullRequests,
+  subAgentLinkingPullRequest,
   type SubAgentPullRequestLinks,
 } from "./subAgentPullRequests";
 
@@ -114,6 +115,30 @@ describe("mergeSubAgentPullRequests", () => {
       [member("child-a", 1, [pr(3, { url: "https://GitHub.com/acme/app/pull/3/" })])],
     );
     expect(prs).toHaveLength(1);
+  });
+});
+
+describe("subAgentLinkingPullRequest", () => {
+  const { sources } = mergeSubAgentPullRequests(
+    [pr(1)],
+    [member("child-a", 1, [pr(1), pr(2)], "Auth fix")],
+  );
+
+  it("names the sub-agent whose link alone lists the PR, by any spelling of its URL", () => {
+    expect(subAgentLinkingPullRequest(sources, pr(2).url)).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
+    expect(subAgentLinkingPullRequest(sources, "https://GitHub.com/acme/app/pull/2/")).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
+  });
+
+  it("names none for a PR the session links too, one nobody lists, or with no sources yet", () => {
+    expect(subAgentLinkingPullRequest(sources, pr(1).url)).toBeNull();
+    expect(subAgentLinkingPullRequest(sources, pr(9).url)).toBeNull();
+    expect(subAgentLinkingPullRequest(undefined, pr(2).url)).toBeNull();
   });
 });
 
