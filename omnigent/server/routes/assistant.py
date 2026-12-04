@@ -207,12 +207,13 @@ def create_assistant_router(
         )
 
     def _needs_you_count(
-        user_id: str | None, factory: Any, assistant_mail: Any = None, owner: str | None = None
+        user_id: str | None, owner: str, factory: Any, assistant_mail: Any = None
     ) -> int:
         if project_store is None or ticket_store is None:
             return 0
         page = owner_needs_you(
             user_id,
+            owner=owner,
             project_store=project_store,
             ticket_store=ticket_store,
             conversation_store=conversations,
@@ -221,7 +222,6 @@ def create_assistant_router(
             limit=NEEDS_YOU_LIMIT_DEFAULT,
             now=now_epoch(),
             assistant_mail=assistant_mail,
-            assistant_owner=owner,
         )
         return len(page.items)
 
@@ -265,10 +265,10 @@ def create_assistant_router(
         needs_you_count = await asyncio.to_thread(
             _needs_you_count,
             user_id,
+            owner,
             getattr(request.app.state, "factory", None),
             # The mailbox's items count too: due reminders and "Otto couldn't be reached".
             getattr(getattr(request.app.state, "assistant_mailbox", None), "store", None),
-            owner,
         )
         if start.session_id is None:
             state: OttoState = "offline" if start.offline_reason is not None else "starting"

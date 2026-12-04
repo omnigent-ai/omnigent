@@ -177,7 +177,7 @@ def create_assistant_workspace_router(
         request: Request,
         limit: int = Query(default=NEEDS_YOU_LIMIT_DEFAULT, ge=1, le=NEEDS_YOU_LIMIT_MAX),
     ) -> dict[str, Any]:
-        user_id, _, _ = await agent_assistant(
+        user_id, owner, _ = await agent_assistant(
             request,
             "Reading Needs you",
             auth_provider=auth_provider,
@@ -187,6 +187,7 @@ def create_assistant_workspace_router(
         page = await asyncio.to_thread(
             owner_needs_you,
             user_id,
+            owner=owner,
             project_store=project_store,
             ticket_store=ticket_store,
             conversation_store=conversations,

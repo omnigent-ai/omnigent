@@ -27,6 +27,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.assistant_settings import MAX_FLAGS, MAX_SNOOZES
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import _assistant_authority
 from omnigent.server.routes._assistant_authority import assistant_feature_gate
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -726,10 +727,7 @@ async def test_a_flag_on_a_shared_project_leaves_needs_you_when_the_share_is_rem
 async def test_otto_routes_answer_404_while_its_feature_flag_is_off(
     workspace: Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class _Feature:
-        ASSISTANT = "assistant"
-
-    monkeypatch.setattr(_assistant_authority, "Feature", _Feature)
+    monkeypatch.setattr(workspace.app.state, "feature_flags", resolve_feature_flags({}))
 
     response = await workspace.client.get(SETTINGS_PATH, headers=_as(ALICE))
 

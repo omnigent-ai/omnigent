@@ -47,6 +47,7 @@ def create_needs_you_router(
         page = await asyncio.to_thread(
             owner_needs_you,
             user_id,
+            owner=assistant_owner_id(auth_provider, user_id),
             project_store=project_store,
             ticket_store=ticket_store,
             conversation_store=conversation_store,
@@ -57,7 +58,6 @@ def create_needs_you_router(
             assistant_mail=getattr(
                 getattr(request.app.state, "assistant_mailbox", None), "store", None
             ),
-            assistant_owner=assistant_owner_id(auth_provider, user_id),
         )
         return page.view()
 

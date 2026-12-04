@@ -18,7 +18,6 @@ from omnigent.server.assistant_settings import (
     MAX_SNOOZES,
     flag_id,
     flags_of,
-    owner_key,
     snoozes_of,
 )
 from omnigent.server.auth import LEVEL_READ
@@ -67,6 +66,7 @@ def _hide_snoozed(
 def owner_needs_you(
     user_id: str | None,
     *,
+    owner: str,
     project_store: ProjectStore,
     ticket_store: ProjectTicketStore,
     conversation_store: ConversationStore,
@@ -75,11 +75,10 @@ def owner_needs_you(
     limit: int,
     now: int,
     assistant_mail: AssistantMailStore | None = None,
-    assistant_owner: str | None = None,
 ) -> NeedsYouPage:
     """The person's Needs you list: the sources, with their flags and mailbox items, minus
-    what they snoozed."""
-    settings = profiles.get_settings(owner_key(user_id)) if profiles is not None else {}
+    what they snoozed. *owner* is canonical and keys both the settings and the mailbox."""
+    settings = profiles.get_settings(owner) if profiles is not None else {}
     page = read_needs_you(
         user_id,
         project_store=project_store,
@@ -88,7 +87,7 @@ def owner_needs_you(
         factory=factory,
         limit=NEEDS_YOU_LIMIT_MAX,
         assistant_mail=assistant_mail,
-        assistant_owner=assistant_owner,
+        assistant_owner=owner,
         flags=flagged_refs(settings),
     )
     return _hide_snoozed(page, snoozes_of(settings), now, limit)

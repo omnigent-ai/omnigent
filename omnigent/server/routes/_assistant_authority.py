@@ -13,7 +13,11 @@ from typing import Any
 from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.assistant_sessions import AssistantSessions, assistant_sessions
+from omnigent.server.assistant_sessions import (
+    AssistantSessions,
+    assistant_owner_id,
+    assistant_sessions,
+)
 from omnigent.server.assistant_settings import owner_key
 from omnigent.server.auth import AuthProvider
 from omnigent.server.feature_flags import Feature
@@ -24,13 +28,9 @@ from omnigent.stores import ConversationStore, PermissionStore
 
 
 def assistant_feature_enabled(app: Any) -> bool:
-    """Whether Otto's routes are on. The flag is looked up by name: a base without it leaves
-    them open, as the base's own ``GET /v1/assistant`` is."""
-    feature = getattr(Feature, "ASSISTANT", None)
-    if feature is None:
-        return True
+    """Whether Otto's routes are on: the ``assistant`` feature flag, off by default."""
     features = getattr(app.state, "feature_flags", None)
-    return features is not None and features.enabled(feature)
+    return features is not None and features.enabled(Feature.ASSISTANT)
 
 
 def assistant_feature_gate(request: Request) -> None:
@@ -50,7 +50,7 @@ def person_owner(request: Request, auth_provider: AuthProvider | None) -> tuple[
             code=ErrorCode.FORBIDDEN,
         )
     user_id = require_user(request, auth_provider)
-    return user_id, owner_key(user_id)
+    return user_id, assistant_owner_id(auth_provider, user_id)
 
 
 async def agent_assistant(
@@ -68,13 +68,15 @@ async def agent_assistant(
     :raises OmnigentError: ``FORBIDDEN`` when the caller isn't Otto acting for its owner.
     """
     user_id = require_user(request, auth_provider)
-    owner = owner_key(user_id)
+    # Otto's profile, label and settings use the canonical owner; the runner check
+    # compares the session's own owner grant, so it takes the caller's id as given.
+    owner = assistant_owner_id(auth_provider, user_id)
     sessions: AssistantSessions = assistant_sessions(request.app)
     source = await asyncio.to_thread(
         require_agent_origin,
         request,
         action=action,
-        owner=owner,
+        owner=owner_key(user_id),
         auth_provider=auth_provider,
         conversation_store=conversations,
         permission_store=permissions,
