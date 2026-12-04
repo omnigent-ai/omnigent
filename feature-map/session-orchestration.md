@@ -10,8 +10,11 @@ MCP independent creation.
 
 ## Sub-features
 
-- `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
-  allowed and their readers see the message. Normal queue/steering applies.
+- `message`: sender without edit-level sharing; the destination is the
+  caller's own session or one they hold edit-level access to — a direct grant
+  on the destination's root, inherited by its children and held on a side chat
+  itself, while public grants do not count. Shared destinations are allowed
+  and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
   The destination's Chat drops that line from the user bubble and shows "From
   @<sender>" as a session pill that opens the sender; the agent still receives
@@ -197,7 +200,8 @@ MCP independent creation.
   `::test_the_tool_archives_sub_agents_in_any_of_the_owners_trees`
   and the browser journeys in
   `tests/e2e_ui/sessions/test_agent_files_sessions_into_projects.py`.
-- `refusal`: disabled orchestration, another owner, edit-shared sender or wrong runner binding
+- `refusal`: disabled orchestration, a destination the caller neither owns
+  nor can edit, edit-shared sender or wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without
   falling back to ordinary creation. Timeouts, 408/429/5xx responses and invalid
   acknowledgements are uncertain and must not auto-retry. After uncertain

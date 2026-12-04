@@ -61,8 +61,15 @@ def require_owned_session(
     private: bool = False,
     allow_inactive: bool = False,
     label_keys: tuple[str, ...] | None = None,
+    min_level: int = LEVEL_OWNER,
 ) -> Conversation:
-    """Resolve actual ownership and inherited sharing, without administrator bypass."""
+    """Resolve a direct grant on a session and its root, without administrator bypass.
+
+    The caller needs at least ``min_level`` on the root the session belongs
+    to; children inherit the root's grant. Other users' grants, public grants
+    and project access do not count. Ownership stays the default: only a
+    destination check passes a lower level.
+    """
     if label_keys is not None:
         label_keys = tuple(
             dict.fromkeys(
@@ -93,7 +100,7 @@ def require_owned_session(
             current = get(current.parent_conversation_id)
             continue
         grant = permissions.get(user_id, current.id)
-        if grant is None or grant.level != LEVEL_OWNER:
+        if grant is None or grant.level < min_level:
             break
         if private:
             # Child access comes from the root. Read-only viewers, including the
@@ -209,7 +216,11 @@ def require_orchestration_source(
     *,
     target_id: str | None = None,
 ) -> Conversation:
-    """Check the bound runner, private sender and optional same-owner destination."""
+    """Check the bound runner, private sender and optional destination.
+
+    The destination accepts the caller's own session or one they can edit;
+    the sender stays private, owned and bound to its runner.
+    """
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
         raise OmnigentError("Session orchestration is disabled", code=ErrorCode.FORBIDDEN)
     if target_id is not None and not peer_session_messaging_enabled(
@@ -220,7 +231,9 @@ def require_orchestration_source(
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     source = require_private_bound_source(request, user_id, conversations, permissions)
     if target_id is not None:
-        target = require_owned_session(target_id, user_id, conversations, permissions)
+        target = require_owned_session(
+            target_id, user_id, conversations, permissions, min_level=LEVEL_EDIT
+        )
         if source.id == target.id:
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
     return source
