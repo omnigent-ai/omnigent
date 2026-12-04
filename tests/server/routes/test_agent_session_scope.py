@@ -14,10 +14,16 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from starlette.requests import HTTPConnection
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.agent_session_scope import AgentSessionScope
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import AgentSessionScope, FiledOrigin
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import _agent_origin
@@ -848,8 +854,12 @@ async def test_with_factory_on_an_agent_whose_session_does_not_verify_reaches_no
 
 
 @pytest.mark.parametrize(
-    "headers",
-    [{RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}, {ORCHESTRATION_SOURCE_HEADER: "session"}],
+    "headers,status",
+    [
+        ({RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}, 200),
+        # Changed: a malformed source with no usable token now refuses projects, as Factory on.
+        ({ORCHESTRATION_SOURCE_HEADER: "session"}, 403),
+    ],
     ids=["unbound_token", "malformed_source"],
 )
 async def test_with_factory_off_an_agent_whose_session_does_not_verify_keeps_its_reach(
@@ -857,8 +867,12 @@ async def test_with_factory_off_an_agent_whose_session_does_not_verify_keeps_its
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     headers: dict[str, str],
+    status: int,
 ) -> None:
-    """Factory off takes the header-based origin, and an agent with none is left as it was."""
+    """Factory off: a token that binds no session is left as it was, as a token-only call is.
+
+    A source that doesn't verify, with no usable token, refuses projects as Factory on does.
+    """
     _set_factory(multi_user_app, False)
     client = multi_user_client
     own = await _project_id(client, "Own")
@@ -868,7 +882,225 @@ async def test_with_factory_off_an_agent_whose_session_does_not_verify_keeps_its
         response = await client.get(
             f"/v1/projects/{project_id}", headers={**_as_user(ALICE), **headers}
         )
-        assert response.status_code == 200, (project_id, response.text)
+        assert response.status_code == status, (project_id, response.text)
+
+
+def _connection(app: FastAPI, headers: dict[str, str]) -> HTTPConnection:
+    """A request connection carrying *headers*, for calling the scope directly."""
+    raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
+    return HTTPConnection(
+        {"type": "http", "app": app, "headers": raw, "client": None, "path": "/"}
+    )
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_filed_agents_probes_answer_alike_for_matching_mismatched_and_missing_sources(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """The agent runs in a session filed in Own, bound to its runner. A source header naming an
+    unfiled session Alice owns, unbound or bound to another runner, gets what the header-less call
+    gets. The six probes are refused alike with Factory on and off."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_id = store.get_conversation(alice["other_session"]).agent_id
+    other = store.get_conversation(alice["other_session"]).project_id
+    other_runner = _session(db_uri, agent_id)
+    assert store.set_runner_id(other_runner, token_bound_runner_id("another-runner-token")) is True
+    sources = {
+        "matching": alice["agent"],
+        "mismatched_unbound": {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]},
+        "mismatched_other_runner": {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: other_runner},
+        "missing": _token_only(alice["agent"]),
+    }
+    probes = (
+        ("project_read", "GET", f"/v1/projects/{other}", None, 403),
+        ("fork_other_project", "POST", f"/v1/sessions/{alice['other_session']}/fork", {}, 404),
+        ("session_read_other_project", "GET", f"/v1/sessions/{alice['other_session']}", None, 404),
+        (
+            "move_own_into_other",
+            "PATCH",
+            f"/v1/sessions/{alice['own_session']}",
+            {"project_id": other},
+            403,
+        ),
+        ("project_rename", "PATCH", f"/v1/projects/{other}", {"name": "Renamed"}, 403),
+        (
+            "create_in_other",
+            "POST",
+            "/v1/sessions",
+            {"agent_id": agent_id, "project_id": other},
+            403,
+        ),
+    )
+    observed: dict[tuple[str, str], int] = {}
+    for label, headers in sources.items():
+        for name, method, path, body, _ in probes:
+            response = await client.request(method, path, json=body, headers=headers)
+            observed[(label, name)] = response.status_code
+    # With Factory on, an unverified source hides the filed session it names, so the move of
+    # that session is a 404 as the session routes give; with Factory off it's the project's 403.
+    unverified_move = 404 if factory else 403
+    expected = {
+        (label, name): unverified_move
+        if name == "move_own_into_other" and label.startswith("mismatched")
+        else status
+        for label in sources
+        for name, _, _, _, status in probes
+    }
+    assert observed == expected
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+@pytest.mark.parametrize("source", ["bound_source_no_token", "malformed_source", "unbound_token"])
+async def test_a_source_that_does_not_verify_without_a_usable_token_reaches_no_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+    source: str,
+) -> None:
+    """With no runner token whose sessions could stand in, an unverified source gets what an
+    unverified origin gets with Factory on: no project and no filed session. Unfiled sessions
+    stay readable."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_id = store.get_conversation(alice["other_session"]).agent_id
+    own = store.get_conversation(alice["own_session"]).project_id
+    other = store.get_conversation(alice["other_session"]).project_id
+    headers = {
+        "bound_source_no_token": {
+            **_as_user(ALICE),
+            ORCHESTRATION_SOURCE_HEADER: alice["agent"][ORCHESTRATION_SOURCE_HEADER],
+        },
+        "malformed_source": {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: "session"},
+        "unbound_token": {
+            **_as_user(ALICE),
+            ORCHESTRATION_SOURCE_HEADER: alice["unfiled"],
+            RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token",
+        },
+    }[source]
+
+    for project_id in (own, other):
+        refused = await client.get(f"/v1/projects/{project_id}", headers=headers)
+        assert refused.status_code == 403, (project_id, refused.text)
+        assert "could not be verified" in refused.text
+    hidden = await client.get(f"/v1/sessions/{alice['other_session']}", headers=headers)
+    assert hidden.status_code == 404, hidden.text
+    unfiled = await client.get(f"/v1/sessions/{alice['unfiled']}", headers=headers)
+    if factory and source == "malformed_source":
+        # With Factory on the store looks the malformed id up itself, and its failure is a 404.
+        assert unfiled.status_code == 404, unfiled.text
+        assert (await client.get(_LIST, headers=headers)).status_code == 404
+    else:
+        assert unfiled.status_code == 200, unfiled.text
+        listed = _listed(await client.get(_LIST, headers=headers))
+        assert alice["unfiled"] in listed
+        assert not {alice["own_session"], alice["other_session"]} & listed
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "project_id": other}, headers=headers
+    )
+    # A malformed source fails the Factory-on lookup as a 404, as the reads above do.
+    expected_create = 404 if factory and source == "malformed_source" else 403
+    assert created.status_code == expected_create, created.text
+
+
+async def test_filed_origin_is_the_named_source_when_it_verifies_and_the_runner_otherwise(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    _set_factory(multi_user_app, False)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    scope: AgentSessionScope = multi_user_app.state.agent_session_scope
+    own = store.get_conversation(alice["own_session"]).project_id
+    filed = FiledOrigin(frozenset({alice["agent"][ORCHESTRATION_SOURCE_HEADER]}), frozenset({own}))
+
+    def origin(headers: dict[str, str]) -> FiledOrigin | None:
+        return scope.filed_origin(_connection(multi_user_app, headers))
+
+    assert origin(alice["agent"]) == filed
+    assert origin(_token_only(alice["agent"])) == filed
+    assert origin({**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}) == filed
+    assert origin(_as_user(ALICE)) is None
+    assert origin({**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}) == (
+        FiledOrigin(frozenset(), frozenset(), unverified=True)
+    )
+    # A runner whose only session is unfiled is unfiled, as a call without the header is.
+    unfiled_token = "unfiled-runner-token"
+    assert store.set_runner_id(alice["unfiled"], token_bound_runner_id(unfiled_token)) is True
+    unfiled_runner = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: unfiled_token}
+    assert origin(unfiled_runner) is None
+    assert origin({**unfiled_runner, ORCHESTRATION_SOURCE_HEADER: alice["other_session"]}) is None
+
+
+async def test_an_unverified_source_schedules_files_and_moves_nothing_with_factory_off(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """With no usable token, a source that doesn't verify can't schedule, file or move into a
+    project. A filed session it names is hidden, and an unfiled one is refused as unverified."""
+    _set_factory(multi_user_app, False)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    scope: AgentSessionScope = multi_user_app.state.agent_session_scope
+    own = store.get_conversation(alice["own_session"]).project_id
+    other = store.get_conversation(alice["other_session"]).project_id
+    unverified = _connection(
+        multi_user_app,
+        {
+            **_as_user(ALICE),
+            ORCHESTRATION_SOURCE_HEADER: alice["agent"][ORCHESTRATION_SOURCE_HEADER],
+        },
+    )
+    mismatched = _connection(
+        multi_user_app, {**alice["agent"], ORCHESTRATION_SOURCE_HEADER: alice["unfiled"]}
+    )
+
+    unverified_refusals = [
+        (scope.refuse_factory_off_automation, (unverified, None, None)),
+        (scope.refuse_factory_off_automation, (unverified, alice["unfiled"], None)),
+        (scope.refuse_factory_off_automation, (unverified, None, own)),
+        (scope.refuse_factory_off_create, (unverified, None, other)),
+        (scope.refuse_factory_off_move, (unverified, alice["unfiled"], {"project_id": other})),
+        (scope.refuse_factory_off_move, (unverified, alice["other_session"], {"project_id": own})),
+        (
+            scope.refuse_factory_off_move,
+            (unverified, alice["other_session"], {"nest_source_id": alice["unfiled"]}),
+        ),
+    ]
+    for call, args in unverified_refusals:
+        refused = _refusal(call, *args)
+        assert refused.code == ErrorCode.FORBIDDEN, (call, args)
+        assert "could not be verified" in str(refused), (call, args)
+    hidden = _refusal(
+        scope.refuse_factory_off_automation, unverified, alice["other_session"], None
+    )
+    assert hidden.code == ErrorCode.NOT_FOUND
+    # An unfiled create under no project is still the person's, as an unfiled agent's is.
+    assert scope.refuse_factory_off_create(unverified, None, None) is None
+
+    # The verified agent schedules into its own project, and the mismatched header gets no more.
+    verified = _connection(multi_user_app, alice["agent"])
+    assert scope.refuse_factory_off_automation(verified, None, own) is None
+    other_project = _refusal(scope.refuse_factory_off_automation, mismatched, None, other)
+    assert other_project.code == ErrorCode.FORBIDDEN
+    assert "filed in" in str(other_project)
+
+
+def _refusal(call: Any, *args: Any) -> OmnigentError:
+    """The error *call* raises for *args*; the test fails if it doesn't raise."""
+    with pytest.raises(OmnigentError) as raised:
+        call(*args)
+    return raised.value
 
 
 def _filed_in(db_uri: str, session_id: str) -> str | None:

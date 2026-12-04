@@ -22,7 +22,9 @@ With Factory off, a filed agent (one whose session, or the session that started 
 project) can't create a session in another project or under a session there, nor move or nest
 a session into another project, nor move one that lives in another project. It also can't fork
 a session filed in another project, and its scheduled tasks must name its own project or a
-session there. An unfiled agent is unchanged.
+session there. An unfiled agent is unchanged. A named source session that doesn't verify (see
+``resolve_agent_origin``) confines the call as its runner token's sessions do. With no such
+sessions, the call reaches no project and no filed session.
 """
 
 from __future__ import annotations
@@ -84,6 +86,19 @@ class AgentSource:
     assistant_owner: str | None = None
 
 
+@dataclass(frozen=True)
+class FiledOrigin:
+    """A filed agent call's verified sessions and the projects they're filed in, Factory off.
+
+    ``unverified`` marks a named source that didn't verify and had no runner-token sessions
+    to stand in for it: the call reaches no project and no filed session.
+    """
+
+    session_ids: frozenset[str]
+    projects: frozenset[str]
+    unverified: bool = False
+
+
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
     return is_agent_connection(connection) and factory_enabled(connection.app.state.feature_flags)
@@ -130,53 +145,37 @@ def _filed_project(conversations: ConversationStore, session: Any) -> str | None
     return None
 
 
-def _calling_sessions(connection: HTTPConnection, conversations: ConversationStore) -> list[Any]:
-    """The agent session a call names, else the sessions bound to its runner token."""
-    named = _conversation(conversations, connection.headers.get(ORCHESTRATION_SOURCE_HEADER))
-    if named is not None:
-        return [named]
+def _runner_token_sessions(
+    connection: HTTPConnection, conversations: ConversationStore
+) -> list[Any]:
+    """The sessions bound to the call's runner token; none without a token."""
     token = connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
     if not token:
         return []
     return list(conversations.list_conversations_by_runner_id(token_bound_runner_id(token)))
 
 
-def agent_source(
-    connection: HTTPConnection, conversations: ConversationStore
-) -> tuple[frozenset[str], frozenset[str]] | None:
-    """The calling agent's sessions and their projects; ``None`` for a person or non-project agent.
-
-    A call without a source header that carries a runner token counts as every session
-    bound to that runner, so leaving the header off reaches no further.
-    """
-    sessions = _calling_sessions(connection, conversations)
-    projects = {
-        project for session in sessions if (project := _filed_project(conversations, session))
-    }
-    if not projects:
-        return None
-    return frozenset(session.id for session in sessions), frozenset(projects)
-
-
 def hidden_from_agent(
     conversations: ConversationStore,
     target: Any,
-    source: tuple[frozenset[str], frozenset[str]],
+    origin: FiledOrigin,
 ) -> bool:
-    """Whether *target* is filed in another project and wasn't started by the calling agent."""
-    source_ids, source_projects = source
-    if target.project_id in source_projects:
+    """Whether *target* is filed in another project and wasn't started by the calling agent.
+
+    An unverified origin has no sessions or projects, so every filed target is hidden.
+    """
+    if target.project_id in origin.projects:
         return False
     lineage = _lineage(conversations, target)
     project = _filed_project(conversations, target)
-    if not project or project in source_projects:
+    if not project or project in origin.projects:
         return False
-    started_by_source = any(
-        item.id in source_ids
-        or (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) in source_ids
+    started_by_origin = any(
+        item.id in origin.session_ids
+        or (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) in origin.session_ids
         for item in lineage
     )
-    return not started_by_source
+    return not started_by_origin
 
 
 def _cross_project_by_design(connection: HTTPConnection) -> bool:
@@ -228,34 +227,6 @@ def _unfiled_automation_refusal() -> OmnigentError:
         "An agent's scheduled task must name its project or a session in it",
         code=ErrorCode.FORBIDDEN,
     )
-
-
-def agent_session_scope(conversations: ConversationStore):
-    """Refuse an agent's reach into another project's session while Factory is off."""
-
-    def refused(connection: HTTPConnection, session_id: str) -> bool:
-        source = agent_source(connection, conversations)
-        if source is None:
-            return False
-        target = _conversation(conversations, session_id)
-        return target is not None and hidden_from_agent(conversations, target, source)
-
-    async def refuse_other_project_session(connection: HTTPConnection) -> None:
-        # ``source_id`` is the session a fork copies.
-        session_id = connection.path_params.get("session_id") or connection.path_params.get(
-            "source_id"
-        )
-        if not isinstance(session_id, str):
-            return
-        if not is_agent_connection(connection):
-            return
-        if connection.scope.get("method") == "POST" and connection.url.path.endswith("/events"):
-            # Session messages keep their own same-owner rule.
-            return
-        if await asyncio.to_thread(refused, connection, session_id):
-            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-
-    return refuse_other_project_session
 
 
 class AgentSessionScope:
@@ -359,23 +330,71 @@ class AgentSessionScope:
             return None
         return AgentSource(tuple(filed))
 
+    def _named_session(self, connection: HTTPConnection) -> Any | None:
+        """The session a named source header verifies to, or ``None``."""
+        if _source_header_malformed(connection):
+            return None
+        origin = resolve_agent_origin(
+            connection,
+            owner=self._owner(connection),
+            auth_provider=self._auth_provider,
+            conversation_store=self._conversations,
+            permission_store=self._permission_store,
+        )
+        if origin.missing is not None or origin.overflow or len(origin.session_ids) != 1:
+            return None
+        (session_id,) = origin.session_ids
+        return self._get(session_id, {})
+
+    def filed_origin(self, connection: HTTPConnection) -> FiledOrigin | None:
+        """The verified origin of an agent call, and the projects its sessions are filed in.
+
+        ``None`` for a person or an unfiled agent, which nothing restricts. A named source
+        session counts only when :func:`resolve_agent_origin` verifies it, as with Factory on.
+        One that doesn't verify stands for nothing: the call then has the reach of its runner
+        token's sessions, as if the header were left off. With no such sessions it's
+        unverified. Without a source header, the runner token's sessions count, as before.
+        """
+        if not is_agent_connection(connection):
+            return None
+        if ORCHESTRATION_SOURCE_HEADER in connection.headers:
+            named = self._named_session(connection)
+            if named is not None:
+                sessions = [named]
+            else:
+                sessions = _runner_token_sessions(connection, self._conversations)
+                if not sessions:
+                    return FiledOrigin(frozenset(), frozenset(), unverified=True)
+        else:
+            sessions = _runner_token_sessions(connection, self._conversations)
+        projects = {
+            project
+            for session in sessions
+            if (project := _filed_project(self._conversations, session))
+        }
+        if not projects:
+            return None
+        return FiledOrigin(frozenset(session.id for session in sessions), frozenset(projects))
+
     def project_refusal(self, connection: HTTPConnection, project_id: str) -> OmnigentError | None:
         """The error that refuses an agent's call to *project_id*'s routes, or ``None``.
 
-        Every filed origin must be in that project, else 403. With Factory on the origins are
-        verified, and an agent whose origins don't verify is refused too, as session routes
-        refuse it. With Factory off, the header-based origin of the session scope is used, and
-        an agent with no filed origin is left alone. A malformed source header is left to the
-        route with Factory off.
+        Every filed origin must be in that project, else 403. An origin that doesn't verify is
+        refused too, as session routes refuse it, with Factory on or off. An agent with no filed
+        origin is left alone.
         """
-        if _source_header_malformed(connection):
-            return _unverified_project_refusal() if agent_scope_enabled(connection) else None
         target = normalize_uuid(project_id)
         if not agent_scope_enabled(connection):
-            source = agent_source(connection, self._conversations)
-            if source is None or all(project == target for project in source[1]):
+            origin = self.filed_origin(connection)
+            if origin is None:
+                return None
+            if origin.unverified:
+                return _unverified_project_refusal()
+            if all(project == target for project in origin.projects):
                 return None
             return _other_project_refusal()
+        if _source_header_malformed(connection):
+            return _unverified_project_refusal()
         source = self._verified_source(connection, {})
         if source is None:
             return None
@@ -385,15 +404,17 @@ class AgentSessionScope:
             return None
         return _other_project_refusal()
 
-    def _refuse_factory_off_filing(
-        self,
-        source: tuple[frozenset[str], frozenset[str]],
-        project_id: str | None,
-    ) -> None:
-        """Refuse filing a session into a project other than every filed origin's, Factory off."""
-        if project_id is None or all(project == project_id for project in source[1]):
+    def _refuse_factory_off_filing(self, origin: FiledOrigin, project_id: str | None) -> None:
+        """Refuse filing a session into a project other than every filed origin's, Factory off.
+
+        An unverified origin files nothing into a project.
+        """
+        if project_id is None:
             return
-        raise _other_project_refusal()
+        if origin.unverified:
+            raise _unverified_project_refusal()
+        if not all(project == project_id for project in origin.projects):
+            raise _other_project_refusal()
 
     def _refuse_assistant_filing(self, owner: str, project_ids: list[str | None]) -> None:
         """Refuse Otto filing into, or moving out of, a project its owner doesn't own."""
@@ -408,8 +429,9 @@ class AgentSessionScope:
     ) -> None:
         """Refuse a filed agent's create in, or under a session of, another project, Factory off.
 
-        A parent the agent can't see gets the same 404 as a missing one. Unfiled agents and
-        persons are left alone, except Otto, which files only into its owner's projects.
+        A parent the agent can't see gets the same 404 as a missing one. An origin that doesn't
+        verify files nothing into a project. Unfiled agents and persons are left alone, except
+        Otto, which files only into its owner's projects.
         """
         if not is_agent_connection(connection):
             return
@@ -419,18 +441,18 @@ class AgentSessionScope:
             parent_project = _filed_project(self._conversations, parent) if parent else None
             self._refuse_assistant_filing(owner, [parent_project, project_id])
             return
-        source = agent_source(connection, self._conversations)
-        if source is None:
+        origin = self.filed_origin(connection)
+        if origin is None:
             return
         if parent_id:
             parent = _conversation(self._conversations, parent_id)
             if parent is not None:
-                if hidden_from_agent(self._conversations, parent, source):
+                if hidden_from_agent(self._conversations, parent, origin):
                     raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
                 self._refuse_factory_off_filing(
-                    source, _filed_project(self._conversations, parent)
+                    origin, _filed_project(self._conversations, parent)
                 )
-        self._refuse_factory_off_filing(source, normalize_uuid(project_id) if project_id else None)
+        self._refuse_factory_off_filing(origin, normalize_uuid(project_id) if project_id else None)
 
     def refuse_factory_off_move(
         self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
@@ -446,18 +468,18 @@ class AgentSessionScope:
         if owner is not None and target is not None:
             self._refuse_assistant_move(owner, target, body)
             return
-        source = agent_source(connection, self._conversations)
-        if source is None or target is None:
+        origin = self.filed_origin(connection)
+        if origin is None or target is None:
             return
         if isinstance(body.get("project_id"), str):
             family = self._conversations.get_session_family(target.id) or [target]
-            self._refuse_move_into(source, family, normalize_uuid(body["project_id"]) or None)
+            self._refuse_move_into(origin, family, normalize_uuid(body["project_id"]) or None)
         nest_source_id = body.get("nest_source_id")
         if isinstance(nest_source_id, str):
             nest_source = _conversation(self._conversations, nest_source_id)
-            if nest_source is None or hidden_from_agent(self._conversations, nest_source, source):
+            if nest_source is None or hidden_from_agent(self._conversations, nest_source, origin):
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-            self._refuse_move_into(source, [target], nest_source.project_id)
+            self._refuse_move_into(origin, [target], nest_source.project_id)
 
     def _refuse_assistant_move(self, owner: str, target: Any, body: dict[str, Any]) -> None:
         """Otto moves or nests sessions only within the projects its owner owns, Factory off."""
@@ -476,7 +498,7 @@ class AgentSessionScope:
 
     def _refuse_move_into(
         self,
-        source: tuple[frozenset[str], frozenset[str]],
+        origin: FiledOrigin,
         sessions: list[Any],
         project_id: str | None,
     ) -> None:
@@ -486,10 +508,14 @@ class AgentSessionScope:
         in another project can't be pulled into the agent's project either.
         """
         if project_id is not None:
-            self._refuse_factory_off_filing(source, project_id)
+            self._refuse_factory_off_filing(origin, project_id)
         for session in sessions:
             current = _filed_project(self._conversations, session)
-            if current is not None and current not in source[1]:
+            if current is None:
+                continue
+            if origin.unverified:
+                raise _unverified_project_refusal()
+            if current not in origin.projects:
                 raise _other_project_refusal()
 
     def refuse_factory_off_automation(
@@ -498,8 +524,9 @@ class AgentSessionScope:
         """Refuse a scheduled target outside the agent's project, Factory off.
 
         A filed agent's task must name its own project or a session filed there. A session it
-        can't see gets the same 404 as elsewhere. Otto's task may name only its owner's projects
-        and unfiled sessions. Persons and unfiled agents are left alone.
+        can't see gets the same 404 as elsewhere. An agent whose origin doesn't verify schedules
+        nothing. Otto's task may name only its owner's projects and unfiled sessions. Persons and
+        unfiled agents are left alone.
         """
         if not is_agent_connection(connection):
             return
@@ -507,20 +534,24 @@ class AgentSessionScope:
         if owner is not None:
             self._refuse_assistant_automation(owner, session_id, project_id)
             return
-        source = agent_source(connection, self._conversations)
-        if source is None:
+        origin = self.filed_origin(connection)
+        if origin is None:
             return
         target = self._automation_target(session_id)
         destination = normalize_uuid(project_id) or None
+        if origin.unverified:
+            if target is not None and hidden_from_agent(self._conversations, target, origin):
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+            raise _unverified_project_refusal()
         if session_id is None and destination is None:
             raise _unfiled_automation_refusal()
         if target is not None:
-            if hidden_from_agent(self._conversations, target, source):
+            if hidden_from_agent(self._conversations, target, origin):
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
             project = _filed_project(self._conversations, target)
-            if project is None or any(own != project for own in source[1]):
+            if project is None or any(own != project for own in origin.projects):
                 raise _other_project_refusal()
-        self._refuse_factory_off_filing(source, destination)
+        self._refuse_factory_off_filing(origin, destination)
 
     def _automation_target(self, session_id: str | None) -> Any | None:
         """The scheduled task's session, or ``None`` when it names none; missing is a 404."""
@@ -690,15 +721,13 @@ class AgentSessionScope:
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
             # With Factory off, a project agent still lists only its project and unfiled sessions.
-            if not is_agent_connection(connection):
-                return set()
-            board_source = agent_source(connection, self._conversations)
-            if board_source is None:
+            board_origin = self.filed_origin(connection)
+            if board_origin is None:
                 return set()
             return {
                 conv.id
                 for conv in conversations
-                if hidden_from_agent(self._conversations, conv, board_source)
+                if hidden_from_agent(self._conversations, conv, board_origin)
             }
         cache: dict[str, Any] = {}
         source = self.source(connection, cache)
@@ -788,8 +817,32 @@ class AgentSessionScope:
             return False
         return project_owner(self._projects, project_id, self._auth_provider) != owner
 
+    def _hidden_from_filed_origin(self, connection: HTTPConnection, session_id: str) -> bool:
+        """Whether a filed agent's call can't see *session_id*, with Factory off."""
+        origin = self.filed_origin(connection)
+        target = _conversation(self._conversations, session_id)
+        return (
+            origin is not None
+            and target is not None
+            and hidden_from_agent(self._conversations, target, origin)
+        )
+
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
-        refuse_while_factory_off = agent_session_scope(self._conversations)
+        async def refuse_factory_off_session(connection: HTTPConnection) -> None:
+            # ``source_id`` is the session a fork copies.
+            session_id = connection.path_params.get("session_id") or connection.path_params.get(
+                "source_id"
+            )
+            if not isinstance(session_id, str):
+                return
+            if not is_agent_connection(connection):
+                return
+            path = connection.url.path
+            if connection.scope.get("method") == "POST" and path.endswith("/events"):
+                # Session messages keep their own same-owner rule.
+                return
+            if await asyncio.to_thread(self._hidden_from_filed_origin, connection, session_id):
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
 
         async def refuse_assistant_shared_project_write(connection: HTTPConnection) -> None:
             # Otto reads what its owner can read, but changes only the projects its owner owns.
@@ -843,7 +896,7 @@ class AgentSessionScope:
             await refuse_assistant_shared_project_write(connection)
             await refuse_other_project_route(connection)
             if not agent_scope_enabled(connection):
-                await refuse_while_factory_off(connection)
+                await refuse_factory_off_session(connection)
                 await refuse_factory_off_move(connection)
                 return
             if self._auth_provider is not None and self._owner(connection) is None:

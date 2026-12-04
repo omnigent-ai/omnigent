@@ -12,10 +12,14 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -121,7 +125,7 @@ async def test_project_members_see_its_automations_and_their_health(
 
 
 async def test_strangers_and_other_projects_agents_get_nothing(
-    automations_app: FastAPI, client: httpx.AsyncClient
+    automations_app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> None:
     store = automations_app.state.scheduled_task_store
     project = await _project(client, ALICE, "zz-automations-private (throwaway)")
@@ -132,10 +136,42 @@ async def test_strangers_and_other_projects_agents_get_nothing(
     assert (await client.get(url, headers=_as_user(CAROL))).status_code == 404
     elsewhere = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: other["main_session_id"]}
     assert (await client.get(url, headers=elsewhere)).status_code == 403
-    here = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
+    # The project's agent must verify through its bound runner, as an honest agent does.
+    token = f"runner-{uuid.uuid4().hex}"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(
+        project["main_session_id"], token_bound_runner_id(token)
+    )
+    here = {
+        **_as_user(ALICE),
+        ORCHESTRATION_SOURCE_HEADER: project["main_session_id"],
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
     assert [r["name"] for r in (await client.get(url, headers=here)).json()["data"]] == [
         "Daily report"
     ]
+
+
+async def test_an_unverified_source_lists_no_project_automations(
+    automations_app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A source naming a session in the project, with a runner token whose only session is
+    unfiled, verifies to nothing, so the listing shows no project automations."""
+    store = automations_app.state.scheduled_task_store
+    project = await _project(client, ALICE, "zz-automations-unverified (throwaway)")
+    _task(store, project["id"], ALICE, "Daily report")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    unfiled = conversations.create_conversation()
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, unfiled.id, LEVEL_OWNER)
+    conversations.set_runner_id(unfiled.id, token_bound_runner_id(token))
+    headers = {
+        **_as_user(ALICE),
+        ORCHESTRATION_SOURCE_HEADER: project["main_session_id"],
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+
+    response = await client.get(f"/v1/projects/{project['id']}/automations", headers=headers)
+    assert response.status_code == 404, response.text
 
 
 async def test_an_automation_bound_to_a_role_lists_it_and_can_be_unbound(

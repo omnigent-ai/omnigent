@@ -421,6 +421,37 @@ async def test_an_automation_for_a_shared_project_is_refused_for_an_otto(world: 
 
 
 @pytest.mark.parametrize("factory_on", [True, False])
+async def test_a_source_naming_another_session_is_never_otto(world: Any, factory_on: bool) -> None:
+    """Otto's token with a source naming Alice's own filed session is not Otto. With Factory off
+    its writes get what the token alone gets, and with Factory on they are refused as unverified.
+    Otto's own honest source is still Otto."""
+    honest = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    filed = _session(world.db_uri, ALICE, project_id=world.own)
+    forged = {**honest, ORCHESTRATION_SOURCE_HEADER: filed}
+    assert assistant_source(_connection(world.app, honest)) == ALICE
+    assert assistant_source(_connection(world.app, forged)) is None
+    if not factory_on:
+        world.app.state.feature_flags = resolve_feature_flags({})
+
+    async def create(headers: dict[str, str], project_id: str) -> httpx.Response:
+        return await world.client.post(
+            "/v1/sessions",
+            json={"agent_id": PROJECT_AGENT_ID, "project_id": project_id},
+            headers=headers,
+        )
+
+    # The forged source is refused in both states: with Factory on as unverified, and with Factory
+    # off by the create route's own check of the named session on its runner.
+    for project_id in (world.own, world.theirs):
+        refused = await create(forged, project_id)
+        assert refused.status_code == 403, (project_id, refused.text)
+    assert (await create(honest, world.own)).status_code not in (403, 404)
+    refused = await create(honest, world.theirs)
+    assert refused.status_code == 403, refused.text
+    world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+
+
+@pytest.mark.parametrize("factory_on", [True, False])
 async def test_an_otto_schedules_only_into_its_owners_projects(
     world: Any, factory_on: bool
 ) -> None:

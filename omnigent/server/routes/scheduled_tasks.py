@@ -2110,7 +2110,7 @@ def create_scheduled_tasks_router(
         Rows carry an explicit set of fields: no prompt, workspace, host, session or cost
         cap, which stay with each task's owner. Only the owner may change a task.
         """
-        from omnigent.server.agent_session_scope import agent_source, is_agent_connection
+        from omnigent.server.agent_session_scope import is_agent_connection
         from omnigent.server.project_automations import (
             failure_streak,
             is_overdue,
@@ -2130,8 +2130,10 @@ def create_scheduled_tasks_router(
             else None
         )
         if project is not None and is_agent_connection(request):
-            source = await asyncio.to_thread(agent_source, request, conversation_store)
-            if source is None or project.id not in source[1]:
+            origin = await asyncio.to_thread(
+                request.app.state.agent_session_scope.filed_origin, request
+            )
+            if origin is None or project.id not in origin.projects:
                 project = None
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

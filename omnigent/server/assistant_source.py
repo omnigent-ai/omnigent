@@ -20,7 +20,7 @@ from omnigent.server.assistant_sessions import assistant_owner_id, assistant_ses
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import resolve_agent_origin
 from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 if TYPE_CHECKING:
     from omnigent.stores.project_store import ProjectStore
@@ -43,6 +43,10 @@ def assistant_source(connection: HTTPConnection) -> str | None:
     source_id = normalize_uuid((connection.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip())
     if conversations is None or caller is None or not source_id:
         return None
+    try:
+        uuid_to_bytes(source_id)
+    except InvalidUuidError:
+        return None  # A malformed session id names no session the store can look up.
     # Only a labelled session can be Otto, so ordinary agents skip the origin check. The
     # label only gates that check; the owner still comes from the profile below.
     labelled = conversations.get_conversation(source_id, label_keys=(ASSISTANT_LABEL_KEY,))
