@@ -5,6 +5,7 @@ import {
   createTicket,
   getTicket,
   getTicketSummary,
+  getProjectFile,
   getPushPrefix,
   getTicketCreationSummary,
   getTicketStages,
@@ -350,4 +351,13 @@ it.each([
     vi.fn(async () => conflict(message)),
   );
   await expect(getPushPrefix("p")).rejects.toThrow(message);
+});
+
+it("never fetches a URL outside the app as a project file", async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  await expect(getProjectFile("https://git.example.com/org/repo/pull/42")).rejects.toThrow(
+    "Not a project file",
+  );
+  expect(fetchMock).not.toHaveBeenCalled();
 });

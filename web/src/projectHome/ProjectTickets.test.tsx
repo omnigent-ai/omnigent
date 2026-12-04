@@ -1529,6 +1529,9 @@ describe("Project ticket board", () => {
       );
       const outputs = await screen.findByRole("region", { name: "Pull requests" });
       expect(within(outputs).getAllByRole("link")).toHaveLength(1);
+      // A pull request or link URL is never read as a project file, which fetched it cross-origin.
+      expect(api.getProjectFile).not.toHaveBeenCalledWith(url);
+      expect(api.getProjectFile).not.toHaveBeenCalledWith(linkUrl);
       expect(within(outputs).getByRole("link", { name: /org\/repo #42/ })).toHaveAttribute(
         "href",
         url,

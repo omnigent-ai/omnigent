@@ -62,6 +62,7 @@ import { ProjectOrchestrator } from "./ProjectOrchestrator";
 import {
   createTicket,
   getProjectFile,
+  isProjectFilePath,
   getTicket,
   getTicketPullRequests,
   labelChanges,
@@ -1449,6 +1450,8 @@ function useProjectFileInfo(url: string) {
   return useQuery({
     queryKey: ["project-file", url],
     queryFn: () => getProjectFile(url),
+    // Only the app's own file paths have file details; a pull request or link URL has none.
+    enabled: isProjectFilePath(url),
     staleTime: Infinity,
   });
 }

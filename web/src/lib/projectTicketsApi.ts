@@ -839,7 +839,14 @@ export async function deleteProjectFolder(projectId: string, folder: string): Pr
   if (!response.ok) throw await apiErrorFromResponse(response);
 }
 
+/** Whether *url* is one of this app's file paths, which have file details to read. */
+export function isProjectFilePath(url: string): boolean {
+  return url.startsWith("/v1/");
+}
+
 export async function getProjectFile(contentPath: string): Promise<ProjectFile> {
+  // Anything else, such as a pull request's URL, would be fetched cross-origin.
+  if (!isProjectFilePath(contentPath)) throw new Error("Not a project file");
   const response = await authenticatedFetch(contentPath.replace(/\/content$/, ""));
   if (!response.ok) throw await apiErrorFromResponse(response);
   return (await response.json()) as ProjectFile;
