@@ -1876,6 +1876,43 @@ describe("Factory board cursor and draft handling", () => {
     },
   );
 
+  it("returns from a file's Ticket link to its originating Files folder", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/files`
+          ? [
+              200,
+              {
+                data: [
+                  {
+                    id: "file",
+                    title: "Linked notes",
+                    filename: "notes.txt",
+                    folder: "design/research",
+                    content_type: "text/plain",
+                    bytes: 12,
+                    created_at: 0,
+                    ticket_id: TICKET_ID,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments?view=files&folder=design%2Fresearch");
+    const files = await screen.findByRole("region", { name: "Project files" });
+    fireEvent.click(await within(files).findByRole("link", { name: "Ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
   it("opens a newly created ticket from Files", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
     renderHome(true, "/projects/Payments?view=files");

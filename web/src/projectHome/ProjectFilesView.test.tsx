@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
+import type * as FileContentModule from "@/hooks/useFileContent";
+import { triggerBrowserDownload } from "@/hooks/useFileContent";
 import { authenticatedFetch } from "@/lib/identity";
 import { factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
@@ -14,6 +16,10 @@ import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 
 const { pdfSelectionEffect } = vi.hoisted(() => ({ pdfSelectionEffect: vi.fn() }));
 
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<typeof FileContentModule>()),
+  triggerBrowserDownload: vi.fn(),
+}));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: () => "owner@example.test",
@@ -178,6 +184,35 @@ describe("Factory files", () => {
     expect(await screen.findByRole("button", { name: /📁 empty/ })).toBeInTheDocument();
   });
 
+  it("retries the failed continuation cursor without replacing loaded files", async () => {
+    const cursors: (string | null)[] = [];
+    let attempts = 0;
+    serve((path, _init, url) => {
+      if (path !== `${base}/files`) return undefined;
+      const cursor = url!.searchParams.get("after");
+      cursors.push(cursor);
+      if (!cursor) return json(page([file], "next files"));
+      return ++attempts === 1
+        ? json({ error: { message: "Try again" } }, 500)
+        : json(page([{ ...file, id: "next", title: "More notes" }]));
+    });
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Load more files" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try again");
+    expect(screen.getByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry files" }));
+    expect(await screen.findByRole("button", { name: /More notes/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    expect(cursors).toEqual([null, "next files", "next files"]);
+  });
+
   it("uploads multipart ticket attachments and displays a lifecycle refusal without retrying", async () => {
     serve((path, init) =>
       path.endsWith("/attachments") && init?.method === "POST"
@@ -245,7 +280,11 @@ describe("Factory files", () => {
       if (path.endsWith("/attachments"))
         return json(
           page([
-            { event_id: "event", output: { title: file.title }, file: removed ? null : attached },
+            {
+              event_id: "event",
+              output: { file_id: file.id, title: file.title },
+              file: removed ? null : attached,
+            },
           ]),
         );
       if (path === `${base}/files/file`) {
@@ -316,27 +355,39 @@ describe("Factory files", () => {
   });
 
   it("keeps deleted output history visible when the attachment envelope has no live file", async () => {
-    serve((path) =>
+    serve((path, _init, url) =>
       path.endsWith("/attachments")
         ? json(
-            page([
-              {
-                event_id: "live",
-                position: 4,
-                output: { file_id: file.id },
-                file: { ...file, ticket_id: "ticket" },
-              },
-              {
-                event_id: "deleted",
-                position: 3,
-                output: { file_id: "gone", title: "Earlier report", filename: "report.txt" },
-                file: null,
-              },
-            ]),
+            url?.searchParams.get("after")
+              ? page([
+                  {
+                    event_id: "pull-request",
+                    output: { type: "pull_request", url: "https://example.test/repo/pull/1" },
+                    file: null,
+                  },
+                  {
+                    event_id: "live",
+                    position: 4,
+                    output: { file_id: file.id },
+                    file: { ...file, ticket_id: "ticket" },
+                  },
+                  {
+                    event_id: "deleted",
+                    position: 3,
+                    output: { file_id: "gone", title: "Earlier report", filename: "report.txt" },
+                    file: null,
+                  },
+                ])
+              : page(
+                  [{ event_id: "first-pr", output: { type: "pull_request" }, file: null }],
+                  "more",
+                ),
           )
         : undefined,
     );
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit={false} />);
+    expect(await screen.findByText("No attachments loaded.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load more attachments" }));
     expect(
       await screen.findByText("Earlier report — File no longer available"),
     ).toBeInTheDocument();
@@ -413,9 +464,15 @@ describe("Factory files", () => {
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
     "offers download only for %s",
     async (content_type) => {
-      serve((path) =>
-        path === `${base}/files/file` ? json({ ...file, content_type }) : undefined,
-      );
+      let refused = false;
+      serve((path) => {
+        if (path === `${base}/files/file`) return json({ ...file, content_type });
+        if (path === file.url)
+          return refused
+            ? json({ error: { code: "forbidden", message: "Download refused" } }, 403)
+            : new Response("original bytes");
+        return undefined;
+      });
       show(
         <ProjectFileViewer
           projectId="project"
@@ -434,6 +491,19 @@ describe("Factory files", () => {
       expect(
         screen.getByRole("region", { name: "File preview" }).querySelector("iframe,svg,img"),
       ).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      await waitFor(() => expect(triggerBrowserDownload).toHaveBeenCalledOnce());
+      const [blob, filename] = vi.mocked(triggerBrowserDownload).mock.calls[0]!;
+      expect(filename).toBe(file.filename);
+      expect(await blob.text()).toBe("original bytes");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+      refused = true;
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Download refused");
+      expect(triggerBrowserDownload).toHaveBeenCalledOnce();
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === file.url),
+      ).toHaveLength(2);
     },
   );
 
@@ -463,24 +533,43 @@ describe("Factory files", () => {
     expect(screen.queryByText(/__pdf__/)).toBeNull();
   });
 
-  it("keeps the PDF selection effect stable while typing a file comment", async () => {
-    const anchor = encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], "Quote");
-    serve((path) => {
-      if (path === `${base}/files/file`) return json({ ...file, content_type: "application/pdf" });
-      if (path.endsWith("/comments")) return json(page([{ ...comment, ...anchor }]));
-      if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
-      return undefined;
-    });
-    show(
-      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
-    );
-    await screen.findByText(/PDF application\/pdf true/);
-    fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
-    await waitFor(() => expect(pdfSelectionEffect).toHaveBeenCalledTimes(1));
-    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
-    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
-    expect(pdfSelectionEffect).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    { text: "Quote", oversized: false },
+    { text: "Quote".repeat(500), oversized: true },
+  ])(
+    "keeps PDF reply selection stable while typing (oversized=$oversized)",
+    async ({ text, oversized }) => {
+      const anchor = encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], text);
+      serve((path) => {
+        if (path === `${base}/files/file`)
+          return json({ ...file, content_type: "application/pdf" });
+        if (path.endsWith("/comments")) return json(page([{ ...comment, ...anchor }]));
+        if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
+        return undefined;
+      });
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+        />,
+      );
+      await screen.findByText(/PDF application\/pdf true/);
+      fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+      await waitFor(() => expect(pdfSelectionEffect).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+      expect(pdfSelectionEffect).toHaveBeenCalledTimes(1);
+      if (oversized) {
+        expect(screen.getByRole("alert")).toHaveTextContent("Select a smaller range");
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+        expect(
+          vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "POST"),
+        ).toBe(false);
+      }
+    },
+  );
 
   it("keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion", async () => {
     let saved = { ...comment, id: "new-comment", body: "Fresh comment" };

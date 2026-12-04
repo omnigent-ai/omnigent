@@ -141,7 +141,11 @@ export function PdfDocumentViewer({
   activeSelection = null,
   onSetActiveSelection,
   canComment: canEdit,
-}: Omit<PdfViewerProps, "conversationId"> & { canComment: boolean }) {
+  selectionActionContainer,
+}: Omit<PdfViewerProps, "conversationId"> & {
+  canComment: boolean;
+  selectionActionContainer?: HTMLElement | null;
+}) {
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
   const [scale, setScale] = useState(1);
@@ -271,16 +275,28 @@ export function PdfDocumentViewer({
       }
 
       const firstRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+      // Modal actions stay inside their focus/pointer boundary, in local coordinates.
+      const target = selectionActionContainer;
+      const bounds = target?.getBoundingClientRect();
+      const scaleX = bounds?.width && target?.offsetWidth ? bounds.width / target.offsetWidth : 1;
+      const scaleY =
+        bounds?.height && target?.offsetHeight ? bounds.height / target.offsetHeight : 1;
       setFloating({
-        x: firstRect.left,
-        y: firstRect.top - 6,
+        x:
+          target && bounds
+            ? (firstRect.left - bounds.left) / scaleX - target.clientLeft + target.scrollLeft
+            : firstRect.left,
+        y:
+          target && bounds
+            ? (firstRect.top - 6 - bounds.top) / scaleY - target.clientTop + target.scrollTop
+            : firstRect.top - 6,
         selection,
       });
     };
 
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [canEdit, onSetActiveSelection]);
+  }, [canEdit, onSetActiveSelection, selectionActionContainer]);
 
   // Dismiss the floating button on mousedown outside or scroll.
   useEffect(() => {
@@ -398,7 +414,7 @@ export function PdfDocumentViewer({
           <button
             data-add-comment-btn
             type="button"
-            className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
+            className={`${selectionActionContainer ? "absolute" : "fixed"} pointer-events-auto z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
             style={{ left: floating.x, top: floating.y, transform: "translateY(-100%)" }}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
@@ -409,7 +425,7 @@ export function PdfDocumentViewer({
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
           </button>,
-          getEmbedRoot() ?? document.body,
+          selectionActionContainer ?? getEmbedRoot() ?? document.body,
         )}
     </div>
   );

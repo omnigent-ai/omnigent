@@ -153,7 +153,6 @@ export function ProjectFileRow({
   const [search] = useSearchParams();
   const ticketSearch = new URLSearchParams(search);
   if (file.ticket_id) ticketSearch.set("ticket", file.ticket_id);
-  ticketSearch.delete("view");
   return (
     <li className="flex items-center gap-3 p-3">
       <button

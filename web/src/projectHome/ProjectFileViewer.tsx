@@ -39,6 +39,8 @@ import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
 
+const COMMENT_ANCHOR_MAX_CHARS = 2_000;
+
 type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content: string | null };
 
 const PdfViewer = lazy(() =>
@@ -77,6 +79,9 @@ export function ProjectFileViewer({
   level: number;
   onClose: () => void;
 }) {
+  const [selectionActionContainer, setSelectionActionContainer] = useState<HTMLDivElement | null>(
+    null,
+  );
   const file = useQuery({
     queryKey: factoryKeys.file(projectId, fileId),
     queryFn: () => getProjectFile(projectId, fileId),
@@ -96,6 +101,11 @@ export function ProjectFileViewer({
             {file.data?.description || "Project file preview and comments"}
           </DialogDescription>
         </DialogHeader>
+        <div
+          ref={setSelectionActionContainer}
+          data-pdf-comment-actions=""
+          className="pointer-events-none absolute inset-0"
+        />
         {file.isPending && <p role="status">Loading file…</p>}
         {file.isError && (
           <>
@@ -111,6 +121,7 @@ export function ProjectFileViewer({
             projectId={projectId}
             file={file.data}
             level={level}
+            selectionActionContainer={selectionActionContainer}
             onClose={onClose}
           />
         )}
@@ -123,17 +134,20 @@ function FileBody({
   projectId,
   file,
   level,
+  selectionActionContainer,
   onClose,
 }: {
   projectId: string;
   file: ProjectFile;
   level: number;
+  selectionActionContainer: HTMLElement | null;
   onClose: () => void;
 }) {
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [selection, setSelection] = useState<FileSelection | null>(null);
+  const selectionTooLong = (selection?.anchor_content?.length ?? 0) > COMMENT_ANCHOR_MAX_CHARS;
   const [body, setBody] = useState("");
   const [editingComment, setEditingComment] = useState<string | null>(null);
   const [editedBody, setEditedBody] = useState("");
@@ -389,6 +403,7 @@ function FileBody({
               <Suspense fallback={<p>Loading PDF…</p>}>
                 <PdfViewer
                   data={content.data.pdf}
+                  selectionActionContainer={selectionActionContainer}
                   canComment={canEdit}
                   comments={pdfComments}
                   activeSelection={pdfSelection}
@@ -424,7 +439,7 @@ function FileBody({
                   setSelection({
                     start_index: start,
                     end_index: start + range.toString().length,
-                    anchor_content: range.toString().slice(0, 2000),
+                    anchor_content: range.toString().slice(0, COMMENT_ANCHOR_MAX_CHARS),
                   });
                 }}
               >
@@ -538,7 +553,8 @@ function FileBody({
               className="space-y-2"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (body.trim()) commentWrite.mutate({ kind: "add", body, selection });
+                if (body.trim() && !selectionTooLong)
+                  commentWrite.mutate({ kind: "add", body, selection });
               }}
             >
               {selection &&
@@ -557,6 +573,12 @@ function FileBody({
                     </Button>
                   </div>
                 )}
+              {selectionTooLong && (
+                <p role="alert" className="text-sm text-destructive">
+                  This selection is too long to quote. Select a smaller range, or clear selection to
+                  comment on the whole file.
+                </p>
+              )}
               <Textarea
                 aria-label="File comment"
                 placeholder="Add a file comment"
@@ -564,7 +586,11 @@ function FileBody({
                 value={body}
                 onChange={(event) => setBody(event.target.value)}
               />
-              <Button type="submit" size="sm" disabled={!body.trim() || commentWrite.isPending}>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!body.trim() || selectionTooLong || commentWrite.isPending}
+              >
                 Post comment
               </Button>
             </form>

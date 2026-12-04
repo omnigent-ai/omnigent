@@ -25,7 +25,11 @@ export function FactoryTicketAttachments({
     retry: false,
   });
   const accessLost = fileReadDenied(attachments.error);
-  const entries = accessLost ? [] : (attachments.data?.pages.flatMap((page) => page.data) ?? []);
+  const entries = accessLost
+    ? []
+    : (attachments.data?.pages.flatMap((page) => page.data) ?? []).filter(
+        (entry) => entry.file !== null || !!entry.output.file_id,
+      );
   if (factoryFilesUnsupported(attachments.error)) return null;
   return (
     <section aria-label="Attachments" className="flex flex-col gap-3">
