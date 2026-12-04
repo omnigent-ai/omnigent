@@ -78,6 +78,8 @@ def settings_view(
     snapshot: FactorySettingsSnapshot,
     caller: FactoryCaller,
     filter_groups: Callable[[], Sequence[str]],
+    *,
+    beta_available: bool,
 ) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
     owner-only board readers. *filter_groups* names the ticket filters this database
@@ -89,6 +91,7 @@ def settings_view(
     view: dict[str, Any] = {
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
+        "beta_available": factory_turned_on(snapshot) and beta_available,
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": stages.view(),
         "review_stage": reviewed.id if reviewed is not None else None,
@@ -148,6 +151,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             factory.settings.snapshot(caller.project),
             caller,
             factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
         )
 
     @router.put("/projects/{project_id}/factory")
@@ -170,6 +174,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             factory.settings.snapshot(project),
             caller,
             factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
         )
 
     @router.patch("/projects/{project_id}/factory/settings")
@@ -186,6 +191,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 factory.settings.snapshot(caller.project),
                 caller,
                 factory.tickets.filter_groups,
+                beta_available=factory.beta_ready(),
             )
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -201,6 +207,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             factory.settings.snapshot(project),
             caller,
             factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
         )
 
     @router.put("/projects/{project_id}/factory/stages")

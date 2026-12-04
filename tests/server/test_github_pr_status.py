@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -153,13 +154,92 @@ async def test_only_github_pr_urls_are_read() -> None:
     assert calls == []
 
 
-async def test_expired_entries_are_pruned_on_write() -> None:
-    _, fetch = _reader({})
-    clock = [0.0]
-    await _one(fetch=fetch, now=lambda: clock[0])
-    clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S + 1
-    await _one("https://github.com/example/repo/pull/8", fetch=fetch, now=lambda: clock[0])
-    assert github_pr_status._cache.keys() == [(PUBLIC, "https://github.com/example/repo/pull/8")]
+async def test_reads_past_the_deadline_stop_uncached_and_the_finished_ones_show() -> None:
+    slow_url = "https://github.com/example/repo/pull/8"
+    slow_path = "repos/example/repo/pulls/8"
+    calls: list[str] = []
+    hang = True
+    stopped = asyncio.Event()
+
+    async def fetch(path: str) -> Any:
+        calls.append(path)
+        if path == PR_PATH:
+            return _pr(state="closed")
+        if path == slow_path:
+            return _pr()
+        # The open PR's CI is still being read at the deadline.
+        if path == RUNS_PATH and hang:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        return {"total_count": 0, "check_runs": []} if path == RUNS_PATH else {"statuses": []}
+
+    statuses = await github_pr_status.pull_request_statuses(
+        [URL, slow_url], scope=PUBLIC, fetch=fetch, deadline_s=0.01
+    )
+    # It has no status at all, as when GitHub can't be read, not a state without CI.
+    assert [status["url"] for status in statuses] == [URL]
+    assert stopped.is_set()
+    # Unlike a failed read, a stopped one isn't cached: the next view reads it again.
+    hang = False
+    statuses = await github_pr_status.pull_request_statuses(
+        [URL, slow_url], scope=PUBLIC, fetch=fetch
+    )
+    assert [status["url"] for status in statuses] == [URL, slow_url]
+    assert calls.count(slow_path) == 2 and calls.count(PR_PATH) == 1
+
+
+async def test_a_batch_reads_a_few_prs_at_a_time_each_through_its_ci() -> None:
+    count = github_pr_status._CONCURRENT_READS + 1
+    urls = [f"https://github.com/example/repo/pull/{number}" for number in range(1, count + 1)]
+    calls: list[str] = []
+
+    async def fetch(path: str) -> Any:
+        calls.append(path)
+        if "/pulls/" in path:
+            return _pr()
+        return {"total_count": 0, "check_runs": []} if "check-runs" in path else {"statuses": []}
+
+    statuses = await github_pr_status.pull_request_statuses(urls, scope=PUBLIC, fetch=fetch)
+    assert len(statuses) == count
+    # CI is read before the last PR starts, so a deadline keeps the PRs that finished.
+    assert calls.index(RUNS_PATH) < calls.index(f"repos/example/repo/pulls/{count}")
+
+
+async def test_a_cached_status_shows_while_slow_reads_hold_every_slot() -> None:
+    _, fast = _reader({PR_PATH: _pr(state="closed")})
+    await _one(fetch=fast)
+
+    async def slow(path: str) -> Any:
+        await asyncio.Event().wait()
+
+    slow_urls = [
+        f"https://github.com/example/repo/pull/{number}"
+        for number in range(100, 100 + github_pr_status._CONCURRENT_READS)
+    ]
+    statuses = await github_pr_status.pull_request_statuses(
+        [*slow_urls, URL], scope=PUBLIC, fetch=slow, deadline_s=0.01
+    )
+    assert [status["url"] for status in statuses] == [URL]
+
+
+async def test_an_unexpected_read_error_stops_the_other_reads() -> None:
+    stopped = asyncio.Event()
+
+    async def fetch(path: str) -> Any:
+        if path == PR_PATH:
+            raise RuntimeError("bug")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    with pytest.raises(ExceptionGroup):
+        await github_pr_status.pull_request_statuses(
+            [URL, "https://github.com/example/repo/pull/8"], scope=PUBLIC, fetch=fetch
+        )
+    assert stopped.is_set()
 
 
 async def test_each_account_reads_and_caches_its_own_statuses() -> None:

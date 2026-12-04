@@ -38,22 +38,28 @@ import { cn } from "@/lib/utils";
 import {
   canEditBoard,
   factoryKeys,
+  formatTicketCount,
   getFactorySettings,
   getReadState,
   getTicketSummary,
   listTickets,
   searchTickets,
+  ticketGroupings,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
   type StageCount,
   type Ticket,
+  type TicketGroup,
 } from "@/lib/factoryApi";
-import { endStages, stageOutcome } from "@/lib/factoryStages";
+import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { FactoryProjectInsights } from "./FactoryProjectInsights";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { LaneTabs } from "./LaneTabs";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
@@ -70,6 +76,7 @@ import {
   projectTicketPanelSearch,
 } from "./projectHomeNavigation";
 import { AmbiguousFactoryProjectError, useFactoryProject } from "./useFactoryProject";
+import { useFinishedFold } from "./useFinishedFold";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const NEEDS_HUMAN_LABEL = "needs-human";
@@ -285,8 +292,18 @@ function FactoryProjectHome({
           projectName={projectName}
           stages={stages}
           canEdit={canEditBoard(level)}
+          groupings={ticketGroupings(settings.data)}
+          groupingsReported={settings.data.ticket_filter_groups !== undefined}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
+          betaViews={
+            settings.data.beta_available === true ? (
+              <>
+                <FactoryProjectSpend projectId={projectId} />
+                <FactoryProjectInsights projectId={projectId} />
+              </>
+            ) : null
+          }
           teamButton={
             <FactoryTeamButton
               projectId={projectId}
@@ -358,10 +375,13 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 function FactoryTicketBoard({
   teamButton,
   shareButton,
+  betaViews,
   projectId,
   projectName,
   stages,
   canEdit,
+  groupings,
+  groupingsReported,
   searchQuery,
   selectedTicketId,
   overlayClearance,
@@ -373,11 +393,22 @@ function FactoryTicketBoard({
   canEdit: boolean;
   teamButton: ReactNode;
   shareButton: ReactNode;
+  /** Groupings the server can page exactly; none hides the Group menu. */
+  groupings: TicketGroup[];
+  /** Whether the settings list the groups; from a server that omits them, nothing is known. */
+  groupingsReported: boolean;
+  betaViews: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
+  // A grouping the server says it no longer offers is dropped, so it doesn't come back by
+  // itself; settings without the list (an older replica, say) only hide it meanwhile.
+  const offered = chosenGroup !== null && groupings.includes(chosenGroup);
+  if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
+  const group = offered ? chosenGroup : null;
   const summary = useQuery({
     queryKey: [...factoryKeys.board(projectId), "summary"],
     queryFn: () => getTicketSummary(projectId),
@@ -398,11 +429,11 @@ function FactoryTicketBoard({
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
-  const [finishedOpen, setFinishedOpen] = useState(false);
   const phone = useIsMobileViewport();
   const [dragged, setDragged] = useState<Ticket | null>(null);
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
-  const folded = searchTerm === "" && ends.length > 1 && !finishedOpen && dragged === null;
+  const fold = useFinishedFold({ ends, searching: searchTerm !== "", holdOpen: dragged !== null });
+  const { folded } = fold;
   const shown = folded ? stages.filter((stage) => !ends.includes(stage)) : stages;
   const dragEndedAt = useRef(Number.NEGATIVE_INFINITY);
   const sensors = useSensors(
@@ -435,7 +466,7 @@ function FactoryTicketBoard({
           boardWidth > 0 ? boardWidth : null,
           folded ? 1 : 0,
           // End lanes someone opened stay open, so active lanes make room.
-          new Set(finishedOpen && ends.length > 1 ? ends.map((stage) => stage.id) : []),
+          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
@@ -460,47 +491,70 @@ function FactoryTicketBoard({
     projectId,
     stages.map((stage) => stage.id),
   );
-  // The control a person used unmounts, so focus follows to the one that replaces it.
-  const refocus = useRef(false);
-  useEffect(() => {
-    if (!refocus.current) return;
-    refocus.current = false;
-    const control = finishedOpen ? "[data-fold-finished]" : "[data-open-finished]";
-    laneRow.current?.querySelector<HTMLElement>(control)?.focus();
-  }, [finishedOpen]);
-  const toggleFinished = (open: boolean) => {
-    refocus.current = true;
-    setFinishedOpen(open);
-  };
-  const foldFinished =
-    searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
-  return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-        {searchTerm !== "" && (
-          <p className="text-sm text-muted-foreground" aria-live="polite">
-            {searchStatus}
-          </p>
-        )}
-        {searchTerm !== "" && search.isError && (
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() =>
-              void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
-            }
-          >
-            Try again
-          </Button>
-        )}
-        {teamButton}
-        {shareButton}
-        {move.isError && (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
-          </p>
-        )}
+  const toolbar = (
+    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+      {searchTerm !== "" && (
+        <p className="text-sm text-muted-foreground" aria-live="polite">
+          {searchStatus}
+        </p>
+      )}
+      {searchTerm !== "" && search.isError && (
+        <Button
+          variant="outline"
+          size="xs"
+          onClick={() =>
+            void (search.isFetchNextPageError ? search.fetchNextPage() : search.refetch())
+          }
+        >
+          Try again
+        </Button>
+      )}
+      {/* Search lists its matches by stage, so the grouping applies once the search clears. */}
+      {searchTerm === "" && groupings.length > 0 && (
+        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      )}
+      {teamButton}
+      {shareButton}
+      {betaViews}
+      {move.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
+        </p>
+      )}
+    </div>
+  );
+  if (searchTerm === "" && group !== null) {
+    return (
+      <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {toolbar}
+        <FactoryTicketGroups
+          key={group}
+          projectId={projectId}
+          projectName={projectName}
+          // Folded end stages get no column, so their cells aren't mounted and read nothing.
+          stages={shown}
+          finished={folded ? { stages: ends, onOpen: fold.open } : undefined}
+          foldControlFor={fold.foldControlFor}
+          group={group}
+          stageCounts={counts}
+          renderCards={(tickets, emptyLabel, stage) => (
+            <TicketCards
+              tickets={tickets}
+              // Read markers page by stage only, so filtered cells show none, as search does.
+              unread={[]}
+              cancelled={stageOutcome(stages, stage) === "cancelled"}
+              selectedTicketId={selectedTicketId}
+              emptyLabel={emptyLabel}
+            />
+          )}
+          overlayClearance={overlayClearance}
+        />
       </div>
+    );
+  }
+  return (
+    <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {toolbar}
       <DndContext
         sensors={sensors}
         onDragStart={({ active }) => {
@@ -545,7 +599,7 @@ function FactoryTicketBoard({
                       {stage.name}
                     </span>
                   ),
-                  count: count && formatCount(count),
+                  count: count && formatTicketCount(count),
                 };
               })}
               value={phoneLane}
@@ -576,9 +630,9 @@ function FactoryTicketBoard({
                   key={stage.id}
                   projectId={projectId}
                   stage={stage}
-                  countLabel={count && formatCount(count)}
+                  countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
-                  onFold={stage === ends[0] ? foldFinished : undefined}
+                  onFold={fold.foldControlFor(stage)}
                   collapsed={collapsed.has(stage.id)}
                   onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
                   draggable={dragEnabled}
@@ -616,7 +670,7 @@ function FactoryTicketBoard({
             })
           )}
           {folded && !(phone && searchTerm === "") && (
-            <FinishedStrip stages={ends} counts={counts} onOpen={() => toggleFinished(true)} />
+            <FinishedStrip stages={ends} counts={counts} onOpen={fold.open} />
           )}
         </div>
         <DragOverlay dropAnimation={null}>
@@ -646,10 +700,6 @@ function FactoryTicketBoard({
   );
 }
 
-function formatCount(count: StageCount): string {
-  return `${count.count}${count.more ? "+" : ""}`;
-}
-
 /** Folded end lanes: their total, each stage's count in the label, and a way to open them. */
 function FinishedStrip({
   stages,
@@ -660,19 +710,7 @@ function FinishedStrip({
   counts: ReadonlyMap<string, StageCount>;
   onOpen: () => void;
 }) {
-  const known = stages.map((stage) => counts.get(stage.id));
-  const loaded = known.every((count) => count !== undefined);
-  const total = loaded
-    ? formatCount({
-        id: "finished",
-        count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
-        more: known.some((count) => count?.more),
-      })
-    : undefined;
-  const parts = stages.map((stage, index) => {
-    const count = known[index];
-    return count ? `${formatCount(count)} ${stage.name}` : stage.name;
-  });
+  const { total, label } = finishedSummary(stages, counts);
   return (
     <section
       aria-label="Finished"
@@ -682,8 +720,8 @@ function FinishedStrip({
       <Button
         variant="ghost"
         data-open-finished=""
-        aria-label={`Finished: ${parts.join(", ")}`}
-        title={parts.join(", ")}
+        aria-label={`Finished: ${label}`}
+        title={label}
         className="h-auto flex-col gap-2 px-1 py-2 text-sm font-medium text-muted-foreground"
         onClick={onOpen}
       >

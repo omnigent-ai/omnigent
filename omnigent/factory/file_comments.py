@@ -30,7 +30,6 @@ from omnigent.factory.tickets import COMMENT_MAX_CHARS, _text, require_level
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.comment_store import MAX_COMMENT_PAGE_SIZE
 from omnigent.stores.comment_store.sqlalchemy_store import (
-    SqlAlchemyCommentStore,
     add_comment_in_session,
     update_comment_in_session,
 )
@@ -66,9 +65,8 @@ def _store(factory: FactoryRuntime) -> CommentStore:
 
 def _require_transaction_store(factory: FactoryRuntime) -> None:
     store = _store(factory)
-    if not isinstance(store, SqlAlchemyCommentStore) or store._engine is not get_or_create_engine(
-        factory._storage_location
-    ):
+    engine = getattr(store, "transaction_engine", None)
+    if engine is None or engine is not get_or_create_engine(factory._storage_location):
         raise OmnigentError(
             "This server cannot coordinate file comments with project deletion",
             code=ErrorCode.CONFLICT,

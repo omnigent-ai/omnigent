@@ -99,6 +99,7 @@ NOTIFICATION_DIGEST_PENDING = 7
 NOTIFICATION_BATCH_PENDING = 8
 NOTIFICATION_SINGLETON_PENDING = 9
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+# Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
 BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs

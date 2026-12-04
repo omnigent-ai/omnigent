@@ -1,7 +1,13 @@
 // A ticket's linked pull requests: each stays a link, and shows its live GitHub state
 // and CI once the server reads them.
 
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  keepPreviousData,
+  type QueryClient,
+  useInfiniteQuery,
+  useQuery,
+} from "@tanstack/react-query";
 import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -15,14 +21,50 @@ import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { ApiError } from "@/lib/sessionsApi";
 import { TicketPullRequestPills } from "./TicketPullRequestPills";
 
-// Live PR state is a glance, not a feed: refresh it at most once a minute.
+// A glance, not a feed: nothing polls it, and reopening within a minute reuses the last read.
 const PULL_REQUEST_STATUS_STALE_MS = 60_000;
 const PULL_REQUEST_PATH = /^\/(.+?)(?:\/-)?\/(?:pull|pull-requests|merge_requests)\/(\d+)(?:\/|$)/;
 const NO_LINKS: Page<{ url: string }> = { data: [], next_cursor: null };
 
+type Listing = InfiniteData<Page<{ url: string }>>;
+
 /** A server without the listing (or a ticket that's gone) answers 404: show no section. */
 function isMissing(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
+}
+
+/** Each listing page's cursor and links, which key that page's statuses. */
+function listingPages(listing: Listing | undefined) {
+  return (listing?.pages ?? []).map((page, index) => {
+    const cursor = listing?.pageParams[index];
+    return {
+      after: typeof cursor === "string" ? cursor : null,
+      urls: page.data.map(({ url }) => url),
+    };
+  });
+}
+
+function statusKey(projectId: string, ticketId: string, after: string | null, urls: string[]) {
+  return [...factoryKeys.ticketPullRequestStatuses(projectId, ticketId), after, urls] as const;
+}
+
+/**
+ * Reads a ticket's pull requests again, then the statuses of the pages it now shows. A page whose
+ * links changed has a new key that reads by itself, so no status is read twice.
+ */
+export async function refreshTicketPullRequests(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+): Promise<void> {
+  const listingKey = factoryKeys.ticketPullRequests(projectId, ticketId);
+  await client.invalidateQueries({ queryKey: listingKey, exact: true });
+  for (const { after, urls } of listingPages(client.getQueryData<Listing>(listingKey))) {
+    void client.invalidateQueries(
+      { queryKey: statusKey(projectId, ticketId, after, urls), exact: true },
+      { cancelRefetch: false },
+    );
+  }
 }
 
 export function FactoryTicketPullRequests({
@@ -43,13 +85,11 @@ export function FactoryTicketPullRequests({
     getNextPageParam: (page) => page.next_cursor,
   });
   const pages = linked.data?.pages ?? [];
-  const cursors = linked.data?.pageParams ?? [];
   // Newest first; a link repeated on an older page shows once. Only HTTP links render.
   const seen = new Set<string>();
-  const shown = pages.map((page, index) => ({
-    after: typeof cursors[index] === "string" ? cursors[index] : null,
-    urls: page.data.map(({ url }) => url),
-    links: page.data.flatMap(({ url }) => {
+  const shown = listingPages(linked.data).map((keys, index) => ({
+    ...keys,
+    links: pages[index].data.flatMap(({ url }) => {
       const parsed = parseHttpUrl(url);
       if (!parsed || seen.has(url)) return [];
       seen.add(url);
@@ -122,9 +162,8 @@ function PullRequestRows({
   links: { url: string; parsed: URL }[];
 }) {
   const statuses = useQuery({
-    // Outside the ticket's key, so its writes don't reread GitHub; a newly linked pull
-    // request changes the page's links, which reads its status at once.
-    queryKey: ["factory", projectId, "pull-request-status", ticketId, after, urls],
+    // A newly linked pull request changes the page's links, which reads its status at once.
+    queryKey: statusKey(projectId, ticketId, after, urls),
     queryFn: () => getTicketPullRequestStatuses(projectId, ticketId, after),
     enabled: links.length > 0,
     // Earlier statuses stay while it reads; a new link shows plain until its own arrives.

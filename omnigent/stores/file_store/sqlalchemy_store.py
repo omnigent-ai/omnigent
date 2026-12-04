@@ -6,7 +6,7 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
@@ -134,6 +134,11 @@ class SqlAlchemyFileStore(FileStore):
             query_name_prefix="omnigent.file_store",
             immediate=True,
         )
+
+    @property
+    def transaction_engine(self) -> Engine:
+        """Expose the engine for coordinated writes to core file rows."""
+        return self._engine
 
     def create(
         self,
@@ -302,24 +307,6 @@ class SqlAlchemyFileStore(FileStore):
                 last_id=entities[-1].id if entities else None,
                 has_more=has_more,
             )
-
-    def merge_source_metadata(
-        self,
-        file_id: str,
-        session_id: str,
-        key: str,
-        changes: dict[str, Any],
-        *,
-        max_bytes: int,
-    ) -> StoredFile | None:
-        """Merge *changes* into a session file's metadata dict. See base class for contract."""
-
-        def write(session: Session) -> StoredFile | None:
-            return merge_file_metadata(
-                session, file_id, session_id, key, changes, max_bytes=max_bytes
-            )
-
-        return run_write_transaction(self._session_immediate, "merge_file_metadata", write)
 
     def delete(
         self,
