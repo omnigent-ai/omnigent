@@ -937,12 +937,22 @@ class SqlAlchemyBetaFactoryStore:
     # ── Events ──────────────────────────────────────────────────────────────
 
     def append_events(
-        self, project_id: str, stream: str, payloads: Sequence[dict[str, Any]]
+        self,
+        project_id: str,
+        stream: str,
+        payloads: Sequence[dict[str, Any]],
+        *,
+        event_ids: Sequence[str] | None = None,
+        created_at: int | None = None,
     ) -> int:
-        """Append events to today's bucket of *stream*; returns how many were written.
+        """Append events to a UTC bucket of *stream*; returns how many were written.
 
         Events past this pod's rate or day count for (project, stream) are dropped
         and logged. Returns ``0`` when gated off.
+
+        Callers retrying an event may supply stable ids and a stable timestamp.
+        Each id is inserted once in that timestamp's UTC bucket. Events outside
+        the stream's retention window are dropped.
 
         :raises BetaStoreError: For more than :data:`APPEND_MAX` events.
         :raises BetaValueTooLargeError: When a stored payload is too large; nothing is written.
@@ -950,12 +960,22 @@ class SqlAlchemyBetaFactoryStore:
         project, spec = _project(project_id), _stream(stream)
         if len(payloads) > APPEND_MAX:
             raise BetaStoreError(f"append at most {APPEND_MAX} events at once")
+        if event_ids is not None:
+            event_ids = [_project(value) for value in event_ids]
+            if len(event_ids) != len(payloads) or len(set(event_ids)) != len(event_ids):
+                raise BetaStoreError("supply one distinct id per event")
         for payload in payloads:
             _require_version(payload)
         if not payloads or not self._gate(project):
             return 0
         workspace, now = current_workspace_id(), self._clock()
-        day = day_of(now)
+        if created_at is not None and (type(created_at) is not int or created_at < 0):
+            raise BetaStoreError("an event timestamp must be a non-negative integer")
+        timestamp = int(now) if created_at is None else created_at
+        milliseconds = int(now * 1000) if created_at is None else created_at * 1000
+        day = day_of(timestamp)
+        if not day_of(now) - spec.ttl_days < day <= day_of(now):
+            return 0
         granted = self._limits.take(
             ("events", workspace, project, spec.code),
             spec.rows_per_second,
@@ -971,10 +991,38 @@ class SqlAlchemyBetaFactoryStore:
             )
         kept = payloads[:granted]
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> int:
+            ids = (
+                list(event_ids[:granted])
+                if event_ids is not None
+                else [f"{milliseconds:012x}{os.urandom(10).hex()}" for _ in kept]
+            )
+            existing: set[str] = set()
+            if event_ids is not None:
+                table = SqlBetaFactoryEvent
+                existing = set(
+                    session.scalars(
+                        select(table.id)
+                        .where(
+                            table.workspace_id == workspace,
+                            table.project_id == project,
+                            table.stream == spec.code,
+                            table.day == day,
+                            table.id.in_(ids),
+                        )
+                        .limit(APPEND_MAX)
+                    )
+                )
+            pending = [
+                (id_, payload)
+                for id_, payload in zip(ids, kept, strict=True)
+                if id_ not in existing
+            ]
+            if not pending:
+                return 0
             sealed = seal_envelopes(
                 workspace,
-                kept,
+                [payload for _, payload in pending],
                 max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
                 domain=FACTORY_ENVELOPE_DOMAIN,
             )
@@ -989,17 +1037,18 @@ class SqlAlchemyBetaFactoryStore:
                         "stream": spec.code,
                         "day": day,
                         # Time-ordered: milliseconds, then 80 random bits.
-                        "id": f"{int(now * 1000):012x}{os.urandom(10).hex()}",
+                        "id": id_,
                         "payload": payload,
-                        "created_at": int(now),
+                        "created_at": timestamp,
                     }
-                    for payload in sealed
+                    for (id_, _), payload in zip(pending, sealed, strict=True)
                 ],
             )
+            return len(pending)
 
         if kept:
-            self._write("append_events", write)
-        return len(kept)
+            return self._write("append_events", write)
+        return 0
 
     def read_events(
         self,
