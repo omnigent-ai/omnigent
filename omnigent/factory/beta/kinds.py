@@ -1,4 +1,4 @@
-"""The beta document kinds, event streams and work queues, with the limits the store enforces.
+"""The beta document kinds and event streams, with the limits the store enforces.
 
 This is the one registry of stored codes: features add their entries here and keep
 none of their own. Codes are stored and imported by name, so entries are append-only:
@@ -190,33 +190,15 @@ class EventStream:
     burst: int = 50
 
 
-@dataclass(frozen=True)
-class WorkQueue:
-    """A leased work queue.
-
-    :param code: Stored queue code.
-    :param max_attempts: Claims an item gets before it becomes a dead letter.
-    :param lease_seconds: How long a claim holds an item before it is due again.
-    :param backoff_seconds: The first retry's delay; each later retry doubles it.
-    :param writes_per_second: Per-pod token-bucket refill for each (project, queue).
-    :param burst: Per-pod token-bucket size.
-    """
-
-    code: int
-    max_attempts: int = 5
-    lease_seconds: int = 60
-    backoff_seconds: int = 30
-    writes_per_second: float = 2.0
-    burst: int = 20
-
-
 #: The store's own per-(scope, kind) and per-scope document counters.
 COUNTER_KIND_CODE = 0
-#: Queue items that ran out of attempts, kept as documents until they expire.
+#: Reserved for old dead-letter documents. Never reuse this kind code.
 DEAD_LETTER_KIND_CODE = 1
 #: Worker leases, one queue row per worker.
 LEASE_QUEUE_CODE = 0
-#: The first code a feature's kind, stream or queue may take.
+#: Queue code 100 held slack_out. It must never be reused.
+RESERVED_QUEUE_CODES = frozenset({100})
+#: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
 #: Feature document kinds by name. A later change brings back the Inbox's attention
@@ -290,9 +272,4 @@ EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
-}
-
-#: Feature work queues by name.
-QUEUES: dict[str, WorkQueue] = {
-    "slack_out": WorkQueue(code=100),
 }
