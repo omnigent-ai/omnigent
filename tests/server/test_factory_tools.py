@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from starlette.requests import Request
 
 from omnigent.factory.identity_store import REVIEWER_SETTING, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -33,6 +32,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -534,16 +534,7 @@ async def _created_session(
     """Headers of a verified request from a session that the server creates for Alice
     with *level_cap*, the way a later intake would, and that a runner then serves."""
     app = client._transport.app
-    request = Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/",
-            "query_string": b"",
-            "headers": [],
-            "app": app,
-        }
-    )
+    request = session_create_request(app)
     body = ProjectSessionCreateRequest(project_id=project_id, agent_id=agent_id, title="Intake")
     created = await app.state.session_create(request, ALICE, body, level_cap=level_cap)
     token = f"runner-{uuid.uuid4().hex}"

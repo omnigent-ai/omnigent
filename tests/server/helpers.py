@@ -17,6 +17,7 @@ import httpx
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
@@ -32,6 +33,20 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+
+
+def session_create_request(app: FastAPI) -> Request:
+    """A POST request for calling the app's session creation handler directly."""
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        }
+    )
 
 
 def all_session_ids(db_uri: str) -> set[str]:
