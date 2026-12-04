@@ -5,7 +5,8 @@ import { INLINE_RENAME_FIELD_PROPS } from "@/lib/inlineRename";
 interface InlineRenameInputProps {
   initialValue: string;
   ariaLabel: string;
-  onCommit: (value: string) => void;
+  /** Called once, with how the edit ended: Enter or leaving the field. */
+  onCommit: (value: string, via: "enter" | "blur") => void;
   onCancel: () => void;
   className?: string;
   disabled?: boolean;
@@ -16,7 +17,7 @@ interface InlineRenameInputProps {
 /**
  * Borderless inline rename field. Focuses and selects its text on mount;
  * Enter or blur commits, Escape cancels. The Enter that confirms an IME
- * candidate does not commit, and the blur after Escape does not re-commit.
+ * candidate does not commit, and the blur after Enter or Escape is ignored.
  */
 export function InlineRenameInput({
   initialValue,
@@ -30,7 +31,7 @@ export function InlineRenameInput({
 }: InlineRenameInputProps) {
   const [value, setValue] = useState(initialValue);
   const inputRef = useRef<HTMLInputElement>(null);
-  const cancelledRef = useRef(false);
+  const finishedRef = useRef(false);
   const isComposingRef = useRef(false);
 
   useEffect(() => {
@@ -42,12 +43,13 @@ export function InlineRenameInput({
     if (isImeCompositionKeyEvent(event, isComposingRef.current)) return;
     if (event.key === "Enter") {
       event.preventDefault();
-      onCommit(value);
+      finishedRef.current = true;
+      onCommit(value, "enter");
       return;
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      cancelledRef.current = true;
+      finishedRef.current = true;
       onCancel();
     }
   }
@@ -71,8 +73,9 @@ export function InlineRenameInput({
       }}
       onKeyDown={handleKeyDown}
       onBlur={() => {
-        if (cancelledRef.current) return;
-        onCommit(value);
+        if (finishedRef.current) return;
+        finishedRef.current = true;
+        onCommit(value, "blur");
       }}
       className={className}
     />

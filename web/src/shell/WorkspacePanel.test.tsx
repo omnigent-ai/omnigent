@@ -27,6 +27,7 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SpaceRailTabsModule from "@/spaces/ui/SpaceRailTabs";
 import { useCreateTerminal, useTerminals } from "@/hooks/useTerminals";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSideChatNames } from "@/lib/sideChatNames";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -2140,6 +2141,54 @@ describe("WorkspacePanel side chat start", () => {
       });
     }
   });
+
+  it("keeps a name being typed while the pending tab's child is created", async () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    const previousHarness = useChatStore.getState().sessionHarness;
+    useChatStore.setState({
+      sessionHarness: "openai-agents",
+      sideChatComposers: { "pending:one": { text: "question", files: [] } },
+      sideChatDrafts: {},
+    });
+    let finishCreate = (_childSessionId: string) => {};
+    const create = vi.spyOn(sessionsApi, "createSideChat").mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishCreate = (childSessionId) =>
+          resolve({ childSessionId } as Awaited<ReturnType<typeof sessionsApi.createSideChat>>);
+      }),
+    );
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      renderWorkspace({ rightRailTab: "sidechat" });
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+      fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 1" }));
+      const input = screen.getByRole("textbox", { name: "Side chat name" });
+      await waitFor(() => expect(input).toHaveFocus());
+      fireEvent.change(input, { target: { value: "Half typed" } });
+
+      await act(async () => finishCreate("conv_fork"));
+      await waitFor(() =>
+        expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork"),
+      );
+      expect(input).toBeInTheDocument();
+      expect(input).toHaveValue("Half typed");
+      expect(input).toHaveFocus();
+
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByRole("tab", { name: "Half typed" })).toBeInTheDocument();
+      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_fork: "Half typed" });
+    } finally {
+      create.mockRestore();
+      useChatStore.setState({
+        sessionHarness: previousHarness,
+        sideChatComposers: {},
+        sideChatDrafts: {},
+      });
+    }
+  });
 });
 
 describe("WorkspacePanel mobile side chats", () => {
@@ -2242,9 +2291,10 @@ describe("WorkspacePanel mobile side chats", () => {
     }
   });
 
-  it.each(["rail double-click", "rail menu", "drawer double-click"])(
+  it.each(["rail double-click", "rail menu", "drawer double-click", "drawer button"])(
     "renames a side chat tab (%s)",
     async (entry) => {
+      vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
       const mobile = entry.startsWith("drawer");
       isMobileMock.mockReturnValue(mobile);
       openTabs();
@@ -2257,6 +2307,8 @@ describe("WorkspacePanel mobile side chats", () => {
         if (entry === "rail menu") {
           fireEvent.contextMenu(tab);
           fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+        } else if (entry === "drawer button") {
+          fireEvent.click(within(surface).getByRole("button", { name: `Rename ${name}` }));
         } else {
           fireEvent.doubleClick(tab);
         }
@@ -2268,20 +2320,41 @@ describe("WorkspacePanel mobile side chats", () => {
       fireEvent.change(input, { target: { value: "Auth bug" } });
       fireEvent.keyDown(input, { key: "Enter" });
 
-      // The other tab keeps its number; the name is saved with the session's tabs.
-      expect(within(surface).getByRole("tab", { name: "Auth bug" })).toBeInTheDocument();
+      // The other tab keeps its number; the name is saved for this account only.
+      const renamed = within(surface).getByRole("tab", { name: "Auth bug" });
+      await waitFor(() => expect(renamed).toHaveFocus());
       expect(within(surface).getByRole("tab", { name: "Side chat 1" })).toBeInTheDocument();
-      expect(readSessionWorkspaceState("conv_ws").sideChatNames).toEqual({
-        conv_side_b: "Auth bug",
-      });
+      expect(readSideChatNames("user_a", "conv_ws")).toEqual({ conv_side_b: "Auth bug" });
+      expect(readSessionWorkspaceState("conv_ws")).not.toHaveProperty("sideChatNames");
 
-      // Escape leaves the name unchanged.
+      // Escape leaves the name unchanged and returns to the tab.
       const again = await startRename("Auth bug");
       fireEvent.change(again, { target: { value: "Discarded" } });
       fireEvent.keyDown(again, { key: "Escape" });
-      expect(within(surface).getByRole("tab", { name: "Auth bug" })).toBeInTheDocument();
+      const tab = within(surface).getByRole("tab", { name: "Auth bug" });
+      await waitFor(() => expect(tab).toHaveFocus());
     },
   );
+
+  it("offers no rename before the account is known, and hides names from other accounts", () => {
+    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue(null);
+    openTabs();
+    renderWorkspace({ rightRailTab: "sidechat" });
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    expect(screen.queryByRole("textbox", { name: "Side chat name" })).toBeNull();
+    cleanup();
+
+    userId.mockReturnValue("user_a");
+    renderWorkspace({ rightRailTab: "sidechat" });
+    fireEvent.doubleClick(screen.getByRole("tab", { name: "Side chat 2" }));
+    const input = screen.getByRole("textbox", { name: "Side chat name" });
+    fireEvent.change(input, { target: { value: "Mine" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    cleanup();
+    userId.mockReturnValue("user_b");
+    renderWorkspace({ rightRailTab: "sidechat" });
+    expect(screen.getByRole("tab", { name: "Side chat 2" })).toBeInTheDocument();
+  });
 
   it("shows the selected side chat in the drawer, not the hidden rail", () => {
     isMobileMock.mockReturnValue(true);

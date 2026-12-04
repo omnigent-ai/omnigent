@@ -311,18 +311,5 @@ describe("sessionWorkspaceState", () => {
       ["__proto__", { url: "https://proto.example/", owner: "user-a" }],
     ]);
     expect(pages?.url).toBeUndefined();
-
-    // Side-chat names keep only non-blank string names; an all-invalid map is dropped.
-    localStorage.setItem(
-      STORAGE_KEY,
-      `[{"id":"conv_e","state":{"sideChatNames":{"a":"Auth bug","b":" ","c":3,"__proto__":"Proto"}}},
-        {"id":"conv_f","state":{"sideChatNames":["Auth bug"]}}]`,
-    );
-    const names = readSessionWorkspaceState("conv_e").sideChatNames;
-    expect(Object.entries(names ?? {})).toEqual([
-      ["a", "Auth bug"],
-      ["__proto__", "Proto"],
-    ]);
-    expect(readSessionWorkspaceState("conv_f")).toEqual({});
   });
 });

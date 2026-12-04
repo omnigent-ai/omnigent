@@ -6,6 +6,8 @@ import {
   SESSION_WORKSPACE_STATE_KEY,
   writeSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
+import * as identity from "@/lib/identity";
+import { readSideChatNames } from "@/lib/sideChatNames";
 import { subagentTabId } from "@/lib/subagentTabs";
 import { useSideChats } from "./useSideChats";
 
@@ -184,6 +186,7 @@ describe("side-chat soft tabs", () => {
   });
 
   it("names a tab, keeps the name through rekey and reload, and forgets it on close", () => {
+    vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
     const { result, unmount } = renderHook(() => useSideChats("session-a"));
     let pendingId = "";
     act(() => {
@@ -196,6 +199,12 @@ describe("side-chat soft tabs", () => {
     act(() => result.current.rekey(pendingId, "conv_real"));
     expect(result.current.names).toEqual({ conv_real: "Auth bug" });
 
+    // An older client rewriting the whole workspace store from its own copy keeps the name.
+    localStorage.setItem(
+      SESSION_WORKSPACE_STATE_KEY,
+      JSON.stringify([{ id: "session-a", state: { openSideChats: ["conv_real"] } }]),
+    );
+
     unmount();
     const reloaded = renderHook(() => useSideChats("session-a")).result;
     expect(reloaded.current.names).toEqual({ conv_real: "Auth bug" });
@@ -205,7 +214,39 @@ describe("side-chat soft tabs", () => {
     act(() => reloaded.current.rename("conv_real", "Deploy"));
     act(() => reloaded.current.close("conv_real"));
     expect(reloaded.current.names).toEqual({});
-    expect(readSessionWorkspaceState("session-a").sideChatNames).toBeUndefined();
+    expect(readSideChatNames("user_a", "session-a")).toEqual({});
+  });
+
+  it("keeps names per account and can't name a tab while signed out", () => {
+    const userId = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("user_a");
+    writeSessionWorkspaceState("session-a", { openSideChats: ["conv_1"] });
+    const first = renderHook(() => useSideChats("session-a"));
+    expect(first.result.current.canRename).toBe(true);
+    act(() => first.result.current.rename("conv_1", "Mine"));
+    first.unmount();
+
+    userId.mockReturnValue("user_b");
+    const other = renderHook(() => useSideChats("session-a"));
+    expect(other.result.current.names).toEqual({});
+    other.unmount();
+
+    userId.mockReturnValue(null);
+    const signedOut = renderHook(() => useSideChats("session-a")).result;
+    expect(signedOut.current.canRename).toBe(false);
+    act(() => signedOut.current.rename("conv_1", "Nobody's"));
+    expect(signedOut.current.names).toEqual({});
+    expect(readSideChatNames("user_a", "session-a")).toEqual({ conv_1: "Mine" });
+  });
+
+  it("keeps a pending tab's key after it's rekeyed", () => {
+    const { result } = renderHook(() => useSideChats("session-a"));
+    let pendingId = "";
+    act(() => {
+      pendingId = result.current.openPending();
+    });
+    act(() => result.current.rekey(pendingId, "conv_real"));
+    expect(result.current.tabKey("conv_real")).toBe(pendingId);
+    expect(result.current.tabKey("conv_other")).toBe("conv_other");
   });
 
   it("select changes the active tab and can clear it", () => {

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import {
   MAX_OPEN_TABS,
   readSessionWorkspaceState,
   saveSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
+import { readSideChatNames, saveSideChatNames } from "@/lib/sideChatNames";
 import { newPendingSideChatId } from "@/lib/sideChat";
 import { setSessionParent } from "@/lib/sessionHost";
 import { subagentTabId, subagentSessionIdFromTab } from "@/lib/subagentTabs";
@@ -18,7 +20,7 @@ interface SideChatTabsState {
   closed: string[];
   /** The selected tab of either kind, or null when another rail view is active. */
   selected: string | null;
-  /** User-chosen names for open side-chat tabs, keyed by tab id. */
+  /** The signed-in account's names for open side-chat tabs, keyed by tab id. */
   names: Record<string, string>;
 }
 
@@ -36,7 +38,7 @@ function withoutName(names: Record<string, string>, tabId: string): Record<strin
   return Object.fromEntries(Object.entries(names).filter(([id]) => id !== tabId));
 }
 
-function readSideChatTabsState(conversationId: string): SideChatTabsState {
+function readSideChatTabsState(conversationId: string, viewerId: string | null): SideChatTabsState {
   const saved = readSessionWorkspaceState(conversationId);
   const tabs = saved.openSideChats ?? [];
   const subagentTabs = (saved.openSubagentTabs ?? []).filter(
@@ -48,50 +50,58 @@ function readSideChatTabsState(conversationId: string): SideChatTabsState {
     subagentTabs,
     closed: saved.closedSideChats ?? [],
     selected: tabs.includes(selected) || subagentTabs.includes(selected) ? selected : null,
-    names: namesForTabs(saved.sideChatNames ?? {}, tabs),
+    names: namesForTabs(readSideChatNames(viewerId, conversationId), tabs),
   };
 }
 
 /** Per-session side-chat and sub-agent tabs, with browser-local selection and closure. */
 export function useSideChats(conversationId: string) {
-  const [state, setState] = useState(() => readSideChatTabsState(conversationId));
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
+  const [state, setState] = useState(() => readSideChatTabsState(conversationId, viewerId));
   // Changes a failed storage write couldn't save. Each update replays them on
   // fresh storage, so they survive without undoing other windows' changes.
-  const unsaved = useRef<{ conversationId: string; changes: TabsChange[] } | null>(null);
+  const unsaved = useRef<{ stateKey: string; changes: TabsChange[] } | null>(null);
   // WorkspacePanel isn't keyed by conversationId, so reload tabs during render
   // on a switch; the previous session's tabs never reach the new first frame.
-  const [stateConversationId, setStateConversationId] = useState(conversationId);
-  if (stateConversationId !== conversationId) {
-    setStateConversationId(conversationId);
-    setState(readSideChatTabsState(conversationId));
+  // A change of account reloads them too, with that account's names.
+  const stateKey = `${viewerId ?? ""}\n${conversationId}`;
+  const [loadedStateKey, setLoadedStateKey] = useState(stateKey);
+  if (loadedStateKey !== stateKey) {
+    setLoadedStateKey(stateKey);
+    setState(readSideChatTabsState(conversationId, viewerId));
   }
+  // A pending tab's React key, kept after it's rekeyed so an open editor survives.
+  const tabKeys = useRef(new Map<string, string>());
+  const openTabs = useRef(state.tabs);
+  openTabs.current = state.tabs;
   useEffect(() => {
     unsaved.current = null;
-  }, [conversationId]);
+  }, [stateKey]);
   const update = useCallback(
     (mutate: TabsChange) => {
-      const pending =
-        unsaved.current?.conversationId === conversationId ? unsaved.current.changes : [];
+      const pending = unsaved.current?.stateKey === stateKey ? unsaved.current.changes : [];
       const changes = [...pending, mutate];
       const next = changes.reduce(
         (current, change) => change(current),
-        readSideChatTabsState(conversationId),
+        readSideChatTabsState(conversationId, viewerId),
       );
-      const names = namesForTabs(next.names, next.tabs);
-      const saved = saveSessionWorkspaceState(conversationId, {
+      const savedTabs = saveSessionWorkspaceState(conversationId, {
         openSideChats: next.tabs,
         closedSideChats: next.closed.length > 0 ? next.closed : undefined,
         // Omitted when empty, so a session without sub-agent tabs is stored as before.
         openSubagentTabs: next.subagentTabs.length > 0 ? next.subagentTabs : undefined,
         selectedSideChatId: next.selected,
-        sideChatNames: Object.keys(names).length > 0 ? names : undefined,
       });
+      const savedNames =
+        viewerId === null ||
+        saveSideChatNames(viewerId, conversationId, namesForTabs(next.names, next.tabs));
+      const saved = savedTabs && savedNames;
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
       const kept = changes.length > MAX_UNSAVED_CHANGES ? [() => next] : changes;
-      unsaved.current = saved ? null : { conversationId, changes: kept };
+      unsaved.current = saved ? null : { stateKey, changes: kept };
       setState(next);
     },
-    [conversationId],
+    [conversationId, stateKey, viewerId],
   );
 
   /** Select a side-chat tab, or clear the selection (null). */
@@ -158,7 +168,10 @@ export function useSideChats(conversationId: string) {
    *  not disappear and reappear. No-op if `oldId` isn't open; if `newId` is
    *  already a tab, the pending one is just dropped. */
   const rekey = useCallback(
-    (oldId: string, newId: string) =>
+    (oldId: string, newId: string) => {
+      if (openTabs.current.includes(oldId) && !openTabs.current.includes(newId)) {
+        tabKeys.current.set(newId, tabKeys.current.get(oldId) ?? oldId);
+      }
       update((current) => {
         const index = current.tabs.indexOf(oldId);
         if (index === -1) return current;
@@ -175,7 +188,8 @@ export function useSideChats(conversationId: string) {
         const tabs = [...current.tabs];
         tabs[index] = newId;
         return { ...current, tabs, selected, names };
-      }),
+      });
+    },
     [update],
   );
 
@@ -206,17 +220,21 @@ export function useSideChats(conversationId: string) {
     [update],
   );
 
-  /** Name an open side-chat tab; a blank name restores its numbered label. */
+  /** Name an open side-chat tab for the signed-in account; a blank name restores its number. */
   const rename = useCallback(
     (childId: string, name: string) =>
       update((current) => {
+        if (viewerId === null) return current;
         if (!current.tabs.includes(childId)) return current;
         const names = withoutName(current.names, childId);
         const trimmed = name.trim().slice(0, USER_SESSION_TITLE_MAX_CHARS);
         return { ...current, names: trimmed === "" ? names : { ...names, [childId]: trimmed } };
       }),
-    [update],
+    [update, viewerId],
   );
+
+  /** A tab's React key, which stays the same when a pending tab is rekeyed. */
+  const tabKey = useCallback((tabId: string) => tabKeys.current.get(tabId) ?? tabId, []);
 
   // Side chats, then sub-agent tabs: the order the strip shows them in.
   const tabs = useMemo(() => [...state.tabs, ...state.subagentTabs], [state]);
@@ -224,6 +242,9 @@ export function useSideChats(conversationId: string) {
     tabs,
     selected: state.selected,
     names: state.names,
+    /** Whether names can be saved: only for a signed-in account. */
+    canRename: viewerId !== null,
+    tabKey,
     open,
     openPending,
     rekey,

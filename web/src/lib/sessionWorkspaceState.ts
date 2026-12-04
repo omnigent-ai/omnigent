@@ -56,8 +56,6 @@ export interface SessionWorkspaceState {
   selectedSideChatId?: string | null;
   /** The active space tab (`space:<id>`), restored once the session's spaces load. */
   selectedSpaceKey?: string | null;
-  /** User-chosen side-chat tab names, keyed by tab id; unnamed tabs keep their number. */
-  sideChatNames?: Record<string, string>;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
 }
@@ -187,19 +185,6 @@ function sanitizeSavedBrowserPages(value: unknown): Record<string, SavedBrowserP
   return pages;
 }
 
-/** The non-blank string entries of a stored id → name map, or undefined when none. */
-function sanitizeNames(value: unknown): Record<string, string> | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  // fromEntries keeps a stored `__proto__` key an ordinary entry.
-  const names = Object.fromEntries(
-    Object.entries(value).filter(
-      (entry): entry is [string, string] =>
-        entry[0] !== "" && typeof entry[1] === "string" && entry[1].trim() !== "",
-    ),
-  );
-  return Object.keys(names).length > 0 ? names : undefined;
-}
-
 function sanitize(entry: unknown): SessionWorkspaceState {
   if (typeof entry !== "object" || entry === null) return {};
   const record = entry as Record<string, unknown>;
@@ -250,8 +235,6 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (record.selectedSpaceKey === null || typeof record.selectedSpaceKey === "string") {
     state.selectedSpaceKey = record.selectedSpaceKey;
   }
-  const sideChatNames = sanitizeNames(record.sideChatNames);
-  if (sideChatNames) state.sideChatNames = sideChatNames;
   const terminalSplit = parseTerminalSplitState(record.terminalSplit);
   if (terminalSplit) state.terminalSplit = terminalSplit;
   return state;

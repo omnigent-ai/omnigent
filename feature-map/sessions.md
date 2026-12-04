@@ -194,8 +194,10 @@ the header menu), and each place is a separate entry point.
   require a runner that supports side-chat settings.
 - `side-chat-rename`: a side-chat tab can be renamed in place; a blank name
   restores its "Side chat N" label, and other tabs keep their numbers. Names are
-  saved in the browser with the session's tabs, survive reload and tab creation,
-  and do not follow the chat to other devices. Sub-agent tabs are not renamed.
+  saved in the browser for the signed-in account, apart from the workspace store;
+  other accounts in the same browser don't see them, and they do not follow the
+  chat to other devices. They survive reload and tab creation, including an edit
+  still open when the chat is created. Sub-agent tabs are not renamed.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
@@ -973,9 +975,10 @@ chats keep running. Close other tabs and Close all tabs, in the tab menu or the
 rail's panel picker (⌄), stop every side chat they close, while sub-agent tabs
 they close are only hidden.
 Rename a side chat by double-clicking its tab or choosing **Rename** in its tab
-menu in the Workspace rail, or by double-tapping its tab in the mobile drawer.
-Enter or clicking away saves; Escape cancels. The tabs sidebar
-(`workspace_sidebar_v2`) keeps numbered labels.
+menu in the Workspace rail. In the mobile drawer, double-tap a tab or use the
+selected tab's Rename button. Enter or clicking away saves; Escape cancels. Enter
+and Escape return focus to the tab. Rename is offered once the account is known.
+The tabs sidebar (`workspace_sidebar_v2`) keeps numbered labels.
 On another device, open the same parent: saved side chats appear in the existing
 Workspace tab strip or mobile Side chats drawer. Discovery fetches up to 20 chats
 without changing the active panel or tab. Tabs closed on this device stay closed
@@ -1474,9 +1477,11 @@ plain `uv run pytest`, which starts a private server for the test.
   reset aliases fail without changing the saved model or effort.
 - **`side-chat-rename`, desktop rail and mobile drawer:**
   `web/src/shell/WorkspacePanel.test.tsx` renames through rail double-click, the
-  rail tab menu, and drawer double-tap, then checks Escape and the saved name;
-  `web/src/hooks/useSideChats.test.tsx` checks blank names, pending-tab creation,
-  reload and close. To see it in the app, start two side chats, rename one by
+  rail tab menu, drawer double-tap and the drawer Rename button, then checks focus
+  after Enter and Escape, the per-account saved name, and an edit kept while a
+  pending tab's chat is created; `web/src/hooks/useSideChats.test.tsx` checks blank
+  names, accounts, an older client's store rewrite, pending-tab creation, reload
+  and close; `web/src/lib/sideChatNames.test.ts` checks the stored format. To see it in the app, start two side chats, rename one by
   double-click and the other from its tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_ask_in_side_chat_opens_a_quoted_side_chat_tab`
