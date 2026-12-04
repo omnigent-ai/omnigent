@@ -12,6 +12,7 @@ import {
   chooseSettingValue,
   expectSetting,
   registeredPaletteCommands,
+  settingIn,
 } from "@/test/paletteCommands";
 import type * as SectionSettingsModule from "./composerSectionSettings";
 import { SessionHarnessPicker } from "./SessionHarnessPicker";
@@ -161,6 +162,7 @@ it("applies a ⌘K choice whose key survived a catalog reorder and growth", asyn
   const staleSetting = expectSetting(registeredPaletteCommands(), "Model", {
     choices: ["Smart Routing", "One", "One 2"],
   });
+  const staleKey = staleSetting.choices.find((choice) => choice.label === "One 2")?.value;
   // The catalog reorders and gains an entry; the pick's key must survive both.
   view.rerender(
     openSessionPicker("composer:active", [
@@ -169,7 +171,11 @@ it("applies a ⌘K choice whose key survived a catalog reorder and growth", asyn
       { id: "gemini", displayName: "Gemini" },
     ]),
   );
-  await act(async () => chooseSettingValue(staleSetting, "One 2"));
+  // Choose by the captured key on the freshly registered setting.
+  const freshSetting = settingIn(registeredPaletteCommands(), "Model");
+  const freshChoice = freshSetting.choices.find((choice) => choice.value === staleKey);
+  expect(freshChoice?.label).toBe("One 2");
+  await act(async () => freshSetting.choose(staleKey!));
   await waitFor(() => expect(setModel).toHaveBeenCalledWith("one#2", { expectConfirmation: true }));
 });
 

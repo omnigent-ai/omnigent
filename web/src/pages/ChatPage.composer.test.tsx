@@ -2024,11 +2024,13 @@ describe("Composer slash-command menu", () => {
     useChatStore.setState({ sessionHarness: harness });
     const props = composerProps({ isNativeWrapper: harness !== "claude-sdk", permissionLevel });
     const composer = (
-      <CapabilitiesProvider
-        info={advertised === "loading" ? "loading" : { ...FALLBACK_SERVER_INFO, ...advertised }}
-      >
-        <Composer {...props} />
-      </CapabilitiesProvider>
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider
+          info={advertised === "loading" ? "loading" : { ...FALLBACK_SERVER_INFO, ...advertised }}
+        >
+          <Composer {...props} />
+        </CapabilitiesProvider>
+      </QueryClientProvider>
     );
     // StrictMode replays effects the way the development app does.
     render(strict ? <StrictMode>{composer}</StrictMode> : composer);
@@ -2483,6 +2485,24 @@ describe("Composer slash-command menu", () => {
       expect(await screen.findByText(/archived/)).toBeVisible();
       expect(textarea()).toHaveValue("something else");
       expect(getSessionDraft("conv_test")?.text).toBe("something else");
+      // A comment-only draft is newer input too: the failed command is neither
+      // restored into the editor nor written into the saved draft, and the
+      // hint still shows.
+      const secondPending = deferred<never>();
+      setTimer.mockImplementationOnce(() => secondPending.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(setTimer).toHaveBeenCalledTimes(2));
+      const comment = localReviewComment({ id: "loop-review", conversation_id: "conv_test" });
+      onTestFinished(() => clearLocalReviewContexts("conv_test"));
+      act(() => requestLocalReviewContext(comment));
+      fireEvent.change(textarea(), { target: { value: "" } });
+      secondPending.reject(new Error("This session is archived, so it can't take timers"));
+      expect(await screen.findByText(/archived/)).toBeVisible();
+      expect(textarea()).toHaveValue("");
+      expect(getSessionDraft("conv_test")?.text).toBe("");
+      expect(
+        getSessionDraft("conv_test")?.reviewComments?.some((entry) => entry.id === "loop-review"),
+      ).toBe(true);
     },
   );
 
@@ -11780,14 +11800,34 @@ describe("Composer with the CodeMirror release flag on", () => {
     });
     it("leaves modified arrows to the editor without recalling history while the list is open", async () => {
       const historyKey = "omnigent:prompt-history:model-session";
-      localStorage.setItem(historyKey, JSON.stringify(["/model one"]));
+      // A distinct older entry makes a history recall observable in the draft.
+      localStorage.setItem(historyKey, JSON.stringify(["an older prompt", "/model one"]));
       onTestFinished(() => localStorage.removeItem(historyKey));
       const { editor } = await modelComposer();
       fireEvent.keyDown(editor, { key: "ArrowUp" });
       await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
       await waitFor(() => expect(targetOf(editor).selectionStart).toBe("/model one".length));
-      fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
-      expect(targetOf(editor).value).toBe("/model one");
+      // Modified arrows belong to the editor while the list is open: no
+      // history recall changes the draft.
+      for (const key of ["ArrowDown", "ArrowUp"]) {
+        for (const modifiers of [
+          { shiftKey: true },
+          { ctrlKey: true },
+          { metaKey: true },
+          { altKey: true },
+        ]) {
+          fireEvent.keyDown(editor, { key, ...modifiers });
+          expect(targetOf(editor).value).toBe("/model one");
+        }
+      }
+      // The editor may have moved or extended the caret; put it back at the
+      // end and re-type the command so the list reopens.
+      const target = targetOf(editor);
+      act(() => insertComposerText(target, "/model one", 0, target.value.length));
+      expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("slash-argument-menu")).getByTestId("slash-argument-option-one"),
+      ).toHaveAttribute("aria-selected", "true");
     });
     it("intercepts bare submit after blur, restores focus and emits no send telemetry", async () => {
       const analytics = vi.fn();
@@ -11982,7 +12022,7 @@ describe("Composer with the CodeMirror release flag on", () => {
       act(() => useChatStore.setState({ conversationId: "another-session" }));
       await waitFor(() => expect(targetOf(editor).value).toBe("/effort bogus"));
       // Clear the other session's draft for the rest of the scenario.
-      const target = composerTargetOf(editor)!;
+      const target = targetOf(editor);
       act(() => insertComposerText(target, "", 0, target.value.length));
       await waitFor(() => expect(targetOf(editor).value).toBe(""));
       act(() => useChatStore.setState({ conversationId: "model-session" }));

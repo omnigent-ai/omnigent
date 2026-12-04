@@ -4024,9 +4024,14 @@ function ComposerImpl(
           })
           .catch((err: unknown) => {
             if (!isCurrentCommand()) return;
-            // Keep the draft available even while the session has no mounted composer.
+            // Keep the draft available even while the session has no mounted
+            // composer; a draft with only review comments is newer input.
             const saved = getSessionDraft(loopSessionId);
-            if (!saved?.text && !saved?.files.length) {
+            if (
+              !saved?.text &&
+              !saved?.files.length &&
+              (saved?.reviewComments?.length ?? 0) === 0
+            ) {
               setSessionDraft(loopSessionId, { text: typed, files: [] });
             }
             report(err instanceof Error ? err.message : "Loop failed", typed);

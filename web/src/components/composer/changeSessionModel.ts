@@ -54,35 +54,38 @@ export async function changeSessionModel(
     ...(sessionId === undefined ? {} : { sessionId }),
   });
   let effortFailure: unknown;
-  const sessionMoved = sourceSessionId === null && useChatStore.getState().conversationId !== null;
-  if (!sessionMoved) {
+  // An unpinned null source must not touch whichever conversation is active
+  // now; re-check before each follow-up, since awaits let the user switch.
+  const movedToAnotherConversation = () =>
+    sourceSessionId === null && useChatStore.getState().conversationId !== null;
+  if (
+    !movedToAnotherConversation() &&
+    selectedEffort !== null &&
+    (isFusionModelUid(modelId) ||
+      (nextEffort === undefined &&
+        modelPickerKind === "codex" &&
+        effortAfterModelChange(
+          selectedEffort,
+          codexEffortLevelsForModel(codexModelOptions, modelId),
+        ) === null))
+  ) {
     try {
-      if (
-        selectedEffort !== null &&
-        (isFusionModelUid(modelId) ||
-          (nextEffort === undefined &&
-            modelPickerKind === "codex" &&
-            effortAfterModelChange(
-              selectedEffort,
-              codexEffortLevelsForModel(codexModelOptions, modelId),
-            ) === null))
-      )
-        await store.setEffort(null, ...target);
+      await store.setEffort(null, ...target);
     } catch (cause) {
       // Routing still turns off; the report says both failed when it does too.
       effortFailure = cause;
     }
-    if (costRoutingEligible && routingOn) {
-      try {
-        await store.setCostControlMode("off", ...target);
-      } catch (cause) {
-        throw new ModelFollowUpError(
-          effortFailure === undefined
-            ? "The model applied, but turning routing off failed."
-            : "The model applied, but clearing the effort and turning routing off failed.",
-          cause,
-        );
-      }
+  }
+  if (!movedToAnotherConversation() && costRoutingEligible && routingOn) {
+    try {
+      await store.setCostControlMode("off", ...target);
+    } catch (cause) {
+      throw new ModelFollowUpError(
+        effortFailure === undefined
+          ? "The model applied, but turning routing off failed."
+          : "The model applied, but clearing the effort and turning routing off failed.",
+        cause,
+      );
     }
   }
   if (effortFailure !== undefined)

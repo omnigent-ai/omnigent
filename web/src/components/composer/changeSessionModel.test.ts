@@ -171,17 +171,17 @@ it("skips the follow-ups on an unpinned source when the conversation changed", a
   expect(setCostControlMode).not.toHaveBeenCalled();
 });
 
-it("reports the effort refusal when the session changes before routing off", async () => {
+it("skips routing off when a null source moves during the effort reset", async () => {
+  let settleEffort!: () => void;
   const setModel = vi.fn().mockResolvedValue(undefined);
-  let rejectEffort!: (error: Error) => void;
   const setEffort = vi.fn(
     () =>
-      new Promise<void>((_, rejectPromise) => {
-        rejectEffort = rejectPromise;
+      new Promise<void>((resolve) => {
+        settleEffort = resolve;
       }),
   );
   const setCostControlMode = vi.fn().mockResolvedValue(undefined);
-  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  useChatStore.setState({ conversationId: null, setModel, setEffort, setCostControlMode });
   const pending = changeSessionModel("fusion-a-sidekick-b", {
     modelPickerKind: "devin",
     selectedEffort: "high",
@@ -190,11 +190,35 @@ it("reports the effort refusal when the session changes before routing off", asy
     routingOn: true,
   });
   await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
-  useChatStore.setState({ conversationId: "two" });
-  rejectEffort(new Error("Effort refused"));
-  await expect(pending).rejects.toThrow(ModelFollowUpError);
-  // Routing still turns off in the source session.
-  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
+  useChatStore.setState({ conversationId: "moved-to" });
+  settleEffort();
+  await expect(pending).resolves.toBeUndefined();
+  expect(setCostControlMode).not.toHaveBeenCalled();
+});
+
+it("skips routing off when a null source moves during the effort reset", async () => {
+  let settleEffort!: () => void;
+  const setModel = vi.fn().mockResolvedValue(undefined);
+  const setEffort = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        settleEffort = resolve;
+      }),
+  );
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: null, setModel, setEffort, setCostControlMode });
+  const pending = changeSessionModel("fusion-a-sidekick-b", {
+    modelPickerKind: "devin",
+    selectedEffort: "high",
+    codexModelOptions: [],
+    costRoutingEligible: true,
+    routingOn: true,
+  });
+  await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
+  useChatStore.setState({ conversationId: "moved-to" });
+  settleEffort();
+  await expect(pending).resolves.toBeUndefined();
+  expect(setCostControlMode).not.toHaveBeenCalled();
 });
 
 it("tries routing off even when the effort reset refuses, reporting both", async () => {
@@ -253,28 +277,55 @@ it.each([
   },
 );
 
-it("turns routing off in the source session when it changes before routing runs", async () => {
-  let settleEffort!: () => void;
-  const setModel = vi.fn().mockResolvedValue(undefined);
-  const setEffort = vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        settleEffort = resolve;
-      }),
-  );
-  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
-  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
-  const pending = changeSessionModel("fusion-a-sidekick-b", {
-    modelPickerKind: "devin",
-    selectedEffort: "high",
-    codexModelOptions: [],
-    costRoutingEligible: true,
-    routingOn: true,
-  });
-  // Let the model write land and the effort ask start before moving sessions.
-  await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
-  useChatStore.setState({ conversationId: "two" });
-  settleEffort();
-  await expect(pending).resolves.toBeUndefined();
-  expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
-});
+it.each([
+  { name: "resolves when the effort reset lands", settleEffort: true },
+  { name: "rejects when the effort reset refuses", settleEffort: false },
+])(
+  "runs routing off in the source session after a switch, and $name",
+  async ({ settleEffort: shouldSettle }) => {
+    const setModel = vi.fn().mockResolvedValue(undefined);
+    let settleEffort!: () => void;
+    let rejectEffort!: (error: ModelFollowUpError) => void;
+    const setEffort = vi.fn(
+      () =>
+        new Promise<void>((resolve, rejectPromise) => {
+          settleEffort = resolve;
+          rejectEffort = rejectPromise;
+        }),
+    );
+    const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+    const pending = changeSessionModel("fusion-a-sidekick-b", {
+      modelPickerKind: "devin",
+      selectedEffort: "high",
+      codexModelOptions: [],
+      costRoutingEligible: true,
+      routingOn: true,
+    });
+    // Let the model write land and the effort ask start before moving sessions.
+    await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
+    useChatStore.setState({ conversationId: "two" });
+    if (shouldSettle) settleEffort();
+    else
+      rejectEffort(
+        new ModelFollowUpError(
+          "The model applied, but clearing the effort failed.",
+          new Error("Effort refused"),
+        ),
+      );
+    if (shouldSettle) {
+      await expect(pending).resolves.toBeUndefined();
+    } else {
+      const outcome = await pending.then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      expect(outcome).toBeInstanceOf(ModelFollowUpError);
+      expect((outcome as ModelFollowUpError).message).toBe(
+        "The model applied, but clearing the effort failed.",
+      );
+    }
+    // Routing runs against the source session either way.
+    expect(setCostControlMode).toHaveBeenCalledWith("off", "one");
+  },
+);
