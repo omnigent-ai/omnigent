@@ -1148,10 +1148,12 @@ async def test_native_pbcopy_uses_consent_transport_not_host_clipboard(
                 await asyncio.sleep(0.02)
             assert probe.read_text() == "denied"
     finally:
-        if task is not None:
-            await _kill_and_join(instance.socket_path, task, remove_private_dir=False)
-            assert instance.socket_path.parent.is_dir(), "The shared control root must survive"
-        await instance.close()
+        try:
+            if task is not None:
+                await _kill_and_join(instance.socket_path, task, remove_private_dir=False)
+                assert instance.socket_path.parent.is_dir(), "The shared control root must survive"
+        finally:
+            await instance.close()
 
 
 @pytest.mark.skipif(not _HAS_TMUX, reason="tmux not installed")
