@@ -154,7 +154,9 @@ def _working_as(db_uri: str, project_id: str, identity_id: str) -> str:
     return conversation.id
 
 
-def _reviewing(factory: FactoryRuntime, project: Project, identity_id: str | None) -> Project:
+def _reviewing(
+    factory: FactoryRuntime, project: Project, identity_id: str | list[str] | None
+) -> Project:
     identities.set_reviewer(factory, _as(project, OWNER), identity_id)
     chosen = factory.project(project.id)
     assert chosen is not None
@@ -258,6 +260,52 @@ def test_a_manager_in_person_edits_the_reviewer_but_agents_and_owner_only_settin
     assert listed["reviewer_identity_id"] is None
 
 
+def test_any_reviewer_the_owner_lists_approves_and_other_identities_are_refused(
+    db_uri: str, factory: FactoryRuntime, project: Project
+) -> None:
+    first = identities.create_identity(factory, _as(project, OWNER), name="First reviewer")
+    second = identities.create_identity(factory, _as(project, OWNER), name="Second reviewer")
+    unlisted = identities.create_identity(factory, _as(project, OWNER), name="Helper")
+    chosen = _reviewing(factory, project, [first["id"], second["id"]])
+    ticket = tickets.create_ticket(factory, _as(chosen, OWNER), title="t")["id"]
+
+    def working_as(identity: dict[str, Any]) -> FactoryCaller:
+        return _as(chosen, OWNER, session=_working_as(db_uri, project.id, identity["id"]))
+
+    _refused(lambda: _add(factory, working_as(unlisted), ticket, approved=SHA))
+    second_reviewer = working_as(second)
+    _add(factory, second_reviewer, ticket, approved=SHA)
+    assert _labels(factory, project, ticket)["approved"] == SHA
+    # Every reviewer follows the same commit rules.
+    _refused(lambda: _add(factory, second_reviewer, ticket, approved=SHA[:12]), "invalid_input")
+    tickets.update_ticket(factory, second_reviewer, ticket, remove_labels=["approved"])
+    assert "approved" not in _labels(factory, project, ticket)
+    _add(factory, second_reviewer, ticket, approved="d" * 40)
+    _add(factory, working_as(first), ticket, approved="e" * 40)
+    _add(factory, _as(chosen, OWNER), ticket, approved="f" * 40)
+    assert _labels(factory, project, ticket)["approved"] == "f" * 40
+    # Agents can't edit a listed reviewer, and it can't be retired while it's listed.
+    _refused(
+        lambda: identities.update_identity(factory, _agent(chosen), second["id"], name="Approver")
+    )
+    with pytest.raises(OmnigentError) as busy:
+        factory.settings.set_retired(
+            project.id,
+            second["id"],
+            actor_user_id=OWNER,
+            retirement={"retired_at": 1, "reason": "Replaced"},
+        )
+    assert busy.value.code == ErrorCode.CONFLICT
+    # Deleting a listed reviewer takes it off the list and keeps the others.
+    identities.delete_identity(factory, _as(chosen, OWNER), second["id"])
+    after = factory.project(project.id)
+    assert after is not None
+    listed = identities.list_identities(factory, _as(after, OWNER), after=None, limit=50)
+    assert listed["reviewer_identity_id"] == first["id"]
+    assert listed["reviewer_identity_ids"] == [first["id"]]
+    assert [entry["name"] for entry in listed["data"] if entry["reviewer"]] == ["First reviewer"]
+
+
 def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
     db_uri: str, factory: FactoryRuntime, project: Project
 ) -> None:
@@ -270,7 +318,8 @@ def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
         "id"
     ]
     checker = identities.create_identity(factory, _as(project, OWNER), name="Checker")
-    chosen = _reviewing(factory, project, checker["id"])
+    second = identities.create_identity(factory, _as(project, OWNER), name="Second checker")
+    chosen = _reviewing(factory, project, [checker["id"], second["id"]])
     reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, checker["id"]))
     other_agent = _agent(chosen)
     for caller, edit in (
@@ -285,6 +334,17 @@ def test_risk_and_kind_change_only_with_who_decides_what_a_ticket_owes(
             lambda caller=caller, edit=edit: tickets.update_ticket(factory, caller, ticket, **edit)
         )
     assert _labels(factory, project, ticket) == {"kind": "feature", "risk": "auth"}
+    second_reviewer = _as(chosen, OWNER, session=_working_as(db_uri, project.id, second["id"]))
+    tickets.update_ticket(
+        factory,
+        second_reviewer,
+        ticket,
+        add_labels=[{"key": "risk", "value": "data"}, {"key": "kind", "value": "fix"}],
+    )
+    assert _labels(factory, project, ticket) == {"kind": "fix", "risk": "data"}
+    tickets.update_ticket(factory, second_reviewer, ticket, remove_labels=["risk", "kind"])
+    assert _labels(factory, project, ticket) == {}
+    tickets.update_ticket(factory, second_reviewer, ticket, add_labels=owed)
     previous = reviewer
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.update_conversation(previous.source_session_id, archived=True)

@@ -18,6 +18,17 @@ export function projectTicketPanelSearch(ticketId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId })}`;
 }
 
+/** The Factory project home's query parameter naming a role chat open over its ticket. */
+export const PROJECT_PANEL_CHAT_PARAM = "chat";
+
+/** A relative link that opens a session's chat in a Factory ticket's panel, back to the ticket. */
+export function projectTicketChatSearch(ticketId: string, sessionId: string): string {
+  return `?${new URLSearchParams({
+    [PROJECT_PANEL_TICKET_PARAM]: ticketId,
+    [PROJECT_PANEL_CHAT_PARAM]: sessionId,
+  })}`;
+}
+
 /** The project a `…/projects/<name>` pathname opens, under any mount path; null elsewhere. */
 export function projectNameFromHomePath(pathname: string): string | null {
   const match = /\/projects\/([^/]+)\/?$/.exec(pathname);

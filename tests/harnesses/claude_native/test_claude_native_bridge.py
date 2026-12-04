@@ -13624,6 +13624,10 @@ def test_unavailable_composer_capture_never_submits_the_leftover_draft(
 _TALL_DRAFT = "\n".join(f"STALE {idx}" for idx in range(30))
 
 
+@pytest.mark.parametrize("after_preflight", [False, True], ids=["visible", "after-preflight"])
+@pytest.mark.parametrize(
+    "geometry", [{"pane_rows": 10}, {"box_rows": 3}], ids=["pane-clipped", "height-capped"]
+)
 @pytest.mark.parametrize("cursor", [0, len(_TALL_DRAFT)], ids=["cursor-at-start", "cursor-at-end"])
 @pytest.mark.parametrize(
     ("inject", "expected"),
@@ -13647,9 +13651,11 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     cursor: int,
     inject: Callable[[Path], None],
     expected: str,
+    geometry: dict[str, int],
+    after_preflight: bool,
 ) -> None:
     """
-    A draft too tall for the pane is cleared, not waited on as an overlay.
+    Clear a tall draft even when it first appears after the preflight capture.
 
     Claude Code keeps the bottom of its screen in view, so the draft scrolls
     the box's opening rule and ``❯`` row off the top. Read as "no input box",
@@ -13657,8 +13663,25 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     terminal that never became ready.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
-    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, pane_rows=10)
+    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, **geometry)
     composer.install(monkeypatch)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_claude_pane_state",
+        lambda *_args: claude_native_bridge._ClaudePaneState(alive=True),
+    )
+    if after_preflight:
+        capture = composer._capture_pane
+        first_capture = True
+
+        def capture_after_boot(socket_path: str, tmux_target: str) -> str:
+            nonlocal first_capture
+            if first_capture:
+                first_capture = False
+                return ""
+            return capture(socket_path, tmux_target)
+
+        monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture_after_boot)
 
     inject(bridge_dir)
 

@@ -353,12 +353,30 @@ defaults write ai.omnigent.desktop DeveloperMode -bool true
 ```
 
 The packaged app then exposes **Debug → Authentication** session/token
-simulations and **Debug → Developer Tools**. To turn production debugging off
+simulations, **Debug → Custom Request Headers…** and **Debug → Developer Tools**. To turn production debugging off
 again, quit Omnigent and remove the override:
 
 ```bash
 defaults delete ai.omnigent.desktop DeveloperMode
 ```
+
+### Custom request headers
+
+**Debug → Custom Request Headers…** adds headers of your choice to every request
+the app's windows send to the server they are connected to, including WebSocket
+handshakes. Use it when a deployment's ingress reads a header to pick the
+instance that serves a request. The menu item shows how many headers are active.
+
+- Only requests to a connected server carry the headers. Requests to other sites,
+  and requests from the CLI, the host and its runners, do not. To add headers to
+  those, set `OMNIGENT_DATABRICKS_EXTRA_HEADERS` for the CLI.
+- The headers are saved in `settings.json` as `custom_request_headers` and are
+  ignored whenever the Debug menu is off.
+- `Authorization`, `Cookie` and the headers the network stack owns (such as
+  `Host`, `Origin`, `Accept-Encoding`, and any `Sec-` or `Proxy-` header) cannot
+  be used.
+- A change applies to new requests. Reload the window to reconnect connections
+  that are already open.
 
 Development (`pnpm --dir web/electron dev`) builds keep Developer Tools enabled
 without this preference. The override is intentionally macOS-only and does not

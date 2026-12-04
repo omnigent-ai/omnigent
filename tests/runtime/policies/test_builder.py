@@ -2199,6 +2199,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2217,9 +2218,15 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.runtime.policies import builder as builder_mod
 
     root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    # The child must be the first page so deleting it invalidates the next cursor.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:

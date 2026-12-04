@@ -24,12 +24,14 @@ import math
 import os
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
@@ -71,12 +73,9 @@ Object.defineProperty(navigator, "userAgentData", { value: { platform: "macOS" }
 """
 
 
-@pytest.fixture
-def panes_session(
-    live_server: str, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[tuple[str, str]]:
-    """A terminal-first session bound to the runner; the runner starts its agent terminal."""
-    respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
+@contextmanager
+def _terminal_first_session(live_server: str) -> Iterator[str]:
+    """A terminal-first session bound to the runner, deleted on exit."""
     bundle = bundle_files({f"{_AGENT_NAME}.yaml": _AGENT_YAML.encode()})
     created = post_session_bundle(httpx.post, f"{live_server}/v1/sessions", bundle, timeout=10.0)
     created.raise_for_status()
@@ -90,9 +89,21 @@ def panes_session(
             json={"labels": {"omnigent.ui": "terminal"}},
             timeout=10.0,
         ).raise_for_status()
-        yield live_server, session_id
+        yield session_id
     finally:
         httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
+
+
+@pytest.fixture
+def panes_session(
+    live_server: str, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[str, str]]:
+    """A terminal-first session bound to the runner; the runner starts its agent terminal."""
+    respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
+    try:
+        with _terminal_first_session(live_server) as session_id:
+            yield live_server, session_id
+    finally:
         if respawned_runner is not None:
             respawned_runner.terminate()
             respawned_runner.wait(timeout=10)
@@ -326,6 +337,94 @@ def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
     _select_view(page, "chat")
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
     assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
+
+
+# The floating cards' border colors: the sidebar body's, each shown main-view pane's beside the
+# plain card's from a probe inside it (so it reads that card's own --border), and the active
+# border's, read from a probe painted with it.
+_CARD_BORDERS_JS = """() => {
+  const probe = document.createElement("div");
+  probe.style.border = "1px solid var(--pane-active-border, var(--ring))";
+  document.body.append(probe);
+  const active = getComputedStyle(probe).borderTopColor;
+  probe.remove();
+  const sidebar = document.querySelector(
+    'aside[aria-label="Workspace"] [data-workspace-panel-content]'
+  );
+  const panes = [
+    ...document.querySelectorAll(
+      '[data-testid="split-panes-main-view"] [data-terminal-pane]:not([data-pane-hidden]) > div'
+    ),
+  ];
+  return {
+    active,
+    sidebar: getComputedStyle(sidebar).borderTopColor,
+    panes: panes.map((pane) => {
+      const plain = document.createElement("div");
+      plain.className = "border border-border/60";
+      pane.append(plain);
+      const plainColor = getComputedStyle(plain).borderTopColor;
+      plain.remove();
+      return { color: getComputedStyle(pane).borderTopColor, plain: plainColor };
+    }),
+  };
+}"""
+
+
+def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
+    """Wait until the sidebar card shows the active border or not, and ``panes`` main panes do.
+    While the sidebar shows it, the split's panes show plain cards."""
+    expected = {"sidebar": sidebar, "panes": panes}
+    last: dict[str, object] = {}
+
+    def settled() -> bool:
+        borders = page.evaluate(_CARD_BORDERS_JS)
+        seen = {
+            "sidebar": borders["sidebar"] == borders["active"],
+            "panes": sum(pane["color"] == borders["active"] for pane in borders["panes"]),
+        }
+        last.update(seen=seen, borders=borders)
+        # A pane that steps back shows exactly a plain card's border, in its own colors.
+        plain = not sidebar or all(pane["color"] == pane["plain"] for pane in borders["panes"])
+        return seen == expected and plain
+
+    try:
+        poll_until(settled, timeout_s=5.0, interval_s=0.1)
+    except AssertionError:
+        raise AssertionError(
+            f"active card borders {last['seen']}, expected {expected}: {last['borders']}"
+        ) from None
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_active_card_border_follows_the_keyboard_into_the_workspace_sidebar(
+    page: Page, panes_session: tuple[str, str], scheme: str
+) -> None:
+    """Floating beside a split, the workspace sidebar's card shows the active border while it has
+    the keyboard, and the split's focused pane takes it back once the keyboard returns. Beside a
+    lone pane, as before, no card shows it."""
+    page.emulate_media(color_scheme=scheme)
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    open_right_rail(page)
+    sidebar_body = page.get_by_role("complementary", name="Workspace").locator(
+        "[data-workspace-panel-content]"
+    )
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=False, panes=0)
+
+    shell = _split_from(page, panes, agent)
+    expect(shell).to_be_focused(timeout=30_000)
+    _expect_active_cards(page, sidebar=False, panes=1)
+
+    sidebar_body.click(position={"x": 40, "y": 200})
+    _expect_active_cards(page, sidebar=True, panes=0)
+
+    shell.focus()
+    _expect_active_cards(page, sidebar=False, panes=1)
 
 
 def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_closes_whole(
@@ -632,3 +731,132 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(1, timeout=10_000)
     assert page.evaluate("window.__lifted") is False
     _capture_both_schemes(page, "pane-maximized")
+
+
+# Every frame: the column's session and layout ("terminal" when its panes draw their own cards,
+# "chat" for a lone chat card), the visible panes' sessions, and whether the view switch shows.
+_RECORD_PANE_SESSIONS = """() => {
+  window.__frames = [];
+  window.__recording = true;
+  const owner = (element) =>
+    element.closest("[data-terminal-focus-surface]")?.getAttribute("data-terminal-focus-surface")
+      .split(":").pop();
+  const sample = () => {
+    if (!window.__recording) return;
+    const main = document.querySelector("main[data-session-id]");
+    const panes = [...document.querySelectorAll("[data-terminal-pane]")].filter((pane) =>
+      pane.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+    );
+    window.__frames.push({
+      column: main?.dataset.sessionId,
+      layout: main?.closest("[data-main-view]")?.dataset.mainView,
+      panes: panes.map(owner),
+      toggle: [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].some((toggle) =>
+        toggle.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+      ),
+    });
+    requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """Clicking between a split session in Chat and a lone one, and back, shows each session's
+    panes only in its own column, on every frame, even on a slow machine."""
+    base_url, split_id = panes_session
+    with _terminal_first_session(base_url) as lone_id:
+        _open(page, base_url, split_id, floating=True)
+        _select_view(page, "terminal")
+        panes = _main_panes(page)
+        agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        _split_from(page, panes, agent)
+        _select_view(page, "chat")
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+        page.locator(f'a[href$="/c/{lone_id}"]').first.click()
+        _select_view(page, "chat")
+        page.locator(f'a[href$="/c/{split_id}"]').first.click()
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+
+        # A slower CPU stretches the switch, so a frame that pairs them wrongly lasts long enough
+        # to be seen.
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
+        # The switch waits for the route, so once it shows, the setup's own switch has committed.
+        expect(page.get_by_test_id("view-mode-toggle")).to_be_visible(timeout=30_000)
+        page.evaluate(_RECORD_PANE_SESSIONS)
+        for session_id in (lone_id, split_id):
+            page.locator(f'a[href$="/c/{session_id}"]').first.click()
+            expect(page).to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
+            expect(page.locator(f'main[data-session-id="{session_id}"]')).to_have_count(
+                1, timeout=30_000
+            )
+            page.wait_for_timeout(1_500)
+        page.evaluate("window.__recording = false")
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+        frames = page.evaluate("window.__frames")
+        # A split draws its own cards and a lone chat one card, whichever session's panes show.
+        layouts = {split_id: "terminal", lone_id: "chat"}
+        mismatched = [
+            frame
+            for frame in frames
+            if frame["layout"] != layouts.get(frame["column"])
+            or any(layouts.get(pane) != frame["layout"] for pane in frame["panes"])
+            or any(pane != frame["column"] for pane in frame["panes"])
+        ]
+        assert mismatched == [], mismatched[:3]
+        # Back to the split, its panes show while its switch waits for the route: those frames
+        # are the pending switch, so the checks above saw it.
+        back = next(i for i, frame in enumerate(frames) if frame["column"] == lone_id)
+        pending = [
+            frame
+            for frame in frames[back:]
+            if frame["column"] == split_id and split_id in frame["panes"] and not frame["toggle"]
+        ]
+        assert len(pending) >= 3, f"only {len(pending)} frames sampled the pending switch"
+        expect(panes.locator("[data-chat-pane-body]")).to_be_visible()
+
+
+def test_a_sessions_number_key_returns_to_its_terminal_without_reconnecting(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A row's number key switches as its click does: going back to a session in Terminal view
+    shows its agent's terminal still attached, with no new socket and no Connecting."""
+    base_url, first_id = panes_session
+    # The session shown: another session's panes stay mounted, hidden, once visited.
+    shown_panes = page.locator('[data-testid="split-panes-main-view"][data-visible="true"]')
+    with _terminal_first_session(base_url) as second_id:
+        _open(page, base_url, first_id)
+        _select_view(page, "terminal")
+        _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        page.locator(f'a[href$="/c/{second_id}"]').first.click()
+        expect(page.locator(f'main[data-session-id="{second_id}"]')).to_have_count(
+            1, timeout=30_000
+        )
+        _select_view(page, "terminal")
+        _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        # Both sessions are live now; a click back and forth leaves both terminals warm.
+        for session_id in (first_id, second_id):
+            page.locator(f'a[href$="/c/{session_id}"]').first.click()
+            expect(page.locator(f'main[data-session-id="{session_id}"]')).to_have_count(
+                1, timeout=30_000
+            )
+            _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+
+        attaches: list[str] = []
+        page.on(
+            "websocket",
+            lambda socket: attaches.append(socket.url) if "/attach" in socket.url else None,
+        )
+        first_row = page.locator(f'a[href$="/c/{first_id}"]').first
+        chord = first_row.get_attribute("aria-keyshortcuts", timeout=10_000)
+        assert chord, "the session's row has no number key"
+        page.keyboard.press(chord)
+        expect(page).to_have_url(re.compile(f"/c/{first_id}"), timeout=30_000)
+        agent = shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view")
+        expect(agent).to_have_attribute("data-state", "connected", timeout=30_000)
+        page.wait_for_timeout(1_500)
+        assert [url for url in attaches if first_id in url] == [], attaches
+        expect(page.get_by_text("Connecting…")).to_have_count(0)

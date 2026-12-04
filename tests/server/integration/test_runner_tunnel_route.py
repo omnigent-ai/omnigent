@@ -245,7 +245,8 @@ async def _route_requests_to_runner(
     :returns: None.
     """
     while True:
-        output = await communicator.receive_output()
+        # Fixture teardown owns this pump; idle time must not cancel the ASGI app.
+        output = await communicator.receive_output(timeout=None)
         if output["type"] == "websocket.close":
             return
         if output["type"] != "websocket.send":

@@ -1,4 +1,4 @@
-"""Ticket filter DDL is additive, retry-safe, and optional for current stores."""
+"""Ticket filter DDL is additive and retry-safe; current writers require its columns."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.orm import Session, undefer
 
 from omnigent.db.db_models import (
+    SqlProject,
     SqlProjectTicket,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
@@ -116,7 +117,7 @@ def ticket_store_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
     if engine.dialect.name == "cockroachdb":
         # Only store tests need these tables; the migration changes project_tickets alone.
         metadata = sa.MetaData()
-        for model in (SqlProjectTicketEvent, SqlProjectTicketSession):
+        for model in (SqlProject, SqlProjectTicketEvent, SqlProjectTicketSession):
             table = model.__table__.to_metadata(metadata)
             for constraint in list(table.constraints):
                 if isinstance(constraint, sa.CheckConstraint):
@@ -168,6 +169,31 @@ def _store(engine: sa.Engine, monkeypatch: pytest.MonkeyPatch) -> SqlAlchemyProj
     return SqlAlchemyProjectTicketStore(engine.url.render_as_string(hide_password=False))
 
 
+def _insert_legacy_ticket(engine: sa.Engine, project: str) -> str:
+    """Seed a pre-projection row without invoking a writer that requires the new DDL."""
+    ticket_id = uuid4().hex
+    with engine.begin() as conn:
+        conn.execute(
+            SqlProjectTicket.__table__.insert().values(
+                workspace_id=0,
+                project_id=project,
+                id=ticket_id,
+                title="Keep this ticket",
+                description="Details",
+                stage_id="open",
+                tags=[],
+                related_ids=None,
+                latest_update="",
+                requested_by=None,
+                comment_count=0,
+                next_event_position=0,
+                created_at=1,
+                updated_at=1,
+            )
+        )
+    return ticket_id
+
+
 def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -175,10 +201,10 @@ def test_upgrade_preserves_rows_and_downgrade_can_upgrade_again(
     store = _store(engine, monkeypatch)
     project = uuid4().hex
     actor = EventActor(user_id="owner@example.com")
+    ticket_id = _insert_legacy_ticket(engine, project)
     with workspace_scope(0):
-        ticket = store.create_ticket(
-            project, title="Keep this ticket", description="Details", stage_id="open", actor=actor
-        )
+        ticket = store.get_ticket(project, ticket_id)
+        assert ticket is not None
     before = {c["name"] for c in sa.inspect(engine).get_columns("project_tickets")}
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
@@ -300,14 +326,10 @@ def test_downgrade_retries_after_lost_stamp(
     engine = ticket_store_engine
     store = _store(engine, monkeypatch)
     project = uuid4().hex
+    ticket_id = _insert_legacy_ticket(engine, project)
     with workspace_scope(0):
-        ticket = store.create_ticket(
-            project,
-            title="Survive an interrupted downgrade",
-            description="Keep this row",
-            stage_id="open",
-            actor=EventActor(user_id="owner@example.com"),
-        )
+        ticket = store.get_ticket(project, ticket_id)
+        assert ticket is not None
     _migrate(engine, "upgrade", _REVISION)
     upgraded = _ticket_schema_and_rows(engine)
 
@@ -358,7 +380,7 @@ def test_model_defers_unset_filter_columns() -> None:
         assert column.nullable and column.default is None and column.server_default is None
 
 
-def test_ticket_store_works_before_and_after_filter_columns(
+def test_ticket_store_reads_before_and_writes_after_filter_columns(
     ticket_store_engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = ticket_store_engine
@@ -375,9 +397,20 @@ def test_ticket_store_works_before_and_after_filter_columns(
     try:
         with workspace_scope(0):
             project, session_id = uuid4().hex, uuid4().hex
+            ticket_id = _insert_legacy_ticket(engine, project)
+            legacy = store.get_ticket(project, ticket_id)
+            assert legacy is not None and store.list_tickets(project).items == [legacy]
+            for column in _COLUMNS:
+                assert not any(re.search(rf"\b{column}\b", stmt) for stmt in statements)
+            _migrate(engine, "upgrade", _REVISION)
+            assert store.delete_ticket(project, ticket_id)
             actor = EventActor(user_id="owner@example.com")
             ticket = store.create_ticket(
-                project, title="Old schema", description="Details", stage_id="open", actor=actor
+                project,
+                title="Upgraded schema",
+                description="Details",
+                stage_id="open",
+                actor=actor,
             )
             assert store.get_ticket(project, ticket.id) == ticket
             assert store.list_tickets(project).items == [ticket]
@@ -401,11 +434,16 @@ def test_ticket_store_works_before_and_after_filter_columns(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
     for column in _COLUMNS:
-        assert not any(re.search(rf"\b{column}\b", statement) for statement in statements)
+        selects = [stmt for stmt in statements if stmt.lstrip().upper().startswith("SELECT")]
+        assert not any(re.search(rf"\b{column}\b", statement) for statement in selects)
+        assert any(
+            re.search(rf"\b{column}\b", statement)
+            for statement in statements
+            if statement.lstrip().upper().startswith(("INSERT", "UPDATE"))
+        )
     for verb in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert any(statement.lstrip().upper().startswith(verb) for statement in statements)
 
-    _migrate(engine, "upgrade", _REVISION)
     with workspace_scope(0):
         ticket = store.create_ticket(
             uuid4().hex,

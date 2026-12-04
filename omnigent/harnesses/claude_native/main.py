@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 from omnigent.llms.adapters._content import redact_binary_payloads
@@ -41,7 +42,8 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 if sys.platform != "win32":
     import termios
     import tty
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.styles import Style
 
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec
 
@@ -302,6 +305,16 @@ _ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV = CUSTOM_MODEL_OPTION_NAME_ENV_VAR
 _UCODE_CLAUDE_CUSTOM_TIER = LEGACY_CUSTOM_SLOT_ROW_ID
 _UCODE_CLAUDE_CUSTOM_TIER_LABEL = "Sonnet 5"
 _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
+#: How old a live Databricks Claude discovery (a token plus two model listings) the
+#: pre-launch picker accepts. It re-resolves every ~15 s, and model services
+#: change rarely; launches keep discovering live.
+PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
+#: The latest live discovery per (profile, workspace URL), with its monotonic time.
+_live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+#: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
+_live_discovery_max_age_s: ContextVar[float] = ContextVar(
+    "omnigent_live_claude_discovery_max_age_s", default=0.0
+)
 _SESSION_LABELS = {
     "omnigent.ui": "terminal",
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
@@ -3371,6 +3384,47 @@ def _strip_resume_from_claude_args(args: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
+@contextlib.contextmanager
+def reusing_live_claude_discovery(max_age_s: float) -> Iterator[None]:
+    """
+    Let config resolution in this block reuse a live model discovery up to *max_age_s* old.
+
+    :param max_age_s: Oldest discovery to reuse, e.g.
+        :data:`PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S`.
+    """
+    token = _live_discovery_max_age_s.set(max_age_s)
+    try:
+        yield
+    finally:
+        _live_discovery_max_age_s.reset(token)
+
+
+def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCatalog:
+    """
+    The workspace's live Claude catalog, reusing a recent one when the caller allows.
+
+    Every successful discovery is remembered; a failure raises and is not.
+
+    :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
+    :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
+    :returns: The catalog from :func:`discover_databricks_claude_catalog`.
+    """
+    from omnigent.models.databricks_model_discovery import discover_databricks_claude_catalog
+    from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
+
+    key = (profile, workspace_url)
+    remembered = _live_claude_discovery.get(key)
+    if (
+        remembered is not None
+        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
+    ):
+        return remembered[1]
+    creds = resolve_databricks_workspace(profile)
+    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    return catalog
+
+
 def _ucode_config_for_profile(
     profile: str | None,
     *,
@@ -3436,16 +3490,9 @@ def _ucode_config_for_profile(
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
-            from omnigent.models.databricks_model_discovery import (
-                discover_databricks_claude_catalog,
-            )
-            from omnigent.runtime.credentials.databricks import (
-                resolve_databricks_workspace,
-            )
-
-            creds = resolve_databricks_workspace(profile)
-            live_catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-            live_models = live_catalog.families
+            live_catalog = _live_claude_catalog(profile, workspace_url)
+            # A copy: the fable filter below must not edit the remembered catalog.
+            live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
         except Exception as exc:
             # Recoverable fallback; frames are debug-only so a TTY-mirrored

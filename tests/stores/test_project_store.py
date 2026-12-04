@@ -6,13 +6,18 @@ real SQLite database, covering owner scoping and per-owner name uniqueness.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.db_models import SqlProject, SqlProjectShare
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -31,6 +36,121 @@ def store(db_uri: str) -> SqlAlchemyProjectStore:
     :returns: A ready-to-use :class:`SqlAlchemyProjectStore` instance.
     """
     return SqlAlchemyProjectStore(db_uri)
+
+
+def _factory_project(store: SqlAlchemyProjectStore, seed: str = "factory-delete") -> str:
+    project_id = _uid(seed)
+    store.create(project_id, seed, "owner@example.test")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    return project_id
+
+
+def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore) -> None:
+    project_id = _factory_project(store)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectShare).values(
+                workspace_id=0,
+                project_id=project_id,
+                user_id="member@example.test",
+                level=1,
+                created_at=1,
+            )
+        )
+    commits: list[sa.Connection] = []
+    record_commit = commits.append
+    sa.event.listen(store._engine, "commit", record_commit)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.delete(project_id, user_id="owner@example.test")
+    finally:
+        sa.event.remove(store._engine, "commit", record_commit)
+    assert len(commits) == 1
+    dialect = store._engine.dialect.name
+    lock = "" if dialect == "sqlite" else " FOR UPDATE"
+    limit = " LIMIT ? OFFSET ?" if dialect == "sqlite" else " LIMIT ?"
+    hint = " FORCE INDEX (PRIMARY)" if dialect == "mysql" else ""
+    preference_key = "key" if dialect in {"postgresql", "cockroachdb"} else '"key"'
+    expected = (
+        ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"]
+        if dialect == "sqlite"
+        else []
+    ) + [
+        "SELECT projects.workspace_id AS projects_workspace_id, projects.id AS projects_id, "
+        "projects.name AS projects_name, projects.user_id AS projects_user_id, "
+        "projects.created_at AS projects_created_at, projects.updated_at AS projects_updated_at, "
+        "projects.config AS projects_config FROM projects "
+        "WHERE projects.workspace_id = ? AND projects.id = ?" + lock,
+        "SELECT count(*) AS count_1 FROM (SELECT project_tickets.id AS id FROM project_tickets"
+        + hint
+        + " WHERE project_tickets.workspace_id = ? AND project_tickets.project_id = ?"
+        + limit
+        + ") AS anon_1",
+        "SELECT project_identities.id FROM project_identities"
+        + hint
+        + " WHERE project_identities.workspace_id = ? AND project_identities.project_id = ? "
+        "ORDER BY project_identities.id" + limit,
+        "SELECT project_shares.user_id FROM project_shares "
+        "WHERE project_shares.workspace_id = ? AND project_shares.project_id = ?" + limit,
+        "DELETE FROM preferences WHERE preferences.workspace_id = ? "
+        "AND preferences.user_id IN (?) "
+        f"AND preferences.{preference_key} = ?",
+        "DELETE FROM project_shares WHERE project_shares.workspace_id = ? "
+        "AND project_shares.project_id = ? AND project_shares.user_id IN (?)",
+        "DELETE FROM preferences WHERE preferences.workspace_id = ? AND preferences.user_id = ? "
+        f"AND preferences.{preference_key} = ?",
+        "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
+    ]
+    # Normalize driver bind syntax and casts; preserve the SQL, hints and order.
+    assert [
+        " ".join(
+            re.sub(r"%\([^)]+\)s(?:::[A-Z]+)?|%s", "?", sql).replace("`key`", '"key"').split()
+        )
+        for sql in statements
+    ] == expected
+
+
+def test_delete_factory_project_skips_unavailable_sql_grants(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(
+        db_uri,
+        access_provider=DefaultProjectAccessProvider(),
+        sql_grants_ready=lambda: False,
+    )
+    project_id = _factory_project(store)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete(project_id, user_id="owner@example.test")
+    assert statements
+    assert not any("project_shares" in sql for sql in statements)
+    assert not any("preferences.user_id IN" in sql for sql in statements)
+
+
+def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
+    ready = False
+    store = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: ready)
+    project_id = _factory_project(store)
+    with recorded_statements(engines=[store._engine]) as deferred:
+        assert store.delete(project_id, user_id="owner@example.test")
+    store.create(project_id, "ordinary", "owner@example.test")
+    with recorded_statements(engines=[store._engine]) as ordinary:
+        assert store.delete(project_id, user_id="owner@example.test")
+    assert deferred == ordinary
+    assert not any(
+        table in sql
+        for sql in deferred
+        for table in ("project_tickets", "project_identities", "project_shares", "preferences")
+    )
+    ready = True
+    project_id = _factory_project(store)
+    with recorded_statements(engines=[store._engine]) as available:
+        assert store.delete(project_id, user_id="owner@example.test")
+    assert any("project_tickets" in sql for sql in available)
+    assert any("project_identities" in sql for sql in available)
+    assert any("project_shares" in sql for sql in available)
 
 
 # ── create / get ──────────────────────────────────────────────────────────

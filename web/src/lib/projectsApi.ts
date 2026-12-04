@@ -207,27 +207,28 @@ export async function deleteProjectTickets(
   return progress;
 }
 
+// Each request removes up to 5,000 rows (25 batches of 200), so one click clears up to
+// 50,000 rows. Larger boards need another click.
+const CLEANUP_REQUESTS_PER_CLICK = 10;
+
 /** Clear tickets with bounded retries, including tickets spanning several batches. */
 export async function clearProjectTickets(
   id: string,
   onProgress?: (remaining: number) => void,
 ): Promise<void> {
-  async function nextBatch(batch: number, stalled: number): Promise<void> {
+  for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
+    // Each cleanup request must finish before the next one starts.
+    // oxlint-disable-next-line no-await-in-loop
     const progress = await deleteProjectTickets(id);
     if (progress.remaining === "unknown") {
       throw new Error("Ticket cleanup is unavailable on this server.");
     }
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
-    const noProgress = progress.removed_rows > 0 ? 0 : stalled + 1;
-    if (batch >= 499 || noProgress >= 10) {
-      throw new Error(
-        "Ticket cleanup is incomplete. Try again to continue; the project was not deleted.",
-      );
-    }
-    return nextBatch(batch + 1, noProgress);
   }
-  return nextBatch(0, 0);
+  throw new Error(
+    "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
+  );
 }
 
 export interface ProjectOrder {

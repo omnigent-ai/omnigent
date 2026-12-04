@@ -156,9 +156,10 @@ version cannot be identified, the runner retains the previous app-server-based
 decision. An unprobeable wrapper can still differ from that binary; this legacy
 ambiguity remains unresolved.
 
-A configured command keeps its arguments opaque. An alternate executable combined
-with permission arguments retains prior behavior and can still be rejected on a
-modern remote resume; only argument-only configuration is filtered automatically.
+On Codex 0.154+, a wrapper can forward permission settings after `codex --`.
+Omnigent applies those settings when it loads the saved thread and omits them
+from the terminal's remote resume command. Arguments through `codex --` and
+wrapper arguments without this marker pass through verbatim.
 
 The TUI's private tmux server keeps its pane after the process exits
 (`keep_alive_after_exit`), so once the terminal has started, its exit is

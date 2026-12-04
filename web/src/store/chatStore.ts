@@ -480,25 +480,7 @@ export function beginLocalConversation(
   recordOptimisticTitle(tempConvId, text);
   upsertConvRow(makeConvRow(tempConvId, true, project));
 
-  const fileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
-    const filename = file.name || "image.png";
-    const fileId = `pending:${attachmentKey(file)}`;
-    return file.type.startsWith("image/")
-      ? { type: "input_image" as const, file_id: fileId, filename }
-      : { type: "input_file" as const, file_id: fileId, filename };
-  });
-  const content: MessageContentBlock[] = [
-    ...fileBlocks,
-    ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-  ];
-  const selfAuthor = getCurrentAuthorId();
-  const bubble: PendingUserMessage = {
-    tempId: pendingMsgTempId,
-    content,
-    initialDraft: { text, files: files ?? [] },
-    createdAtS: Math.floor(Date.now() / 1000),
-    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
-  };
+  const bubble = initialDraftBubble(pendingMsgTempId, text, files);
 
   // Seed the model/agent identity so the optimistic composer shows the selected
   // model (with the caller's pending spinner) instead of the previous session's
@@ -537,6 +519,33 @@ export function beginLocalConversation(
   conversationRegistry.setActive(tempConvId);
   mirrorActiveEntry();
   return { tempConvId, pendingMsgTempId, createToken };
+}
+
+/** A first message's optimistic bubble, held on screen until the message is sent. */
+function initialDraftBubble(
+  tempId: string,
+  text: string,
+  files: File[] | undefined,
+): PendingUserMessage {
+  const fileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
+    const filename = file.name || "image.png";
+    const fileId = `pending:${attachmentKey(file)}`;
+    return file.type.startsWith("image/")
+      ? { type: "input_image" as const, file_id: fileId, filename }
+      : { type: "input_file" as const, file_id: fileId, filename };
+  });
+  const content: MessageContentBlock[] = [
+    ...fileBlocks,
+    ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
+  ];
+  const selfAuthor = getCurrentAuthorId();
+  return {
+    tempId,
+    content,
+    initialDraft: { text, files: files ?? [] },
+    createdAtS: Math.floor(Date.now() / 1000),
+    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
+  };
 }
 
 /** Whether a temporary conversation still owns its unsent first message. */
@@ -2370,6 +2379,8 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
+  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
+  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2429,11 +2440,6 @@ export function onPendingInitialPrompt(conversationId: string, listener: () => v
   };
 }
 
-/** Whether a page is showing `conversationId` and would take a prompt stashed for it now. */
-export function isListeningForInitialPrompt(conversationId: string): boolean {
-  return (initialPromptListeners.get(conversationId)?.size ?? 0) > 0;
-}
-
 /**
  * Read and remove the pending first message for a conversation. Read-once
  * (get + delete): the delete is what prevents a refresh/back from
@@ -2465,6 +2471,55 @@ export function returnPendingInitialPrompt(
     prompt,
     ...(pendingInitialPrompts.get(conversationId) ?? []),
   ]);
+}
+
+/**
+ * Show a first message handed to this page (a floating-panel launch) on its session at once, as
+ * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
+ * Only while the page's URL names the session.
+ */
+export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
+  // Switch before the route commits so the page's first paint is this session.
+  void useChatStore.getState().switchTo(conversationId);
+  pendingSeq += 1;
+  const pendingTempId = `pend_${pendingSeq}`;
+  setterFor(conversationId)((s) => ({
+    pendingUserMessages: [
+      ...s.pendingUserMessages,
+      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
+    ],
+  }));
+  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
+}
+
+/**
+ * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
+ * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
+ */
+export function sendHandedOffPrompt(
+  conversationId: string,
+  prompt: PendingInitialPrompt,
+  agentId: string,
+): void {
+  const tempId = prompt.pendingTempId;
+  const shown = setterForState(conversationId)?.pendingUserMessages.some(
+    (p) => p.tempId === tempId && p.initialDraft,
+  );
+  if (!shown) return;
+  const store = useChatStore.getState();
+  if (prompt.skill) {
+    setterFor(conversationId)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+    }));
+    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
+      pinnedConversationId: conversationId,
+    });
+    return;
+  }
+  void store.send(prompt.text, agentId, prompt.files ?? [], {
+    pinnedConversationId: conversationId,
+    reusePendingTempId: tempId,
+  });
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -3280,6 +3335,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (compacts) {
         // Compact controls emit turn status edges, but no user
         // message acknowledgement. Keep the send latch without a pending bubble.
+        if (initialDraft) {
+          // A held first message's fence: a compact shows no bubble, so drop the one it took.
+          setterFor(sessionId)((s) => ({
+            pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          }));
+          initialDispatched = true;
+        }
         posting = true;
         await postEvent(sessionId, { type: "compact", data: {} });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
@@ -10125,8 +10187,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
-            patch.pendingUserMessages = [];
+          //
+          // A held first message (`initialDraft`) is not sent yet, so no turn
+          // edge settles it; only Stop takes it back.
+          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
+            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
           }
         }
         // Surface terminal-native failures carried only by session status.

@@ -38,6 +38,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -48,6 +49,7 @@ import yaml
 from tests._helpers.live_server import reserve_port
 from tests.e2e.resilience.lab.events import EventLog, LabEvent
 from tests.e2e.resilience.lab.model import MockModel
+from tests.e2e.resilience.lab.observe import Observation
 from tests.e2e.resilience.lab.processes import (
     ManagedProcess,
     frozen,
@@ -81,6 +83,16 @@ _STARTUP_TIMEOUT_S = 120.0
 _DIAGNOSTIC_LIMIT = 4096
 _DIAGNOSTIC_SESSION_LIMIT = 8
 _DIAGNOSTIC_SNAPSHOT_BUDGET_S = 2.0
+_STATUS_PUBLICATION_LIMIT = 40
+_STATUS_LOG_TAIL_BYTES = 256 * 1024
+_STATUS_PUBLICATION = re.compile(
+    r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
+    r"runner\.resource_registry\s+[^|\r\n]*\| Claude native status published: "
+    r"session=(?P<session>\S+) status=(?P<status>\S+) source=(?P<source>\S+) "
+    r"replay=(?P<replay>True|False) raw=(?P<raw>\S+) "
+    r"statusUpdatedAt=(?P<statusUpdatedAt>None|\d{1,19}) "
+    r"updatedAt=(?P<updatedAt>None|\d{1,19})(?:[ \t].*)?$"
+)
 _DIAGNOSTIC_ID = re.compile(
     r"(?:(?:conv_)?[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z"
 )
@@ -169,6 +181,84 @@ def _diagnostic_fields(fields: dict[str, Any]) -> dict[str, Any]:
         elif key in {"runner_online", "host_online", "graceful"} and type(value) is bool:
             result[key] = value
     return result
+
+
+def _status_publication_fields(fields: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only typed status metadata, never the original log message."""
+    safe = _diagnostic_fields({key: fields.get(key) for key in ("wall", "status")})
+    source = fields.get("source")
+    raw = fields.get("raw")
+    if len(safe) != 2 or not isinstance(source, str) or source not in {"osc", "status_file"}:
+        return None
+    if (
+        not isinstance(raw, str)
+        or raw
+        not in {
+            "idle",
+            "busy",
+            "waiting",
+            "shell",
+            "running",
+            "completed",
+            "failed",
+            "error",
+            "done",
+            "working",
+            "blocked",
+            "clear",
+        }
+        or type(fields.get("replay")) is not bool
+    ):
+        return None
+    for key in ("statusUpdatedAt", "updatedAt"):
+        value = fields.get(key)
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            return None
+    return {
+        **safe,
+        **{
+            key: fields.get(key)
+            for key in ("source", "replay", "raw", "statusUpdatedAt", "updatedAt")
+        },
+    }
+
+
+def _status_log_tail(path: Path, root: Path) -> list[str]:
+    """Read a bounded tail from a regular log within the lab."""
+    try:
+        relative = path.relative_to(root)
+        components = relative.parts
+        if (
+            not components
+            or relative.is_absolute()
+            or any(part in {"", ".."} or os.path.isabs(part) for part in components)
+            or root.is_symlink()
+        ):
+            return []
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(root, directory_flags)
+        descriptors = [parent_fd]
+        try:
+            for component in components[:-1]:
+                parent_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+                descriptors.append(parent_fd)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(components[-1], flags, dir_fd=parent_fd)
+            descriptors.append(fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return []
+            offset = max(0, info.st_size - _STATUS_LOG_TAIL_BYTES)
+            os.lseek(fd, offset, os.SEEK_SET)
+            raw = os.read(fd, _STATUS_LOG_TAIL_BYTES)
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+        if offset:
+            raw = raw.partition(b"\n")[2]
+        return raw.decode("utf-8", errors="replace").splitlines()
+    except (AttributeError, NotImplementedError, OSError, RuntimeError, ValueError):
+        return []
 
 
 # Ambient settings that would point lab processes at a developer's real
@@ -362,6 +452,63 @@ class Lab:
                 return
             time.sleep(1.0)
 
+    def status_publications(
+        self, session_id: str, observations: list[Observation], failed_at: float
+    ) -> list[dict[str, Any]]:
+        """Project publications from the last completion before a failed check."""
+        if not observations or not _DIAGNOSTIC_ID.fullmatch(session_id):
+            return []
+        start = min(obs.wall for obs in observations)
+        end = max(obs.wall for obs in observations)
+        before = min(failed_at, end)
+        stops = [
+            hook["recorded_at"]
+            for record in self._diagnostic_lifecycle()["records"]
+            for hook in record["events"]
+            if hook.get("event_name") == "Stop"
+            and hook.get("bridge_session_id", record.get("launch_session_id")) == session_id
+            and start <= hook.get("recorded_at", -1) <= before
+        ]
+        idles = [obs.wall for obs in observations if obs.status == "idle" and obs.wall <= before]
+        start = max(stops, default=max(idles, default=start))
+        paths = sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]
+        paths.append(self.root / "logs" / "runner-process.log")
+        publications: list[dict[str, Any]] = []
+        for path in paths:
+            for line in _status_log_tail(path, self.root):
+                match = _STATUS_PUBLICATION.search(line)
+                if match is None or match["session"] != session_id:
+                    continue
+                try:
+                    wall = datetime.strptime(
+                        f"{time.localtime(end).tm_year}-{match['stamp']}",
+                        "%Y-%m-%d %H:%M:%S.%f",
+                    ).astimezone()
+                    if wall.timestamp() > end + 86400:
+                        wall = datetime.strptime(
+                            f"{wall.year - 1}-{match['stamp']}",
+                            "%Y-%m-%d %H:%M:%S.%f",
+                        ).astimezone()
+                    if not start <= wall.timestamp() <= end:
+                        continue
+                    fields = {
+                        "wall": wall.timestamp(),
+                        "status": match["status"],
+                        "source": match["source"],
+                        "replay": match["replay"] == "True",
+                        "raw": match["raw"],
+                        **{
+                            key: None if match[key] == "None" else int(match[key])
+                            for key in ("statusUpdatedAt", "updatedAt")
+                        },
+                    }
+                    safe = _status_publication_fields(fields)
+                    if safe is not None:
+                        publications.append(safe)
+                except (ValueError, OverflowError, OSError):
+                    continue
+        return sorted(publications, key=lambda row: row["wall"])[-_STATUS_PUBLICATION_LIMIT:]
+
     def write_diagnostics(self, destination: Path) -> None:
         """Retain a safe failure projection, never raw lab files.
 
@@ -388,6 +535,7 @@ class Lab:
             "events": [],
             "observations": [],
             "observations_omitted": 0,
+            "status_publications": [],
             "sessions": [],
             "snapshot_budget_exhausted": False,
             "native_lifecycle": self._diagnostic_lifecycle(),
@@ -402,6 +550,14 @@ class Lab:
             if event.source == "observer" and event.kind == "timeline":
                 identity = _diagnostic_fields(event.fields).get("session_id")
                 observations = event.fields.get("observations", [])
+                publications = event.fields.get("status_publications", [])
+                if isinstance(publications, list):
+                    remaining = _STATUS_PUBLICATION_LIMIT - len(payload["status_publications"])
+                    for publication in reversed(publications[-remaining:] if remaining else []):
+                        if isinstance(publication, dict):
+                            safe = _status_publication_fields(publication)
+                            if safe is not None:
+                                payload["status_publications"].append(safe)
                 if not isinstance(observations, list):
                     continue
                 count = min(len(observations), observations_remaining)
@@ -431,6 +587,7 @@ class Lab:
                     }
                 )
         payload["observations"].reverse()
+        payload["status_publications"].reverse()
         selected_sessions = sorted(session_ids)[:_DIAGNOSTIC_SESSION_LIMIT]
         payload["sessions_omitted"] = len(session_ids) - len(selected_sessions)
         deadline = time.monotonic() + _DIAGNOSTIC_SNAPSHOT_BUDGET_S

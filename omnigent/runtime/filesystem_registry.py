@@ -1159,9 +1159,11 @@ class GitFilesystemRegistry(FilesystemRegistry):
         recommended probe): on filesystems with unreliable directory mtimes the
         cache can return stale results — a newly-untracked file could then be
         missing from the changed-files panel.  We only enable when the probe
-        passes.  Failures anywhere (old git, read-only .git, unsupported
-        filesystem) are ignored since the setting is a pure speedup with no
-        behavioral effect.
+        passes.  The probe can also fail on a filesystem that works, because
+        git compares directory times in whole seconds; the cache then stays off
+        until the next process probes again.  Failures anywhere (old git,
+        read-only .git, unsupported filesystem) are ignored since the setting
+        is a pure speedup with no behavioral effect.
         """
         root_key = str(self._git_root.resolve())
         with _untracked_cache_lock:
@@ -1226,6 +1228,13 @@ class GitFilesystemRegistry(FilesystemRegistry):
             probe.returncode,
         )
         if probe.returncode != 0:
+            # The last line of git's output says which check failed.
+            reason = (probe.stderr or b"").decode(errors="replace").strip().rpartition("\n")[2]
+            _logger.info(
+                "git untracked-cache probe reported no support: git_root=%s reason=%s",
+                self._git_root,
+                reason,
+            )
             return
 
         config_started_at = time.perf_counter()

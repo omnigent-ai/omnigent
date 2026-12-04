@@ -1267,6 +1267,39 @@ describe("where was I tasks", () => {
     },
   );
 
+  it("offers Answer on a waiting session under its task and among the others, not only in Keep an eye on", async () => {
+    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({
+          items: [
+            { id: "s2", status: "idle", needsInput: true },
+            { id: "s3", status: "idle", needsInput: true },
+          ],
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: TRACKED }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([
+      { sessionId: "s2", kind: "question", count: 1, since: 1 },
+      { sessionId: "s3", kind: "question", count: 1, since: 1 },
+    ]);
+
+    await waitFor(() => expect(byId("card-client").querySelector("button.answer")).not.toBeNull());
+    await waitFor(() => expect(byId("others-list").querySelector("button.answer")).not.toBeNull());
+    expect(
+      byId("card-client").querySelector('.session-link[data-omnigent-label="Client CI"]'),
+    ).not.toBeNull();
+    (byId("card-client").querySelector("button.answer") as HTMLButtonElement).click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s2"]);
+    (byId("others-list").querySelector("button.answer") as HTMLButtonElement).click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s2", "s3"]);
+    expect(shown[1].anchor.classList.contains("answer")).toBe(true);
+  });
+
   it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {
     let waiting = true;
     const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({

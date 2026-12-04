@@ -1,4 +1,5 @@
-"""Factory's identity routes: a project's team, its Lead included, and its router.
+"""Factory's identity routes: a project's team, its Lead included, its router and
+its reviewers.
 
 The rules live in :mod:`omnigent.factory.identities`; each route passes the
 Factory gate at the least level its action needs.
@@ -8,10 +9,10 @@ Factory gate at the least level its action needs.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
@@ -19,6 +20,7 @@ from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
     RETIRE_REASON_MAX_CHARS,
+    REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
@@ -102,18 +104,32 @@ class RouterChoice(BaseModel):
 
 
 class ReviewerChoice(BaseModel):
-    """The identity whose sessions may approve changes, or ``null`` for the owner alone."""
+    """The identities whose sessions may approve changes. Send either ``identity_id``,
+    with one identity or ``null`` for the owner alone, or ``identity_ids``, with a list."""
 
     model_config = ConfigDict(extra="forbid")
 
-    identity_id: str | None = Field(max_length=_ID_MAX_CHARS)
+    identity_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
+    identity_ids: list[Annotated[str, Field(max_length=_ID_MAX_CHARS)]] | None = Field(
+        default=None,
+        # One more than the limit, so that the settings store explains the limit.
+        max_length=REVIEWER_IDENTITY_MAX + 1,
+        description=(
+            f"Up to {REVIEWER_IDENTITY_MAX} identities, any of which may approve changes. "
+            "A ticket that moves into review goes to the first one. An empty list or "
+            "null leaves approving to the owner alone."
+        ),
+    )
 
+    @model_validator(mode="after")
+    def _one_choice(self) -> Self:
+        if len(self.model_fields_set & {"identity_id", "identity_ids"}) != 1:
+            raise ValueError("Send either identity_id or identity_ids")
+        return self
 
-REDACT_OWNER_SETTINGS_DESCRIPTION = (
-    "Opt in to omitting owner-only settings and agent references from non-owner responses. "
-    "Defaults to the legacy response; this is presentation, not a confidentiality boundary."
-)
-RedactOwnerSettings = Annotated[bool, Query(description=REDACT_OWNER_SETTINGS_DESCRIPTION)]
+    def chosen(self) -> str | list[str] | None:
+        """The identity or identities this choice names."""
+        return self.identity_ids if "identity_ids" in self.model_fields_set else self.identity_id
 
 
 IdentityId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
@@ -145,57 +161,29 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         after: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=IDENTITY_PAGE, ge=1, le=IDENTITY_PAGE_MAX),
-        redact_owner_settings: RedactOwnerSettings = False,
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        return await run(
-            request,
-            caller,
-            identities.list_identities,
-            after=after,
-            limit=limit,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.list_identities, after=after, limit=limit)
 
     @router.post(identities_path)
     async def create_identity(
-        request: Request,
-        body: IdentityCreate,
-        caller: manager,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
         return await run(
-            request,
-            caller,
-            identities.create_identity,
-            redact_owner_settings=redact_owner_settings,
-            **body.model_dump(exclude_unset=True),
+            request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
 
     @router.get(identity_path)
     async def get_identity(
-        request: Request,
-        identity_id: IdentityId,
-        caller: reader,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, caller: reader
     ) -> dict[str, Any]:
         """One identity; the Lead's id is ``orchestrator``."""
-        return await run(
-            request,
-            caller,
-            identities.get_identity,
-            identity_id,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.get_identity, identity_id)
 
     @router.patch(identity_path)
     async def update_identity(
-        request: Request,
-        identity_id: IdentityId,
-        body: IdentityEdit,
-        caller: manager,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, body: IdentityEdit, caller: manager
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
@@ -207,7 +195,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             caller,
             identities.update_identity,
             identity_id,
-            redact_owner_settings=redact_owner_settings,
             **{
                 key: value
                 for key, value in body.model_dump(exclude_unset=True).items()
@@ -224,37 +211,19 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(identity_path + "/retire")
     async def retire_identity(
-        request: Request,
-        identity_id: IdentityId,
-        body: Retirement,
-        caller: manager_in_person,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, body: Retirement, caller: manager_in_person
     ) -> dict[str, Any]:
         """Retire an identity so it starts no sessions; a Manager in person."""
         return await run(
-            request,
-            caller,
-            identities.retire_identity,
-            identity_id,
-            reason=body.reason,
-            redact_owner_settings=redact_owner_settings,
+            request, caller, identities.retire_identity, identity_id, reason=body.reason
         )
 
     @router.post(identity_path + "/restore")
     async def restore_identity(
-        request: Request,
-        identity_id: IdentityId,
-        caller: manager_in_person,
-        redact_owner_settings: RedactOwnerSettings = False,
+        request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
         """Restore a retired identity; a Manager in person."""
-        return await run(
-            request,
-            caller,
-            identities.restore_identity,
-            identity_id,
-            redact_owner_settings=redact_owner_settings,
-        )
+        return await run(request, caller, identities.restore_identity, identity_id)
 
     @router.put("/projects/{project_id}/factory/router")
     async def set_router(
@@ -267,7 +236,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def set_reviewer(
         request: Request, body: ReviewerChoice, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Choose the identity whose sessions may approve changes; the owner only, in person."""
-        return await run(request, caller, identities.set_reviewer, body.identity_id)
+        """Choose the identities whose sessions may approve changes; the owner only, in
+        person."""
+        return await run(request, caller, identities.set_reviewer, body.chosen())
 
     return router

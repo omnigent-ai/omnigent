@@ -2461,16 +2461,31 @@ def test_build_hook_settings_omits_model_overrides_when_empty(
     assert "modelOverrides" not in build_hook_settings(bridge_dir, model_overrides={})
 
 
-def test_evaluate_policy_retries_5xx_and_succeeds(
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, "upstream down"),
+        (
+            499,
+            '{"error":{"code":"upstream_cancelled",'
+            '"message":"The backing service cancelled the call; please retry."}}',
+        ),
+    ],
+    ids=["5xx", "upstream_cancelled"],
+)
+def test_evaluate_policy_retries_transient_server_errors_and_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    status: int,
+    body: str,
 ) -> None:
     """
-    A transient 5xx from the policy server is retried and the eventual 200 is used.
+    A transient 5xx or 499 from the policy server is retried and the eventual 200 is used.
 
     Regression guard for DB-hosted deployments where brief server hiccups
-    previously caused a spurious fail-closed deny on every affected tool call.
+    previously caused a spurious fail-closed ask on every affected tool call,
+    which an unattended session cannot answer.
     """
     call_count = 0
 
@@ -2490,7 +2505,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
             call_count += 1
             req = httpx.Request("POST", url)
             if call_count < 3:
-                return httpx.Response(503, text="upstream down", request=req)
+                return httpx.Response(status, text=body, request=req)
             return httpx.Response(
                 200,
                 text='{"result":"POLICY_ACTION_ALLOW"}',
@@ -2518,7 +2533,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
     assert exit_code == 0
     # ALLOW verdict → no hook output (hook defers to Claude's own permission system).
     assert captured.out == ""
-    # Two 503s then one 200 = 3 total attempts.
+    # Two transient failures then one 200 = 3 total attempts.
     assert call_count == 3
 
 

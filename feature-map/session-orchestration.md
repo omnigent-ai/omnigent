@@ -211,6 +211,13 @@ MCP independent creation.
   `sys_session_message`, then inspect the destination's history. Its new user
   bubble shows "From @<sender>"; click the pill to open the sender. The sender's
   Chat shows the send as "To @<destination>"; click the row to read the text.
+- An associated private Factory Slack manager sends through `lead` or
+  `orchestrator`. The server checks its association and resolves the project's
+  live router on each delivery. Concrete session IDs are refused for associated
+  managers, including the router's ID. Other sessions keep the existing
+  unsupported-target result for these aliases. A starting or unavailable router
+  refuses the forward for retry on a later poll; forwarded text is never queued
+  as a startup input.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with

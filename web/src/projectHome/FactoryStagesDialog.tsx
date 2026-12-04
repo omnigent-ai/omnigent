@@ -47,8 +47,8 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import {
   editStages,
+  setReviewStage,
   factoryKeys,
-  getFactorySettings,
   getTicketSummary,
   writeErrorMessage,
   type FactorySettings,
@@ -57,6 +57,7 @@ import {
   type StageOutcome,
 } from "@/lib/factoryApi";
 import { supportsOutcomes } from "@/lib/factoryStages";
+import { StageAppearancePicker } from "./FactoryStageAppearance";
 import {
   ACTIVE_GROUP,
   END_GROUP,
@@ -68,21 +69,25 @@ import {
   stageProblem,
   type EditedStage,
 } from "./factoryStageEdit";
+import { readFactorySettings } from "./useFactoryProject";
 
 const STAGES_MAX = 20;
 const stageToken = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 
 export function FactoryStagesDialog({
   projectId,
+  owner = false,
   onClose,
 }: {
   projectId: string;
+  /** Only the owner chooses the review stage; the server refuses anyone else. */
+  owner?: boolean;
   onClose: () => void;
 }) {
   // Edit only what the server says now: a cached copy could undo another editor's change.
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: () => getFactorySettings(projectId),
+    queryFn: () => readFactorySettings(projectId),
     staleTime: 0,
   });
   const summary = useQuery({
@@ -97,18 +102,42 @@ export function FactoryStagesDialog({
     settings.isSuccess && settings.isFetchedAfterMount ? settings.data.stages.stages : undefined;
   if (loaded === null && fresh !== undefined) setLoaded(fresh);
   const queryClient = useQueryClient();
+  // Bumped when the editor must restart from what the server saved.
+  const [editorKey, setEditorKey] = useState(0);
+  // The review stage a partly failed save didn't set, still chosen in the reloaded editor.
+  const [unsavedReview, setUnsavedReview] = useState<string | null>(null);
   const save = useMutation({
-    mutationFn: (edit: StageEdit) => editStages(projectId, edit),
-    onSuccess: (stages) => {
+    // A new review stage is set once the stages it names exist.
+    mutationFn: async ({ edit, reviewStage }: { edit: StageEdit; reviewStage?: string }) => {
+      const stages = await editStages(projectId, edit);
       queryClient.setQueryData<FactorySettings>(
         factoryKeys.settings(projectId),
         (current) => current && { ...current, stages },
       );
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
       // Tickets in a removed stage moved, so an open ticket's stage may have changed.
       void queryClient.invalidateQueries({ queryKey: factoryKeys.tickets(projectId) });
-      onClose();
+      try {
+        if (reviewStage !== undefined) {
+          const updated = await setReviewStage(projectId, reviewStage).catch((error: unknown) => {
+            throw new ReviewStageNotSaved(stages.stages, reviewStage, error);
+          });
+          queryClient.setQueryData(factoryKeys.settings(projectId), updated);
+        }
+      } finally {
+        // Read after both writes, so a read between them can't keep the old review stage.
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
+      return stages;
+    },
+    onSuccess: () => onClose(),
+    onError: (error) => {
+      // The stages are saved, so editing goes on from them: their moves are done.
+      if (error instanceof ReviewStageNotSaved) {
+        setLoaded(error.stages);
+        setUnsavedReview(error.reviewStage);
+        setEditorKey((key) => key + 1);
+      }
     },
   });
   let content: ReactNode = (
@@ -117,6 +146,7 @@ export function FactoryStagesDialog({
   if (loaded !== null) {
     content = (
       <StageEditor
+        key={editorKey}
         stages={loaded}
         occupancy={{
           counts:
@@ -124,9 +154,11 @@ export function FactoryStagesDialog({
           failed: summary.isError && !summary.isFetching,
           retry: () => void summary.refetch(),
         }}
+        reviewStage={owner ? (settings.data?.review_stage ?? null) : undefined}
+        initialReviewStage={unsavedReview}
         pending={save.isPending}
         error={save.isError ? save.error : null}
-        onSave={(edit) => save.mutate(edit)}
+        onSave={(edit, reviewStage) => save.mutate({ edit, reviewStage })}
         onClose={onClose}
       />
     );
@@ -160,6 +192,35 @@ export function FactoryStagesDialog({
   );
 }
 
+/** The stages were saved, but the review stage that went with them wasn't. */
+class ReviewStageNotSaved extends Error {
+  readonly stages: FactoryStage[];
+  readonly reviewStage: string;
+
+  constructor(stages: FactoryStage[], reviewStage: string, cause: unknown) {
+    super(`Stages saved; couldn’t set the review stage: ${writeErrorMessage(cause)}`, { cause });
+    this.name = "ReviewStageNotSaved";
+    this.stages = stages;
+    this.reviewStage = reviewStage;
+  }
+}
+
+/** The server's review stages when the chosen one is gone (see `review_stage` in stages.py). */
+const DEFAULT_REVIEW_STAGE_IDS = ["review", "code_review"];
+
+/**
+ * The review stage once *stages* are saved: the one chosen, else the *saved* one, while it
+ * remains, else the server's default.
+ */
+function reviewStageShown(
+  chosen: string | null,
+  saved: string | null,
+  stages: readonly { id: string }[],
+): string | null {
+  const candidates = [chosen, saved, ...DEFAULT_REVIEW_STAGE_IDS];
+  return candidates.find((id) => stages.some((stage) => stage.id === id)) ?? null;
+}
+
 /** What a removed stage's destination picker says before one is chosen. */
 function movePlaceholder(failed: boolean, known: boolean, holdsTickets: boolean): string {
   if (failed) return "Couldn’t check its tickets";
@@ -177,6 +238,8 @@ interface Occupancy {
 function StageEditor({
   stages: original,
   occupancy,
+  reviewStage: savedReviewStage,
+  initialReviewStage = null,
   pending,
   error,
   onSave,
@@ -184,21 +247,28 @@ function StageEditor({
 }: {
   stages: FactoryStage[];
   occupancy: Occupancy;
+  /** The current review stage, for the owner; undefined hides the choice. */
+  reviewStage?: string | null;
+  /** A choice to start from instead, such as one a failed save didn't set. */
+  initialReviewStage?: string | null;
   pending: boolean;
   error: unknown;
-  onSave: (edit: StageEdit) => void;
+  onSave: (edit: StageEdit, reviewStage?: string) => void;
   onClose: () => void;
 }) {
   // Only servers that report outcomes keep several end stages; older ones end in the last.
   const severalEnds = supportsOutcomes(original);
   const [rows, setRows] = useState(() => editedStages(original));
   const [moves, setMoves] = useState<Record<string, string>>({});
+  const [review, setReview] = useState(initialReviewStage ?? savedReviewStage ?? null);
   const stages = severalEnds
     ? rows
     : rows.map((row, index) => ({ ...row, isEnd: index === rows.length - 1 }));
   const active = stages.filter((row) => !row.isEnd);
   const ends = stages.filter((row) => row.isEnd);
   const removed = original.filter((stage) => !stages.some((row) => row.id === stage.id));
+  // The stages the review choice lists; a stage with no name yet can't be saved.
+  const named = stages.filter((row) => row.name.trim());
   const { counts } = occupancy;
   const occupied = new Set(
     (counts ?? []).filter((stage) => stage.count > 0 || stage.more).map((stage) => stage.id),
@@ -250,7 +320,14 @@ function StageEditor({
       className="space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!pending && canSave) onSave(stageEdit(stages, removed, moves, severalEnds));
+        if (!pending && canSave) {
+          // Any stage may be the review stage, end stages included; the server decides.
+          const chosen = named.some((row) => row.id === review) ? review : null;
+          onSave(
+            stageEdit(stages, removed, moves, severalEnds),
+            chosen !== null && chosen !== savedReviewStage ? chosen : undefined,
+          );
+        }
       }}
     >
       <DndContext
@@ -369,6 +446,32 @@ function StageEditor({
           </Select>
         </div>
       ))}
+      {savedReviewStage !== undefined && (
+        <section aria-label="Review stage" className="space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+            <h3 className="text-sm font-medium">Review stage</h3>
+            <p className="text-sm text-muted-foreground">
+              Tickets moved here go to the project’s Reviewer.
+            </p>
+          </div>
+          <Select
+            value={reviewStageShown(review, savedReviewStage, named) ?? ""}
+            disabled={pending}
+            onValueChange={setReview}
+          >
+            <SelectTrigger aria-label="Review stage" className="w-full">
+              <SelectValue placeholder="No review stage" />
+            </SelectTrigger>
+            <SelectContent position="popper">
+              {named.map((row) => (
+                <SelectItem key={row.id} value={row.id}>
+                  {row.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </section>
+      )}
       {unknownTickets && occupancy.failed && (
         <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
           Couldn’t check which stages hold tickets.
@@ -443,6 +546,18 @@ function StageRow({
       >
         <GripVerticalIcon aria-hidden />
       </Button>
+      <StageAppearancePicker
+        stage={{
+          id: stage.id,
+          name: stage.name,
+          color: stage.color,
+          icon: stage.icon,
+          is_complete: stage.isEnd,
+          outcome: stage.isEnd ? stage.outcome : null,
+        }}
+        disabled={pending}
+        onChange={(fields) => onChange(fields)}
+      />
       <div className="grid min-w-0 flex-1 gap-2">
         <Input
           aria-label={`Stage name ${position}`}

@@ -383,6 +383,9 @@ export function SplitPanesLayout({
                 held && "-translate-y-px shadow-lg ring-2 ring-primary/70",
               )}
               data-pane-held={held ? "" : undefined}
+              // The card showing the active border; the shell's CSS hands it on while another
+              // region, such as the workspace sidebar, has the keyboard.
+              data-pane-focus-shown={carded && focusShown ? "" : undefined}
             >
               {paneStrip ? (
                 <PaneTitleStrip

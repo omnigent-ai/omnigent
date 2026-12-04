@@ -39,14 +39,15 @@ from tests.runner.native_helpers import _harness_spec
 
 
 @pytest.fixture(autouse=True)
-def _isolate_anthropic_default_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear ambient ``ANTHROPIC_DEFAULT_*_MODEL`` gateway pins (#4279).
+def _isolate_claude_model_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the developer's provider config and alias pins out of model-change tests.
 
-    claude-native model resolution reads these from ``os.environ``; a developer
-    whose shell pins them (anyone driving Claude through a gateway) otherwise
-    gets a different model-change verdict and these tests fail spuriously.
+    Claude-native resolution reads these from ``os.environ``, so a developer's
+    pins or saved provider config would change the verdict.
     """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     for var in (
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
         "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "ANTHROPIC_DEFAULT_SONNET_MODEL",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL",
