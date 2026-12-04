@@ -152,7 +152,7 @@ describe("rankModelArgumentRows", () => {
     expect(values(rankModelArgumentRows(rows, "opus"))).toEqual(["opus", "claude-opus-4-8"]);
   });
 
-  it("ranks a label prefix ahead of a substring and stays stable within a tier", () => {
+  it("ranks an id prefix ahead of a substring and stays stable within a tier", () => {
     expect(values(rankModelArgumentRows(rows, "s"))).toEqual([
       "sonnet",
       "haiku",

@@ -183,6 +183,17 @@ it("Esc hides the list until the draft or session changes", () => {
   expect(view.result.current.open).toBe(true);
 });
 
+it("reports the draft as dismissed after Esc until it changes", () => {
+  const { view } = stage();
+  expect(view.result.current.dismissed).toBe(false);
+  act(() => void view.result.current.handleKey(key("Escape"), intent));
+  expect(view.result.current.open).toBe(false);
+  expect(view.result.current.dismissed).toBe(true);
+  view.rerender({ text: "/model s", draftKey: "a" });
+  expect(view.result.current.dismissed).toBe(false);
+  expect(view.result.current.open).toBe(true);
+});
+
 it("the send chord falls through so the typed text sends", () => {
   const { view, onChoose, setText } = stage("/model s");
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));

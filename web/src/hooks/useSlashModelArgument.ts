@@ -42,6 +42,8 @@ export interface UseSlashModelArgumentOptions {
 
 export interface UseSlashModelArgumentResult {
   open: boolean;
+  /** Esc hid the list for this unchanged draft; a changed draft un-hides it. */
+  dismissed: boolean;
   rows: readonly ModelArgumentRow[];
   /** The highlighted row, or -1 with nothing highlighted. */
   index: number;
@@ -86,10 +88,10 @@ export function useSlashModelArgument({
   }
   // A filter that matches nothing closes the list: arrows reach the editor and Enter
   // submits the text as typed.
-  const open =
-    filter !== null &&
-    ranked.length > 0 &&
-    !(dismissed?.text === text && dismissed.draftKey === draftKey);
+  // Whether Esc put the list away for this unchanged draft; the caller's submit
+  // intercept yields while it holds, so Esc then submit falls through as today.
+  const isDismissed = dismissed?.text === text && dismissed.draftKey === draftKey;
+  const open = filter !== null && ranked.length > 0 && !isDismissed;
 
   // One set of rows carries one highlight: a new draft, session or row set starts over.
   const rowsKey = open
@@ -167,5 +169,13 @@ export function useSlashModelArgument({
     );
   };
 
-  return { open, rows: ranked, index, handleKey, choose, onSelectionChange };
+  return {
+    open,
+    dismissed: isDismissed,
+    rows: ranked,
+    index,
+    handleKey,
+    choose,
+    onSelectionChange,
+  };
 }

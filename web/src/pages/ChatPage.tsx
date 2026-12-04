@@ -2531,6 +2531,9 @@ interface LoopCommandFeedback {
 }
 const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
 
+/** Empty model rows, for sessions that don't offer /model. */
+const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
+
 function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
   useLoopCommandFeedback.setState((previous) => {
     const next = new Map(previous);
@@ -2558,9 +2561,6 @@ function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedbac
  * clip the last line. Only the pill itself takes pointer events so the
  * transcript underneath stays interactive.
  */
-
-/** Empty model rows, for sessions that don't offer /model. */
-const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
 
 /**
  * The message-input composer: textarea, attachments, slash-command
@@ -4300,7 +4300,7 @@ function ComposerImpl(
       const command = `/model ${choice}`;
       dirtyRef.current = true;
       setValue(command);
-      submit({ text: command });
+      submit({ command });
     },
     setText: (completed) => {
       dirtyRef.current = true;
@@ -4505,15 +4505,18 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
-    text,
+    command,
   }: {
     resetNativeInputSession?: boolean;
-    /** Send this instead of the draft, such as a command chosen from a menu. */
-    text?: string;
+    /**
+     * Run this slash command instead of the draft, such as one chosen from a
+     * menu; only the command path reads it, never the plain-message send.
+     */
+    command?: string;
   } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
-    const trimmed = (text ?? fullText).trim();
+    const trimmed = (command ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
@@ -4550,7 +4553,8 @@ function ComposerImpl(
 
     // On the CodeMirror input, a bare "/model" opens the inline model list instead of
     // the settings dialog; choosing a row or typing an id then runs the command as typed.
-    if (cmd === "/model" && parts.length === 1 && modelListAvailable) {
+    // A draft the user just Esc'd out of falls through, so Enter still means today's move.
+    if (cmd === "/model" && parts.length === 1 && modelListAvailable && !modelStage.dismissed) {
       dirtyRef.current = true;
       setValue("/model ");
       setCommandError(null);

@@ -11635,6 +11635,8 @@ describe("Composer /model list in the CodeMirror editor", () => {
     cleanup();
     resetCodeMirrorComposerLoadForTests();
     useChatStore.setState(previous, true);
+    // Unbind this describe's conversation so its entry can't mirror into later suites.
+    bindConversationForTest(null);
   });
 
   /** A CodeMirror composer on a claude-native session whose catalog is loaded. */
@@ -11767,37 +11769,44 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(await screen.findByText(/Usage: \/model/)).toBeTruthy();
   });
 
-  it("auto-highlights an exact id and Enter submits /model <id> as typed", async () => {
-    const { editor, setModel } = await renderModelComposer();
-    type(editor, "/model sonnet");
-    await screen.findByTestId("slash-model-menu");
-    expect(activeModelRow()).toBe(screen.getByTestId("slash-model-option-sonnet"));
-    expect(editor.getAttribute("aria-activedescendant")).toBe(
-      screen.getByTestId("slash-model-option-sonnet").id,
-    );
-    fireEvent.keyDown(editor, { key: "Enter" });
-    expect(setModel).toHaveBeenCalledExactlyOnceWith("sonnet", { expectConfirmation: true });
-  });
-
-  it("Enter with a prefix filter and no highlight submits the typed text", async () => {
+  it.each([
+    {
+      name: "auto-highlights an exact id and Enter submits /model <id> as typed",
+      draft: "/model sonnet",
+      picks: [],
+      highlighted: "sonnet",
+      applied: "sonnet",
+    },
+    {
+      name: "Enter with a prefix filter and no highlight submits the typed text",
+      draft: "/model son",
+      picks: [],
+      highlighted: null,
+      applied: "son",
+    },
+    {
+      name: "ArrowDown then Enter picks the highlighted row",
+      draft: "/model son",
+      picks: ["ArrowDown"],
+      highlighted: "sonnet",
+      applied: "sonnet",
+    },
+  ])("$name", async ({ draft, picks, highlighted, applied }) => {
     const onSend = vi.fn();
     const { editor, setModel } = await renderModelComposer({ onSend });
-    type(editor, "/model son");
+    type(editor, draft);
     await screen.findByTestId("slash-model-menu");
-    expect(activeModelRow()).toBeNull();
+    if (highlighted === null) {
+      expect(activeModelRow()).toBeNull();
+    } else {
+      for (const key of picks) fireEvent.keyDown(editor, { key });
+      const row = screen.getByTestId(`slash-model-option-${highlighted}`);
+      expect(activeModelRow()).toBe(row);
+      expect(editor.getAttribute("aria-activedescendant")).toBe(row.id);
+    }
     fireEvent.keyDown(editor, { key: "Enter" });
-    expect(setModel).toHaveBeenCalledExactlyOnceWith("son", { expectConfirmation: true });
+    expect(setModel).toHaveBeenCalledExactlyOnceWith(applied, { expectConfirmation: true });
     expect(onSend).not.toHaveBeenCalled();
-  });
-
-  it("ArrowDown then Enter picks the highlighted row", async () => {
-    const { editor, setModel } = await renderModelComposer();
-    type(editor, "/model son");
-    await screen.findByTestId("slash-model-menu");
-    fireEvent.keyDown(editor, { key: "ArrowDown" });
-    expect(activeModelRow()).toBe(screen.getByTestId("slash-model-option-sonnet"));
-    fireEvent.keyDown(editor, { key: "Enter" });
-    expect(setModel).toHaveBeenCalledExactlyOnceWith("sonnet", { expectConfirmation: true });
   });
 
   it("Tab fills the draft with the row's id without submitting", async () => {
@@ -11888,6 +11897,31 @@ describe("Composer /model list in the CodeMirror editor", () => {
     expect(onSend).not.toHaveBeenCalled();
     expect(composerTargetOf(editor)?.value).toBe("");
   });
+
+  it.each(["Enter", "Send"] as const)(
+    "%s on an Esc-dismissed bare /model runs today's bare-command behaviour",
+    async (way) => {
+      const onSend = vi.fn();
+      const { editor } = await renderModelComposer({ onSend });
+      type(editor, "/model");
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await screen.findByTestId("slash-model-menu");
+      fireEvent.keyDown(editor, { key: "Escape" });
+      expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+
+      if (way === "Enter") {
+        fireEvent.keyDown(editor, { key: "Enter" });
+      } else {
+        const form = editor.closest("form");
+        if (form === null) throw new Error("composer form missing");
+        fireEvent.submit(form);
+      }
+      // Today's bare-/model move: the settings dialog, not a silent resend of the list.
+      expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
+      expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
 
   it("a skill matching the draft keeps the list closed", async () => {
     const { editor } = await renderModelComposer(
