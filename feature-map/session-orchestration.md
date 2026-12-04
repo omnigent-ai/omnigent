@@ -13,7 +13,8 @@ MCP independent creation.
 - `self-compact`: an agent requests compaction of its own session with
   `sys_session_compact()`. It queues until the current turn ends, combines
   duplicate pending requests, and refuses unsupported harnesses. Stop, Clear,
-  deletion, or terminal exit cancels pending compaction.
+  deletion, or terminal exit cancels pending compaction. Waiting for idle or
+  retrying busy admission expires after an hour; dispatched controls are not timed out.
 - `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
   allowed and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.

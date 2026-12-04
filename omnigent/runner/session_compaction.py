@@ -32,6 +32,7 @@ class SessionCompactionQueue:
         supported_harnesses: Collection[str],
         on_error: Callable[[str, Response | Exception], None],
         poll_interval_s: float = 0.25,
+        turn_wait_timeout_s: float = 60 * 60,
     ) -> None:
         """Bind the runner's activity checks, control dispatch, and failure reporting."""
         self._compact = compact
@@ -40,6 +41,7 @@ class SessionCompactionQueue:
         self._supported_harnesses = frozenset(supported_harnesses)
         self._on_error = on_error
         self._poll_interval_s = poll_interval_s
+        self._turn_wait_timeout_s = turn_wait_timeout_s
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
     @property
@@ -70,10 +72,15 @@ class SessionCompactionQueue:
         }
 
     async def _run(self, session_id: str) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._turn_wait_timeout_s
         try:
             while True:
-                while self._busy(session_id):
+                if loop.time() >= deadline:
+                    raise TimeoutError("Compaction did not reach an idle turn.")
+                if self._busy(session_id):
                     await asyncio.sleep(self._poll_interval_s)
+                    continue
                 if self._harness(session_id) not in self._supported_harnesses:
                     raise RuntimeError("Compaction is unavailable for this harness.")
                 try:
