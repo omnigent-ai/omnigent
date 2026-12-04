@@ -879,6 +879,7 @@ describe("Factory project insights", () => {
   );
 
   it.each([
+    { status: 401, initial: false },
     { status: 403, initial: false },
     { status: 404, initial: false },
     { status: 404, initial: true },
