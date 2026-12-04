@@ -24,7 +24,11 @@ import {
   pinSpace,
   renameSpace,
 } from "@/spaces/api/spaceApi";
-import { requestSpaceRailTab } from "@/lib/spaceRailTabs";
+import {
+  clearSpaceRailRequest,
+  requestSpaceRailTab,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { onSessionSpacesChanged, spaceRailKey } from "@/spaces/host/spaceSession";
 
 export const SPACES_KEY = ["spaces"] as const;
@@ -229,29 +233,29 @@ export function useShowSpaceInSession() {
 }
 
 /**
- * Brings a space into view in a session's side panel: shows it there first unless the panel
- * already lists it, then asks the panel for its tab. The panel's own list decides, since a
- * choices list can be older than the last hide or show. A failed show says so and leaves the
- * lists as the server has them.
+ * Brings a space into view in a session's side panel. The tab is requested before the show, so
+ * choosing another tab meanwhile takes the request back. The panel's own list says whether a
+ * show is needed; a choices list can lag.
  */
 export function useRevealSpaceInSession(sessionId: string) {
   const queryClient = useQueryClient();
   const { mutateAsync } = useShowSpaceInSession();
   return useCallback(
     async (space: { id: string; name: string }) => {
+      requestSpaceRailTab(sessionId, spaceRailKey(space.id));
+      const request = useSpaceRailRequest.getState().requested;
       const listed = (queryClient.getQueryData<Space[]>(sessionSpacesKey(sessionId)) ?? []).some(
         (item) => item.id === space.id,
       );
-      if (!listed) {
-        try {
-          await mutateAsync({ spaceId: space.id, sessionId, shown: true });
-        } catch {
-          toast.error(`Couldn't show ${space.name} in this session`);
-          invalidateSpaces(queryClient);
-          return;
-        }
+      if (listed) return;
+      try {
+        await mutateAsync({ spaceId: space.id, sessionId, shown: true });
+      } catch {
+        // Only this request: the viewer may have asked for another space since.
+        if (useSpaceRailRequest.getState().requested === request) clearSpaceRailRequest();
+        toast.error(`Couldn't show ${space.name} in this session`);
+        invalidateSpaces(queryClient);
       }
-      requestSpaceRailTab(sessionId, spaceRailKey(space.id));
     },
     [mutateAsync, queryClient, sessionId],
   );

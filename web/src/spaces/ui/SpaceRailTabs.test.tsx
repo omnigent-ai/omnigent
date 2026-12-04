@@ -276,6 +276,36 @@ describe("space tabs in a session's side panel", () => {
     );
   });
 
+  it("keeps the tab the viewer chose while a hidden space's show is on its way", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSessionSpaceChoices).mockResolvedValue([
+      { ...BOARD, shown: true },
+      { ...REPORT, shown: false },
+    ]);
+    let answer: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(linkSpaceToSession).mockReturnValue(
+      new Promise<Space[]>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    await screen.findByRole("tab", { name: "Board" });
+
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "new items" })).getByRole("button", {
+        name: "Report",
+      }),
+    );
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+    // The viewer picks another tab before the show answers.
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    await act(async () => answer([BOARD, REPORT]));
+
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Report" })).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
+  });
+
   it("does not show a space the URL named once the viewer has navigated away", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     let answer: (spaces: Space[]) => void = () => undefined;
