@@ -2220,6 +2220,14 @@ describe("CreateScheduledTaskDialog submit", () => {
     expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Loading hosts…");
 
     hosts.mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />);
+    expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Couldn't load hosts");
+
+    hosts.mockReturnValue({
       data: [{ host_id: "host_1", name: "laptop", owner: "me", status: "online" }],
       isPending: false,
     } as unknown as ReturnType<typeof hostsHook.useHosts>);
