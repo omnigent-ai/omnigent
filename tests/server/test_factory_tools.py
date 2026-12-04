@@ -155,6 +155,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
         "line_stats_record",
         "mandate_propose",
+        "project_telemetry",
         "memory_read",
         "memory_write",
         "memory_delete",

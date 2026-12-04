@@ -3113,6 +3113,20 @@ async def test_continue_sends_the_prompt_into_the_session(
 
 
 @pytest.mark.asyncio
+async def test_continue_accepts_prompt_text_that_looks_like_a_bypass_flag() -> None:
+    session = _continued_session(
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
+    )
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(permission_mode="auto")})
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert [run["status"] for run in store.runs] == ["succeeded"]
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})
@@ -3329,6 +3343,19 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
             {"permission_mode": "auto"},
             "permission_mode_not_allowed",
         ),
+        # Launch flags that skip approval, including a prompt value that looks like a separator.
+        *(
+            (
+                _continued_session(terminal_launch_args=launch_args),
+                {"permission_mode": "auto"},
+                "permission_mode_not_allowed",
+            )
+            for launch_args in (
+                ["--permission-mode=bypassPermissions"],
+                ["--ask-for-approval=never"],
+                ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+            )
+        ),
         (
             _continued_session(
                 git_branch="main",
@@ -3467,6 +3494,7 @@ async def test_continue_never_replaces_an_unusable_session(
                 terminal_launch_args=["--dangerously-bypass-approvals-and-sandbox"]
             ),
         ),
+        (None, _continued_session(terminal_launch_args=["--permission-mode=bypassPermissions"])),
     ],
 )
 async def test_continue_accepts_a_session_whose_mode_skips_approval(
@@ -4763,39 +4791,120 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         assert "spec sets permission mode 'bypassPermissions'" in store.runs[0]["error"]
 
 
-@pytest.mark.parametrize(
-    ("labels", "launch_args", "expected"),
-    [
-        ({}, None, None),
-        ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
-        (
-            {"omnigent.claude_native.permission_mode": "bypassPermissions"},
-            None,
-            "bypassPermissions",
-        ),
-        ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
-        # The live label wins over the flags the session was launched with.
-        (
-            {"omnigent.claude_native.permission_mode": "auto"},
-            ["--permission-mode", "bypassPermissions"],
-            None,
-        ),
-        ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
-        ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
-        ({}, ["--yolo"], "--yolo"),
-        (
-            {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
+_SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
+    tuple[dict[str, str], list[str] | None, str | None]
+] = [
+    ({}, None, None),
+    ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
+    (
+        {"omnigent.claude_native.permission_mode": "bypassPermissions"},
+        None,
+        "bypassPermissions",
+    ),
+    ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
+    # The live label wins over the flags the session was launched with.
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode", "bypassPermissions"],
+        None,
+    ),
+    ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
+    ({}, ["--yolo"], "--yolo"),
+    (
+        {},
+        ["--dangerously-bypass-approvals-and-sandbox"],
+        "--dangerously-bypass-approvals-and-sandbox",
+    ),
+    (
+        {},
+        ["--sandbox", "read-only", "--ask-for-approval", "never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
+    ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
+    # The ``--option=value`` spelling launches the same mode.
+    ({}, ["--permission-mode=bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--permission-mode=dontAsk"], "--permission-mode dontAsk"),
+    (
+        {},
+        ["--sandbox=read-only", "--ask-for-approval=never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--permission-mode=auto"], None),
+    ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+    # Check every argument, including repeated options and text after a separator.
+    *(
+        ({}, launch_args, expected)
+        for option, bypass, safe in (
+            ("--permission-mode", "bypassPermissions", "auto"),
+            ("--permission-mode", "dontAsk", "auto"),
+            ("--permission-mode", "dangerous", "auto"),
+            ("--ask-for-approval", "never", "on-request"),
+        )
+        for launch_args, expected in (
+            (["--", f"{option}={bypass}"], f"{option} {bypass}"),
+            (["--", option, bypass], f"{option} {bypass}"),
+            ([f"{option}={bypass}", f"{option}={safe}"], f"{option} {bypass}"),
+            ([option, bypass, option, safe], f"{option} {bypass}"),
+            ([f"{option}={bypass}", option, safe], f"{option} {bypass}"),
+            ([option, bypass, f"{option}={safe}"], f"{option} {bypass}"),
+        )
+    ),
+    *(
+        ({}, ["--", flag], flag)
+        for flag in (
+            "--dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
-        ),
-        (
-            {},
-            ["--sandbox", "read-only", "--ask-for-approval", "never"],
-            "--ask-for-approval never",
-        ),
-        ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
-        ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
-    ],
+            "--yolo",
+        )
+    ),
+    (
+        {},
+        ["--sandbox=danger-full-access", "--ask-for-approval=never", "--sandbox=read-only"],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        [
+            "--sandbox",
+            "danger-full-access",
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "read-only",
+        ],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    # A consumed permission token remains a known fail-closed false refusal.
+    (
+        {},
+        ["--append-system-prompt", "--permission-mode=bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    (
+        {},
+        ["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"],
+        "--ask-for-approval never",
+    ),
+    # Other options keep their values intact, even when they look like flags.
+    ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
+    ({}, ["--system-prompt=--yolo"], None),
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode=bypassPermissions"],
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("labels", "launch_args", "expected"), _SESSION_APPROVAL_SKIPPING_MODE_CASES
 )
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
@@ -4803,6 +4912,19 @@ def test_session_approval_skipping_mode(
     conv = SimpleNamespace(labels=labels, terminal_launch_args=launch_args)
 
     assert fire_mod.session_approval_skipping_mode(conv) == expected
+
+
+def test_session_approval_skipping_mode_never_misses_main() -> None:
+    for _, launch_args, _ in _SESSION_APPROVAL_SKIPPING_MODE_CASES:
+        # Compare the argument rules without live labels overriding either result.
+        args = launch_args or []
+        main_refuses = any(
+            fire_mod.launch_args_contain(args, needle)
+            for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
+        )
+        if main_refuses:
+            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
 
 
 def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:

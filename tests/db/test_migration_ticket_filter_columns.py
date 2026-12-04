@@ -436,11 +436,12 @@ def test_ticket_store_reads_before_and_writes_after_filter_columns(
     for column in _COLUMNS:
         selects = [stmt for stmt in statements if stmt.lstrip().upper().startswith("SELECT")]
         assert not any(re.search(rf"\b{column}\b", statement) for statement in selects)
-        assert any(
+        writes_column = any(
             re.search(rf"\b{column}\b", statement)
             for statement in statements
             if statement.lstrip().upper().startswith(("INSERT", "UPDATE"))
         )
+        assert writes_column == (column == "owner_id")
     for verb in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert any(statement.lstrip().upper().startswith(verb) for statement in statements)
 

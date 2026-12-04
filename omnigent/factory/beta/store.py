@@ -919,6 +919,7 @@ class SqlAlchemyBetaFactoryStore:
         docs = SqlBetaFactoryDoc
         locked = (
             select(docs.doc_key, type_coerce(docs.payload, LargeBinary))
+            .with_hint(docs, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 docs.workspace_id == workspace,
                 docs.project_id == project,
@@ -1010,12 +1011,22 @@ class SqlAlchemyBetaFactoryStore:
     # ── Events ──────────────────────────────────────────────────────────────
 
     def append_events(
-        self, project_id: str, stream: str, payloads: Sequence[dict[str, Any]]
+        self,
+        project_id: str,
+        stream: str,
+        payloads: Sequence[dict[str, Any]],
+        *,
+        event_ids: Sequence[str] | None = None,
+        created_at: int | None = None,
     ) -> int:
-        """Append events to today's bucket of *stream*; returns how many were written.
+        """Append events to a UTC bucket of *stream*; returns how many were written.
 
         Events past this pod's rate or day count for (project, stream) are dropped
         and logged. Returns ``0`` when gated off.
+
+        Callers retrying an event may supply stable ids and a stable timestamp.
+        Each id is inserted once in that timestamp's UTC bucket. Events outside
+        the stream's retention window are dropped.
 
         :raises BetaStoreError: For more than :data:`APPEND_MAX` events.
         :raises BetaValueTooLargeError: When a stored payload is too large; nothing is written.
@@ -1023,12 +1034,22 @@ class SqlAlchemyBetaFactoryStore:
         project, spec = _project(project_id), _stream(stream)
         if len(payloads) > APPEND_MAX:
             raise BetaStoreError(f"append at most {APPEND_MAX} events at once")
+        if event_ids is not None:
+            event_ids = [_project(value) for value in event_ids]
+            if len(event_ids) != len(payloads) or len(set(event_ids)) != len(event_ids):
+                raise BetaStoreError("supply one distinct id per event")
         for payload in payloads:
             _require_version(payload)
         if not payloads or not self._gate(project):
             return 0
         workspace, now = current_workspace_id(), self._clock()
-        day = day_of(now)
+        if created_at is not None and (type(created_at) is not int or created_at < 0):
+            raise BetaStoreError("an event timestamp must be a non-negative integer")
+        timestamp = int(now) if created_at is None else created_at
+        milliseconds = int(now * 1000) if created_at is None else created_at * 1000
+        day = day_of(timestamp)
+        if not day_of(now) - spec.ttl_days < day <= day_of(now):
+            return 0
         granted = self._limits.take(
             ("events", workspace, project, spec.code),
             spec.rows_per_second,
@@ -1044,10 +1065,38 @@ class SqlAlchemyBetaFactoryStore:
             )
         kept = payloads[:granted]
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> int:
+            ids = (
+                list(event_ids[:granted])
+                if event_ids is not None
+                else [f"{milliseconds:012x}{os.urandom(10).hex()}" for _ in kept]
+            )
+            existing: set[str] = set()
+            if event_ids is not None:
+                table = SqlBetaFactoryEvent
+                existing = set(
+                    session.scalars(
+                        select(table.id)
+                        .where(
+                            table.workspace_id == workspace,
+                            table.project_id == project,
+                            table.stream == spec.code,
+                            table.day == day,
+                            table.id.in_(ids),
+                        )
+                        .limit(APPEND_MAX)
+                    )
+                )
+            pending = [
+                (id_, payload)
+                for id_, payload in zip(ids, kept, strict=True)
+                if id_ not in existing
+            ]
+            if not pending:
+                return 0
             sealed = seal_envelopes(
                 workspace,
-                kept,
+                [payload for _, payload in pending],
                 max_stored_bytes=BETA_FACTORY_EVENT_PAYLOAD_MAX_STORED_BYTES,
                 domain=FACTORY_ENVELOPE_DOMAIN,
             )
@@ -1062,17 +1111,18 @@ class SqlAlchemyBetaFactoryStore:
                         "stream": spec.code,
                         "day": day,
                         # Time-ordered: milliseconds, then 80 random bits.
-                        "id": f"{int(now * 1000):012x}{os.urandom(10).hex()}",
+                        "id": id_,
                         "payload": payload,
-                        "created_at": int(now),
+                        "created_at": timestamp,
                     }
-                    for payload in sealed
+                    for (id_, _), payload in zip(pending, sealed, strict=True)
                 ],
             )
+            return len(pending)
 
         if kept:
-            self._write("append_events", write)
-        return len(kept)
+            return self._write("append_events", write)
+        return 0
 
     def read_events(
         self,
@@ -1096,6 +1146,7 @@ class SqlAlchemyBetaFactoryStore:
         columns = (SqlBetaFactoryEvent.day, SqlBetaFactoryEvent.id)
         stmt = (
             select(*_EVENT_COLUMNS)
+            .with_hint(SqlBetaFactoryEvent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .prefix_with(_HINT, dialect="mysql")
             .where(
                 SqlBetaFactoryEvent.workspace_id == current_workspace_id(),
@@ -1165,7 +1216,13 @@ class SqlAlchemyBetaFactoryStore:
         )
         for model, key, order in tables:
             scope = (model.workspace_id == workspace, model.project_id == project)
-            batch = select(*key).where(*scope).order_by(*order).limit(DELETE_BATCH)
+            batch = (
+                select(*key)
+                .with_hint(model, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(*scope)
+                .order_by(*order)
+                .limit(DELETE_BATCH)
+            )
 
             def write(
                 session: Session,
@@ -1254,6 +1311,7 @@ class SqlAlchemyBetaFactoryStore:
                 _RAW_QUEUE_PAYLOAD,
                 table.created_at,
             )
+            .with_hint(table, "FORCE INDEX (ix_beta_factory_queue_due)", dialect_name="mysql")
             .where(*scope, table.due_at <= now)
             .order_by(table.due_at, table.id)
             .limit(min(max(1, limit), CLAIM_MAX))
@@ -1286,6 +1344,7 @@ class SqlAlchemyBetaFactoryStore:
             if opened:
                 session.execute(
                     update(table)
+                    .with_hint("FORCE INDEX (PRIMARY)", table, dialect_name="mysql")
                     .where(*scope, table.id.in_([row.id for row, _, _ in opened]))
                     .values(
                         lease_until=until,
@@ -1519,6 +1578,7 @@ class SqlAlchemyBetaFactoryStore:
         )
         batch = (
             select(leases.id, leases.lease_until)
+            .with_hint(leases, "FORCE INDEX (ix_beta_factory_queue_due)", dialect_name="mysql")
             .where(*scope, leases.due_at < now - WORKER_LEASE_RETENTION_SECONDS)
             .order_by(leases.due_at, leases.id)
             .limit(DELETE_BATCH)
@@ -1545,6 +1605,7 @@ class SqlAlchemyBetaFactoryStore:
         remaining = docs.__table__.alias("remaining_documents")
         has_documents = (
             select(1)
+            .with_hint(remaining, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
             .where(
                 remaining.c.workspace_id == docs.workspace_id,
                 remaining.c.project_id == docs.project_id,
@@ -1557,6 +1618,7 @@ class SqlAlchemyBetaFactoryStore:
         expiry_key = (docs.expires_day, *key)
         batch = (
             select(*expiry_key)
+            .with_hint(docs, "FORCE INDEX (ix_beta_factory_docs_expiry)", dialect_name="mysql")
             .where(
                 docs.expires_day < day_of(now),
                 or_(docs.kind != COUNTER_KIND_CODE, ~has_documents),
@@ -1624,7 +1686,16 @@ class SqlAlchemyBetaFactoryStore:
             events.stream,
             events.id,
         )
-        batch = select(*key).prefix_with(_HINT, dialect="mysql")
+        index = (
+            "ix_beta_factory_events_purge"
+            if stream is None
+            else "ix_beta_factory_events_purge_by_stream"
+        )
+        batch = (
+            select(*key)
+            .prefix_with(_HINT, dialect="mysql")
+            .with_hint(events, f"FORCE INDEX ({index})", dialect_name="mysql")
+        )
         batch = batch.where(events.day < day_of(self._clock()) - ttl_days)
         if stream is not None:
             batch = batch.where(events.stream == stream)
@@ -1661,7 +1732,11 @@ class SqlAlchemyBetaFactoryStore:
             while len(page) < SWEEP_PAGE_MAX and table_index < len(tables):
                 model = tables[table_index]
                 columns = (model.workspace_id, model.project_id)
-                stmt = select(*columns).prefix_with(_HINT, dialect="mysql")
+                stmt = (
+                    select(*columns)
+                    .prefix_with(_HINT, dialect="mysql")
+                    .with_hint(model, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                )
                 if cursor is not None:
                     stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
                 row = session.execute(stmt.order_by(*columns).limit(1)).first()
@@ -1694,7 +1769,12 @@ class SqlAlchemyBetaFactoryStore:
         """
         queue = SqlBetaFactoryQueue
         key = (queue.workspace_id, queue.queue, queue.id)
-        batch = select(*key, queue.project_id).order_by(*key).limit(DELETE_BATCH)
+        batch = (
+            select(*key, queue.project_id)
+            .with_hint(queue, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .order_by(*key)
+            .limit(DELETE_BATCH)
+        )
         cursor = state.get("queue_after")
         if cursor is not None:
             try:

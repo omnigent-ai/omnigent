@@ -29,6 +29,7 @@ from omnigent.factory.beta.memory import (
     ProjectMemory,
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
+from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -206,8 +207,23 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         return await asyncio.to_thread(memory.search, body)
 
 
+def telemetry_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Let project readers inspect approximate usage totals."""
+    reader = Annotated[BetaCaller, Depends(gate.project())]
+
+    @router.get("/v1/projects/{project_id}/telemetry")
+    async def project_telemetry(
+        request: Request,
+        caller: reader,
+        options: Annotated[TelemetryOptions, Depends()],
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            telemetry, request.app.state.factory.beta, caller.project.id, options.days
+        )
+
+
 #: Functions that add a beta feature's routes to the beta router, given its gate.
-ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes]
+ROUTES: list[Callable[[APIRouter, BetaGate], None]] = [memory_routes, telemetry_routes]
 
 
 def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
