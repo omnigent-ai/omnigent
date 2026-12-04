@@ -451,18 +451,23 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
     assert call(owner, app, "get", "catalog", id="c1") is not None
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [Conflict("slot taken by another writer", reason="concurrent_write"), OSError("disk full")],
+    ids=["slots-taken", "io-error"],
+)
 def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
-    spaces: Fixture,
+    spaces: Fixture, failure: Exception
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
     start = changes(owner, app)["cursor"]
 
-    def every_slot_taken(path: str) -> None:
+    def fail_change_writes(path: str) -> None:
         if "/.changes/" in path:
-            raise Conflict("slot taken by another writer", reason="concurrent_write")
+            raise failure
 
-    spaces.store.before_create = every_slot_taken
+    spaces.store.before_create = fail_change_writes
     try:
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     finally:
