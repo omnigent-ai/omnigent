@@ -166,28 +166,27 @@ function KpiEditor({
     current.kpis.length ? current.kpis.map(draft) : [draft()],
   );
   const client = useQueryClient();
+  async function acceptDefinitions(next: FactoryKpis) {
+    await client.cancelQueries({ queryKey: factoryKeys.kpis(projectId), exact: true });
+    client.setQueryData(factoryKeys.kpis(projectId), next);
+    onClose();
+  }
   const save = useMutation({
     mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: (definitions: FactoryKpi[]) =>
       setFactoryKpis(projectId, definitions, current.revision),
-    onSuccess: (next) => {
-      client.setQueryData(factoryKeys.kpis(projectId), next);
-      onClose();
-    },
+    onSuccess: acceptDefinitions,
   });
   const reload = useMutation({
     mutationKey: [...factoryKeys.kpis(projectId), "edit"],
     mutationFn: () => getFactoryKpis(projectId),
-    onSuccess: (next) => {
-      client.setQueryData(factoryKeys.kpis(projectId), next);
-      onClose();
-    },
+    onSuccess: acceptDefinitions,
   });
-  const conflict = save.error instanceof ApiError && save.error.status === 409;
+  const refused = save.error instanceof ApiError && save.error.status === 409;
   const busy = save.isPending || reload.isPending;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || conflict || !event.currentTarget.reportValidity()) return;
+    if (busy || !event.currentTarget.reportValidity()) return;
     save.mutate(
       rows.map(({ key: _key, target, ...row }) => ({
         ...row,
@@ -232,8 +231,8 @@ function KpiEditor({
       {save.error && (
         <p role="alert" className="text-sm text-destructive">
           {writeErrorMessage(save.error)}
-          {conflict &&
-            " If definitions changed, discard this draft and reload before editing again."}
+          {refused &&
+            " If definitions changed, discard this draft and reload before saving again. Otherwise retry when the reported limit is resolved."}
         </p>
       )}
       {reload.error && (
@@ -242,7 +241,7 @@ function KpiEditor({
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2">
-        {conflict && (
+        {refused && (
           <Button type="button" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
             Discard draft and reload
           </Button>
@@ -250,7 +249,7 @@ function KpiEditor({
         <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" disabled={busy || conflict} loading={save.isPending}>
+        <Button type="submit" disabled={busy} loading={save.isPending}>
           Save KPIs
         </Button>
       </div>
