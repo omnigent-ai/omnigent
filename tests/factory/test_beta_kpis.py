@@ -168,8 +168,16 @@ def test_concurrent_saves_preserve_every_revision_and_reject_stale_bases(
 
 
 @pytest.mark.parametrize("role", [False, True])
+@pytest.mark.parametrize("base", [None, 0])
+@pytest.mark.parametrize("pause_at", ["head", "revision"])
 def test_concurrent_first_saves_cannot_replace_the_winning_revision(
-    runtime: FactoryRuntime, project: str, db_uri: str, role: bool, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    role: bool,
+    base: int | None,
+    pause_at: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     identity_id = (
         runtime.identities.create_identity(project, actor_user_id=OWNER, name="Builder").id
@@ -179,8 +187,29 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     kind = "role_kpi_rev" if role else "kpi_rev"
     paused, committed = threading.Event(), threading.Event()
     barrier = threading.Barrier(2, timeout=30)
-    postgres = runtime.beta._engine.dialect.name == "postgresql"
+    engine = runtime.beta._engine
+    controlled = engine.dialect.name in {"postgresql", "mysql"}
+    if engine.dialect.name == "mysql":
+        # This store alone uses READ COMMITTED so a missing head holds no gap lock.
+        engine.update_execution_options(isolation_level="READ COMMITTED")
+    first_thread: int | None = None
     original = runtime.beta._upsert
+
+    def wait_for_commit() -> None:
+        paused.set()
+        assert committed.wait(30), "the competing save did not commit"
+
+    def after_head(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if (
+            controlled
+            and pause_at == "head"
+            and threading.get_ident() == first_thread
+            and not paused.is_set()
+            and "FOR UPDATE" in sql
+            and "beta_factory_docs" in sql
+        ):
+            # The head lookup completed, but its result and the candidate are not read yet.
+            wait_for_commit()
 
     def pause_first_revision(
         session: Any,
@@ -194,23 +223,26 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
     ) -> None:
         # This call follows the next-revision existence check, before any write.
         if (
-            postgres
+            controlled
+            and pause_at == "revision"
             and spec.code == kinds.DOC_KINDS[kind].code
             and payload.get("created_by_user_id") == "first@example.com"
             and not paused.is_set()
         ):
-            paused.set()
-            assert committed.wait(30), "the competing save did not commit"
+            wait_for_commit()
         original(session, workspace, project_id, spec, key, now, payload, **options)
 
     monkeypatch.setattr(runtime.beta, "_upsert", pause_first_revision)
 
     def save(label: str) -> dict[str, Any] | None:
+        nonlocal first_thread
         with workspace_scope(0):
-            if not postgres:
+            if label == "first":
+                first_thread = threading.get_ident()
+            if not controlled:
                 barrier.wait()
             body = SetProjectKpis.model_validate(
-                {"kpis": [{**DEFINITION, "name": f"{label} deliveries"}], "base_revision": 0}
+                {"kpis": [{**DEFINITION, "name": f"{label} deliveries"}], "base_revision": base}
             )
             try:
                 return kpis.save(
@@ -223,32 +255,39 @@ def test_concurrent_first_saves_cannot_replace_the_winning_revision(
             except BetaRevisionConflictError:
                 return None
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        if postgres:
-            first = pool.submit(save, "first")
-            assert paused.wait(30), "the first save did not reach its existence check"
-            try:
-                winner = save("second")
-            finally:
-                committed.set()
-            results = [first.result(timeout=30), winner]
-            assert winner is not None and winner["created_by_user_id"] == "second@example.com"
-        else:
-            results = list(pool.map(save, ("first", "second")))
-    assert results.count(None) == 1
-    winner = next(result for result in results if result is not None)
-    assert winner["revision"] == 1
-    assert kpis.current(runtime, project, identity_id=identity_id) == winner
-    key = f"{identity_id}:1" if role else "1"
-    assert runtime.beta.get_doc(project, kind, key).payload == winner
-    assert kpis.revisions(runtime, project, identity_id=identity_id)["items"] == [winner]
+    sa.event.listen(engine, "after_cursor_execute", after_head)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if controlled:
+                first = pool.submit(save, "first")
+                try:
+                    assert paused.wait(30), "the first save did not reach its pause"
+                    winner = save("second")
+                finally:
+                    committed.set()
+                results = [first.result(timeout=30), winner]
+                assert winner is not None and winner["created_by_user_id"] == "second@example.com"
+            else:
+                results = list(pool.map(save, ("first", "second")))
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", after_head)
+    assert results.count(None) == (1 if base == 0 else 0)
+    saved = sorted(
+        (result for result in results if result is not None), key=lambda row: row["revision"]
+    )
+    assert [row["revision"] for row in saved] == ([1] if base == 0 else [1, 2])
+    assert kpis.current(runtime, project, identity_id=identity_id) == saved[-1]
+    for row in saved:
+        key = f"{identity_id}:{row['revision']}" if role else str(row["revision"])
+        assert runtime.beta.get_doc(project, kind, key).payload == row
+    assert kpis.revisions(runtime, project, identity_id=identity_id)["items"] == saved[::-1]
     assert {
         key: value[0]["n"]
         for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
     } == {
-        kinds.DOC_KINDS[kind].code.to_bytes(2, "big"): 1,
+        kinds.DOC_KINDS[kind].code.to_bytes(2, "big"): len(saved),
         kinds.DOC_KINDS["kpi_head"].code.to_bytes(2, "big"): 1,
-        b"total": 2,
+        b"total": len(saved) + 1,
     }
 
 

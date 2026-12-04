@@ -1086,6 +1086,45 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
 
 
 @pytest.mark.asyncio
+async def test_concurrent_first_kpi_route_saves_return_a_conflict(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True)
+    path = f"/v1/projects/{project}/kpis"
+    body = {"kpis": [], "base_revision": 0}
+    engine = app.state.factory.beta._engine
+    if engine.dialect.name != "postgresql":
+        responses = await asyncio.gather(client.put(path, json=body), client.put(path, json=body))
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        return
+
+    import threading
+
+    import sqlalchemy as sa
+
+    paused, committed = threading.Event(), threading.Event()
+
+    def after_head(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if not paused.is_set() and "FOR UPDATE" in sql and "beta_factory_docs" in sql:
+            paused.set()
+            assert committed.wait(30), "the competing request did not commit"
+
+    sa.event.listen(engine, "after_cursor_execute", after_head)
+    try:
+        first = asyncio.create_task(client.put(path, json=body))
+        try:
+            assert await asyncio.to_thread(paused.wait, 30)
+            second = await client.put(path, json=body)
+            assert second.status_code == 200
+        finally:
+            committed.set()
+            response = await first
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", after_head)
+    assert response.status_code == 409, response.text
+    assert "KPIs changed" in response.json()["error"]["message"]
+    assert (await client.get(path)).json() == second.json()
+
+
+@pytest.mark.asyncio
 async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
     app, client, project, _ = await make("factory", opted_in=True)
     path = f"/v1/projects/{project}/kpis"

@@ -195,6 +195,10 @@ class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
 
 
+class _KpiHeadAdvanced(BetaRevisionConflictError):
+    """A missing KPI head appeared; replay the transaction before choosing a revision."""
+
+
 class BetaUnreadableCounterError(BetaStoreError):
     """A counter cannot be read, so its owner's write must roll back."""
 
@@ -928,6 +932,16 @@ class SqlAlchemyBetaFactoryStore:
                 ).first()
                 is not None
             ):
+                if (
+                    row is None
+                    and session.execute(
+                        select(SqlBetaFactoryDoc.updated_at)
+                        .where(*_doc_pk(workspace, project, head_spec.code, head_raw))
+                        .with_for_update()
+                    ).first()
+                    is not None
+                ):
+                    raise _KpiHeadAdvanced("The KPIs changed; read them before saving again")
                 raise BetaStoreError("The next KPI revision already exists")
             saved = {**payload, "revision": revision, "created_at": now}
             self._upsert(session, workspace, project, spec, raw, now, saved, insert_only=True)
@@ -2690,7 +2704,7 @@ class SqlAlchemyBetaFactoryStore:
         for attempt in (0, 1):
             try:
                 return run_write_transaction(self._session_immediate, operation, callback)
-            except IntegrityError:
+            except (IntegrityError, _KpiHeadAdvanced):
                 if attempt:
                     raise
             except EnvelopeSizeError as exc:
