@@ -263,7 +263,10 @@ def pi_fork_rig(
                 base_url=stack.base_url,
                 trust_env=False,
                 timeout=30,
-                headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+                headers={
+                    "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
+                    "x-omnigent-background-session-titles": "off",
+                },
             ) as client,
         ):
             stack.start_runner(

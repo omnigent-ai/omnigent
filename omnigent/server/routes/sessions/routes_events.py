@@ -4218,6 +4218,7 @@ def register_events_routes(
             conv.parent_conversation_id is not None
             and conv.task_summary is None
             and background_title_coordinator is not None
+            and background_session_titles_enabled(request.headers)
         ):
             _prompt_for_display = background_title_prompt(body)
             if _prompt_for_display:
