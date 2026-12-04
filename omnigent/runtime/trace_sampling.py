@@ -15,7 +15,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace.sampling import (
@@ -37,6 +37,15 @@ CAPPED_SAMPLER_NAME = "parentbased_traceidratio_capped"
 TRACES_PER_SECOND_ENV = "OMNIGENT_TRACES_PER_SECOND"
 DEFAULT_TRACE_RATIO = 0.1
 DEFAULT_TRACES_PER_SECOND = 5.0
+
+# Branch-only override of the Databricks app's deploy config, which still traces every
+# request. Remove it once that config names the capped sampler itself.
+APP_NAME_ENV = "DATABRICKS_APP_NAME"
+APP_SAMPLER_OVERRIDE_ENV = "OMNIGENT_APP_TRACE_SAMPLER_OVERRIDE"
+APP_TRACE_RATIO = 0.1
+APP_TRACES_PER_SECOND = 5.0
+_TRACE_EVERYTHING_SAMPLERS = frozenset({"", "always_on", "parentbased_always_on"})
+_OFF_VALUES = frozenset({"0", "off", "false", "no"})
 
 
 class TokenBucket:
@@ -113,11 +122,17 @@ def _traces_per_second() -> float:
 
 
 def capped_ratio_sampler(
-    arg: str | float | None = None, *, clock: Callable[[], float] = time.monotonic
+    arg: str | float | None = None,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    traces_per_second: float | None = None,
 ) -> Sampler:
-    """The ``parentbased_traceidratio_capped`` sampler; ``arg`` is the share to trace."""
+    """The ``parentbased_traceidratio_capped`` sampler; ``arg`` is the share to trace.
+
+    The cap is *traces_per_second* when given, else ``OMNIGENT_TRACES_PER_SECOND``.
+    """
     ratio = _parse_ratio(arg)
-    rate = _traces_per_second()
+    rate = _traces_per_second() if traces_per_second is None else max(0.0, traces_per_second)
     root: Sampler = TraceIdRatioBased(ratio)
     remote_sampled: Sampler = ALWAYS_ON
     if rate > 0:
@@ -139,3 +154,57 @@ def sampler_from_env() -> Sampler | None:
     if name != CAPPED_SAMPLER_NAME:
         return None
     return capped_ratio_sampler(os.environ.get("OTEL_TRACES_SAMPLER_ARG"))
+
+
+def app_sampler_override(environ: Mapping[str, str]) -> Sampler | None:
+    """The sampler forced on the Databricks app, or ``None`` to keep the configured one.
+
+    Only a Databricks app whose config traces every request gets it; any other sampler
+    is a deliberate choice. ``OMNIGENT_APP_TRACE_SAMPLER_OVERRIDE=off`` keeps the config.
+    """
+    if not environ.get(APP_NAME_ENV, "").strip():
+        return None
+    if environ.get(APP_SAMPLER_OVERRIDE_ENV, "").strip().lower() in _OFF_VALUES:
+        return None
+    if environ.get("OTEL_TRACES_SAMPLER", "").strip().lower() not in _TRACE_EVERYTHING_SAMPLERS:
+        return None
+    return capped_ratio_sampler(APP_TRACE_RATIO, traces_per_second=APP_TRACES_PER_SECOND)
+
+
+def apply_app_sampler_override() -> None:
+    """``opentelemetry_pre_instrument`` hook: set the app's sampler before tracers exist.
+
+    ``opentelemetry-instrument`` builds the tracer provider from the environment, then
+    runs these hooks, then instruments libraries. Each tracer copies the provider's
+    sampler when it's made, so this is the last point where one change covers them all.
+    """
+    try:
+        _apply_app_sampler_override()
+    except Exception:
+        # An error here would make opentelemetry-instrument skip every instrumentor.
+        _logger.warning("Couldn't apply the app's trace sampler override", exc_info=True)
+
+
+def _apply_app_sampler_override() -> None:
+    sampler = app_sampler_override(os.environ)
+    if sampler is None:
+        return
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = trace.get_tracer_provider()
+    if not isinstance(provider, TracerProvider):
+        return
+    provider.sampler = sampler
+    # A tracer made before this hook keeps its own copy.
+    for tracer in list(getattr(provider, "_tracers", {}).values()):
+        tracer.sampler = sampler
+    # A warning, so the override shows in the app log before logging is configured.
+    _logger.warning(
+        "Tracing %g of requests, at most %g a second, over the deploy's %r sampler; "
+        "set %s=off to keep it",
+        APP_TRACE_RATIO,
+        APP_TRACES_PER_SECOND,
+        os.environ.get("OTEL_TRACES_SAMPLER", ""),
+        APP_SAMPLER_OVERRIDE_ENV,
+    )

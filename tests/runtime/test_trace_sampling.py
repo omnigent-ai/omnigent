@@ -10,13 +10,18 @@ from pathlib import Path
 import pytest
 from opentelemetry import trace
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace.sampling import Decision, Sampler
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, Decision, Sampler
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 from omnigent.runtime import trace_sampling
 from omnigent.runtime.trace_sampling import (
+    APP_NAME_ENV,
+    APP_SAMPLER_OVERRIDE_ENV,
     CAPPED_SAMPLER_NAME,
     TRACES_PER_SECOND_ENV,
+    app_sampler_override,
+    apply_app_sampler_override,
     capped_ratio_sampler,
     sampler_from_env,
 )
@@ -150,3 +155,95 @@ def test_the_entry_point_names_the_factory() -> None:
     factory = getattr(import_module(module_name), attribute)
     assert factory is trace_sampling.capped_ratio_sampler
     assert isinstance(factory("0.1"), Sampler)
+
+
+_APP_CAPPED = "Capped{TraceIdRatioBased{0.1},5/s}"
+
+
+@pytest.mark.parametrize(
+    ("app_name", "sampler_name", "override", "forced"),
+    [
+        # The Databricks app with a trace-everything config gets the capped sampler.
+        ("zz-app", "always_on", None, True),
+        ("zz-app", " ALWAYS_ON ", None, True),
+        ("zz-app", "parentbased_always_on", None, True),
+        ("zz-app", None, None, True),
+        ("zz-app", "always_on", "on", True),
+        # The escape hatch keeps the config.
+        ("zz-app", "always_on", "off", False),
+        ("zz-app", "always_on", " 0 ", False),
+        ("zz-app", "always_on", "FALSE", False),
+        # Any other configured sampler is a deliberate choice.
+        ("zz-app", CAPPED_SAMPLER_NAME, None, False),
+        ("zz-app", "parentbased_traceidratio", None, False),
+        ("zz-app", "always_off", None, False),
+        # Local and test servers aren't Databricks apps.
+        (None, "always_on", None, False),
+        ("  ", "always_on", None, False),
+    ],
+)
+def test_only_a_databricks_app_that_traces_everything_is_overridden(
+    monkeypatch: pytest.MonkeyPatch,
+    app_name: str | None,
+    sampler_name: str | None,
+    override: str | None,
+    forced: bool,
+) -> None:
+    monkeypatch.setenv(TRACES_PER_SECOND_ENV, "50")  # the override's own cap wins
+    environ = {
+        key: value
+        for key, value in {
+            APP_NAME_ENV: app_name,
+            "OTEL_TRACES_SAMPLER": sampler_name,
+            "OTEL_TRACES_SAMPLER_ARG": "1.0",
+            APP_SAMPLER_OVERRIDE_ENV: override,
+        }.items()
+        if value is not None
+    }
+    sampler = app_sampler_override(environ)
+    if not forced:
+        assert sampler is None
+        return
+    assert sampler is not None
+    assert _APP_CAPPED in sampler.get_description()
+
+
+def test_the_hook_swaps_the_provider_sampler_for_every_tracer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = TracerProvider(sampler=ALWAYS_ON)
+    earlier = provider.get_tracer("made.before.the.hook")
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.delenv(APP_NAME_ENV, raising=False)
+    apply_app_sampler_override()
+    assert provider.sampler is ALWAYS_ON
+
+    monkeypatch.setenv(APP_NAME_ENV, "zz-app")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_on")
+    monkeypatch.delenv(APP_SAMPLER_OVERRIDE_ENV, raising=False)
+    apply_app_sampler_override()
+    later = provider.get_tracer("made.after.the.hook")
+    for sampler in (provider.sampler, earlier.sampler, later.sampler):
+        assert _APP_CAPPED in sampler.get_description()
+
+    # Without an SDK provider (tracing off) there is nothing to change.
+    monkeypatch.setattr(trace, "get_tracer_provider", trace.ProxyTracerProvider)
+    apply_app_sampler_override()
+
+
+def test_a_failing_hook_never_stops_instrumentation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(_environ: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(trace_sampling, "app_sampler_override", broken)
+    apply_app_sampler_override()
+    assert "Couldn't apply the app's trace sampler override" in caplog.text
+
+
+def test_the_pre_instrument_entry_point_names_the_hook() -> None:
+    project = tomllib.loads((_REPO / "pyproject.toml").read_text())["project"]
+    hooks = project["entry-points"]["opentelemetry_pre_instrument"]
+    module_name, _, attribute = hooks["omnigent_app_trace_sampler"].partition(":")
+    assert getattr(import_module(module_name), attribute) is apply_app_sampler_override

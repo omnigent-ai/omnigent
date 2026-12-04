@@ -432,6 +432,11 @@ omni = "omnigent.cli:main"
 [project.entry-points.opentelemetry_traces_sampler]
 parentbased_traceidratio_capped = "omnigent.runtime.trace_sampling:capped_ratio_sampler"
 
+# Runs under opentelemetry-instrument after the tracer provider is built, before any
+# library is instrumented; it only acts in a Databricks app that traces everything.
+[project.entry-points.opentelemetry_pre_instrument]
+omnigent_app_trace_sampler = "omnigent.runtime.trace_sampling:apply_app_sampler_override"
+
 [tool.uv]
 # Keep plain `uv sync` aligned with the published base package. Repository
 # workflows opt into the smallest dependency group they need.

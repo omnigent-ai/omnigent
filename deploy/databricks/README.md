@@ -322,6 +322,23 @@ uv run python deploy/databricks/deploy.py --no-otel ...
 > deploy warns when `--no-otel` is paired with a target that lacks those
 > overrides, since OTel then stays on.
 
+## Trace sampling on this branch
+
+The app traces about 1 in 10 requests, at most 5 traces a second, using the
+`parentbased_traceidratio_capped` sampler set in `src/app.yaml` and
+`databricks.yml`. A deployment whose own app config still says
+`OTEL_TRACES_SAMPLER=always_on` (or sets no sampler) gets the same settings anyway:
+on this branch only, a hook in `omnigent/runtime/trace_sampling.py` replaces a
+trace-everything sampler when the app starts under `opentelemetry-instrument`.
+
+- It acts only in a Databricks app (`DATABRICKS_APP_NAME` is set). Local and test
+  servers keep their own settings, and any other configured sampler is kept.
+- To trace every request for a while, set
+  `OMNIGENT_APP_TRACE_SAMPLER_OVERRIDE=off` in the app's environment and redeploy.
+- Remove the hook (the `opentelemetry_pre_instrument` entry point in
+  `pyproject.toml`) once the deploy config names the capped sampler itself.
+  Background: ticket T-935 on the project board.
+
 ## Server-managed Databricks Sandboxes
 
 The `databricks` sandbox provider runs managed sessions (`host_type: "managed"`, or
