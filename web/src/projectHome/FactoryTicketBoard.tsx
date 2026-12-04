@@ -1,7 +1,7 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -412,6 +412,7 @@ function FactoryTicketBoard({
   const phone = useIsMobileViewport();
   const [dragged, setDragged] = useState<Ticket | null>(null);
   const activeTicket = useRef<Ticket | null>(null);
+  const pendingDrag = useRef(false);
   // A drag shows the end lanes, so a card can be dropped on the one it should finish as.
   const fold = useFinishedFold({ ends, searching: searchTerm !== "", holdOpen: dragged !== null });
   const { folded } = fold;
@@ -453,8 +454,13 @@ function FactoryTicketBoard({
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
   // as strips, which take drops, so no open lane collapses mid-drag.
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (searchTerm === "") return;
+    if (pendingDrag.current || activeTicket.current !== null) {
+      // dnd-kit checks code and detaches the orphaned sensor before the next pointer event.
+      document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape" }));
+    }
+    pendingDrag.current = false;
     activeTicket.current = null;
     setDragged(null);
     setDragLayout(null);
@@ -543,7 +549,14 @@ function FactoryTicketBoard({
       {toolbar}
       <DndContext
         sensors={sensors}
+        onDragPending={() => {
+          pendingDrag.current = true;
+        }}
+        onDragAbort={() => {
+          pendingDrag.current = false;
+        }}
         onDragStart={({ active }) => {
+          pendingDrag.current = false;
           move.reset();
           const unfolding = folded ? ends.map((stage) => stage.id) : [];
           activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
@@ -551,11 +564,13 @@ function FactoryTicketBoard({
           setDragged(activeTicket.current);
         }}
         onDragCancel={() => {
+          pendingDrag.current = false;
           activeTicket.current = null;
           setDragged(null);
           setDragLayout(null);
         }}
         onDragEnd={({ over }) => {
+          pendingDrag.current = false;
           const ticket = activeTicket.current;
           activeTicket.current = null;
           setDragged(null);
