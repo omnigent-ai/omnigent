@@ -89,7 +89,12 @@ export function FactoryProjectPrMetrics({
   }, [refused]);
   if (refused) return null;
   const pages = merged.data?.pages ?? [];
-  const consistent = sameSnapshot(pages);
+  const cursorRefused =
+    pages.length > 0 &&
+    merged.error instanceof ApiError &&
+    merged.error.status === 400 &&
+    merged.error.code === "invalid_input";
+  const consistent = !cursorRefused && sameSnapshot(pages);
   // Never expose a mixed snapshot's rows or its continuation cursor.
   const prs = consistent
     ? [...new Map(pages.flatMap((page) => page.items).map((pr) => [pr.url, pr])).values()]
@@ -99,7 +104,7 @@ export function FactoryProjectPrMetrics({
       (stats.data?.pages ?? []).flatMap((page) => page.items).map((row) => [row.sha, row]),
     ).values(),
   ];
-  const changed = pages.length > 1 && !consistent;
+  const changed = cursorRefused || (pages.length > 1 && !consistent);
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -132,7 +137,7 @@ export function FactoryProjectPrMetrics({
           {rebuild.isError && (
             <p role="alert">Could not rebuild the PR list. You can retry the rebuild.</p>
           )}
-          {merged.isError && (
+          {merged.isError && !cursorRefused && (
             <div role="alert" className="text-sm">
               Could not update the PR list. Any entries below are from the previous successful read.
               <Button
