@@ -60,6 +60,7 @@ import {
 } from "@/projectHome/projectHomeFile";
 import { ProjectFilesView } from "@/projectHome/ProjectFilesView";
 import { ProjectBoardActions, ProjectViewTools } from "@/projectHome/ProjectBoardActions";
+import { usePhoneHeaderBack } from "@/shell/phoneHeaderBack";
 import { ProjectRules } from "@/projectHome/ProjectRules";
 import { usePendingMandateProposals } from "@/projectHome/ProjectMandateDialog";
 import { ProjectHomeTabs, ProjectSummary } from "@/projectHome/ProjectSummary";
@@ -235,7 +236,8 @@ function ProjectHomeContent({
   // A ticket's short link opens it on its own page; any other ticket opens beside the board.
   const opensPage = opensTicketPage(locationState);
   const [ticketExpanded, setTicketExpanded] = useState(opensPage);
-  const ticketFillsPage = panelTicketId !== null && ticketExpanded && !isMobile;
+  // A phone shows an open ticket as its own page; a wider screen beside the board unless expanded.
+  const ticketFillsPage = panelTicketId !== null && (ticketExpanded || isMobile);
   const hideBoard = (isMobile && hasPanel) || ticketFillsPage;
   useEffect(() => setTicketExpanded(opensPage), [projectName, panelTicketId, opensPage]);
   const replaceSearchParams = useReplaceSearchParams();
@@ -273,13 +275,15 @@ function ProjectHomeContent({
     function closeOnEscape(event: globalThis.KeyboardEvent) {
       if (event.key === "Escape" && !event.defaultPrevented && !isKeyOwningOverlayOpen()) {
         event.preventDefault();
-        if (ticketFillsPage) setTicketExpanded(false);
+        if (ticketFillsPage && !isMobile) setTicketExpanded(false);
         else closePanel();
       }
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [hasPanel, closePanel, ticketFillsPage]);
+  }, [hasPanel, closePanel, ticketFillsPage, isMobile]);
+  // On a phone the top bar's left round button takes the ticket page back to the board.
+  usePhoneHeaderBack("Back to board", isMobile && panelTicketId !== null ? closePanel : null);
 
   function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
     // Portaled menus bubble through React too; they handle their own Escape.
@@ -592,6 +596,7 @@ function ProjectHomeContent({
                     }
                     expanded={ticketFillsPage}
                     onExpandedChange={isMobile ? undefined : setTicketExpanded}
+                    phonePage={isMobile}
                   />
                 )
               )}

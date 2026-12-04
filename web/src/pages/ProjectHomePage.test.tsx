@@ -19,6 +19,7 @@ import {
 } from "@/projectHome/projectHomeNavigation";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
+import { usePhoneHeaderBackAction } from "@/shell/phoneHeaderBack";
 
 const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false, hasHome: false }));
 const originalInnerWidth = window.innerWidth;
@@ -155,6 +156,16 @@ vi.mock("@/projectHome/ProjectKanbanBoard", async () => {
 function LocationProbe() {
   const location = useLocation();
   return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+}
+
+/** Stands in for the top bar's Back button, which the page asks for on a phone. */
+function PhoneBackProbe() {
+  const back = usePhoneHeaderBackAction();
+  return back ? (
+    <button type="button" onClick={back.onBack}>
+      {back.label}
+    </button>
+  ) : null;
 }
 
 function renderPage(entry: string | InitialEntry[], projects?: ProjectSummary[]) {
@@ -441,6 +452,28 @@ describe("ProjectHomePage tickets", () => {
     expect(screen.getByTestId("ticket-board")).not.toBeVisible();
     expect(screen.queryByRole("button", { name: "Expand ticket" })).toBeNull();
     expect(screen.queryByRole("separator")).toBeNull();
+  });
+
+  it("opens a ticket as its own page on a phone, with Back to the board in the top bar", () => {
+    mocks.ticketsEnabled = true;
+    mocks.isMobile = true;
+    renderPage("/projects/Payments?tab=summary&ticket=ticket-1");
+    render(<PhoneBackProbe />);
+    // The board's tabs, search and filters give the ticket the screen.
+    expect(screen.queryByRole("tab", { name: "Board" })).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Ticket details" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to board" }));
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?tab=summary");
+    expect(screen.queryByRole("button", { name: "Back to board" })).toBeNull();
+  });
+
+  it("keeps a desktop ticket beside the board, with no top-bar Back", () => {
+    mocks.ticketsEnabled = true;
+    renderPage("/projects/Payments?ticket=ticket-1");
+    render(<PhoneBackProbe />);
+    expect(screen.getByTestId("ticket-board")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Back to board" })).toBeNull();
   });
 
   it.each([

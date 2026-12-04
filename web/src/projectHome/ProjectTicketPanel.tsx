@@ -86,6 +86,7 @@ import {
   ticketAssignee,
 } from "./TicketAssigneePicker";
 import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
+import { MobileHeaderControlPortal } from "@/shell/MobileHeaderControlsSlot";
 import { TicketNumberLink } from "./TicketNumber";
 import { TicketOwnerPicker } from "./TicketOwnerPicker";
 import { TicketCostBadge, TicketCostRow } from "./ProjectCost";
@@ -147,6 +148,8 @@ const TICKET_COMMENT_MAX_CHARS = 2000;
 interface TicketExpansionProps {
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  /** A phone shows the ticket as its own page; the top bar's corner buttons replace the panel's bar. */
+  phonePage?: boolean;
 }
 
 // An expanded ticket moves its properties into a right-hand column once the panel is this wide,
@@ -171,6 +174,7 @@ function Panel({
   aside,
   expanded = false,
   onExpandedChange,
+  phonePage = false,
 }: {
   title: string;
   /** Quiet bar text in place of *title*, when the body already shows the title. */
@@ -193,52 +197,61 @@ function Panel({
       aria-label={title}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] border bg-background"
     >
-      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 pr-1.5 pl-4">
-        {heading ? (
-          <>
-            <h2 className="sr-only">{title}</h2>
-            <p aria-hidden className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-              {heading}
-            </p>
-          </>
-        ) : (
-          <h2 title={title} className="min-w-0 flex-1 truncate text-ui font-medium">
-            {title}
-          </h2>
-        )}
-        {actions}
-        {onExpandedChange && (
+      {phonePage ? (
+        <>
+          <h2 className="sr-only">{title}</h2>
+          {actions && (
+            <MobileHeaderControlPortal sessionId={null}>{actions}</MobileHeaderControlPortal>
+          )}
+        </>
+      ) : (
+        <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 pr-1.5 pl-4">
+          {heading ? (
+            <>
+              <h2 className="sr-only">{title}</h2>
+              <p aria-hidden className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                {heading}
+              </p>
+            </>
+          ) : (
+            <h2 title={title} className="min-w-0 flex-1 truncate text-ui font-medium">
+              {title}
+            </h2>
+          )}
+          {actions}
+          {onExpandedChange && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-muted-foreground"
+                  aria-label={expansionLabel}
+                  onClick={() => onExpandedChange(!expanded)}
+                >
+                  {expanded ? <Minimize2Icon aria-hidden /> : <Maximize2Icon aria-hidden />}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{expansionLabel}</TooltipContent>
+            </Tooltip>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
-                type="button"
                 variant="ghost"
                 size="icon-sm"
                 className="text-muted-foreground"
-                aria-label={expansionLabel}
-                onClick={() => onExpandedChange(!expanded)}
+                aria-label="Close panel"
+                onClick={onClose}
               >
-                {expanded ? <Minimize2Icon aria-hidden /> : <Maximize2Icon aria-hidden />}
+                <XIcon aria-hidden />
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">{expansionLabel}</TooltipContent>
+            <TooltipContent side="bottom">Close</TooltipContent>
           </Tooltip>
-        )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground"
-              aria-label="Close panel"
-              onClick={onClose}
-            >
-              <XIcon aria-hidden />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">Close</TooltipContent>
-        </Tooltip>
-      </header>
+        </header>
+      )}
       {/* The main column keeps the same elements in both layouts, so drafts survive a switch. */}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -301,6 +314,7 @@ export function ProjectTicketPanel({
   onCreated,
   expanded,
   onExpandedChange,
+  phonePage,
 }: {
   projectName: string;
   ticketId: string;
@@ -331,6 +345,7 @@ export function ProjectTicketPanel({
         onClose={onClose}
         expanded={expanded}
         onExpandedChange={onExpandedChange}
+        phonePage={phonePage}
       >
         <TicketEditor
           key={projectName}
@@ -363,6 +378,7 @@ export function ProjectTicketPanel({
         onClose={onClose}
         expanded={expanded}
         onExpandedChange={onExpandedChange}
+        phonePage={phonePage}
       >
         {projects.isLoading ? (
           <Spinner aria-label="Loading ticket" />
@@ -381,6 +397,7 @@ export function ProjectTicketPanel({
       onClose={onClose}
       expanded={expanded}
       onExpandedChange={onExpandedChange}
+      phonePage={phonePage}
     />
   );
 }
@@ -549,6 +566,7 @@ function TicketDetails({
   onClose,
   expanded,
   onExpandedChange,
+  phonePage,
 }: {
   projectId: string;
   projectName: string;
@@ -591,6 +609,7 @@ function TicketDetails({
         onClose={onClose}
         expanded={expanded}
         onExpandedChange={onExpandedChange}
+        phonePage={phonePage}
       >
         {query.isPending && <Spinner aria-label="Loading ticket" />}
         <TicketError error={query.error} />
@@ -775,6 +794,7 @@ function TicketDetails({
             onClose={onClose}
             expanded={expanded}
             onExpandedChange={onExpandedChange}
+            phonePage={phonePage}
             aside={propertiesColumn}
             footer={
               <TicketCommentComposer

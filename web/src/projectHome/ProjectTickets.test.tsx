@@ -285,6 +285,26 @@ describe("ticket updates in Chat", () => {
     expect(screen.queryByRole("link", { name: "Clear ticket filter" })).toBeNull();
   });
 
+  it("drops the panel's own bar on a phone page, keeping Copy URL for the top bar", async () => {
+    renderBoard(
+      <ProjectTicketPanel
+        projectName="Shipping"
+        ticketId="ticket"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        expanded
+        phonePage
+      />,
+    );
+    expect(await screen.findByLabelText("Add a comment")).toBeInTheDocument();
+    // The top bar's Back replaces Close; its controls slot takes Copy URL.
+    expect(screen.queryByRole("button", { name: "Close panel" })).toBeNull();
+    expect(screen.getByTestId("ticket-copy-link")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Ship the board" })).toHaveClass(
+      "sr-only",
+    );
+  });
+
   it("opens Maestro directly in the normal session view", async () => {
     renderBoard(
       <ProjectTicketPanel

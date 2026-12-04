@@ -56,6 +56,7 @@ import { TAB_BADGE_BASE } from "./railTabs";
 import { TerminalSplitControls } from "./TerminalSplitControls";
 import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
 import { SidebarOpenButton } from "./SidebarOpenButton";
+import { usePhoneHeaderBackAction } from "./phoneHeaderBack";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
@@ -386,6 +387,9 @@ export function ChatHeader({
   mobileMenu,
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
+  // A page that fills a phone's screen, such as an open ticket, can turn the menu into Back.
+  const requestedBack = usePhoneHeaderBackAction();
+  const pageBack = isMobile && !conversationId ? requestedBack : null;
   const canvas = useCanvasWorkspace();
   const { trackClick } = useOmnigentAnalytics();
   const hasPageTitle = !conversationId && pageTitle !== undefined;
@@ -622,12 +626,27 @@ export function ChatHeader({
           !sidebarOpen && !canvas && "traffic-light-clearance",
         )}
       >
-        {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
-          <SidebarOpenButton
-            onOpenSidebar={onOpenSidebar}
-            settingsMode={settingsMode}
-            componentId="chat.header.open_sidebar"
-          />
+        {pageBack ? (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={pageBack.label}
+            componentId="chat.header.page_back"
+            onClick={pageBack.onBack}
+            className="mobile-touch-target pointer-events-auto border-none text-muted-foreground hover:text-foreground max-md:size-11"
+          >
+            <ArrowLeftIcon className="size-5" />
+          </MobileHeaderButton>
+        ) : (
+          !sidebarOpen &&
+          (!canvas || canvas.compact || canvas.focused) && (
+            <SidebarOpenButton
+              onOpenSidebar={onOpenSidebar}
+              settingsMode={settingsMode}
+              componentId="chat.header.open_sidebar"
+            />
+          )
         )}
         {canvas?.compact && (
           <Button
@@ -889,7 +908,8 @@ export function ChatHeader({
             </TooltipContent>
           </Tooltip>
         )}
-        {!conversationId && pageActions}
+        {/* A page with its own Back puts its actions in the controls slot instead. */}
+        {!conversationId && !pageBack && pageActions}
         {/* Mobile-only session-actions kebab, rightmost in the cluster. Same
             menu the desktop breadcrumb hangs off its title. */}
         {isMobile && conversationMenu}
