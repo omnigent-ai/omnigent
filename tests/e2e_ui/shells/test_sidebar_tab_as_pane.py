@@ -18,6 +18,7 @@ from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.shells import test_panes_view as panes_view
 from tests.e2e_ui.shells.test_panes_view import (
     _AGENT_PANE,
+    _TWO_FRAMES,
     _capture,
     _connected,
     _main_panes,
@@ -177,3 +178,116 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
         "data-terminal-id", shell_id
     )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+
+# A stand-in for the desktop shell's embedded browser. The real page is a native view the shell
+# paints over the window at the bounds the web app reports, so this one paints a box there while
+# a view is attached and not suppressed.
+_NATIVE_BROWSER_STAND_IN = """
+(() => {
+  const view = { active: null, bounds: {}, suppressed: false };
+  window.__nativeBrowserView = view;
+  const paint = () => {
+    let box = document.getElementById("native-browser-view");
+    const bounds = view.active !== null ? view.bounds[view.active] : undefined;
+    if (!bounds || view.suppressed) {
+      box?.remove();
+      return;
+    }
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "native-browser-view";
+      box.textContent = "Native browser view";
+      box.style.cssText =
+        "position:fixed;z-index:2147483647;pointer-events:none;display:flex;" +
+        "align-items:center;justify-content:center;background:#e8f0fe;color:#1a3d8f;" +
+        "font:600 18px system-ui;border:2px solid #1a3d8f;box-sizing:border-box";
+      document.documentElement.appendChild(box);
+    }
+    Object.assign(box.style, {
+      left: `${bounds.x}px`,
+      top: `${bounds.y}px`,
+      width: `${bounds.width}px`,
+      height: `${bounds.height}px`,
+    });
+  };
+  const unsubscribe = () => () => {};
+  window.omnigentDesktop = {
+    kind: "electron",
+    setBadgeCount() {},
+    notify: () => Promise.resolve(false),
+    onNotificationActivated: unsubscribe,
+    getServerPicker: () => Promise.resolve(null),
+    switchServer: () => Promise.resolve(),
+    openServerSetup() {},
+    browserOpenOrNavigate: () => Promise.resolve({ ok: true }),
+    browserHasView: () => Promise.resolve({ exists: true, url: "https://example.com/" }),
+    browserSetActive(viewId) {
+      view.active = viewId;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    browserResize(viewId, bounds) {
+      view.bounds[viewId] = bounds;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    browserSetSuppressed(suppressed) {
+      view.suppressed = suppressed;
+      paint();
+      return Promise.resolve({ ok: true });
+    },
+    onBrowserViewCreated: unsubscribe,
+    onBrowserHostActiveChanged: unsubscribe,
+    onBrowserViewClosed: unsubscribe,
+    onBrowserUrlChanged: unsubscribe,
+    onBrowserNavState: unsubscribe,
+  };
+})();
+"""
+
+
+def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maximized(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar Browser tab opened as a pane beside the chat shows its page in that pane; with
+    the chat's pane maximized, the page leaves the window, and restoring the panes brings it back.
+    """
+    base_url, session_id = panes_session
+    page.add_init_script(_NATIVE_BROWSER_STAND_IN)
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    sidebar.get_by_role("option", name=re.compile(r"^Browser", re.IGNORECASE)).click()
+    tab = sidebar.get_by_role("tab", selected=True)
+    tab.click(button="right")
+    page.get_by_role("menuitem", name="Open as Pane").click()
+
+    browser_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(browser_pane).to_have_count(1, timeout=30_000)
+    native_view = page.locator("#native-browser-view")
+    expect(native_view).to_be_visible(timeout=10_000)
+    assert _inside(_box(native_view), _box(browser_pane)), (_box(native_view), _box(browser_pane))
+    _capture(page, "browser-pane-beside-chat")
+
+    chat_pane = panes.locator(_AGENT_PANE)
+    chat_pane.locator("[data-pane-strip]").hover()
+    chat_pane.get_by_test_id("pane-strip-maximize").click()
+    expect(chat_pane).to_have_attribute("data-pane-zoomed", "", timeout=10_000)
+    expect(browser_pane).to_have_attribute("data-pane-hidden", "")
+    page.evaluate(_TWO_FRAMES)
+    _capture(page, "chat-pane-maximized")
+    expect(native_view).to_have_count(0, timeout=5_000)
+
+    chat_pane.locator("[data-pane-strip]").dblclick(position={"x": 200, "y": 10})
+    expect(browser_pane).not_to_have_attribute("data-pane-hidden", "", timeout=10_000)
+    expect(native_view).to_be_visible(timeout=10_000)
+    assert _inside(_box(native_view), _box(browser_pane)), (_box(native_view), _box(browser_pane))
