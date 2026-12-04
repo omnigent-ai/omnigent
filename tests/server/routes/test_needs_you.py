@@ -26,6 +26,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runtime import pending_elicitations
 from omnigent.server import needs_you
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -307,6 +308,54 @@ async def test_approvals_and_questions_reach_only_the_session_owner(
     [own] = bob["items"]
     assert own["title"] == APPROVAL_TITLE
     assert own["refs"]["session_id"] == bobs
+
+
+def _approval_with_card(session_id: str, elicitation_id: str, title: str) -> None:
+    """An approval prompt that carries an Otto card, as the approval event does."""
+    pending_elicitations.record_publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Otto needs your approval before it makes this change.",
+                "content_preview": "{}",
+                "assistant_card": {
+                    "version": 1,
+                    "title": title,
+                    "tool": "assistant_ticket_create",
+                },
+            },
+        },
+    )
+
+
+async def test_an_otto_card_prompt_asks_the_person_to_confirm_on_otto(
+    server: Any, db_uri: str
+) -> None:
+    _, client = server
+    otto = _session(db_uri, ALICE, "Otto")
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        otto, {ASSISTANT_LABEL_KEY: "1"}, server_owned=True
+    )
+    ordinary = _session(db_uri, ALICE, "Fix the nightly sync")
+    _approval_with_card(otto, "elicit_confirm_otto", "File ticket")
+    _approval_with_card(ordinary, "elicit_approve_card", "File ticket")
+
+    alice = await _needs_you(client, ALICE)
+
+    confirms = [item for item in alice["items"] if item["title"] == "Confirm: File ticket"]
+    assert [item["href"] for item in confirms] == ["/otto"]
+    assert confirms[0]["refs"] == {"session_id": otto, "elicitation_id": "elicit_confirm_otto"}
+    assert f"/approve/{ordinary}/elicit_approve_card" in {
+        item["href"] for item in alice["items"] if item["kind"] == "approval"
+    }
+    assert sorted(_titles(alice)) == [
+        "Approve: Otto needs your approval before it makes this change.",
+        "Confirm: File ticket",
+    ]
 
 
 async def test_approvals_come_before_questions_and_the_cap_reports_more(

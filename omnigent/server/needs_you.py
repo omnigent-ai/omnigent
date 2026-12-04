@@ -32,6 +32,7 @@ from omnigent.runtime.pending_elicitations import outstanding_for, pending_sessi
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.assistant_mail_store import AssistantMailStore
+from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 
 DECISION = "decision"
@@ -326,6 +327,20 @@ def _has_question_form(params: Mapping[str, Any]) -> bool:
     return isinstance(form, dict) and isinstance(form.get("questions"), list)
 
 
+def _otto_card_title(params: Mapping[str, Any], conversation: Any) -> str | None:
+    """The card heading of an Otto prompt the person confirms on /otto, else ``None``.
+
+    Only a prompt in Otto's own session, with a version 1 ``assistant_card``, qualifies.
+    """
+    if not (conversation.labels or {}).get(ASSISTANT_LABEL_KEY):
+        return None
+    card = params.get("assistant_card")
+    if not isinstance(card, dict) or card.get("version") != 1:
+        return None
+    title = card.get("title")
+    return title if isinstance(title, str) and title else None
+
+
 def _params(event: Mapping[str, Any]) -> Mapping[str, Any]:
     params = event.get("params")
     return params if isinstance(params, dict) else {}
@@ -380,7 +395,9 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
     mine = [holder for holder in holders if owners.get(holder) == inputs.session_viewer]
     conversations = _looked_up(
         mine,
-        lambda ids: inputs.conversation_store.get_conversations(ids, label_keys=()),
+        lambda ids: inputs.conversation_store.get_conversations(
+            ids, label_keys=(ASSISTANT_LABEL_KEY,)
+        ),
     )
     earliest: dict[tuple[str, str], tuple[Mapping[str, Any], int]] = {}
     for session_id, elicitation_id, event, raised_at in prompts:
@@ -413,15 +430,22 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
                 )
             )
             continue
-        message = params.get("message") or params.get("content_preview") or "a tool call"
+        confirm_title = _otto_card_title(params, conversation)
+        if confirm_title is not None:
+            title = f"Confirm: {_clip(confirm_title, TITLE_MAX_CHARS - 9)}"
+            href = "/otto"
+        else:
+            message = params.get("message") or params.get("content_preview") or "a tool call"
+            title = f"Approve: {_clip(str(message).replace('**', ''), TITLE_MAX_CHARS - 9)}"
+            href = f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}"
         items.append(
             NeedsYouItem(
                 id=f"{APPROVAL}:{holder}:{elicitation_id}",
                 kind=APPROVAL,
-                title=f"Approve: {_clip(str(message).replace('**', ''), TITLE_MAX_CHARS - 9)}",
+                title=title,
                 where=_where(project.name if project else None, session_label),
                 waiting_since=raised_at,
-                href=f"/approve/{quote(holder, safe='')}/{quote(elicitation_id, safe='')}",
+                href=href,
                 project=project_ref,
                 refs=refs,
             )
