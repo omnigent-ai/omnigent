@@ -113,6 +113,10 @@ def test_generic_cli_build_run_bind_exec_and_private_volumes(
     result = run_async(environment.shell("docker run --rm sandbox-demo"))
     assert result.get("exit_code") == 0, result
     assert result["stdout"].strip() == "sandbox check"
+    result = run_async(
+        environment.shell("docker build --network=host --no-cache -t forbidden-host-build .")
+    )
+    assert result.get("exit_code") != 0 and "not allowed" in result["stderr"], result
     result = run_async(environment.shell("docker run --rm --init busybox:1.37 true"))
     assert result.get("exit_code") == 0, result
     result = run_async(

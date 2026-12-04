@@ -260,6 +260,9 @@ class DockerEnvironment:
                     "exec-root": str(data / "run"),
                     "pidfile": str(data / "daemon.pid"),
                     "storage-driver": "vfs",
+                    "builder": {
+                        "Entitlements": {"network-host": False, "security-insecure": False}
+                    },
                     "default-runtime": "omnigent",
                     "runtimes": {"omnigent": {"path": str(guard)}},
                     "exec-opts": ["native.cgroupdriver=cgroupfs"],
