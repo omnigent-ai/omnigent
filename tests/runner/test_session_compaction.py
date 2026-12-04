@@ -11,8 +11,6 @@ from fastapi.responses import Response
 from omnigent.runner.session_compaction import (
     SessionCompactionBusy,
     SessionCompactionQueue,
-    compaction_admission_pending,
-    mark_compaction_dispatched,
 )
 from tests._helpers.polling import poll_until_async
 
@@ -97,40 +95,6 @@ async def test_rechecks_harness_when_the_turn_ends() -> None:
         await queue.cancel_all()
 
 
-@pytest.mark.parametrize("blocked_on", ["missing-idle", "ingest-contention", "ingest-wait"])
-async def test_expired_request_releases_its_active_work_hold(blocked_on: str) -> None:
-    async def wait_for_ingest(_session_id: str) -> Response:
-        await asyncio.Event().wait()
-        return Response(status_code=200)
-
-    compact = AsyncMock(
-        side_effect=wait_for_ingest if blocked_on == "ingest-wait" else SessionCompactionBusy
-    )
-    on_error = Mock()
-    queue = SessionCompactionQueue(
-        compact=compact,
-        busy=lambda _session_id: blocked_on == "missing-idle",
-        harness=lambda _session_id: "codex-native",
-        supported_harnesses=_SUPPORTED_HARNESSES,
-        on_error=on_error,
-        poll_interval_s=0.001,
-        turn_wait_timeout_s=0.01,
-    )
-    try:
-        queue.request("session-one")
-        await poll_until_async(lambda: not queue.has_pending, timeout_s=1, interval_s=0.001)
-        on_error.assert_called_once()
-        session_id, error = on_error.call_args.args
-        assert session_id == "session-one"
-        assert isinstance(error, TimeoutError)
-        if blocked_on == "missing-idle":
-            compact.assert_not_awaited()
-        else:
-            compact.assert_awaited()
-    finally:
-        await queue.cancel_all()
-
-
 async def test_retries_if_a_new_turn_wins_the_ingest_gate() -> None:
     busy = False
     attempted = asyncio.Event()
@@ -164,45 +128,6 @@ async def test_retries_if_a_new_turn_wins_the_ingest_gate() -> None:
         assert calls == 2
         on_error.assert_not_called()
     finally:
-        await queue.cancel_all()
-
-
-async def test_dispatch_finishes_after_its_admission_deadline() -> None:
-    admitted = asyncio.Event()
-    checked = asyncio.Event()
-    finish = asyncio.Event()
-
-    async def compact(_session_id: str) -> Response:
-        assert compaction_admission_pending()
-        mark_compaction_dispatched()
-        assert not compaction_admission_pending()
-        admitted.set()
-        # A child must not inherit an expired admission scope on a later turn.
-        await asyncio.create_task(asyncio.to_thread(mark_compaction_dispatched))
-        await finish.wait()
-        return Response(status_code=200)
-
-    on_error = Mock()
-    queue = SessionCompactionQueue(
-        compact=compact,
-        busy=lambda _session_id: False,
-        harness=lambda _session_id: "codex-native",
-        supported_harnesses=_SUPPORTED_HARNESSES,
-        on_error=on_error,
-        turn_wait_timeout_s=0.01,
-    )
-    try:
-        queue.request("session-one")
-        await asyncio.wait_for(admitted.wait(), timeout=1)
-        asyncio.get_running_loop().call_later(0.03, checked.set)
-        await asyncio.wait_for(checked.wait(), timeout=1)
-        assert queue.has_pending
-        on_error.assert_not_called()
-        finish.set()
-        await poll_until_async(lambda: not queue.has_pending, timeout_s=1)
-        on_error.assert_not_called()
-    finally:
-        finish.set()
         await queue.cancel_all()
 
 

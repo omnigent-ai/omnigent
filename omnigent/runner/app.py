@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -1704,6 +1704,7 @@ def create_runner_app(
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
     # A stopping turn can still issue tools while interrupt forwarding drains.
     _compaction_stopped_turns: set[str] = set()
+    _compaction_controls_inflight: dict[str, int] = {}
     _compaction_cancel_epochs: dict[str, int] = {}
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
@@ -5157,20 +5158,20 @@ def create_runner_app(
             # later messages) — sweep it, tokens included.
             _sweep_dead_turn_slot(conv_id, target)
             return
-        _compaction_stopped_turns.add(conv_id)
-        _interrupted_sessions.add(conv_id)
-        _invalidate_compaction_origin(conv_id)
-        await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
-        if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
-            await _session_compaction.cancel(conv_id)
-        # Floor: force-cancel the runner Task when we own one. In stream mode
-        # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
-        # and direct interrupt/stop callers rely on the forwarded interrupt
-        # ending proxy_stream.
-        if isinstance(target, asyncio.Task):
-            if settle_grace_s > 0:
-                await asyncio.wait({target}, timeout=settle_grace_s)
-            await _cancel_active_turn(conv_id, expected_task=target)
+        with _interrupting_compaction(conv_id):
+            _interrupted_sessions.add(conv_id)
+            _invalidate_compaction_origin(conv_id)
+            await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+                await _session_compaction.cancel(conv_id)
+            # Floor: force-cancel the runner Task when we own one. In stream mode
+            # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
+            # and direct interrupt/stop callers rely on the forwarded interrupt
+            # ending proxy_stream.
+            if isinstance(target, asyncio.Task):
+                if settle_grace_s > 0:
+                    await asyncio.wait({target}, timeout=settle_grace_s)
+                await _cancel_active_turn(conv_id, expected_task=target)
 
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
@@ -8592,14 +8593,16 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
-            _compaction_stopped_turns.add(conversation_id)
-            await _cancel_session_compaction(conversation_id)
-            # Stop fences even recovery initialization that has not arrived yet.
-            _recovery_blocked_sessions.add(conversation_id)
-            _cancel_claude_prompt_waiter(conversation_id)
-            _harness = _session_harness_name(conversation_id)
-            resource_registry.note_terminal_control_request(conversation_id, "interrupt")
-            _interrupt_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
+            with _interrupting_compaction(conversation_id):
+                await _cancel_session_compaction(conversation_id)
+                # Stop fences even recovery initialization that has not arrived yet.
+                _recovery_blocked_sessions.add(conversation_id)
+                _cancel_claude_prompt_waiter(conversation_id)
+                _harness = _session_harness_name(conversation_id)
+                resource_registry.note_terminal_control_request(conversation_id, "interrupt")
+                _interrupt_resp = await _native_interrupt_runner.interrupt(
+                    _harness, conversation_id
+                )
             if _interrupt_resp is not None:
                 return _interrupt_resp
             _had_live_turn = _has_live_turn(conversation_id)
@@ -8643,6 +8646,7 @@ def create_runner_app(
                 # them here too; the idle watchdog reads them for native turns.
                 _record_native_pane_status(conversation_id, status)
                 resource_registry.note_external_session_status(conversation_id, status)
+                _resume_native_compaction_if_settled(conversation_id)
                 if status in ("running", "waiting"):
                     note_subagent_child_start_reported(
                         conversation_id,
@@ -8776,20 +8780,20 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
-            _compaction_stopped_turns.add(conversation_id)
-            await _cancel_session_compaction(conversation_id)
-            _recovery_blocked_sessions.add(conversation_id)
-            resource_registry.note_terminal_control_request(conversation_id, "stop_session")
-            _cancel_claude_prompt_waiter(conversation_id)
-            _harness = _session_harness_name(conversation_id)
-            # Killing Claude's pane fails a turn still waiting to deliver into it;
-            # mark that turn interrupted first so it ends cancelled, not failed.
-            _cancels_turn = _harness == "claude-native" and isinstance(
-                _active_turns.get(conversation_id), asyncio.Task
-            )
-            if _cancels_turn:
-                _interrupted_sessions.add(conversation_id)
-            _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
+            with _interrupting_compaction(conversation_id):
+                await _cancel_session_compaction(conversation_id)
+                _recovery_blocked_sessions.add(conversation_id)
+                resource_registry.note_terminal_control_request(conversation_id, "stop_session")
+                _cancel_claude_prompt_waiter(conversation_id)
+                _harness = _session_harness_name(conversation_id)
+                # Killing Claude's pane fails a turn still waiting to deliver into it;
+                # mark that turn interrupted first so it ends cancelled, not failed.
+                _cancels_turn = _harness == "claude-native" and isinstance(
+                    _active_turns.get(conversation_id), asyncio.Task
+                )
+                if _cancels_turn:
+                    _interrupted_sessions.add(conversation_id)
+                _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
             if _stop_resp is not None:
                 if _cancels_turn:
                     if _stop_resp.status_code == 204:
@@ -9414,7 +9418,6 @@ def create_runner_app(
     from omnigent.runner.session_compaction import (
         SessionCompactionBusy,
         SessionCompactionQueue,
-        mark_compaction_dispatched,
     )
 
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
@@ -9437,7 +9440,7 @@ def create_runner_app(
         if session_id in _active_turns or _session_message_buffers.get(session_id):
             return True
         if is_native_harness(_session_harness_name(session_id)):
-            # Require confirmed settlement; lost status edges expire in the queue.
+            # Wait for both the pane and the runner to confirm settlement.
             return (
                 _native_pane_status.get(session_id) not in {"idle", "failed"}
                 or resource_registry.session_turn_is_active(session_id)
@@ -9447,8 +9450,7 @@ def create_runner_app(
 
     async def _compact_settled_session(session_id: str) -> Response:
         if _session_harness_name(session_id) == "claude-sdk":
-            # The SDK handler already owns the ingest gate and buffers busy turns.
-            return await _compact_session(session_id)
+            return await _handle_claude_sdk_compact(session_id, defer_if_busy=True)
         cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
         async with cond:
             while _ingest_next_seq.get(session_id, 0) != _ingest_now_serving.get(session_id, 0):
@@ -9462,7 +9464,6 @@ def create_runner_app(
             handler = _compact_handlers.get(harness or "")
             if handler is None:
                 return Response(status_code=204)
-            mark_compaction_dispatched()
             dispatch = asyncio.create_task(handler(session_id))
             try:
                 return await asyncio.shield(dispatch)
@@ -9491,6 +9492,12 @@ def create_runner_app(
             failure.status_code if isinstance(failure, Response) else type(failure).__name__,
             extra={"session_id": session_id},
         )
+        # These controls publish their own failure before returning a response.
+        if isinstance(failure, Response) and _session_harness_name(session_id) in {
+            "cursor-native",
+            "qwen-native",
+        }:
+            return
         _publish_event(session_id, {"type": "response.compaction.failed"})
 
     _session_compaction = SessionCompactionQueue(
@@ -9501,6 +9508,31 @@ def create_runner_app(
         on_error=_compaction_request_failed,
     )
     app.state.session_compaction = _session_compaction
+
+    def _resume_native_compaction_if_settled(session_id: str) -> None:
+        if (
+            session_id in _compaction_stopped_turns
+            and session_id not in _compaction_controls_inflight
+            and is_native_harness(_session_harness_name(session_id))
+            and not _compaction_is_busy(session_id)
+        ):
+            _compaction_stopped_turns.discard(session_id)
+
+    @contextlib.contextmanager
+    def _interrupting_compaction(session_id: str) -> Iterator[None]:
+        _compaction_stopped_turns.add(session_id)
+        _compaction_controls_inflight[session_id] = (
+            _compaction_controls_inflight.get(session_id, 0) + 1
+        )
+        try:
+            yield
+        finally:
+            remaining = _compaction_controls_inflight[session_id] - 1
+            if remaining:
+                _compaction_controls_inflight[session_id] = remaining
+            else:
+                _compaction_controls_inflight.pop(session_id)
+            _resume_native_compaction_if_settled(session_id)
 
     def _invalidate_compaction_origin(session_id: str) -> None:
         # Keep cancellation generations across teardown so late operations stay stale.
@@ -9513,6 +9545,7 @@ def create_runner_app(
     def _compaction_origin_guard(
         session_id: str, owns_turn: Callable[[], bool] | None = None
     ) -> Callable[[], bool]:
+        _resume_native_compaction_if_settled(session_id)
         if session_id in _compaction_stopped_turns:
             return lambda: False
         epoch = _compaction_cancel_epochs.get(session_id, 0)
@@ -9525,6 +9558,7 @@ def create_runner_app(
     def _request_session_compaction(session_id: str) -> _JsonObject:
         if _shutting_down.is_set():
             return {"session_id": session_id, "error": "Runner is shutting down."}
+        _resume_native_compaction_if_settled(session_id)
         if session_id in _compaction_stopped_turns:
             return {"session_id": session_id, "error": "The current turn is being interrupted."}
         result = _session_compaction.request(session_id)

@@ -1054,6 +1054,7 @@ async def test_events_compact_on_cursor_native_pastes_summarize_and_raises_spinn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize(
     ("inject_exc", "label"),
     [
@@ -1070,6 +1071,7 @@ async def test_events_compact_on_cursor_native_pastes_summarize_and_raises_spinn
 async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_failure(
     inject_exc: Exception,
     label: str,
+    deferred: bool,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1084,6 +1086,7 @@ async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_f
     latter is unique to cursor's bracketed-paste path.
     """
     from omnigent.runner.app import _session_event_queues_ref
+    from tests._helpers.polling import poll_until_async
 
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
 
@@ -1108,20 +1111,39 @@ async def test_events_compact_on_cursor_native_503_dismisses_spinner_on_inject_f
         _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
         resp = await client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={"type": "compact"},
+            f"/v1/sessions/{conv_id}/mcp/execute"
+            if deferred
+            else f"/v1/sessions/{conv_id}/events",
+            json={
+                "method": "tools/call",
+                "params": {"name": "sys_session_compact", "arguments": {}},
+            }
+            if deferred
+            else {"type": "compact"},
         )
+
+        if deferred:
+            assert resp.status_code == 200, resp.text
+            assert json.loads(resp.json()["result"]["output"])["status"] == "queued"
+            await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
 
         queued_events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
-    assert resp.status_code == 503, (
-        f"Cursor-native compact with no live pane must return 503; "
-        f"got {resp.status_code}: {resp.text}"
-    )
-    body = resp.json()
-    assert body.get("error") == "cursor_native_compact_failed", (
-        f"503 body must carry the cursor bridge-failure error code; got {body!r}"
-    )
+    if not deferred:
+        assert resp.status_code == 503, (
+            f"Cursor-native compact with no live pane must return 503; "
+            f"got {resp.status_code}: {resp.text}"
+        )
+        body = resp.json()
+        assert body.get("error") == "cursor_native_compact_failed", (
+            f"503 body must carry the cursor bridge-failure error code; got {body!r}"
+        )
 
     compaction_types = [
         e.get("type")
@@ -1343,11 +1365,14 @@ async def test_events_compact_on_qwen_native_submits_compress_and_raises_spinner
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
 async def test_events_compact_on_qwen_native_503_dismisses_spinner_on_submit_failure(
     monkeypatch: pytest.MonkeyPatch,
+    deferred: bool,
 ) -> None:
     """A submit failure surfaces as 503 AND dismisses the spinner (in_progress->failed)."""
     from omnigent.runner.app import _session_event_queues_ref
+    from tests._helpers.polling import poll_until_async
 
     def _fake_submit(bridge_dir: Any, *, content: str) -> None:
         del bridge_dir, content
@@ -1369,14 +1394,33 @@ async def test_events_compact_on_qwen_native_503_dismisses_spinner_on_submit_fai
         _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
         resp = await client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={"type": "compact"},
+            f"/v1/sessions/{conv_id}/mcp/execute"
+            if deferred
+            else f"/v1/sessions/{conv_id}/events",
+            json={
+                "method": "tools/call",
+                "params": {"name": "sys_session_compact", "arguments": {}},
+            }
+            if deferred
+            else {"type": "compact"},
         )
+
+        if deferred:
+            assert resp.status_code == 200, resp.text
+            assert json.loads(resp.json()["result"]["output"])["status"] == "queued"
+            await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+            await poll_until_async(
+                lambda: not app.state.session_compaction.has_pending, timeout_s=3
+            )
 
         queued_events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
-    assert resp.status_code == 503, f"got {resp.status_code}: {resp.text}"
-    assert resp.json().get("error") == "qwen_native_compact_failed"
+    if not deferred:
+        assert resp.status_code == 503, f"got {resp.status_code}: {resp.text}"
+        assert resp.json().get("error") == "qwen_native_compact_failed"
     compaction_types = [
         e.get("type")
         for e in queued_events
@@ -4625,17 +4669,18 @@ async def test_events_compact_on_claude_sdk_buffered_compact_failed_fallback() -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("harness", "compact_status", "cancel_control"),
+    ("harness", "compact_status", "cancel_control", "settle_while_forwarding"),
     [
-        ("claude-native", 200, None),
-        ("codex-native", 200, None),
-        ("claude-native", 503, None),
-        ("claude-native", 200, "delete"),
-        ("claude-native", 200, "interrupt"),
-        ("codex-native", 200, "interrupt"),
-        ("claude-native", 200, "clear"),
-        ("claude-native", 200, "stop_session"),
-        ("codex-native", 200, "stop_session"),
+        ("claude-native", 200, None, False),
+        ("codex-native", 200, None, False),
+        ("claude-native", 503, None, False),
+        ("claude-native", 200, "delete", False),
+        ("claude-native", 200, "interrupt", False),
+        ("codex-native", 200, "interrupt", False),
+        ("codex-native", 200, "interrupt", True),
+        ("claude-native", 200, "clear", False),
+        ("claude-native", 200, "stop_session", False),
+        ("codex-native", 200, "stop_session", False),
     ],
 )
 async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
@@ -4643,6 +4688,7 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
     harness: str,
     compact_status: int,
     cancel_control: str | None,
+    settle_while_forwarding: bool,
 ) -> None:
     """A self-request survives prompt delivery and runs only after native idle."""
     from dataclasses import replace
@@ -4754,6 +4800,11 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
                         )
                     )
                     await asyncio.wait_for(forwarding.wait(), timeout=2)
+                    if settle_while_forwarding:
+                        await client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": "external_session_status", "data": {"status": "idle"}},
+                        )
                     late = await client.post(
                         f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
                     )
@@ -4773,27 +4824,25 @@ async def test_session_compact_tool_waits_for_native_turn_and_cleans_up(
                 assert not app.state.session_compaction.has_pending
                 assert compacted == []
                 if cancel_control in {"interrupt", "stop_session"}:
+                    if not settle_while_forwarding:
+                        after_stop = await client.post(
+                            f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
+                        )
+                        assert json.loads(after_stop.json()["result"]["output"])["error"] == (
+                            "The current turn is being interrupted."
+                        )
                     await client.post(
                         f"/v1/sessions/{session_id}/events",
                         json={"type": "external_session_status", "data": {"status": "idle"}},
                     )
-                    after_stop = await client.post(
-                        f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
-                    )
-                    assert "error" in json.loads(after_stop.json()["result"]["output"])
                     assert not app.state.session_compaction.has_pending
                     assert compacted == []
+                    # A turn typed into the TUI has no runner message or turn slot.
                     followed = await client.post(
                         f"/v1/sessions/{session_id}/events",
-                        json={
-                            "type": "message",
-                            "content": [{"type": "input_text", "text": "next turn"}],
-                        },
+                        json={"type": "external_session_status", "data": {"status": "running"}},
                     )
-                    assert followed.status_code == 202, followed.text
-                    await poll_until_async(
-                        lambda: session_id not in app.state.active_turns, timeout_s=3
-                    )
+                    assert followed.status_code == 204, followed.text
                     accepted = await client.post(
                         f"/v1/sessions/{session_id}/mcp/execute", json=tool_call
                     )

@@ -265,6 +265,10 @@ class _HandleClaudeNativeCostPopupFn(Protocol):
     ) -> Response: ...
 
 
+class _HandleClaudeSdkCompactFn(Protocol):
+    async def __call__(self, conv_id: str, *, defer_if_busy: bool = False) -> Response: ...
+
+
 class _HandleCodexNativeCostPopupFn(Protocol):
     async def __call__(
         self, conv_id: str, elicitation_id: str, message: str, policy_name: str | None = None
@@ -313,7 +317,7 @@ class NativeControls:
         [str, str | None], Coroutine[Any, Any, Response]
     ]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_claude_sdk_compact: _HandleClaudeSdkCompactFn
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
     handle_codex_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
@@ -2347,7 +2351,7 @@ def build_native_controls(
             and part.get("text") == "/compact"
         )
 
-    async def _handle_claude_sdk_compact(conv_id: str) -> Response:
+    async def _handle_claude_sdk_compact(conv_id: str, *, defer_if_busy: bool = False) -> Response:
         """Compact a claude-sdk session by sending it the ``/compact`` command.
 
         The Claude SDK owns its own context window in the harness subprocess,
@@ -2399,12 +2403,9 @@ def build_native_controls(
             # — publishing an up-front spinner here would show "Compacting…" while
             # the prior turn is still working, so only the idle path does that.
             if conv_id in _active_turns:
-                from omnigent.runner.session_compaction import (
-                    SessionCompactionBusy,
-                    compaction_admission_pending,
-                )
+                if defer_if_busy:
+                    from omnigent.runner.session_compaction import SessionCompactionBusy
 
-                if compaction_admission_pending():
                     raise SessionCompactionBusy
                 _session_message_buffers.setdefault(conv_id, []).append(compact_body)
                 return Response(status_code=200)
@@ -2432,9 +2433,6 @@ def build_native_controls(
                     loaded.append(new_item)
                     _session_histories[conv_id] = loaded
 
-                from omnigent.runner.session_compaction import mark_compaction_dispatched
-
-                mark_compaction_dispatched()
                 _begin_turn_slot(conv_id)
                 _publish_turn_status(conv_id, "running")
                 _turn_task = asyncio.create_task(
