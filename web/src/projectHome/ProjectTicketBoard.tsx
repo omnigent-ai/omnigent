@@ -1312,7 +1312,7 @@ function TicketCardContent({
                 data-testid="needs-you"
                 aria-label="Needs your input"
                 title="Needs your input"
-                className="grid size-[22px] shrink-0 place-items-center rounded-full border-transparent bg-brand-accent p-0 text-white [&>svg]:size-[15px]!"
+                className="grid size-6 shrink-0 place-items-center rounded-full border-transparent bg-brand-accent p-0 text-white [&>svg]:size-[15px]!"
               >
                 <HandIcon aria-hidden className="ticket-input-hand size-[15px] text-white" />
               </Badge>
