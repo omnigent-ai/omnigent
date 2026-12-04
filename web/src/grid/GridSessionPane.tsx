@@ -41,6 +41,7 @@ import { terminalTabKey, useDeleteTerminal } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "@/shell/useWorkspaceResources";
 import { supportsBrowser } from "@/lib/nativeBridge";
 import { isNativeWrapper, nativeCodingAgentForSubagentWrapper } from "@/lib/nativeCodingAgents";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import type { Session } from "@/lib/types";
 import { retrySession } from "@/lib/sessionsApi";
@@ -186,6 +187,9 @@ export function GridSessionPane({
   });
   const setView = useCallback(
     (next: TerminalFirstView) => {
+      if (terminalFirst && wrapper === "claude-code-native-ui" && next !== view) {
+        handOffClaudeDraft(sessionId, next);
+      }
       setViewState(next);
       try {
         sessionStorage.setItem(
@@ -196,7 +200,7 @@ export function GridSessionPane({
         /* The view still works without persistence. */
       }
     },
-    [sessionId],
+    [sessionId, terminalFirst, wrapper, view],
   );
   const showTerminal = terminalFirst && view === "terminal";
   const [terminalOpened, setTerminalOpened] = useState(showTerminal);

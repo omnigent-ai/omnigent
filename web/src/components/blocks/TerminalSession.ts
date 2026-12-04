@@ -13,9 +13,10 @@
 
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { type FontWeight, type ITheme, Terminal } from "@xterm/xterm";
+import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { withBasePath } from "@/lib/basePath";
+import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { terminalSurfaceColors } from "@/lib/terminalPalette";
@@ -649,7 +650,7 @@ export function terminalFitReserveWidth(term: Pick<Terminal, "options">): number
  * disconnect the observer, dispose the xterm data subscription,
  * close the WS, dispose the terminal.
  */
-export class TerminalSession {
+export class TerminalSession implements DraftTerminal {
   private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: FitAddon;
@@ -1009,6 +1010,42 @@ export class TerminalSession {
    */
   focus(): void {
     this.term.focus();
+  }
+
+  /** The visible rows, and the same rows with faint (dim) text such as TUI hints blanked out. */
+  readScreen(): TerminalScreen {
+    const buffer = this.term.buffer.active;
+    const rows: string[] = [];
+    const typedRows: string[] = [];
+    let cell: IBufferCell | undefined;
+    for (let y = buffer.baseY; y < buffer.baseY + this.term.rows; y++) {
+      const line = buffer.getLine(y);
+      let row = "";
+      let typedRow = "";
+      for (let x = 0; x < (line?.length ?? 0); x++) {
+        cell = line?.getCell(x, cell);
+        if (!cell || cell.getWidth() === 0) continue;
+        const chars = cell.getChars() || " ";
+        row += chars;
+        typedRow += cell.isDim() ? " ".repeat(chars.length) : chars;
+      }
+      rows.push(row);
+      typedRows.push(typedRow);
+    }
+    return { rows, typedRows };
+  }
+
+  /** Send *data* as typed input; false while disconnected. */
+  sendInput(data: string): boolean {
+    if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(INPUT_ENCODER.encode(data));
+    return true;
+  }
+
+  /** Call *listener* each time output has been written to the screen. */
+  onScreenWrite(listener: () => void): () => void {
+    const subscription = this.term.onWriteParsed(listener);
+    return () => subscription.dispose();
   }
 
   /** Paste without Enter, waiting briefly for safe multiline input support. */
