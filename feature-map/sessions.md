@@ -770,7 +770,9 @@ use Settings → Appearance → Sidebar. Opening a session never opens its folde
 a collapsed folder holding the open, unpinned session lists that session and
 its family under its header until you open another session, so nested agents
 stay reachable; a family you collapsed stays collapsed. Moving a session into a
-project still opens that folder.
+project still opens that folder. Folders keep listing your sessions while the
+sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
+sessions." with Retry below any rows it already lists, instead of "No sessions".
 
 **Pinned section drag:** drag a pinned row onto another pinned row to reorder
 the Pinned section, or drop an unpinned row onto a pinned row to pin it into
@@ -1797,6 +1799,13 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/Sidebar.test.tsx` ("sidebar_grouping_ui release flag") check
   that the flag-off sidebar ignores stored view options; "Sidebar view options"
   covers the phone-layout submenus opening in place with their back row.
+- **`project-show-more`, folder load errors:** component tests in
+  `web/src/shell/Sidebar.test.tsx` ("offers a retry instead of the empty state
+  when a folder's fetch fails", "keeps a folder's listed sessions alongside the
+  retry when its fetch fails"). By hand, block the folder's
+  `GET /v1/sessions?project=` request in browser devtools and expand the folder:
+  expect "Couldn't load sessions." with Retry. Unblock it, click Retry, and
+  expect the folder's sessions to replace the error.
 - **`project-show-more`:** no browser test drives it. Component tests in
   `web/src/shell/Sidebar.test.tsx` ("Sidebar project Show more") cover paging,
   the next server page, the slide and its reduced-motion skip, the open-session
