@@ -28,7 +28,7 @@ lifecycle metadata.
 ## Per-device UI overrides
 
 Web flags listed in `OVERRIDABLE_UI_FEATURES` (`web/src/lib/uiFeatureOverrides.ts`)
-can be set to On, Off or Automatic in one browser from ⌘K →
+that the server reports can be set to On, Off or Automatic in one browser from ⌘K →
 **Override UI feature flag…**, without changing the server. The choice is saved
 in that browser for the UI's exact origin, so under `just dev ui` it stays with
 the local UI address whichever `--server` is picked, and switching scheme or
