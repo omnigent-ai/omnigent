@@ -2523,18 +2523,25 @@ class ProjectTicketStore:
                 if len(tickets) == 1
             }
 
-    def human_requests(self, *, user_id: str | None) -> dict[str, Any]:
+    def human_requests(
+        self, *, user_id: str | None, exclude_project_ids: Collection[str] = ()
+    ) -> dict[str, Any]:
         """Open ``needs-human`` asks across the viewer's projects that are routed to them.
 
         An ask is routed by :func:`human_request_routing` and stays listed until the
         label is removed or any of its routed people acts on the ticket (a comment
         or an edit), which clears it for all of them.
+
+        :param exclude_project_ids: Projects to leave out, e.g. Factory projects, whose
+            tickets this board's routing doesn't read.
         """
         with self._session("list_viewer_human_requests") as session:
+            visible = SqlProject.id.in_(accessible_project_ids(user_id))
+            if exclude_project_ids:
+                visible = and_(visible, SqlProject.id.not_in(list(exclude_project_ids)))
             projects = session.scalars(
                 select(SqlProject).where(
-                    SqlProject.workspace_id == current_workspace_id(),
-                    SqlProject.id.in_(accessible_project_ids(user_id)),
+                    SqlProject.workspace_id == current_workspace_id(), visible
                 )
             ).all()
             requests: builtins.list[dict[str, Any]] = []

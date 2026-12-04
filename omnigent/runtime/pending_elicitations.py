@@ -42,7 +42,7 @@ from __future__ import annotations
 import copy
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -59,6 +59,8 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+# Epoch seconds each outstanding elicitation was first published, by session and id.
+_raised_at: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
@@ -166,6 +168,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
+            _raised_at.setdefault(conversation_id, {}).setdefault(elicitation_id, int(time.time()))
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             _bump_revision_locked(conversation_id)
             count = len(ids)
@@ -240,6 +243,11 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
+        raised = _raised_at.get(conversation_id)
+        if raised is not None:
+            raised.pop(elicitation_id, None)
+            if not raised:
+                _raised_at.pop(conversation_id, None)
         if removed:
             _bump_revision_locked(conversation_id)
     if removed:
@@ -341,6 +349,35 @@ def counts_for(conversation_ids: list[str]) -> dict[str, int]:
             conv_id: len(_pending[conv_id]) if conv_id in _pending else 0
             for conv_id in conversation_ids
         }
+
+
+def outstanding_for(
+    conversation_ids: Iterable[str],
+) -> list[tuple[str, str, dict[str, Any], int]]:
+    """
+    Return the outstanding elicitations of some sessions, with when each was raised.
+
+    :param conversation_ids: Session ids to read, e.g. ``["conv_abc123"]``.
+    :returns: ``(conversation id, elicitation id, event copy, raised at)`` tuples,
+        where *raised at* is epoch seconds. Sessions with none are left out.
+    """
+    found: list[tuple[str, str, dict[str, Any], int]] = []
+    with _lock:
+        for conversation_id in conversation_ids:
+            ids = _pending.get(conversation_id)
+            if not ids:
+                continue
+            raised = _raised_at.get(conversation_id, {})
+            for elicitation_id, event in ids.items():
+                found.append(
+                    (
+                        conversation_id,
+                        elicitation_id,
+                        copy.deepcopy(event),
+                        raised.get(elicitation_id, 0),
+                    )
+                )
+    return found
 
 
 def pending_session_ids() -> list[str]:
@@ -489,6 +526,7 @@ def reset_for_tests() -> None:
     global _observer
     with _lock:
         _pending.clear()
+        _raised_at.clear()
         _native_resolutions.clear()
         _revisions.clear()
     _observer = None

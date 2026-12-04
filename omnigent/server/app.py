@@ -5484,6 +5484,18 @@ def create_app(
                 prefix="/v1",
                 tags=["project tickets"],
             )
+            from omnigent.server.routes.needs_you import create_needs_you_router
+
+            app.include_router(
+                create_needs_you_router(
+                    project_store,
+                    ticket_store,
+                    conversation_store,
+                    auth_provider=auth_provider,
+                ),
+                prefix="/v1",
+                tags=["assistant"],
+            )
             if file_store is not None and artifact_store is not None:
                 from omnigent.server.routes.project_ticket_attachments import (
                     create_project_ticket_attachments_router,

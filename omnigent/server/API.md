@@ -1771,6 +1771,51 @@ matching decision; it does not prove that the named submission executed.
       and session.interrupted, then session.status:idle
 ```
 
+## Needs You (`/v1/assistant/needs-you`)
+
+```
+GET /v1/assistant/needs-you?limit=50
+
+200 OK
+{
+  "items": [
+    {
+      "id": "decision:<project_id>:<ticket_id>:<ask position>",
+      "kind": "decision",
+      "title": "Answer the question on Fix the login",
+      "where": "Board · Fix the login",
+      "waiting_since": 1765000000,
+      "why": null,
+      "href": "/projects/<project_id>?ticket=<ticket_id>",
+      "project": {"id": "<project_id>", "name": "Board", "board": "factory"},
+      "refs": {"ticket_id": "<ticket_id>", "session_id": "<session_id>"}
+    }
+  ],
+  "has_more": false
+}
+```
+
+The caller's short list of things that need their action, built by fixed server rules
+with no model call. `limit` is 1 to 100 (default 50); `has_more` is true when items past
+the cap were left out. There are no cursors.
+
+- `kind`: `decision` (an open ask routed to the caller, on a feature board or a Factory
+  project), `approval` (an approval prompt in a session the caller owns), `blocked` (a
+  question the caller's session is waiting on). `reminder`, `flagged` and `unreachable`
+  are reserved and not produced yet.
+- Order: decisions and approvals, then blocked, then the reserved kinds. Within each
+  group, the longest wait first.
+- `title` starts with the action: `Answer the question on …`, `Review the sign-off on …`,
+  `Approve: …` or `Reply to …`.
+- `href` is an in-app path only. `refs` carries only the ids that apply:
+  `ticket_id`, `session_id`, `elicitation_id`.
+- An item leaves the list when its source is resolved: an ask answered or its label
+  removed, a prompt approved or resolved, or a session archived.
+- Excluded: unread output, finished turns, a session with no pending question, and
+  asks routed to someone else. Each person sees only their own items.
+- Factory asks come from each Factory project's newest 500 tickets. An ask on an older
+  ticket is not listed.
+
 ---
 
 ## Not Yet

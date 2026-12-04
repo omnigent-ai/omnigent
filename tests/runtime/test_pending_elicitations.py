@@ -22,6 +22,7 @@ module in isolation.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -810,3 +811,33 @@ def test_counts_and_revisions_come_from_one_read() -> None:
         "conv_x": pending_elicitations.revision_for("conv_x"),
         "conv_none": 0,
     }
+
+
+def _outstanding(conversation_ids: list[str]) -> dict[tuple[str, str], int]:
+    """Outstanding prompts of *conversation_ids*, keyed by (session, id), with raised times."""
+    listed = pending_elicitations.outstanding_for(conversation_ids)
+    return {(session, prompt): raised for session, prompt, _event, raised in listed}
+
+
+def test_outstanding_for_reports_each_prompt_with_when_it_was_first_published() -> None:
+    """A re-published prompt keeps its first time, and a resolved one is dropped."""
+    before = int(time.time())
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+    pending_elicitations.record_publish("conv_b", _elicit_event("elicit_3"))
+    first_seen = _outstanding(["conv_a", "conv_b", "conv_none"])
+    after = int(time.time())
+
+    assert set(first_seen) == {
+        ("conv_a", "elicit_1"),
+        ("conv_a", "elicit_2"),
+        ("conv_b", "elicit_3"),
+    }
+    assert all(before <= raised <= after for raised in first_seen.values())
+
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    assert set(_outstanding(["conv_a"])) == {("conv_a", "elicit_1"), ("conv_a", "elicit_2")}
+    assert _outstanding(["conv_a"])[("conv_a", "elicit_1")] == first_seen[("conv_a", "elicit_1")]
+
+    pending_elicitations.resolve("conv_a", "elicit_1")
+    assert set(_outstanding(["conv_a"])) == {("conv_a", "elicit_2")}

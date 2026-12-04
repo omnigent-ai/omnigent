@@ -19622,7 +19622,6 @@
             "title": "Router Identity Id"
           },
           "shared": {
-            "const": true,
             "default": true,
             "title": "Shared",
             "type": "boolean"
@@ -24062,6 +24061,53 @@
         "summary": "Get Agent Config",
         "tags": [
           "agents"
+        ]
+      }
+    },
+    "/v1/assistant/needs-you": {
+      "get": {
+        "operationId": "get_needs_you_v1_assistant_needs_you_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Needs You V1 Assistant Needs You Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Needs You",
+        "tags": [
+          "assistant"
         ]
       }
     },
