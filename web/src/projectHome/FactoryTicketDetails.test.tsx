@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import type * as IdentityModule from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as WorkspaceFilesModule from "@/hooks/useWorkspaceChangedFiles";
@@ -15,6 +16,11 @@ const mocks = vi.hoisted(() => ({
   copyText: vi.fn(async (_text: string) => undefined),
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
+// Drafts are kept once the server has said who's signed in.
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: mocks.copyText }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => mocks.phone }));
 // Only the Lead's workspace holds this file; listing a workspace is beyond this panel's tests.
@@ -98,10 +104,10 @@ const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
 /** A server for one ticket; *override* answers a request first. */
 function serve(
   shown: Record<string, unknown>,
-  override?: (method: string, path: string, body: unknown) => Reply | undefined,
+  override?: (method: string, path: string, body: unknown) => Reply | Promise<Reply> | undefined,
 ): Recorded[] {
   const recorded: Recorded[] = [];
-  function answer(method: string, path: string, body: unknown): Reply {
+  function answer(method: string, path: string, body: unknown): Reply | Promise<Reply> {
     const fromOverride = override?.(method, path, body);
     if (fromOverride) return fromOverride;
     if (path === TICKET && method === "GET") return [200, ticket(shown)];
@@ -120,7 +126,7 @@ function serve(
       const method = init?.method ?? "GET";
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
       recorded.push({ method, path: url.pathname, query: url.search, body });
-      const [status, reply] = answer(method, url.pathname, body);
+      const [status, reply] = await answer(method, url.pathname, body);
       return new Response(JSON.stringify(reply), {
         status,
         headers: { "Content-Type": "application/json" },
@@ -187,6 +193,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  // Ticket drafts outlive a render, so each test starts without another's.
+  sessionStorage.clear();
 });
 
 describe("Factory ticket details", () => {
@@ -551,6 +559,121 @@ describe("Factory ticket details", () => {
     expect(box).toHaveTextContent("It waits on the product-ok sign-off.");
     expect(box).toHaveTextContent("Ship the new flow? yes or no");
     expect(within(box).queryByRole("button")).toBeNull();
+  });
+
+  it("keeps an unsent comment across a reload, and posts it with Ctrl+Enter", async () => {
+    serve({});
+    await renderPanel(true);
+    fireEvent.change(await screen.findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Half a thought" },
+    });
+    cleanup();
+    const recorded = serve({});
+    await renderPanel(true);
+    const box = await screen.findByRole("textbox", { name: "Comment" });
+    expect(box).toHaveValue("Half a thought");
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([{ text: "Half a thought" }]),
+    );
+    await waitFor(() => expect(box).toHaveValue(""));
+    // A plain Enter is a new line, not a post.
+    fireEvent.change(box, { target: { value: "Next" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
+  });
+
+  it("suggests the project's roles after @, and picks one with Enter", async () => {
+    serve({});
+    await renderPanel(true);
+    const box = await screen.findByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
+    const roles = await screen.findByRole("listbox", { name: "Roles to mention" });
+    expect(
+      within(roles)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["EEngineer"]);
+    expect(box).toHaveAttribute("aria-activedescendant", within(roles).getByRole("option").id);
+    // Enter picks the role rather than posting the comment.
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Engineer ");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("posts a comment once, however often Ctrl+Enter is pressed while it's posting, even after reopening", async () => {
+    let finish!: (reply: Reply) => void;
+    const recorded = serve({}, (method, path) =>
+      method === "POST" && path === `${TICKET}/comments`
+        ? new Promise<Reply>((resolve) => {
+            finish = resolve;
+          })
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    const first = await screen.findByRole("textbox", { name: "Comment" });
+    fireEvent.change(first, { target: { value: "Only once" } });
+    fireEvent.keyDown(first, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1));
+    fireEvent.keyDown(first, { key: "Enter", ctrlKey: true });
+    // Closing and reopening the panel brings the comment back, still posting.
+    cleanup();
+    await renderPanel(true, client);
+    const box = await screen.findByRole("textbox", { name: "Comment" });
+    expect(box).toHaveValue("Only once");
+    expect(screen.getByRole("button", { name: "Posting…" })).toBeDisabled();
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    // Long enough for a second post's request to go out, had one been made.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
+    await act(async () => {
+      finish([200, { ticket: ticket(), comment: {} }]);
+    });
+    await waitFor(() => expect(box).toHaveValue(""));
+  });
+
+  it("takes the person an ask waits on to the comment box to reply in their own words", async () => {
+    const ask = {
+      reason: "question",
+      question: "Which rollout?\nA. Factory only\nB. Everywhere",
+      responders: ["ann.lee@example.com"],
+      position: 3,
+      raised_at: 1_700_000_050,
+      raised_by_user_id: null,
+      raised_by_session_id: "eng-1",
+    };
+    serve({ labels: [{ key: "needs-human", value: "" }], ask });
+    await renderPanel(true);
+    const box = await screen.findByRole("region", { name: "Question for you" });
+    fireEvent.click(within(box).getByRole("button", { name: "Or reply in your own words" }));
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveFocus();
+  });
+
+  it.each([
+    [403, "drops", 0],
+    [401, "keeps, for after signing in again,", 1],
+  ])("on a %i reading the ticket, %s its unsent comment", async (status, _what, kept) => {
+    let refused = false;
+    serve({}, (method, path) =>
+      refused && method === "GET" && path === TICKET
+        ? [status, { error: { message: "No" } }]
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    fireEvent.change(await screen.findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Half a thought" },
+    });
+    const drafts = () =>
+      Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+    expect(drafts()).toHaveLength(1);
+    refused = true;
+    await act(() => client.invalidateQueries({ queryKey: ["factory"] }));
+    expect(await screen.findByText("Couldn’t load this ticket.")).toBeInTheDocument();
+    await waitFor(() => expect(drafts()).toHaveLength(kept));
   });
 
   it("shows each role's actual session status and marks the one awaiting a response", async () => {
