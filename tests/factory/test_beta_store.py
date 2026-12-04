@@ -138,10 +138,10 @@ def test_insert_only_documents_preserve_existing_rows_and_caps(
     closed: set[str],
 ) -> None:
     for index in range(5):
-        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True)
+        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True) is True
     before = _docs(db_uri, project, kinds.DOC_KINDS["note"].code)
     with recorded_statements(engines=[store._engine]) as statements:
-        assert not store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True)
+        assert store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True) is False
     assert not any(
         sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
     )
@@ -154,7 +154,7 @@ def test_insert_only_documents_preserve_existing_rows_and_caps(
     } == {kinds.DOC_KINDS["note"].code.to_bytes(2, "big"): 5, b"total": 5}
     closed.add(project)
     with recorded_statements(engines=[store._engine]) as statements:
-        assert not store.put_doc(project, "note", "new", {"v": 1}, insert_only=True)
+        assert store.put_doc(project, "note", "new", {"v": 1}, insert_only=True) is False
     assert statements == []
 
 
@@ -165,9 +165,7 @@ def test_document_caps_count_new_keys_exactly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for index in range(5):
-        assert store.put_doc(project, "note", f"k{index}", {"v": 1}, insert_only=True) is True
-    assert store.put_doc(project, "note", "k0", {"v": 9}, insert_only=True) is False
-    assert store.get_doc(project, "note", "k0").payload == {"v": 1}
+        store.put_doc(project, "note", f"k{index}", {"v": 1})
     store.put_doc(project, "note", "k0", {"v": 2})
     with pytest.raises(BetaCapError):
         store.put_doc(project, "note", "k5", {"v": 1})
@@ -1372,7 +1370,6 @@ def test_a_closed_gate_drops_every_call_without_a_query(
     closed.update({project, user})
     with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
-        assert store.put_doc(project, "note", "k2", {"v": 1}, insert_only=True) is False
         with pytest.raises(BetaStoreError, match="Factory is off"):
             store.put_doc(
                 project,

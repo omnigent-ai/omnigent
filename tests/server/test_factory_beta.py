@@ -1098,12 +1098,10 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damaged_reader", ["merged", "marker"])
 async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
-    make: Any, db_uri: str, damaged_reader: str
+    make: Any, db_uri: str
 ) -> None:
-    from omnigent.factory.beta.pr_metrics import pr_key
-    from tests.factory.test_beta_pr_metrics import COUNTS, URL, _session
+    from tests.factory.test_beta_pr_metrics import COUNTS
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     base = f"/v1/projects/{project}/factory/beta"
@@ -1146,30 +1144,6 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
     assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"][
         "complete"
     ] is False
-    if damaged_reader == "merged":
-        _session(app.state.factory, project)
-        assert (await client.post(base + "/merged-prs/refresh", headers=bob)).status_code == 200
-        good = app.state.factory.beta.get_doc(project, "merged_prs", pr_key(URL)).payload
-        for url, changes in ((URL + "8", {"v": 2}), (URL + "9", {"ticket_ids": ["bad"]})):
-            app.state.factory.beta.put_doc(
-                project, "merged_prs", pr_key(url), {**good, "url": url, **changes}
-            )
-        result = (await client.get(base + "/merged-prs", headers=bob)).json()
-        assert result["items"] == [good] and result["unreadable"] == 2
-    else:
-        assert (await client.post(base + "/merged-prs/refresh", headers=bob)).status_code == 200
-        marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
-        for changes in (
-            {"v": 2},
-            {"count": "bad"},
-            {"complete": "yes"},
-            {"refreshed_at": float("nan")},
-        ):
-            app.state.factory.beta.put_doc(
-                project, "merged_prs_refresh", "refresh", {**marker, **changes}
-            )
-            result = (await client.get(base + "/merged-prs", headers=bob)).json()
-            assert result["refresh"] is None
     for method, path in (
         ("GET", "/merged-prs"),
         ("POST", "/merged-prs/refresh"),
@@ -1183,6 +1157,34 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
             json=arguments if method == "POST" else None,
         )
         assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged_reader", ["merged", "marker"])
+async def test_pr_metrics_reads_filter_damaged_payloads(make: Any, damaged_reader: str) -> None:
+    from omnigent.factory.beta.pr_metrics import pr_key
+    from tests.factory.test_beta_pr_metrics import URL, _session
+
+    app, client, project, _ = await make("factory", opted_in=True)
+    base = f"/v1/projects/{project}/factory/beta"
+    if damaged_reader == "merged":
+        _session(app.state.factory, project)
+        assert (await client.post(base + "/merged-prs/refresh")).status_code == 200
+        good = app.state.factory.beta.get_doc(project, "merged_prs", pr_key(URL)).payload
+        for url in (URL + "8", URL + "9"):
+            app.state.factory.beta.put_doc(
+                project, "merged_prs", pr_key(url), {**good, "url": url, "v": 2}
+            )
+        result = (await client.get(base + "/merged-prs")).json()
+        assert result["items"] == [good] and result["unreadable"] == 2
+    else:
+        assert (await client.post(base + "/merged-prs/refresh")).status_code == 200
+        marker = app.state.factory.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
+        app.state.factory.beta.put_doc(
+            project, "merged_prs_refresh", "refresh", {**marker, "v": 2}
+        )
+        result = (await client.get(base + "/merged-prs")).json()
+        assert result["refresh"] is None
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError
 
 from omnigent.db import compression, envelope
 from omnigent.db.beta_factory_models import (
@@ -26,13 +27,21 @@ from omnigent.entities import Project
 from omnigent.factory import tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import kinds, pr_metrics
-from omnigent.factory.beta.pr_metrics import canonical_pr_url, derive, pr_key, record, refresh
+from omnigent.factory.beta.pr_metrics import (
+    RecordLineStats,
+    canonical_pr_url,
+    derive,
+    pr_key,
+    record,
+    refresh,
+)
 from omnigent.factory.beta.store import (
     WORKER_LEASE_RETENTION_SECONDS,
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
     BetaValueTooLargeError,
+    Doc,
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -625,11 +634,13 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         patch.setattr(runtime.beta, "get_doc", lambda *_args, **_kwargs: None)
         assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
+    before = runtime.beta.list_docs(project, "line_stats").items
     with pytest.raises(BetaStoreError):
         record(
             runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}, {**COUNTS, "sha": "bad"}]}
         )
     assert runtime.beta.get_doc(project, "line_stats", "b" * 40) is None
+    assert runtime.beta.list_docs(project, "line_stats").items == before
 
 
 @pytest.mark.parametrize(
@@ -648,19 +659,52 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
     ],
 )
 def test_line_stats_reject_invalid_shas_counts_and_fields(
-    runtime: FactoryRuntime, project: str, change: dict[str, Any]
+    change: dict[str, Any],
 ) -> None:
-    with pytest.raises(BetaStoreError):
-        record(runtime, project, {"stats": [{**COUNTS, **change}]})
-    assert runtime.beta.list_docs(project, "line_stats").items == []
+    with pytest.raises(ValidationError):
+        RecordLineStats.model_validate({"stats": [{**COUNTS, **change}]})
 
 
 @pytest.mark.parametrize("stats", [[], [COUNTS] * 51])
-def test_line_stats_bound_the_input_batch(
-    runtime: FactoryRuntime, project: str, stats: list[dict[str, Any]]
-) -> None:
-    with pytest.raises(BetaStoreError):
-        record(runtime, project, {"stats": stats})
+def test_line_stats_bound_the_input_batch(stats: list[dict[str, Any]]) -> None:
+    with pytest.raises(ValidationError):
+        RecordLineStats.model_validate({"stats": stats})
+
+
+@pytest.mark.parametrize("change", [{"v": 2}, {"ticket_ids": ["bad"]}])
+def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any]) -> None:
+    doc = Doc(
+        project_id="a" * 32,
+        kind="merged_prs",
+        key=pr_key(URL),
+        payload={
+            "v": 1,
+            "url": URL,
+            "merged_at": None,
+            "session_id": None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+            **change,
+        },
+        updated_at=1,
+        expires_day=None,
+    )
+    assert pr_metrics._merged_pr(doc) is None
+
+
+@pytest.mark.parametrize(
+    "change", [{"v": 2}, {"count": "bad"}, {"complete": "yes"}, {"refreshed_at": float("nan")}]
+)
+def test_refresh_status_reader_rejects_invalid_payloads(change: dict[str, Any]) -> None:
+    doc = Doc(
+        project_id="a" * 32,
+        kind="merged_prs_refresh",
+        key="refresh",
+        payload={"v": 1, "complete": True, "refreshed_at": 1, "count": 0, **change},
+        updated_at=1,
+        expires_day=None,
+    )
+    assert pr_metrics._refresh_status(doc) is None
 
 
 def test_the_five_thousand_cap_is_enforced_by_the_store(
@@ -674,13 +718,11 @@ def test_the_five_thousand_cap_is_enforced_by_the_store(
         record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
 
 
-@pytest.mark.parametrize("takeover", ["record", "pending", "delete", "row", "complete"])
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     runtime: FactoryRuntime,
     project: str,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
-    takeover: str,
 ) -> None:
     name = f"pr-metrics:{project}"
     assert runtime.beta.acquire_lease(name, "other-server", 300) == {}
@@ -709,6 +751,15 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     assert runtime.beta.purge_steps()[-1]() == 1
     assert runtime.beta.purge_steps()[-1]() == 0
 
+
+@pytest.mark.parametrize("takeover", ["record", "pending", "delete", "row", "complete"])
+def test_expired_writers_are_fenced_at_each_mutation(
+    runtime: FactoryRuntime,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    takeover: str,
+) -> None:
     entity = _project(runtime, project)
     if takeover == "record":
         original_get = runtime.beta.get_doc
