@@ -46,6 +46,7 @@ Platform notes that shape this launcher:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -134,6 +135,9 @@ _CREATE_TIMEOUT_S: float = 900.0
 # timeout as a cold create instead of Daytona's 60-second SDK default.
 _RESUME_TIMEOUT_S: float = 900.0
 
+# Snapshot states that never turn active without operator action.
+_SNAPSHOT_FAILED_STATES: frozenset[str] = frozenset({"error", "build_failed", "removing"})
+
 # Daytona's idle auto-stop default is 15 minutes; 0 disables it. An
 # Omnigent host must survive idle gaps between turns, so auto-stop is
 # disabled unless ``sandbox.daytona.auto_stop_minutes`` configures a longer
@@ -211,6 +215,23 @@ def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
     ]
     names += [name for name in _SANDBOX_PROXY_ENV_VARS if name not in names]
     return {**env_vars, RUNNER_ENV_PASSTHROUGH_ENV_VAR: ",".join(names)}
+
+
+def _snapshot_state(info: object) -> str:
+    """Return a Daytona snapshot's state as its lowercase value, e.g. ``"active"``."""
+    state = getattr(info, "state", None)
+    return str(getattr(state, "value", state))
+
+
+def _api_error_reason(exc: Exception) -> str:
+    """Return the ``message`` of a raw Daytona API error's JSON body, else the error text."""
+    body = getattr(exc, "body", None)
+    if not isinstance(body, str) or not body:
+        return str(exc)
+    try:
+        return str(json.loads(body)["message"])
+    except (TypeError, ValueError, KeyError):
+        return body
 
 
 def _unusable_state_error(
@@ -484,7 +505,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         configures a longer idle stop; otherwise the sandbox lives until the
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
-        internal snapshot); later creations reuse the snapshot. With
+        internal snapshot); later creations reuse the snapshot. An
+        inactive registered snapshot is activated first. With
         secrets or an outbound proxy configured, runners inherit the sandbox's
         proxy and CA variables.
 
@@ -522,6 +544,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         click.echo(f"▸ Creating Daytona sandbox '{name}' from {source}")
         try:
             if self._snapshot is not None:
+                self._ensure_snapshot_active(self._snapshot)
                 handle = self._daytona().create(
                     daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **options),
                     timeout=_CREATE_TIMEOUT_S,
@@ -551,6 +574,49 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._sandboxes[sandbox_id] = handle
         click.echo(f"  → created {sandbox_id}")
         return sandbox_id
+
+    def _ensure_snapshot_active(self, snapshot: str) -> None:
+        """
+        Wait until *snapshot* is active, activating it first if inactive.
+
+        Daytona deactivates a snapshot after two weeks without use, and a
+        create from an inactive snapshot fails.
+
+        :param snapshot: Name of the registered snapshot.
+        :raises click.ClickException: When activation is refused, the
+            snapshot is in a failed state, or it is not active within the
+            create timeout.
+        """
+        client = self._daytona()
+        info = client.snapshot.get(snapshot)
+        if _snapshot_state(info) == "inactive":
+            click.echo(f"  → activating Daytona snapshot '{snapshot}'")
+            try:
+                info = client.snapshot.activate(snapshot)
+            except Exception as exc:
+                # The SDK leaves this call's API errors unwrapped. A concurrent
+                # launch may have activated the snapshot already.
+                info = client.snapshot.get(snapshot)
+                if _snapshot_state(info) == "inactive":
+                    reason = _api_error_reason(exc)
+                    raise click.ClickException(
+                        f"Could not activate Daytona snapshot '{snapshot}': {reason}"
+                    ) from exc
+        deadline = time.monotonic() + _CREATE_TIMEOUT_S
+        while (state := _snapshot_state(info)) != "active":
+            if state in _SNAPSHOT_FAILED_STATES:
+                reason = getattr(info, "error_reason", None)
+                raise click.ClickException(
+                    f"Daytona snapshot '{snapshot}' is in state {state!r}"
+                    f"{f': {reason}' if reason else ''}; it cannot create sandboxes."
+                )
+            if time.monotonic() >= deadline:
+                raise click.ClickException(
+                    f"Timed out waiting for Daytona snapshot '{snapshot}' to become active "
+                    f"(state: {state!r})."
+                )
+            time.sleep(1.0)
+            info = client.snapshot.get(snapshot)
 
     def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Wait for Daytona's archive transition, which has no SDK wait primitive."""

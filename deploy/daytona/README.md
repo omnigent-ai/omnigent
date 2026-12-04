@@ -218,7 +218,9 @@ Set `sandbox.daytona.snapshot` to the registered name in your server config,
 for example `snapshot: omnigent-host-a1b2c3d`. The snapshot supplies the image
 and resources, so omit `image`, `cpu`, `memory`, and `disk` from the Daytona
 block. When upgrading, register a new snapshot from the new image tag and
-update the configured name for future launches.
+update the configured name for future launches. Daytona deactivates a snapshot
+after two weeks without use; Omnigent reactivates it before the next launch,
+which needs an API key with `write:snapshots`.
 
 ## Credentials for the sandbox (LLM keys, git tokens)
 
