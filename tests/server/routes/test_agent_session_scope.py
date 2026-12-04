@@ -41,6 +41,10 @@ def _set_factory(app: FastAPI, enabled: bool) -> None:
     )
 
 
+def _set_features(app: FastAPI, features: str) -> None:
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+
+
 async def _project_id(client: httpx.AsyncClient, name: str) -> str:
     created = await client.post("/v1/projects", json={"name": name}, headers=_as_user(ALICE))
     assert created.status_code in (200, 201), created.text
@@ -860,6 +864,268 @@ async def test_with_factory_off_an_agent_whose_session_does_not_verify_keeps_its
             f"/v1/projects/{project_id}", headers={**_as_user(ALICE), **headers}
         )
         assert response.status_code == 200, (project_id, response.text)
+
+
+def _filed_in(db_uri: str, session_id: str) -> str | None:
+    return SqlAlchemyConversationStore(db_uri).get_conversation(session_id).project_id
+
+
+def _clears_scope(response: httpx.Response) -> None:
+    """The agent scope let the create through; the route may still answer for other reasons."""
+    assert response.status_code not in (403, 404), response.text
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_an_agent_creates_a_session_only_in_its_own_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """A filed agent can't create in another project; a person and an unfiled agent can."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+
+    async def create(headers: dict[str, str], project_id: str) -> httpx.Response:
+        return await client.post(
+            "/v1/sessions", json={"agent_id": agent_id, "project_id": project_id}, headers=headers
+        )
+
+    refused = await create(filed, other)
+    assert refused.status_code == 403, refused.text
+    _clears_scope(await create(filed, own))
+    for headers in (_as_user(ALICE), _unfiled_agent_headers(db_uri, ALICE)):
+        _clears_scope(await create(headers, other))
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_an_agent_cannot_create_a_session_under_a_parent_in_another_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """A child takes its parent's project, so a foreign parent is refused as a hidden session."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    foreign_parent = _session(db_uri, agent_id, project_id=other)
+    own_parent = _session(db_uri, agent_id, project_id=own)
+
+    async def create_child(parent_id: str) -> httpx.Response:
+        return await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent_id, "parent_session_id": parent_id},
+            headers=filed,
+        )
+
+    hidden = await create_child(foreign_parent)
+    assert hidden.status_code == 404, hidden.text
+    _clears_scope(await create_child(own_parent))
+
+
+async def test_with_factory_off_a_filed_agent_moves_a_session_only_within_its_own_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    source = filed[ORCHESTRATION_SOURCE_HEADER]
+
+    async def move(session_id: str, body: dict[str, Any]) -> httpx.Response:
+        return await client.patch(f"/v1/sessions/{session_id}", json=body, headers=filed)
+
+    unfiled = _session(db_uri, agent_id)
+    refused = await move(unfiled, {"project_id": other})
+    assert refused.status_code == 403, refused.text
+    assert _filed_in(db_uri, unfiled) is None
+    moved = await move(unfiled, {"project_id": own})
+    assert moved.status_code == 200, moved.text
+    assert _filed_in(db_uri, unfiled) == own
+
+    owned = _session(db_uri, agent_id, project_id=own)
+    refused = await move(owned, {"project_id": other})
+    assert refused.status_code == 403, refused.text
+    assert _filed_in(db_uri, owned) == own
+    # Unfiling its own session is not a move into another project, so it stays allowed.
+    unfiled_by_agent = await move(owned, {"project_id": ""})
+    assert unfiled_by_agent.status_code == 200, unfiled_by_agent.text
+    assert _filed_in(db_uri, owned) is None
+
+    # A session the agent started in another project can't be pulled into the agent's project.
+    started = _session(
+        db_uri, agent_id, project_id=other, labels={CREATED_BY_SESSION_LABEL_KEY: source}
+    )
+    refused = await move(started, {"project_id": own})
+    assert refused.status_code == 403, refused.text
+    assert _filed_in(db_uri, started) == other
+
+    foreign = _session(db_uri, agent_id, project_id=other)
+    hidden = await move(foreign, {"project_id": own})
+    assert hidden.status_code == 404, hidden.text
+    assert _filed_in(db_uri, foreign) == other
+
+
+async def test_with_factory_on_a_filed_agent_still_cannot_move_a_session_into_any_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    unfiled = _session(db_uri, agent_id)
+
+    for project_id in (own, other):
+        refused = await client.patch(
+            f"/v1/sessions/{unfiled}", json={"project_id": project_id}, headers=filed
+        )
+        assert refused.status_code == 403, (project_id, refused.text)
+    assert _filed_in(db_uri, unfiled) is None
+
+
+@pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
+async def test_a_person_and_an_unfiled_agent_move_a_session_as_before(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    factory: bool,
+) -> None:
+    """A person may always file their session; an unfiled agent only with Factory off."""
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    other = await _project_id(client, "Other")
+
+    person_session = _session(db_uri, agent_id)
+    moved = await client.patch(
+        f"/v1/sessions/{person_session}", json={"project_id": other}, headers=_as_user(ALICE)
+    )
+    assert moved.status_code == 200, moved.text
+    assert _filed_in(db_uri, person_session) == other
+
+    unfiled_session = _session(db_uri, agent_id)
+    response = await client.patch(
+        f"/v1/sessions/{unfiled_session}",
+        json={"project_id": other},
+        headers=_unfiled_agent_headers(db_uri, ALICE),
+    )
+    assert response.status_code == (403 if factory else 200), response.text
+
+
+async def test_with_factory_off_a_filed_agent_nests_a_session_only_under_its_own_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Nesting copies the nest source's project, so it is checked as a move."""
+    _set_features(multi_user_app, "sibling_sessions")
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    own_session = _session(db_uri, agent_id, project_id=own)
+    foreign = _session(db_uri, agent_id, project_id=other)
+    unfiled = _session(db_uri, agent_id)
+
+    async def nest(session_id: str, source_id: str) -> httpx.Response:
+        return await client.patch(
+            f"/v1/sessions/{session_id}", json={"nest_source_id": source_id}, headers=filed
+        )
+
+    hidden = await nest(unfiled, foreign)
+    assert hidden.status_code == 404, hidden.text
+    assert _filed_in(db_uri, unfiled) is None
+    # A visible session in another project is refused as a nest source too.
+    started = _session(
+        db_uri,
+        agent_id,
+        project_id=other,
+        labels={CREATED_BY_SESSION_LABEL_KEY: filed[ORCHESTRATION_SOURCE_HEADER]},
+    )
+    refused = await nest(unfiled, started)
+    assert refused.status_code == 403, refused.text
+    assert _filed_in(db_uri, unfiled) is None
+    moved = await nest(unfiled, own_session)
+    assert moved.status_code == 200, moved.text
+    assert _filed_in(db_uri, unfiled) == own
+
+
+async def test_with_factory_off_a_project_move_takes_its_family_only_within_the_agents_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A move files every family member, so a member in another project refuses it."""
+    _set_factory(multi_user_app, False)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    target = _session(db_uri, agent_id, project_id=own)
+    store = SqlAlchemyConversationStore(db_uri)
+    foreign_member = store.get_conversation(_session(db_uri, agent_id, project_id=other))
+    family = [store.get_conversation(target), foreign_member]
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "get_session_family", lambda self, session_id: family
+    )
+
+    refused = await client.patch(f"/v1/sessions/{target}", json={"project_id": own}, headers=filed)
+    assert refused.status_code == 403, refused.text
+
+    # An unfiled member comes along into the agent's project.
+    family[1] = store.get_conversation(_session(db_uri, agent_id))
+    allowed = await client.patch(f"/v1/sessions/{target}", json={"project_id": own}, headers=filed)
+    assert allowed.status_code == 200, allowed.text
+
+
+async def test_the_assistant_seam_admits_a_filed_agent_where_it_allows_the_project(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal path asks assistant_may_use_project; True lets a create and a move through."""
+    _set_factory(multi_user_app, False)
+    monkeypatch.setattr(
+        "omnigent.server.agent_session_scope.assistant_may_use_project",
+        lambda connection, project_id: True,
+    )
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    own = await _project_id(client, "Own")
+    other = await _project_id(client, "Other")
+    filed = _agent_headers(db_uri, own, ALICE)
+    unfiled = _session(db_uri, agent_id)
+
+    _clears_scope(
+        await client.post(
+            "/v1/sessions", json={"agent_id": agent_id, "project_id": other}, headers=filed
+        )
+    )
+    moved = await client.patch(
+        f"/v1/sessions/{unfiled}", json={"project_id": other}, headers=filed
+    )
+    assert moved.status_code == 200, moved.text
+    assert _filed_in(db_uri, unfiled) == other
 
 
 def test_only_the_routes_agents_use_across_projects_on_purpose_skip_the_project_scope(

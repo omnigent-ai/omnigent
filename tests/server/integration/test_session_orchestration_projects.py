@@ -291,16 +291,15 @@ async def test_worker_handles_unavailable_source_project(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
 
 
-@pytest.mark.parametrize("requested", ["other", "none", "source"])
-async def test_a_project_named_in_the_request_wins_over_the_source_project(
+@pytest.mark.parametrize("requested", ["none", "source"])
+async def test_a_filed_agents_worker_is_filed_in_its_source_project_or_none(
     auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
     triage = await _project(auth_client, "Triage")
     await _file(auth_client, db_uri, source["id"], triage)
-    other = await _project(auth_client, "Elsewhere")
-    project_id = {"other": other, "none": None, "source": triage}[requested]
+    project_id = {"none": None, "source": triage}[requested]
 
     worker_id = await _start_worker(
         auth_client, auth_app, db_uri, monkeypatch, source, body={"project_id": project_id}
@@ -357,13 +356,36 @@ async def test_another_project_keeps_the_destination_policy(auth_client, auth_ap
     assert {session.id for session in store.list_conversations().data} == before
 
 
+async def test_a_filed_agent_cannot_file_its_worker_in_another_project(
+    auth_client, auth_app, db_uri, orchestration_environment
+):
+    """With Factory off, a worker an agent starts stays in the agent's own project."""
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    source = await _create_session_as(auth_client, "", "alice")
+    await _file(auth_client, db_uri, source["id"], await _project(auth_client, "Triage"))
+    other = await _project(auth_client, "Elsewhere")
+    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    store = SqlAlchemyConversationStore(db_uri)
+    before = {session.id for session in store.list_conversations().data}
+
+    response = await auth_client.post(
+        "/v1/sessions/orchestrated",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={"agent_id": source["agent_id"], "host_type": "managed", "project_id": other},
+    )
+
+    assert response.status_code == 403, response.text
+    assert "filed in" in response.json()["error"]["message"]
+    assert {session.id for session in store.list_conversations().data} == before
+
+
 @pytest.mark.parametrize("by_id", [False, True])
 async def test_the_tool_files_a_worker_in_a_named_project_without_its_defaults(
     auth_client, auth_app, db_uri, monkeypatch, by_id
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
+    # An unfiled agent may name any project; a filed agent is refused (see the test above).
     source = await _create_session_as(auth_client, "", "alice")
-    await _file(auth_client, db_uri, source["id"], await _project(auth_client, "Triage"))
     other_agent = (await _create_session_as(auth_client, "", "alice"))["agent_id"]
     named = await _project(
         auth_client,

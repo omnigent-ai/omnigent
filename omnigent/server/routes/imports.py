@@ -22,7 +22,7 @@ from omnigent.entities import CompactionData, NewConversationItem, parse_item_da
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
-from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
+from omnigent.server.agent_session_scope import is_agent_connection, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
@@ -538,7 +538,7 @@ def create_imports_router(
                 )
 
         project_explicit = "project_id" in body.model_fields_set
-        if agent_scope_enabled(request):
+        if is_agent_connection(request):
             body.project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,
@@ -757,7 +757,7 @@ def create_imports_router(
         committed; a retry is idempotent (they come back as already-imported).
         """
         project_id = None
-        if agent_scope_enabled(request):
+        if is_agent_connection(request):
             project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,
@@ -820,7 +820,7 @@ def create_imports_router(
         with the usual HTTP error.
         """
         project_id = None
-        if agent_scope_enabled(request):
+        if is_agent_connection(request):
             project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,

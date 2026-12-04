@@ -16,6 +16,10 @@ changes only a project its owner owns, Factory on or off; reads keep each route'
 A project route (``/projects/{project_id}/…``) refuses an agent whose session is filed in
 another project, on either board. The routes agents use across projects on purpose
 (intake, Lead messages and board reads) keep their own rules.
+
+With Factory off, a filed agent (one whose session is in a project) can't create a session in
+another project or under a session there, nor move or nest a session into another project, nor
+move one that lives in another project. An unfiled agent is unchanged.
 """
 
 from __future__ import annotations
@@ -100,6 +104,11 @@ def _lineage(conversations: ConversationStore, conversation: Any) -> list[Any]:
 
 def _project_of(lineage: list[Any]) -> str | None:
     return next((item.project_id for item in lineage if item.project_id), None)
+
+
+def _filed_project(conversations: ConversationStore, session: Any) -> str | None:
+    """The project a session is filed in: its own, else its nearest ancestor's."""
+    return _project_of(_lineage(conversations, session))
 
 
 def _calling_sessions(connection: HTTPConnection, conversations: ConversationStore) -> list[Any]:
@@ -346,6 +355,89 @@ class AgentSessionScope:
             return None
         return _other_project_refusal()
 
+    def _refuse_factory_off_filing(
+        self,
+        connection: HTTPConnection,
+        source: tuple[frozenset[str], frozenset[str]],
+        project_id: str | None,
+    ) -> None:
+        """Refuse filing a session into a project other than every filed origin's, Factory off."""
+        if project_id is None or all(project == project_id for project in source[1]):
+            return
+        if assistant_may_use_project(connection, project_id):
+            return
+        raise _other_project_refusal()
+
+    def refuse_factory_off_create(
+        self, connection: HTTPConnection, parent_id: str | None, project_id: str | None
+    ) -> None:
+        """Refuse a filed agent's create in, or under a session of, another project, Factory off.
+
+        A parent the agent can't see gets the same 404 as a missing one. Unfiled agents and
+        persons are left alone.
+        """
+        if not is_agent_connection(connection):
+            return
+        source = agent_source(connection, self._conversations)
+        if source is None:
+            return
+        if parent_id:
+            parent = _conversation(self._conversations, parent_id)
+            if parent is not None:
+                if hidden_from_agent(self._conversations, parent, source):
+                    raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+                self._refuse_factory_off_filing(
+                    connection, source, _filed_project(self._conversations, parent)
+                )
+        self._refuse_factory_off_filing(
+            connection, source, normalize_uuid(project_id) if project_id else None
+        )
+
+    def refuse_factory_off_move(
+        self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
+    ) -> None:
+        """Refuse a filed agent's PATCH that files a session outside its project, Factory off.
+
+        ``project_id`` moves the session with its family, and ``nest_source_id`` takes the nest
+        source's project. Unfiled agents are left alone.
+        """
+        source = agent_source(connection, self._conversations)
+        target = _conversation(self._conversations, session_id)
+        if source is None or target is None:
+            return
+        if isinstance(body.get("project_id"), str):
+            family = self._conversations.get_session_family(target.id) or [target]
+            self._refuse_move_into(
+                connection, source, family, normalize_uuid(body["project_id"]) or None
+            )
+        nest_source_id = body.get("nest_source_id")
+        if isinstance(nest_source_id, str):
+            nest_source = _conversation(self._conversations, nest_source_id)
+            if nest_source is None or hidden_from_agent(self._conversations, nest_source, source):
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+            self._refuse_move_into(connection, source, [target], nest_source.project_id)
+
+    def _refuse_move_into(
+        self,
+        connection: HTTPConnection,
+        source: tuple[frozenset[str], frozenset[str]],
+        sessions: list[Any],
+        project_id: str | None,
+    ) -> None:
+        """Refuse moving *sessions* into *project_id* when it isn't the agent's own, Factory off.
+
+        Unfiling (``None``) is not a move into another project, so it stays as it was. A session
+        in another project can't be pulled into the agent's project either.
+        """
+        if project_id is not None:
+            self._refuse_factory_off_filing(connection, source, project_id)
+        for session in sessions:
+            current = _filed_project(self._conversations, session)
+            if current is None or current in source[1]:
+                continue
+            if not assistant_may_use_project(connection, current):
+                raise _other_project_refusal()
+
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
         if ORCHESTRATION_SOURCE_HEADER in connection.headers:
             if (
@@ -527,6 +619,7 @@ class AgentSessionScope:
     ) -> str | None:
         """Resolve the creation project without allowing an agent to change its scope."""
         if not agent_scope_enabled(connection):
+            self.refuse_factory_off_create(connection, parent_id, project_id)
             return project_id
         cache: dict[str, Any] = {}
         if parent_id:
@@ -626,11 +719,32 @@ class AgentSessionScope:
             if refusal is not None:
                 raise refusal
 
+        async def refuse_factory_off_move(connection: HTTPConnection) -> None:
+            session_id = connection.path_params.get("session_id")
+            if not isinstance(session_id, str) or not is_agent_connection(connection):
+                return
+            if self._auth_provider is not None and self._owner(connection) is None:
+                return  # Preserve the route's authentication response before scope lookup.
+            path = connection.url.path
+            if (
+                connection.scope.get("method") != "PATCH"
+                or not isinstance(connection, Request)
+                or not path.rstrip("/").endswith(session_id)
+            ):
+                return
+            try:
+                body = await connection.json()
+            except ValueError:
+                return  # Leave malformed bodies to the route's request validation.
+            if isinstance(body, dict) and {"project_id", "nest_source_id"}.intersection(body):
+                await asyncio.to_thread(self.refuse_factory_off_move, connection, session_id, body)
+
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             await refuse_assistant_shared_project_write(connection)
             await refuse_other_project_route(connection)
             if not agent_scope_enabled(connection):
                 await refuse_while_factory_off(connection)
+                await refuse_factory_off_move(connection)
                 return
             if self._auth_provider is not None and self._owner(connection) is None:
                 return  # Preserve the route's authentication response before scope lookup.
@@ -753,20 +867,24 @@ async def require_automation_scope(
 
 async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
     """Apply the creation rule to either JSON or multipart metadata."""
-    if agent_scope_enabled(connection):
-        explicit_project = "project_id" in body.model_fields_set
-        body.project_id = await asyncio.to_thread(
-            connection.app.state.agent_session_scope.project_for_create,
-            connection,
-            body.parent_session_id or body.sibling_source_id,
-            body.project_id,
-            explicit_project,
-        )
-        if not explicit_project:
-            # Execution children follow their parent's filing when it changes.
-            if body.parent_session_id:
-                body.project_id = None
-            body.model_fields_set.discard("project_id")
+    if not is_agent_connection(connection):
+        return
+    explicit_project = "project_id" in body.model_fields_set
+    selected = await asyncio.to_thread(
+        connection.app.state.agent_session_scope.project_for_create,
+        connection,
+        body.parent_session_id or body.sibling_source_id,
+        body.project_id,
+        explicit_project,
+    )
+    if not agent_scope_enabled(connection):
+        return  # Factory off refuses a foreign project and keeps the requested filing.
+    body.project_id = selected
+    if not explicit_project:
+        # Execution children follow their parent's filing when it changes.
+        if body.parent_session_id:
+            body.project_id = None
+        body.model_fields_set.discard("project_id")
 
 
 def _scope_connection(context: Any) -> HTTPConnection:
