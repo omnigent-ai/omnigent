@@ -596,7 +596,7 @@ def test_unbounded_transient_retries_keep_delay_capped_without_overflow() -> Non
     # backoff exponent must be clamped before `2 ** n` is evaluated: min()
     # computes both operands, so an unclamped exponent overflows float at
     # attempt ~1025 and raises OverflowError out of record_failure.
-    tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
+    tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0, jitter=0.0)
     exc = httpx.RequestError("Databricks token refresh returned no token")
     for _ in range(2000):
         decision = tracker.record_failure("k", exc, session_id="conv_retry")
@@ -607,10 +607,26 @@ def test_unbounded_transient_retries_keep_delay_capped_without_overflow() -> Non
 
 
 def test_backoff_schedule_unchanged_below_the_cap() -> None:
-    tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
+    tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0, jitter=0.0)
     exc = httpx.RequestError("boom")
     delays = [tracker.record_failure("k", exc, session_id="conv_retry").delay_s for _ in range(6)]
     assert delays == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+def test_backoff_delays_are_jittered_below_the_schedule() -> None:
+    """Forwarders that failed together spread their retries instead of retrying in step."""
+    schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    exc = httpx.RequestError("boom")
+    runs = []
+    for _ in range(20):
+        tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
+        runs.append(
+            [tracker.record_failure("k", exc, session_id="conv_retry").delay_s for _ in schedule]
+        )
+    for delays in runs:
+        for delay, planned in zip(delays, schedule, strict=True):
+            assert 0.8 * planned <= delay <= planned
+    assert len({delays[-1] for delays in runs}) > 1
 
 
 def test_permanent_4xx_still_exhausts_at_three() -> None:

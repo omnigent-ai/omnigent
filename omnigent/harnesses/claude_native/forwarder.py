@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import tempfile
 import threading
 import time
@@ -205,6 +206,9 @@ _FORK_COMMAND_NAMES = frozenset({"/branch", "/fork"})
 _HTTP_POST_MAX_PERMANENT_FAILURES = 3
 _HTTP_POST_RETRY_BASE_DELAY_S = 1.0
 _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
+# Each retry waits a random 0-20% less than the schedule, so forwarders that failed
+# together (a server restart) don't all retry at the same moments.
+_HTTP_POST_RETRY_JITTER = 0.2
 # Mirroring Claude's session id isn't urgent, so a server that keeps failing the
 # PATCH is retried this rarely at most, instead of on every poll.
 _EXTERNAL_SESSION_ID_RETRY_MAX_DELAY_S = 300.0
@@ -1062,6 +1066,7 @@ class _PostRetryTracker:
         max_not_confirmed_attempts: int = _SUBAGENT_DELIVERY_NOT_CONFIRMED_MAX_ATTEMPTS,
         base_delay_s: float = _HTTP_POST_RETRY_BASE_DELAY_S,
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
+        jitter: float = _HTTP_POST_RETRY_JITTER,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1072,8 +1077,11 @@ class _PostRetryTracker:
             ``subagent_delivery_not_confirmed`` 503 is exhausted.
         :param base_delay_s: Initial retry delay in seconds.
         :param max_delay_s: Maximum retry delay in seconds.
+        :param jitter: Largest fraction a server-post retry delay is randomly shortened
+            by, e.g. ``0.2``; ``0`` keeps the exact schedule.
         :returns: None.
         """
+        self._jitter = min(max(0.0, jitter), 1.0)
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
@@ -1186,6 +1194,8 @@ class _PostRetryTracker:
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
+        if self._jitter:
+            delay_s *= 1.0 - self._jitter * random.random()
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
