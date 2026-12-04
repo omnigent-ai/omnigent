@@ -951,9 +951,20 @@ class SqlAlchemyBetaFactoryStore:
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
-        raw_key = _key(spec, key)
+        _key(spec, key)
         if not self._gate(project):
             return None
+        return self.get_doc_after_gate(project, kind, key)
+
+    def get_doc_after_gate(self, project_id: str, kind: str, key: str) -> Doc | None:
+        """Read one primary key after the caller has freshly checked availability.
+
+        Forwarding checks core opt-in before these reads and resolves the router
+        afterwards, so it must not enter the cached gate's identity lookup here.
+        """
+        project = _project(project_id)
+        spec = _doc_kind(kind, project)
+        raw_key = _key(spec, key)
         stmt = select(*_DOC_COLUMNS).where(
             *_doc_pk(current_workspace_id(), project, spec.code, raw_key)
         )
@@ -1140,6 +1151,40 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("update_doc", write)
 
     # ── Documents that hold a workspace-wide claim ──────────────────────────
+
+    def update_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+    ) -> bool:
+        """Update an existing holder without changing its channel or recreating it."""
+        project = _project(project_id)
+        pair = _pair(kind, project, claim_kind)
+        if pair.key_field in metadata or "v" in metadata:
+            raise BetaStoreError("Claim metadata cannot change its key or version")
+        raw_key = _key(pair.holder, key)
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, pair.holder)
+        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+
+        def write(session: Session) -> bool:
+            current = _locked_payload(session, pk)
+            if current is None or current.get("v") != 1:
+                return False
+            changed = {**current, **metadata}
+            _require_version(changed)
+            session.execute(
+                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
+            )
+            return True
+
+        return self._write("update_claim_metadata", write)
 
     def put_with_claim(
         self, project_id: str, kind: str, key: str, payload: dict[str, Any], *, claim_kind: str
