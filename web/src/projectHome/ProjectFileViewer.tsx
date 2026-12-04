@@ -89,6 +89,7 @@ export function ProjectFileViewer({
     queryFn: () => getProjectFile(projectId, fileId),
     retry: false,
   });
+  const accessLost = fileReadDenied(file.error);
   return (
     <Dialog
       open
@@ -117,7 +118,7 @@ export function ProjectFileViewer({
             </Button>
           </>
         )}
-        {file.data && !file.isError && (
+        {file.data && !accessLost && (
           <FileBody
             key={fileId}
             projectId={projectId}

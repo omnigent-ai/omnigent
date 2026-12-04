@@ -314,6 +314,59 @@ describe("Factory files", () => {
     expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   });
 
+  it("keeps file comment drafts through a transient metadata failure and retry", async () => {
+    let metadataFailure: number | null = null;
+    serve((path) => {
+      if (path === `${base}/files/file` && metadataFailure)
+        return json(
+          {
+            error: {
+              code: metadataFailure === 403 ? "forbidden" : "internal_error",
+              message: metadataFailure === 403 ? "Access removed" : "Temporary failure",
+            },
+          },
+          metadataFailure,
+        );
+      if (path.endsWith("/comments")) return json(page([comment]));
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("Review this");
+    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    fireEvent.change(screen.getByLabelText("Edit file comment"), {
+      target: { value: "Keep this edit" },
+    });
+    fireEvent.change(screen.getByLabelText("File comment"), {
+      target: { value: "Keep this new comment" },
+    });
+
+    metadataFailure = 500;
+    await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Temporary failure");
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
+
+    metadataFailure = null;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
+
+    metadataFailure = 403;
+    await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+    expect(screen.queryByLabelText("Edit file comment")).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+  });
+
   it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
     let removed = false;
     let finishDelete!: () => void;
