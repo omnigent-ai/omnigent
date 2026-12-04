@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
-import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -177,6 +177,43 @@ describe("FactoryTicketPullRequests", () => {
     expect(requested.filter((path) => path.endsWith("/status"))).toHaveLength(2);
   });
 
+  it("refreshes each page's statuses once, after the listing, even when its links change", async () => {
+    let urls = [OPEN];
+    let merged = false;
+    const { requested, answered } = serve({
+      [`${TICKET}/pull-requests`]: () => linked(urls),
+      [`${TICKET}/pull-requests/status`]: () => [
+        200,
+        {
+          object: "list",
+          data: urls.map((url) => prStatus(url, merged ? { state: "MERGED" } : {})),
+        },
+      ],
+    });
+    const client = renderSection();
+    const [open] = await rows();
+    expect(await within(open).findByTestId("pr-status-pills")).toHaveTextContent(/^Open$/);
+    const statusReads = () => requested.filter((path) => path.endsWith("/status")).length;
+    const settle = async (reads: number) => {
+      await waitFor(() =>
+        expect(answered.filter((path) => path.endsWith("/status"))).toHaveLength(reads),
+      );
+      await act(async () => {});
+    };
+
+    // The same links: what GitHub shows of them now.
+    merged = true;
+    await act(() => refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID));
+    await settle(2);
+    expect(within((await rows())[0]).getByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
+    // A link added meanwhile: its page reads under its new links, and not again under the old.
+    urls = [MERGED, OPEN];
+    await act(() => refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID));
+    await settle(3);
+    expect(await rows()).toHaveLength(2);
+    expect(statusReads()).toBe(3);
+  });
+
   it("keeps the shown links when a refresh of the listing fails", async () => {
     let fail = false;
     serve({
@@ -199,10 +236,13 @@ describe("FactoryTicketPullRequests", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("pages older pull requests with their own statuses, showing a repeated link once", async () => {
+  it("pages older pull requests with their own statuses, retrying a failed page and showing a repeated link once", async () => {
+    let olderFails = true;
     const { requested } = serve({
-      [`${TICKET}/pull-requests`]: (url) =>
-        url.searchParams.get("after") === "41" ? linked([OPEN, MERGED]) : linked([OPEN], "41"),
+      [`${TICKET}/pull-requests`]: (url) => {
+        if (url.searchParams.get("after") !== "41") return linked([OPEN], "41");
+        return olderFails ? [500, { error: { message: "Database busy" } }] : linked([OPEN, MERGED]);
+      },
       [`${TICKET}/pull-requests/status`]: (url) => [
         200,
         {
@@ -217,6 +257,14 @@ describe("FactoryTicketPullRequests", () => {
     renderSection();
     expect(await rows()).toHaveLength(1);
     fireEvent.click(await screen.findByRole("button", { name: "Show older pull requests" }));
+    // A failed older page keeps the newer links and offers its own retry.
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load older pull requests.");
+    const [kept] = await rows();
+    expect(kept).toHaveAttribute("href", OPEN);
+    expect(screen.queryByRole("button", { name: "Show older pull requests" })).toBeNull();
+    olderFails = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await waitFor(async () => expect(await rows()).toHaveLength(2));
     const [open, merged] = await rows();
     expect(open).toHaveAttribute("href", OPEN);

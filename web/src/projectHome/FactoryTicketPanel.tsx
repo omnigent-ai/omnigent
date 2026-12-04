@@ -45,7 +45,7 @@ import {
 } from "./FactoryTicketLabelControls";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
-import { FactoryTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 
 const NO_RELATED: string[] = [];
@@ -78,17 +78,16 @@ export function FactoryTicketPanel({
   onFocusReturned?: () => void;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
-  // Removals arrive through the activity's watch, which pauses under a chat, so the
-  // ticket and the pull requests linked meanwhile are read again once the chat closes.
+  // Removals arrive through the activity's watch, which pauses under a chat, so the ticket,
+  // the pull requests linked meanwhile and their statuses are read again once the chat closes.
   const wasPaused = useRef(activityPaused);
   useEffect(() => {
     if (wasPaused.current && !activityPaused) {
-      for (const queryKey of [
-        factoryKeys.ticket(projectId, ticketId),
-        factoryKeys.ticketPullRequests(projectId, ticketId),
-      ]) {
-        void client.invalidateQueries({ queryKey, exact: true });
-      }
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticket(projectId, ticketId),
+        exact: true,
+      });
+      void refreshTicketPullRequests(client, projectId, ticketId);
     }
     wasPaused.current = activityPaused;
   }, [activityPaused, client, projectId, ticketId]);
