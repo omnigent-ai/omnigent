@@ -288,6 +288,12 @@ def _dispatch_wrapper(
     run_native = resolve_hook_for_key(native_agent.key, "run_native")
     if run_native is None:
         return False
+    if server is not None:
+        # The wrapper attaches through this machine's host daemon, which the
+        # `claude` / `codex` commands start before launching; resume must too.
+        from omnigent.cli import _ensure_backend
+
+        server = _ensure_backend(server)
     run_native(server=server, session_id=session_id, extra_args=())
     return True
 

@@ -1,0 +1,862 @@
+"""A project's identities: named, persistent roles whose sessions do its work.
+
+An identity's ``instructions`` hold only what it does in this project: its
+responsibilities, boundaries and conventions. Guidance for the agent in every
+project belongs with the agent itself. ``session_overrides`` is a sparse overlay
+on the project's session defaults, in the ``projects.config`` key vocabulary.
+
+The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUID`,
+shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
+project. The store keeps the data rules: name and size limits, the override
+allowlist, and the owner-only rules, checked against the locked project row.
+Callers check the levels below the owner before calling it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+from sqlalchemy import LargeBinary, delete, select, type_coerce
+from sqlalchemy.exc import StatementError
+from sqlalchemy.orm import Session
+
+from omnigent.db.account_authority import require_active_account
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectIdentity,
+    current_workspace_id,
+)
+from omnigent.db.envelope import EnvelopedText, EnvelopeSizeError, open_text_envelopes
+from omnigent.db.envelope_rows import (
+    flush_envelope_rows,
+    get_envelope_row,
+    select_envelope_rows,
+)
+from omnigent.db.keyset import keyset_after
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    now_epoch,
+    run_write_transaction,
+)
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.redaction import log_stored_redactions, scan_text
+from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+
+#: The Lead's reserved id. Its version digit is 0, so no generated (uuid4) id equals it.
+LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
+#: The Lead's id in the API, kept from earlier releases so stored links stay valid.
+LEAD_IDENTITY_ID = "orchestrator"
+LEAD_NAME = "Lead"
+#: Factory settings naming identities: the one that receives routed events, the one
+#: that reviews the project's work, and the retired ones
+#: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
+ROUTER_SETTING = "router_identity"
+#: The identity whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; its name and instructions are the owner's to change.
+REVIEWER_SETTING = "reviewer_identity"
+RETIRED_SETTING = "retired_roles"
+RETIRE_REASON_MAX_CHARS = 200
+#: Most identities a project may define besides its Lead, retired ones included.
+IDENTITY_MAX_COUNT = 20
+IDENTITY_NAME_MAX_CHARS = 60
+IDENTITY_INSTRUCTIONS_MAX_BYTES = 8_000
+SESSION_OVERRIDES_MAX_BYTES = 8_192
+IDENTITY_PAGE_MAX = 100
+
+_STRING_OVERRIDES = frozenset(
+    {"host_id", "workspace", "base_branch", "model", "effort", "harness"}
+)
+#: Keys an identity may override. ``cost_control``, ``subagent_routing`` and
+#: ``mcp_services`` hold any JSON value; the rest are typed below.
+SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
+    "use_worktree",
+    "cost_control",
+    "subagent_routing",
+    "mcp_services",
+    "permission_mode",
+    "terminal_launch_args",
+}
+#: Keys that choose which code, host and MCP credentials run as the owner, so only the
+#: owner sets them; others may set the rest (model, effort, cost and routing). Owner-only
+#: rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
+OWNER_ONLY_OVERRIDE_KEYS = frozenset(
+    {
+        "harness",
+        "permission_mode",
+        "terminal_launch_args",
+        "host_id",
+        "workspace",
+        "base_branch",
+        "use_worktree",
+        "mcp_services",
+    }
+)
+_RESERVED_NAMES = frozenset({"lead", "orchestrator"})
+
+_T = TypeVar("_T")
+#: ``set_active_session`` without an expected value replaces whatever is bound.
+_ANY_SESSION = object()
+#: Omitting an agent reference keeps it; explicit None clears it.
+UNCHANGED_AGENT = object()
+
+
+@dataclass(frozen=True)
+class ProjectIdentity:
+    project_id: str
+    id: str
+    name: str
+    instructions: str
+    session_overrides: dict[str, Any]
+    active_session_id: str | None
+    created_by_session_id: str | None
+    created_at: int
+    updated_at: int | None
+    agent_id: str | None = None
+
+    @property
+    def is_lead(self) -> bool:
+        return self.id == LEAD_IDENTITY_UUID
+
+
+def _stored_overrides(stored: str | None) -> dict[str, Any]:
+    try:
+        overrides = json.loads(stored) if stored else {}
+    except ValueError:
+        return {}
+    return overrides if isinstance(overrides, dict) else {}
+
+
+def _identity(row: SqlProjectIdentity, session_ids: SessionIdCodec) -> ProjectIdentity:
+    overrides = _stored_overrides(row.session_overrides)
+    legacy_agent = overrides.get("agent_id")
+    agent_id = row.agent_id or (parse_id(legacy_agent) if isinstance(legacy_agent, str) else None)
+    return ProjectIdentity(
+        project_id=row.project_id,
+        id=row.id,
+        name=row.name,
+        agent_id=agent_id,
+        instructions=row.instructions,
+        session_overrides=overrides,
+        active_session_id=public_session_id(session_ids, row.active_session_id),
+        created_by_session_id=public_session_id(session_ids, row.created_by_session_id),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _project_not_found() -> OmnigentError:
+    return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def _agent_reference(value: object) -> str | None:
+    if value is None:
+        return None
+    parsed = parse_id(value) if isinstance(value, str) else None
+    if parsed is None:
+        raise _invalid("agent_id must be an agent UUID or null")
+    return parsed
+
+
+def identity_agent_input(
+    agent_id: object, overrides: Mapping[str, Any] | None
+) -> tuple[object, Mapping[str, Any] | None]:
+    """Accept the legacy nested agent input; an explicit top-level value takes precedence."""
+    if overrides is None or "agent_id" not in overrides:
+        return agent_id, overrides
+    remaining = dict(overrides)
+    legacy_agent = remaining.pop("agent_id")
+    if agent_id is UNCHANGED_AGENT:
+        agent_id = _agent_reference(legacy_agent)
+    return agent_id, remaining
+
+
+def _name(name: str) -> str:
+    trimmed = " ".join(name.split())
+    if not trimmed or len(trimmed) > IDENTITY_NAME_MAX_CHARS:
+        raise _invalid(f"identity name must be 1-{IDENTITY_NAME_MAX_CHARS} characters")
+    if trimmed.casefold() in _RESERVED_NAMES:
+        raise _invalid(f"{trimmed} names the project's Lead")
+    return trimmed
+
+
+def _instructions(text: str) -> str:
+    trimmed = text.strip()
+    if len(trimmed.encode("utf-8")) > IDENTITY_INSTRUCTIONS_MAX_BYTES:
+        raise _invalid(
+            f"project-specific instructions exceed {IDENTITY_INSTRUCTIONS_MAX_BYTES} bytes; "
+            "guidance for every project belongs in the agent's own instructions"
+        )
+    return trimmed
+
+
+def _overrides(overrides: Mapping[str, Any]) -> str | None:
+    """Validate *overrides* and return their stored JSON, or ``None`` for none."""
+    unknown = sorted(set(overrides) - SESSION_OVERRIDE_KEYS)
+    if unknown:
+        raise _invalid(f"identities can't override {', '.join(unknown)}")
+    for key, value in overrides.items():
+        if key in _STRING_OVERRIDES or key == "permission_mode":
+            if not isinstance(value, str) or not value:
+                raise _invalid(f"{key} must be a non-empty string")
+        elif key == "use_worktree" and not isinstance(value, bool):
+            raise _invalid("use_worktree must be true or false")
+        elif key == "terminal_launch_args" and not (
+            isinstance(value, list) and all(isinstance(arg, str) for arg in value)
+        ):
+            raise _invalid("terminal_launch_args must be a list of strings")
+        elif value is None:
+            raise _invalid(f"omit {key} to inherit the project's setting")
+    from omnigent.factory.role_launch import require_role_launch_flags
+
+    require_role_launch_flags(overrides.get("terminal_launch_args"))
+    if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
+        raise _invalid("an identity's sessions can't use a mode that skips approval")
+    return _serialized_overrides(overrides)
+
+
+def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
+    """Encode retained or validated values while enforcing the combined size limit."""
+    if not overrides:
+        return None
+    try:
+        stored = json.dumps(dict(overrides), separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError) as exc:
+        raise _invalid("session overrides must be JSON values") from exc
+    if len(stored.encode("utf-8")) > SESSION_OVERRIDES_MAX_BYTES:
+        raise _invalid(f"session overrides exceed {SESSION_OVERRIDES_MAX_BYTES} bytes")
+    return stored
+
+
+def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
+    old, new = _stored_overrides(before), _stored_overrides(after)
+    return sorted(
+        key
+        for key in OWNER_ONLY_OVERRIDE_KEYS
+        if json.dumps(old.get(key), sort_keys=True) != json.dumps(new.get(key), sort_keys=True)
+    )
+
+
+def _require_owner_in_person(
+    project: SqlProject, actor_user_id: str | None, by_agent: bool, keys: list[str], verb: str
+) -> None:
+    """Owner-only overrides choose what runs with the owner's credentials, so only
+    the owner, in person, sets them."""
+    if keys and (by_agent or project.user_id != actor_user_id):
+        raise OmnigentError(
+            f"Only the project owner, in person, can {verb} {', '.join(keys)}",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def _require_attributable(project: SqlProject, actor_user_id: str | None) -> None:
+    """Without a user only a single-user server's owner, who has none, may write."""
+    if actor_user_id is None and project.user_id is not None:
+        raise OmnigentError(
+            "Only a signed-in person can change identities", code=ErrorCode.FORBIDDEN
+        )
+
+
+def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
+    """Identities agents cannot edit: the Lead, router and Reviewer, by stored id."""
+    protected = {LEAD_IDENTITY_UUID: "the Lead"}
+    for key, role in (
+        (ROUTER_SETTING, "the identity that receives the project's routed events"),
+        (REVIEWER_SETTING, "the project's Reviewer"),
+    ):
+        chosen = settings.get(key)
+        if isinstance(chosen, str):
+            protected.setdefault(chosen, role)
+    return protected
+
+
+def _settings(project: SqlProject) -> dict[str, Any]:
+    settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
+    return settings if isinstance(settings, dict) else {}
+
+
+def identity_key(identity_id: str | None) -> str | None:
+    """The stored id for an API identity id, the Lead's included, or ``None``."""
+    if identity_id == LEAD_IDENTITY_ID:
+        return LEAD_IDENTITY_UUID
+    return parse_id(identity_id)
+
+
+def api_identity_id(identity_id: str) -> str:
+    """How the API shows a stored identity id."""
+    return LEAD_IDENTITY_ID if identity_id == LEAD_IDENTITY_UUID else identity_id
+
+
+def retired_identities(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The retired identities in a project's Factory *settings*, by stored id."""
+    retired = settings.get(RETIRED_SETTING)
+    return dict(retired) if isinstance(retired, dict) else {}
+
+
+def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> str | None:
+    """Who receives routed events: the chosen identity, else the Lead, else the oldest.
+
+    :param identity_ids: The project's identities, oldest first, as stored ids.
+    """
+    retired = retired_identities(settings)
+    present = [identity_id for identity_id in identity_ids if identity_id not in retired]
+    chosen = settings.get(ROUTER_SETTING)
+    if chosen in present:
+        return chosen
+    if LEAD_IDENTITY_UUID in present:
+        return LEAD_IDENTITY_UUID
+    return present[0] if present else None
+
+
+def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
+    """The identity the owner chose to review the project's changes, if any."""
+    chosen = settings.get(REVIEWER_SETTING)
+    return (
+        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
+    )
+
+
+def identity_ids(session: Session, project_id: str) -> list[str]:
+    """The project's identity ids, oldest first; the count cap keeps this one page."""
+    stmt = (
+        select(SqlProjectIdentity.id)
+        .with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+        )
+        .where(
+            SqlProjectIdentity.workspace_id == current_workspace_id(),
+            SqlProjectIdentity.project_id == project_id,
+        )
+        .order_by(SqlProjectIdentity.created_at, SqlProjectIdentity.id)
+        .limit(IDENTITY_MAX_COUNT + 2)
+    )
+    return list(session.scalars(stmt))
+
+
+def _forget_identity(project: SqlProject, identity_id: str) -> None:
+    """Drop the Factory settings that name a deleted identity."""
+    config = decode_config(project.config)
+    settings = config.get(FACTORY_CONFIG_KEY)
+    if not isinstance(settings, dict):
+        return
+    retired = retired_identities(settings)
+    named = retired.pop(identity_id, None) is not None
+    if named and retired:
+        settings[RETIRED_SETTING] = retired
+    elif named:
+        settings.pop(RETIRED_SETTING)
+    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
+        if settings.get(setting) == identity_id:
+            settings.pop(setting)
+            named = True
+    if named:
+        config[FACTORY_CONFIG_KEY] = settings
+        project.config = encode_config(config)
+        project.updated_at = now_epoch()
+
+
+def _sized(write: Callable[[], _T]) -> _T:
+    try:
+        return write()
+    except EnvelopeSizeError as exc:
+        raise _invalid(str(exc)) from exc
+    except StatementError as exc:
+        if isinstance(exc.orig, ValueError):
+            raise _invalid(str(exc.orig)) from exc
+        raise
+
+
+def _locked_project(session: Session, project_id: str) -> SqlProject:
+    """The project row, locked so its identities' count and names stay consistent."""
+    row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+    if row is None:
+        raise _project_not_found()
+    return row
+
+
+def _require_owner(project: SqlProject, actor_user_id: str | None, action: str) -> None:
+    """Refuse anyone but the owner (``projects.user_id``), Managers included."""
+    if project.user_id != actor_user_id:
+        raise OmnigentError(f"Only the project owner can {action}", code=ErrorCode.FORBIDDEN)
+
+
+def insert_lead_if_missing(session: Session, project_id: str) -> SqlProjectIdentity:
+    """Create the project's Lead, inheriting every project default, unless it has one.
+
+    The caller holds the project row lock.
+    """
+    key = (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+    row = get_envelope_row(session, SqlProjectIdentity, key)
+    if row is None:
+        row = SqlProjectIdentity(
+            project_id=project_id,
+            id=LEAD_IDENTITY_UUID,
+            name=LEAD_NAME,
+            instructions="",
+            session_overrides=None,
+            created_at=now_epoch(),
+        )
+        session.add(row)
+        flush_envelope_rows(session)
+    return row
+
+
+def delete_project_identities_batch(session: Session, project_id: str) -> int:
+    """Remove at most one bounded batch in the caller's transaction."""
+    ids = list(
+        session.scalars(
+            select(SqlProjectIdentity.id)
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+            )
+            .order_by(SqlProjectIdentity.id)
+            .limit(DELETE_BATCH)
+        )
+    )
+    if ids:
+        session.execute(
+            delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+                SqlProjectIdentity.id.in_(ids),
+            )
+        )
+    return len(ids)
+
+
+class SqlAlchemyProjectIdentityStore:
+    """Project identities on the shared Omnigent database.
+
+    :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
+    :param session_ids: How the deployment's session ids are stored.
+    """
+
+    def __init__(
+        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+    ) -> None:
+        self._session_ids = session_ids
+        self._engine = get_or_create_engine(storage_location)
+        self._session = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.factory.identity_store"
+        )
+        self._session_immediate = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.factory.identity_store", immediate=True
+        )
+
+    @staticmethod
+    def _key(project_id: str, identity_id: str) -> tuple[int, str, str] | None:
+        project, identity = parse_id(project_id), identity_key(identity_id)
+        if project is None or identity is None:
+            return None
+        return (current_workspace_id(), project, identity)
+
+    def get_lead(self, project_id: str, *, actor_user_id: str | None) -> ProjectIdentity:
+        """Return the project's Lead. Only the owner may call this.
+
+        The owner's first enable creates the Lead; this method only returns it.
+        """
+        parsed = parse_id(project_id)
+        if parsed is None:
+            raise _project_not_found()
+        project_id = parsed
+
+        def write(session: Session) -> ProjectIdentity:
+            require_active_account(session, actor_user_id)
+            _require_owner(
+                _locked_project(session, project_id), actor_user_id, "get the Lead this way"
+            )
+            lead = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
+            )
+            if lead is None:
+                raise OmnigentError(
+                    "Turn Factory on for the project first; that creates its Lead.",
+                    code=ErrorCode.CONFLICT,
+                )
+            return _identity(lead, self._session_ids)
+
+        return run_write_transaction(self._session_immediate, "get_project_lead", write)
+
+    def create_identity(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        name: str,
+        instructions: str = "",
+        session_overrides: Mapping[str, Any] | None = None,
+        created_by_session_id: str | None = None,
+        agent_id: object = UNCHANGED_AGENT,
+    ) -> ProjectIdentity:
+        """Create an identity; *created_by_session_id* marks one an agent made.
+
+        :raises OmnigentError: ``NOT_FOUND`` without the project, ``FORBIDDEN`` for an
+            owner-only override set by anyone but the owner in person, or without a
+            user on a project someone owns; ``ALREADY_EXISTS`` for a taken name, and
+            ``INVALID_INPUT`` for a bad value or a full project.
+        """
+        parsed = parse_id(project_id)
+        if parsed is None:
+            raise _project_not_found()
+        project_id = parsed
+        stored_name, stored_instructions = _name(name), _instructions(instructions)
+        agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+        stored_overrides = _overrides(session_overrides or {})
+        stored_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
+        creator = self._session_ids.to_stored(created_by_session_id)
+        if created_by_session_id and creator is None:
+            raise _invalid("created_by_session_id is not a session id")
+        found: list[dict[str, Any]] = []
+        if creator is not None:
+            stored_name = _name(scan_text(stored_name, "identity.name", found))
+            stored_instructions = _instructions(
+                scan_text(stored_instructions, "identity.instructions", found)
+            )
+
+        def write(session: Session) -> ProjectIdentity:
+            require_active_account(session, actor_user_id)
+            project = _locked_project(session, project_id)
+            _require_attributable(project, actor_user_id)
+            _require_owner_in_person(
+                project,
+                actor_user_id,
+                creator is not None,
+                _owner_only_changes(None, stored_overrides)
+                + (["agent_id"] if stored_agent is not None else []),
+                "set",
+            )
+            names = self._other_names(session, project_id, exclude_id=None)
+            if len(names) >= IDENTITY_MAX_COUNT:
+                raise _invalid(
+                    f"A project can have at most {IDENTITY_MAX_COUNT} identities besides its "
+                    "Lead, retired ones included; delete one, such as an old retired "
+                    "identity, to free a slot"
+                )
+            if stored_name.casefold() in names:
+                raise OmnigentError(
+                    f"An identity named {stored_name!r} already exists",
+                    code=ErrorCode.ALREADY_EXISTS,
+                )
+            row = SqlProjectIdentity(
+                project_id=project_id,
+                id=uuid.uuid4().hex,
+                name=stored_name,
+                instructions=stored_instructions,
+                session_overrides=stored_overrides,
+                agent_id=stored_agent,
+                created_by_session_id=creator,
+                created_at=now_epoch(),
+            )
+            session.add(row)
+            flush_envelope_rows(session)
+            return _identity(row, self._session_ids)
+
+        identity = _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "insert_project_identity", write
+            )
+        )
+        log_stored_redactions(project_id, found)
+        return identity
+
+    @staticmethod
+    def _other_names(session: Session, project_id: str, *, exclude_id: str | None) -> set[str]:
+        """Casefolded names of the project's identities besides the Lead (at most the cap)."""
+        stmt = (
+            select(SqlProjectIdentity.id, type_coerce(SqlProjectIdentity.name, LargeBinary))
+            .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == project_id,
+                SqlProjectIdentity.id != LEAD_IDENTITY_UUID,
+            )
+            .limit(IDENTITY_MAX_COUNT + 1)
+        )
+        rows = list(session.execute(stmt.order_by(SqlProjectIdentity.id)))
+        column_type = SqlProjectIdentity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
+        names = open_text_envelopes(
+            current_workspace_id(),
+            [row[1] for row in rows],
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
+        )
+        return {
+            name.casefold() for row, name in zip(rows, names, strict=True) if row[0] != exclude_id
+        }
+
+    def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return None
+        with self._session("select_project_identity") as session:
+            row = get_envelope_row(session, SqlProjectIdentity, key)
+            return _identity(row, self._session_ids) if row is not None else None
+
+    def list_identities(
+        self, project_id: str, *, after: str | None = None, limit: int = 50
+    ) -> Page[ProjectIdentity]:
+        """A project's identities in creation order (``ix_project_identities_created``)."""
+        if limit < 1:
+            raise _invalid("limit must be positive")
+        limit = min(limit, IDENTITY_PAGE_MAX)
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return Page([])
+        stmt = select(SqlProjectIdentity).where(
+            SqlProjectIdentity.workspace_id == current_workspace_id(),
+            SqlProjectIdentity.project_id == parsed,
+        )
+        stmt = stmt.with_hint(
+            SqlProjectIdentity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+        )
+        if after is not None:
+            created_at, _, last_id = after.partition(":")
+            cursor_id = parse_id(last_id)
+            if (
+                re.fullmatch(r"[0-9]{1,19}", created_at) is None
+                or int(created_at) > 2**63 - 1
+                or cursor_id is None
+            ):
+                raise _invalid("malformed cursor")
+            stmt = stmt.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlProjectIdentity.created_at, SqlProjectIdentity.id),
+                    (int(created_at), cursor_id),
+                )
+            )
+        stmt = stmt.order_by(SqlProjectIdentity.created_at, SqlProjectIdentity.id).limit(limit + 1)
+        with self._session("list_project_identities") as session:
+            rows = select_envelope_rows(session, stmt, SqlProjectIdentity)
+        page = rows[:limit]
+        cursor = f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit else None
+        return Page([_identity(row, self._session_ids) for row in page], cursor)
+
+    def update_identity(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        by_agent: bool = False,
+        name: str | None = None,
+        instructions: str | None = None,
+        session_overrides: Mapping[str, Any] | None = None,
+        agent_id: object = UNCHANGED_AGENT,
+    ) -> ProjectIdentity | None:
+        """Change the given fields; replace the editable session override overlay.
+
+        Managers in person edit protected identities: the Lead, router and Reviewer.
+        An agent (*by_agent*) may edit only unprotected identities an agent created,
+        and never their owner-only overrides. Omitted owner-only keys are preserved
+        unless the owner edits in person. The Lead keeps its name.
+
+        :returns: The identity, or ``None`` when it doesn't exist.
+        """
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return None
+        stored_name = _name(name) if name is not None else None
+        stored_instructions = _instructions(instructions) if instructions is not None else None
+        found: list[dict[str, Any]] = []
+        if by_agent:
+            if stored_name is not None:
+                stored_name = _name(scan_text(stored_name, "identity.name", found))
+            if stored_instructions is not None:
+                stored_instructions = _instructions(
+                    scan_text(stored_instructions, "identity.instructions", found)
+                )
+        agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+        stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
+
+        def write(session: Session) -> ProjectIdentity | None:
+            require_active_account(session, actor_user_id)
+            project = _locked_project(session, key[1])
+            _require_attributable(project, actor_user_id)
+            row = get_envelope_row(session, SqlProjectIdentity, key)
+            if row is None:
+                return None
+            settings = _settings(project)
+            protected = protected_identities(settings)
+            router = effective_router(settings, identity_ids(session, key[1]))
+            if router is not None:
+                protected.setdefault(
+                    router, "the identity that receives the project's routed events"
+                )
+            if by_agent and (role := protected.get(row.id)) is not None:
+                raise OmnigentError(
+                    f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
+                )
+            if by_agent and row.created_by_session_id is None:
+                raise OmnigentError(
+                    "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
+                )
+            if stored_name is not None and stored_name != row.name:
+                if row.id == LEAD_IDENTITY_UUID:
+                    raise _invalid("the Lead can't be renamed")
+                if stored_name.casefold() in self._other_names(session, key[1], exclude_id=row.id):
+                    raise OmnigentError(
+                        f"An identity named {stored_name!r} already exists",
+                        code=ErrorCode.ALREADY_EXISTS,
+                    )
+                row.name = stored_name
+            if stored_instructions is not None and stored_instructions != row.instructions:
+                row.instructions = stored_instructions
+            # Canonicalize old rows even when this edit only changes ordinary metadata.
+            previous = _identity(row, self._session_ids)
+            row.agent_id = previous.agent_id
+            remaining = _stored_overrides(row.session_overrides)
+            if "agent_id" in remaining:
+                remaining.pop("agent_id")
+                row.session_overrides = _serialized_overrides(remaining)
+            if agent_id is not UNCHANGED_AGENT:
+                _require_owner_in_person(project, actor_user_id, by_agent, ["agent_id"], "set")
+                row.agent_id = _agent_reference(agent_id)
+            if session_overrides is not None:
+                next_overrides = stored_overrides
+                if by_agent or project.user_id != actor_user_id:
+                    kept = {
+                        key: value
+                        for key, value in _stored_overrides(row.session_overrides).items()
+                        if key in OWNER_ONLY_OVERRIDE_KEYS and key not in session_overrides
+                    }
+                    next_overrides = _serialized_overrides({**kept, **session_overrides})
+                _require_owner_in_person(
+                    project,
+                    actor_user_id,
+                    by_agent,
+                    _owner_only_changes(row.session_overrides, next_overrides),
+                    "change",
+                )
+                row.session_overrides = next_overrides
+            row.updated_at = now_epoch()
+            flush_envelope_rows(session)
+            return _identity(row, self._session_ids)
+
+        identity = _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "update_project_identity", write
+            )
+        )
+        if identity is not None:
+            log_stored_redactions(key[1], found)
+        return identity
+
+    def set_active_session(
+        self,
+        project_id: str,
+        identity_id: str,
+        session_id: str | None,
+        *,
+        expected: object = _ANY_SESSION,
+    ) -> bool:
+        """Record the session now working as the identity (``None`` clears it).
+
+        :param expected: The session the caller saw bound, ``None`` for none; when
+            given, the write applies only if that's still the bound one.
+        :returns: Whether the identity now has *session_id*; ``False`` without the
+            identity, or when another session was bound since.
+        """
+        key = self._key(project_id, identity_id)
+        active = self._session_ids.to_stored(session_id)
+        if key is None or (session_id is not None and active is None):
+            return False
+
+        stored_expected = expected
+        if expected is not _ANY_SESSION and expected is not None:
+            if not isinstance(expected, str):
+                return False
+            stored_expected = self._session_ids.to_stored(expected)
+            if stored_expected is None:
+                return False
+
+        def write(session: Session) -> bool:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=True)
+            if row is None:
+                return False
+            if expected is not _ANY_SESSION and row.active_session_id != stored_expected:
+                return row.active_session_id == active
+            row.active_session_id = active
+            return True
+
+        return run_write_transaction(
+            self._session_immediate, "set_project_identity_session", write
+        )
+
+    def delete_identity(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        by_agent: bool = False,
+    ) -> bool:
+        """Delete a non-Lead identity and the settings that name it.
+        The caller checks Manager access. Never an agent (*by_agent*), even for one
+        an agent created.
+
+        :returns: ``False`` when it was already gone.
+        """
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return False
+
+        def write(session: Session) -> bool:
+            require_active_account(session, actor_user_id)
+            project = _locked_project(session, key[1])
+            _require_attributable(project, actor_user_id)
+            if by_agent:
+                raise OmnigentError(
+                    "Only a Manager in person can delete an identity",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            row = get_envelope_row(session, SqlProjectIdentity, key)
+            if row is None:
+                return False
+            if row.id == LEAD_IDENTITY_UUID:
+                raise OmnigentError(
+                    "The Lead can only be removed when its project is deleted",
+                    code=ErrorCode.CONFLICT,
+                )
+            session.delete(row)
+            _forget_identity(project, row.id)
+            return True
+
+        return run_write_transaction(self._session_immediate, "delete_project_identity", write)
+
+    def delete_project_identities(self, project_id: str) -> int:
+        """Delete all of a project's identities in batches of :data:`DELETE_BATCH`."""
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return 0
+        project_id = parsed
+        deleted = 0
+        while True:
+
+            def write(session: Session) -> int:
+                return delete_project_identities_batch(session, project_id)
+
+            batch = run_write_transaction(
+                self._session_immediate, "delete_project_identities", write
+            )
+            deleted += batch
+            if batch < DELETE_BATCH:
+                return deleted

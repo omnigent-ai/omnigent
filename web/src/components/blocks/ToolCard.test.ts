@@ -1,10 +1,16 @@
 import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
+import {
+  CODE_BLOCK_WORD_WRAP_STORAGE_KEY,
+  readCodeBlockWordWrap,
+  writeCodeBlockWordWrap,
+} from "@/lib/codeWrapPreferences";
 import { ToolCard, ToolGroupSummary, formatToolDuration } from "./ToolCard";
 import { getOutputPreview } from "./ToolCodePanel";
 import type * as ToolViewsModule from "./toolViews";
@@ -17,6 +23,7 @@ vi.mock("./toolViews", () => ({ toolViewFor: (name: string) => registeredViews.g
 afterEach(() => {
   cleanup();
   registeredViews.clear();
+  localStorage.removeItem(CODE_BLOCK_WORD_WRAP_STORAGE_KEY);
 });
 
 // Render helper: ToolCard reads a Tooltip (trigger title) so it needs the
@@ -111,6 +118,114 @@ describe("getOutputPreview", () => {
     expect(expanded.text).toBe(output);
     expect(expanded.isTruncated).toBe(false);
   });
+});
+
+describe("Tool collapsible presence", () => {
+  it.each(["card", "summary"])(
+    "mounts %s content on keyboard open and retains it through the exit animation",
+    async (kind) => {
+      const computedStyle = window.getComputedStyle.bind(window);
+      const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+        const styles = computedStyle(element);
+        if (
+          !(element instanceof HTMLElement) ||
+          element.getAttribute("data-slot") !== "collapsible-content"
+        )
+          return styles;
+        // Model live computed styles: jsdom snapshots `display` at the hidden mount,
+        // and animation names must follow data-state and Radix's inline suppression.
+        return new Proxy(styles, {
+          get(target, property) {
+            if (property === "animationName") {
+              if (element.style.animationName === "none") return "none";
+              return element.getAttribute("data-state") === "closed" ? "exit" : "enter";
+            }
+            if (property === "display") return "block";
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      onTestFinished(() => styleSpy.mockRestore());
+      const tool = createElement(ToolCard, {
+        name: "custom_tool",
+        arguments: {},
+        output: "tool result",
+        state: "output-available",
+      });
+      const summary = createElement(ToolGroupSummary, {
+        tools: [
+          {
+            kind: "native_tool",
+            itemId: "tool_1",
+            toolType: "custom_tool",
+            label: "Custom tool",
+            data: {},
+          },
+        ],
+      });
+      const { container } = render(
+        createElement(TooltipProvider, null, kind === "card" ? tool : summary),
+      );
+      const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+      expect(trigger).not.toHaveAttribute("aria-controls");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelector('[data-slot="collapsible-content"]')).toBeNull();
+
+      const user = userEvent.setup();
+      await user.tab();
+      expect(trigger).toHaveFocus();
+      await user.keyboard("{Enter}");
+      const contentId = trigger.getAttribute("aria-controls")!;
+      expect(contentId).toBeTruthy();
+      const body = document.getElementById(contentId)!;
+      expect(body).toBeVisible();
+      expect(body).not.toBeEmptyDOMElement();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      // The first open must play the fade-in: Radix suppresses the enter
+      // animation with an inline animation-name when a body mounts already open.
+      expect(body.style.animationName).not.toBe("none");
+      // Model the browser's frame between open and close: Radix lifts its
+      // mount-open suppression on the first animation frame, and the enter
+      // animation starts. Radix registered its rAF first, so it runs before ours.
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+      fireEvent(
+        body,
+        Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "enter" }),
+      );
+
+      await user.keyboard(" ");
+      expect(trigger).toHaveFocus();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(body).toHaveAttribute("data-state", "closed");
+      expect(body).not.toHaveAttribute("hidden");
+      expect(body).not.toBeEmptyDOMElement();
+      fireEvent(
+        body,
+        Object.assign(new Event("animationend", { bubbles: true }), { animationName: "exit" }),
+      );
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toHaveAttribute("hidden");
+      expect(body).toBeEmptyDOMElement();
+      // Collapsed again: aria-controls must never reference a missing id.
+      const controls = trigger.getAttribute("aria-controls");
+      expect(controls === null || document.getElementById(controls) !== null).toBe(true);
+
+      await user.keyboard("{Enter}");
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toBeVisible();
+      expect(trigger).toHaveAttribute("aria-controls", contentId);
+      // The reopen reuses the retained body, so its animation must be live too.
+      expect(body.style.animationName).not.toBe("none");
+      if (kind === "card") {
+        expect(body).toHaveTextContent("tool result");
+      } else {
+        expect(body.querySelector('[data-slot="collapsible-trigger"]')).not.toBeNull();
+      }
+    },
+  );
 });
 
 describe("ToolCard rendering", () => {
@@ -356,6 +471,86 @@ describe("ToolCard rendering", () => {
     expect(screen.getByText(/Waiting for output/)).toBeInTheDocument();
   });
 
+  it.each(["Agent", "Task"])("distinguishes a pending %s request from a started agent", (name) => {
+    const props = {
+      name,
+      arguments: { description: "Review the module", prompt: "Review the module" },
+      output: null,
+      state: "input-available" as const,
+      duration: 24,
+    };
+    const { container, rerender } = renderCard(props);
+    const trigger = screen.getByRole("button", { name: /Request pending/ });
+    expect(trigger.querySelector(".animate-spin")).toBeNull();
+    expect(screen.queryByText(/Awaiting automatic review/)).not.toBeInTheDocument();
+    expect(screen.getByText("24s")).toHaveAttribute(
+      "title",
+      "Time spent on the request, including approval",
+    );
+    fireEvent.click(trigger);
+    expect(
+      screen.getByText(/Check the Agents sidebar for agents that have started/),
+    ).toBeInTheDocument();
+
+    const denial =
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: The requested action needs approval.";
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolCard, {
+          ...props,
+          output: denial,
+          state: "output-available",
+        }),
+      ),
+    );
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent(denial);
+  });
+
+  it.each([
+    "Permission for this action has been denied. Reason: Approval is required.",
+    JSON.stringify({
+      result: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+    JSON.stringify([
+      {
+        type: "text",
+        text: "Permission for this action has been denied. Reason: Approval is required.",
+      },
+    ]),
+    JSON.stringify({
+      error: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+  ])("shows a persisted denied launch as blocked: %s", (output) => {
+    renderCard({
+      name: "Agent",
+      arguments: { description: "Review the module" },
+      output,
+      state: "output-available",
+    });
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["output-available", "Review finished."],
+    ["output-available", "Error: The sub-agent could not read a file."],
+    [
+      "output-available",
+      "The review found: Permission for this action has been denied. Reason: Missing approval.",
+    ],
+    ["cancelled", null],
+    ["no-output", null],
+    ["output-error", null],
+  ] as const)("does not infer a launch denial from %s / %s", (state, output) => {
+    renderCard({ name: "Agent", arguments: {}, output, state });
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(screen.queryByText("Launch blocked")).not.toBeInTheDocument();
+  });
+
   it.each([
     ["cancelled", "Tool was cancelled before output arrived."],
     ["no-output", "No output was recorded for this tool call."],
@@ -433,9 +628,9 @@ describe("ToolCard rendering", () => {
     }
   });
 
-  it("word-wrap toggle restores the horizontal-scroll view per panel", () => {
+  it("word-wrap toggle restores the horizontal-scroll view for every panel", () => {
     // WHY: column-aligned output (tables, diffs) sometimes reads better
-    // unwrapped, so each panel's toggle must flip it back to `pre`.
+    // unwrapped; the choice is one preference shared by every code panel.
     const { container } = renderCard({
       name: "my_tool",
       arguments: {},
@@ -449,12 +644,16 @@ describe("ToolCard rendering", () => {
     expect(toggles.length).toBe(2); // Input + Result
     fireEvent.click(toggles[0]);
 
-    // Only the toggled panel unwraps; the other keeps the default.
-    const wrapped = Array.from(container.querySelectorAll("pre")).filter((pre) =>
-      pre.className.includes("whitespace-pre-wrap"),
-    );
-    expect(wrapped.length).toBe(1);
-    expect(screen.getByRole("button", { name: "Enable word wrap" })).toBeInTheDocument();
+    // Both panels unwrap together, and either toggle wraps them again.
+    const wrapped = () =>
+      Array.from(container.querySelectorAll("pre")).filter((pre) =>
+        pre.className.includes("whitespace-pre-wrap"),
+      );
+    expect(wrapped()).toHaveLength(0);
+    const enableToggles = screen.getAllByRole("button", { name: "Enable word wrap" });
+    expect(enableToggles).toHaveLength(2);
+    fireEvent.click(enableToggles[1]);
+    expect(wrapped()).toHaveLength(container.querySelectorAll("pre").length);
   });
 });
 
@@ -907,6 +1106,11 @@ describe("ToolCard shell terminal panel", () => {
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: "Enable word wrap" })).toBe(toggle);
     expect(document.activeElement).toBe(toggle);
+
+    // The shell card shares the code wrap preference with every other block.
+    expect(readCodeBlockWordWrap()).toBe(false);
+    act(() => writeCodeBlockWordWrap(true));
+    expect(screen.getByRole("button", { name: "Disable word wrap" })).toBe(toggle);
   });
 
   it("shows a running status while the command has no output yet", () => {
