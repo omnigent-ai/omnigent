@@ -3561,10 +3561,57 @@ describe("Factory board retained state", () => {
 
   it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const originalFile = {
+      id: "original-file",
+      filename: "notes.txt",
+      title: "Original attachment",
+      description: "",
+      kind: "artifact",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: "lead-1",
+      url: `/v1/projects/${PROJECT_ID}/files/original-file/content`,
+    };
+    const originalAttachment = {
+      event_id: "original-output",
+      position: 1,
+      output: { type: "file", file_id: originalFile.id, title: originalFile.title },
+      file: originalFile,
+    };
+    let attachmentsChanged = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
       override: (_method, path) => {
+        if (path === `${ticketPath}/attachments`)
+          return [
+            200,
+            {
+              object: "list",
+              next_cursor: null,
+              data: attachmentsChanged
+                ? [
+                    { ...originalAttachment, file: null },
+                    {
+                      ...originalAttachment,
+                      event_id: "new-output",
+                      position: 2,
+                      output: { type: "file", file_id: "added-file" },
+                      file: {
+                        ...originalFile,
+                        id: "added-file",
+                        title: "Added during chat",
+                        url: `/v1/projects/${PROJECT_ID}/files/added-file/content`,
+                      },
+                    },
+                  ]
+                : [originalAttachment],
+            },
+          ];
         if (path === `${ticketPath}/pull-requests`) {
           const linked = [{ url: "https://github.com/example/repo/pull/7" }];
           return [200, { object: "list", data: linked, next_cursor: null }];
@@ -3583,6 +3630,13 @@ describe("Factory board retained state", () => {
         "It loops after sign-in.",
       ),
     ).toBeInTheDocument();
+    expect(
+      await within(screen.getByTestId("factory-ticket-panel")).findByText("Original attachment"),
+    ).toBeInTheDocument();
+    const attachmentReads = () =>
+      recorded.filter((request) => request.path.split("?")[0] === `${ticketPath}/attachments`)
+        .length;
+    const attachmentReadsUnderChat = attachmentReads();
     const activity = () =>
       recorded.filter(
         (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
@@ -3603,6 +3657,7 @@ describe("Factory board retained state", () => {
     await waitFor(() => expect(statusReads()).toBeGreaterThan(0));
     const pullRequestReadsUnderChat = pullRequestReads();
     const statusReadsUnderChat = statusReads();
+    attachmentsChanged = true;
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
@@ -3612,6 +3667,10 @@ describe("Factory board retained state", () => {
     expect(ticketReads()).toBeGreaterThan(readsUnderChat);
     await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(statusReadsUnderChat));
+    expect(await screen.findByRole("button", { name: /Added during chat/ })).toBeInTheDocument();
+    expect(screen.getByText(/Original attachment — File no longer available/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Original attachment/ })).toBeNull();
+    expect(attachmentReads()).toBeGreaterThan(attachmentReadsUnderChat);
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

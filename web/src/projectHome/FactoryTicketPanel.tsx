@@ -121,13 +121,17 @@ export function FactoryTicketPanel({
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
-  // Removals arrive through the activity's watch, which pauses under a chat, so the ticket,
-  // the pull requests linked meanwhile and their statuses are read again once the chat closes.
+  // A role chat can change data while ticket activity is paused.
+  // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
   useEffect(() => {
     if (wasPaused.current && !activityPaused) {
       void client.invalidateQueries({
         queryKey: factoryKeys.ticket(projectId, ticketId),
+        exact: true,
+      });
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
         exact: true,
       });
       void refreshTicketPullRequests(client, projectId, ticketId);

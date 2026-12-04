@@ -387,7 +387,9 @@ function FactoryProjectHome({
                     permissionLevel={level}
                     activityPaused={chatSessionId !== null}
                     onClose={closePanel}
-                    returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
+                    returnFocusSessionId={
+                      chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
+                    }
                     onFocusReturned={clearChatReturn}
                     boardHref={boardHref}
                     expanded={expanded}

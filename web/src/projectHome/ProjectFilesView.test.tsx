@@ -581,6 +581,30 @@ describe("Factory files", () => {
     expect(screen.queryByLabelText("File comment")).toBeNull();
   });
 
+  it.each([
+    "![Remote preview](https://images.example.test/preview.png)",
+    '<img src="https://images.example.test/preview.png" alt="Remote preview">',
+  ])("keeps uploaded Markdown readable without remote image sources: %s", async (image) => {
+    const fetchRequest = vi.fn();
+    vi.stubGlobal("fetch", fetchRequest);
+    serve((path) => {
+      if (path === `${base}/files/file`)
+        return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
+      if (path.endsWith("/content"))
+        return new Response(`# Shared notes\n\nKeep this text.\n\n${image}`, {
+          headers: { "Content-Type": "text/markdown" },
+        });
+      return undefined;
+    });
+    show(
+      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+    );
+    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+    expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+    expect(document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]')).toBeNull();
+    expect(fetchRequest).not.toHaveBeenCalled();
+  });
+
   it("uses the stored PDF MIME without a filename extension and tolerates scanned geometry", async () => {
     serve((path) => {
       if (path === `${base}/files/file`) return json({ ...file, content_type: "application/pdf" });

@@ -227,6 +227,8 @@ the header menu), and each place is a separate entry point.
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
+  Markdown uses hardened Factory prose: remote images are blocked and raw HTML
+  stays text.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).

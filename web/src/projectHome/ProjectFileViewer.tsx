@@ -46,8 +46,8 @@ type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content:
 const PdfViewer = lazy(() =>
   import("@/shell/PdfViewer").then((module) => ({ default: module.PdfDocumentViewer })),
 );
-const MarkdownPreview = lazy(() =>
-  import("@/shell/CodeViewer").then((module) => ({ default: module.MarkdownPreview })),
+const FileMarkdown = lazy(() =>
+  import("./FactoryTicketMarkdown").then((module) => ({ default: module.TicketMarkdown })),
 );
 
 /** Adapt raw authorized bytes to the existing PDF viewer's filesystem-independent data shape. */
@@ -412,12 +412,7 @@ function FileBody({
               </Suspense>
             ) : isMarkdown && !source ? (
               <Suspense fallback={<p>Loading Markdown…</p>}>
-                <MarkdownPreview
-                  content={content.data.text}
-                  path={null}
-                  tocOpen={false}
-                  onTocOpenChange={() => {}}
-                />
+                <FileMarkdown>{content.data.text}</FileMarkdown>
               </Suspense>
             ) : (
               <pre
