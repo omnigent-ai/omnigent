@@ -46,6 +46,39 @@ def test_cgroup_mounts_resolve_controller_memberships_and_namespaced_roots(monke
     assert actual["devices"] == (Path("/sys/fs/cgroup/devices"), Path("/sys/fs/cgroup/devices"))
 
 
+@pytest.mark.parametrize(
+    "filesystems,accepted",
+    [("cgroup2 tmpfs", False), ("tmpfs cgroup2", True)],
+)
+def test_filesystem_verification_uses_the_visible_mount_at_the_same_path(
+    monkeypatch, filesystems, accepted
+):
+    point = "/sys/fs/cgroup"
+    records = "".join(
+        f"{identifier} 0 0:{identifier} / {point} rw - {filesystem} source rw\n"
+        for identifier, filesystem in enumerate(filesystems.split(), 1)
+    )
+    monkeypatch.setattr(Path, "read_text", lambda *_args, **_kwargs: records)
+    if accepted:
+        limits.DockerLimits._verify_filesystem(Path(point) / "service", True)
+    else:
+        with pytest.raises(OSError, match="real delegated cgroup"):
+            limits.DockerLimits._verify_filesystem(Path(point) / "service", True)
+
+
+def test_discovery_and_verification_decode_the_same_mountinfo_escapes(monkeypatch):
+    escaped = r"/sys/fs/cgroup/space\040tab\011newline\012slash\134"
+    point = Path("/sys/fs/cgroup/space tab\tnewline\nslash\\")
+    contents = {
+        "/proc/self/cgroup": "0::/runner\n",
+        "/proc/self/mountinfo": f"1 0 0:1 / {escaped} rw - cgroup2 source rw\n",
+    }
+    monkeypatch.setattr(Path, "read_text", lambda path, *_args, **_kwargs: contents[str(path)])
+
+    assert limits._cgroup_locations()["unified"] == (point, point / "runner")
+    limits.DockerLimits._verify_filesystem(point / "runner", True)
+
+
 @pytest.mark.parametrize("enabled,expected", [("memory pids", True), ("memory", False)])
 def test_discovery_uses_only_writable_delegations_with_enabled_controllers(
     tmp_path, monkeypatch, enabled, expected

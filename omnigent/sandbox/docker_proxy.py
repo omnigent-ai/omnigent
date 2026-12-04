@@ -247,7 +247,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             UnicodeError,
         ) as error:
             self._error(403, str(error))
-        except OSError:
+        except (OSError, http.client.HTTPException):
             self._error(503, "The private Docker sandbox engine is unavailable")
 
     def _relay(self, upstream: socket.socket) -> None:

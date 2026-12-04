@@ -51,6 +51,10 @@ def _operator_delegation() -> dict[str, str] | None:
     return None
 
 
+def _mountinfo_path(value: str) -> Path:
+    return Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
+
+
 def _cgroup_locations() -> dict[str, tuple[Path, Path]]:
     memberships = {}
     for line in Path("/proc/self/cgroup").read_text().splitlines():
@@ -65,10 +69,7 @@ def _cgroup_locations() -> dict[str, tuple[Path, Path]]:
         fields, details = mount.split(), filesystem.split()
         if details[0] not in {"cgroup", "cgroup2"}:
             continue
-        root, point = (
-            Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
-            for value in (fields[3], fields[4])
-        )
+        root, point = (_mountinfo_path(value) for value in (fields[3], fields[4]))
         controllers = ("unified",) if details[0] == "cgroup2" else details[2].split(",")
         for controller in controllers:
             membership = memberships.get(controller)
@@ -322,8 +323,8 @@ class DockerLimits:
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
             mount, _, filesystem = line.partition(" - ")
             fields = mount.split()
-            point = Path(fields[4].replace("\\040", " ").replace("\\134", "\\"))
-            if path.is_relative_to(point) and len(point.parts) > selected[0]:
+            point = _mountinfo_path(fields[4])
+            if path.is_relative_to(point) and len(point.parts) >= selected[0]:
                 selected = (len(point.parts), filesystem.split()[0])
         if selected[1] != ("cgroup2" if unified else "cgroup"):
             raise OSError("Docker resource limits require a real delegated cgroup filesystem")

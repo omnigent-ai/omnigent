@@ -134,6 +134,36 @@ def test_daemon_error_does_not_append_another_http_response(
         }
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(b"invalid status\r\n\r\n", id="bad-status"),
+        pytest.param(
+            b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{}",
+            id="truncated-chunk",
+        ),
+    ],
+)
+def test_invalid_create_response_reports_engine_unavailable_without_admission(
+    handler: _Handler, upstream: Mock, response: bytes
+) -> None:
+    handler.command = "POST"
+    handler.path = "/containers/create"
+    handler.headers["Content-Length"] = "2"
+    handler.rfile = io.BytesIO(b"{}")
+    upstream.recv.side_effect = io.BytesIO(response).read
+
+    handler._request()
+
+    result = handler.wfile.getvalue()
+    assert result.startswith(b"HTTP/1.1 503 ")
+    assert result.count(b"HTTP/1.1 ") == 1
+    assert json.loads(result.split(b"\r\n\r\n", 1)[1]) == {
+        "message": "The private Docker sandbox engine is unavailable"
+    }
+    assert not list(handler.proxy.admissions.iterdir())
+
+
 @pytest.mark.parametrize("target", ["/events", "/containers/create"])
 def test_failed_header_write_never_attempts_another_status(
     handler: _Handler, upstream: Mock, target: str
