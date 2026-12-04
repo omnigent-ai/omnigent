@@ -3092,6 +3092,30 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
 
 
 @pytest.mark.asyncio
+async def test_continue_sends_one_prompt_per_busy_turn() -> None:
+    """While the session is busy with the last prompt, the next fire is skipped loudly."""
+    from omnigent.server import session_queue_stats
+
+    session = _continued_session()
+    conv_store = _ExistingConversationStore(session)
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    deps = _deps(store, conversation_store=conv_store, permission_store=FakePermissionStore())
+    session_queue_stats.record_status(session.id, "running")
+    try:
+        assert [conv.id for conv in await _fire_once(deps)] == [session.id]
+        assert await _fire_once(deps) == []
+        session_queue_stats.record_status(session.id, "idle")
+        assert [conv.id for conv in await _fire_once(deps)] == [session.id]
+    finally:
+        session_queue_stats.forget(session.id)
+    assert [(run["status"], run.get("error_code")) for run in store.runs] == [
+        ("succeeded", None),
+        ("skipped", "previous_prompt_waiting"),
+        ("succeeded", None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})

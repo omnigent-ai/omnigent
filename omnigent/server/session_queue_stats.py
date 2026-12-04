@@ -95,6 +95,8 @@ def _stats(session_id: str, now: float) -> _SessionStats:
 
 # Messages a non-native runner is holding for its next turn: (sender, from a peer).
 _buffered: WorkspaceScopedCache[str, list[tuple[str, bool]]] = WorkspaceScopedCache()
+# Scheduled tasks whose prompt went to the session while it was busy and still waits.
+_timers_waiting: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
 
 
 def record_status(session_id: str, status: str, *, now: float | None = None) -> None:
@@ -105,6 +107,21 @@ def record_status(session_id: str, status: str, *, now: float | None = None) -> 
         if status not in _BUSY_STATUSES:
             # A non-native runner hands everything it buffered to the turn that follows.
             _buffered.pop(session_id, None)
+            _timers_waiting.pop(session_id, None)
+
+
+def note_timer_sent(session_id: str, task_id: str) -> None:
+    """Note a scheduled task's prompt sent to the session; it waits if the session is busy."""
+    with _lock:
+        stats = _sessions.get(session_id)
+        if stats is not None and stats.busy.open_since is not None:
+            _timers_waiting.setdefault(session_id, set()).add(task_id)
+
+
+def timer_waiting(session_id: str, task_id: str) -> bool:
+    """Whether the task's last prompt to the session waits for the turn now running."""
+    with _lock:
+        return task_id in _timers_waiting.get(session_id, set())
 
 
 def note_buffered(session_id: str, sender: str, *, from_peer: bool) -> None:
@@ -172,6 +189,7 @@ def forget(session_id: str) -> None:
     with _lock:
         _sessions.pop(session_id, None)
         _buffered.pop(session_id, None)
+        _timers_waiting.pop(session_id, None)
 
 
 def _overlap(spans: list[tuple[float, float]], start: float, end: float) -> float:

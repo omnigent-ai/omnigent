@@ -90,6 +90,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     approval_skipping_launch_flag,
 )
+from omnigent.server import session_queue_stats
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.host_registry import host_owner_scope
@@ -1235,6 +1236,23 @@ async def _continue_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
+    if session_queue_stats.timer_waiting(session_id, task.id):
+        # A busy session already holds this automation's last prompt: one is enough.
+        _logger.warning(
+            "scheduled fire: task %s's previous prompt still waits in busy session %s; "
+            "not sending another",
+            task.id,
+            session_id,
+        )
+        session_queue_stats.record(session_id, "timer", "merged")
+        await recorder.finish(
+            "skipped",
+            conversation_id=session_id,
+            error="the session is still busy and hasn't taken this automation's previous "
+            "prompt yet, so this run's prompt wasn't sent again",
+            error_code="previous_prompt_waiting",
+        )
+        return
     progress = _PromptSendProgress()
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
@@ -1253,6 +1271,7 @@ async def _continue_session(
         conv.labels[SCHEDULED_TASK_RUN_LABEL_KEY] = recorder.run_id
         start_fire_stage("runner_start", session_id=session_id)
         await dispatch(conv, task)
+        session_queue_stats.note_timer_sent(session_id, task.id)
     except BaseException as exc:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
