@@ -2641,14 +2641,17 @@ async def test_background_setup_failure_preserves_replacement_turn(
                 assert session_id in manager.cleared_in_flight
                 failures = [event for event in events if event.get("status") == "failed"]
                 assert len(failures) == 1
-                assert (
-                    failures[0]["error"]["message"]
-                    == {
-                        "error": "turn setup failed: synthetic setup lookup failure",
-                        "silent_error": "turn setup failed: ValueError",
-                        "cancelled": "turn setup failed: retired setup cancelled",
-                    }[outcome]
-                )
+                message = failures[0]["error"]["message"]
+                if outcome == "cancelled":
+                    assert message == "turn setup failed: retired setup cancelled"
+                else:
+                    # The cause stays in the runner log; the event names only where to look,
+                    # so an error with no text still says something useful.
+                    assert message.startswith(
+                        "turn setup failed: Request failed on the runner; "
+                        "see the runner log for details: "
+                    ), message
+                    assert "synthetic setup lookup failure" not in message
                 if outcome != "cancelled":
                     refused = [event for event in events if event["type"] == "response.failed"]
                     assert len(refused) == 1
