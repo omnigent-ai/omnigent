@@ -1,38 +1,39 @@
 // Serves every git provider. Runtime names (query keys, routes, test ids) keep
 // the `github` prefix because they are stable wire ids.
 //
-// TanStack Query hooks for session PR resources and local associations.
+// TanStack Query hooks for a session's pull requests, read and written through workspace
+// API methods on the session's host in `/resources/github`'s JSON. Linking and unlinking a
+// PR posts to that route.
 //
-//   usePullRequestInfo           — GET /resources/github
+//   usePullRequestInfo           — getPullRequest
 //                                  repo / branch / base ref / associated PR + CI summary.
-//   usePullRequestChangedFiles   — GET /resources/github/changes
+//   usePullRequestChangedFiles   — listPullRequestFiles
 //                                  the PR's changed files (sidebar list).
-//   usePullRequestDiff           — GET /resources/github/diff
+//   usePullRequestDiff           — getPullRequestDiff
 //                                  the whole PR as one unified-diff patch.
-//   fetchPullRequestFileContents — GET /resources/github/diff/{path}?base=<ref>
+//   fetchPullRequestFileContents — getPullRequestDiff with a path
 //                                  before/after full content for one file, fetched on
 //                                  demand to expand unchanged context (not a hook).
-//   usePullRequestRepoLabels     — GET /resources/github/labels
+//   usePullRequestRepoLabels     — listLabels
 //                                  the labels the selected PR's repository offers.
-//   useUpdatePullRequestLabels   — POST /resources/github/labels
+//   useUpdatePullRequestLabels   — updateLabels
 //                                  add / remove labels on the selected PR.
-//   usePullRequestMergeOptions   — GET /resources/github/merge-options
+//   usePullRequestMergeOptions   — getMergeOptions
 //                                  the merge methods the selected PR's repository allows.
-//   useMergePullRequest          — POST /resources/github/merge
+//   useMergePullRequest          — mergePullRequest, or mergePullRequestAsAccount
 //                                  merge the selected PR at the head the panel showed.
-//   useDisablePullRequestAutoMerge — POST /resources/github/disable-auto-merge
+//   useDisablePullRequestAutoMerge — disableAutoMerge
 //                                  turn off the selected PR's auto-merge.
-//   usePullRequestReviewCandidates — GET /resources/github/reviewers
+//   usePullRequestReviewCandidates — listReviewerCandidates
 //                                  the users and teams a review can be requested from.
-//   useUpdatePullRequestReviewers — POST /resources/github/reviewers
+//   useUpdatePullRequestReviewers — updateReviewers
 //                                  request reviews / withdraw pending requests.
-//   useUpdatePullRequestDetails  — POST /resources/github/details
+//   useUpdatePullRequestDetails  — updatePullRequestDetails
 //                                  replace the selected PR's title and/or description.
-//   uploadPullRequestAttachment  — POST /resources/github/attachments
+//   uploadPullRequestAttachment  — uploadAttachment
 //                                  upload an image or video to embed in the description.
 //
-// Runner-offline (503 runner_unavailable) and no-os_env (404) are handled the
-// same way as the workspace filesystem hooks — reusing their helpers.
+// An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
@@ -795,7 +796,8 @@ export function computeLinkedPullRequestPollInterval(
 const invalidateSessionOverviews = (client: QueryClient, session: string) =>
   void invalidateSessionPullRequestReads(client, session, ["pr-page-github-info"]);
 
-function usePullRequestQueryContext(rawConversationId: string | undefined) {
+/** The session, scope and retries a PR view reads with; reading ahead builds the same reads. */
+export function usePullRequestQueryContext(rawConversationId: string | undefined) {
   // A `temp:*` id (navigate-first new-chat window) has no server session.
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   // Every reader of a session's PR info drops the last user's answers once the user changes.
@@ -1595,7 +1597,7 @@ const PATCH_METHODS = {
   }
 >;
 
-/** GET one patch resource of the session's GitHub panel: the whole PR, or one commit. */
+/** Read one patch through the session's host: the whole PR, one commit, or a range. */
 async function fetchPullRequestPatch(
   conversationId: string,
   resource: keyof typeof PATCH_METHODS,

@@ -270,7 +270,7 @@ function renderHome(factory = true, showSettings = false, factoryAvailable = fac
   return client;
 }
 
-function renderSettings(agentId: string, overrides: Record<string, unknown>) {
+function renderSettings(agentId: string | null, overrides: Record<string, unknown>) {
   return render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -356,6 +356,66 @@ const PLACED = {
 };
 
 describe("a role's session settings", () => {
+  it("shows decorative agent icons without changing option names or requesting more data", async () => {
+    const recorded = serve({ owned: true, projectConfig: { agent_id: "ag_claude" } });
+    agentsMock.mockReturnValue({
+      data: [
+        ...AGENTS,
+        {
+          id: "ag_opencode",
+          name: "opencode",
+          display_name: "OpenCode",
+          harness: "opencode-native",
+        },
+        { id: "ag_pi", name: "pi", display_name: "Pi", harness: "pi-native" },
+        { id: "ag_custom", name: "custom", display_name: "Custom agent", harness: null },
+      ],
+      isSuccess: true,
+      isPlaceholderData: false,
+    });
+    const settings = renderSettings("ag_codex", {});
+    const trigger = within(settings).getByRole("combobox", { name: "Agent" });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    expect(trigger.querySelector('[data-harness-icon="codex"]')).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
+    await screen.findAllByRole("option");
+    for (const [name, harness] of [
+      ["Project default", "claude"],
+      ["Claude Code", "claude"],
+      ["Codex", "codex"],
+      ["Cursor", "cursor"],
+      ["OpenCode", "opencode"],
+      ["Pi", "pi"],
+      ["Devin", "devin"],
+    ]) {
+      const option = screen.getByRole("option", { name });
+      const icon = option.querySelector(`[data-harness-icon="${harness}"]`);
+      expect(icon).toHaveAttribute("aria-hidden", "true");
+      if (icon?.tagName === "IMG") expect(icon).toHaveAttribute("alt", "");
+      expect(within(option).queryByRole("img")).not.toBeInTheDocument();
+    }
+    const custom = screen.getByRole("option", { name: "Custom agent" });
+    expect(custom.querySelector("svg.lucide-bot")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getAllByRole("option")).toHaveLength(8);
+    expect(recorded.map((call) => [call.method, call.path])).toEqual([["GET", PROJECT]]);
+  });
+
+  it.each([{}, { agent_id: "ag_missing" }])(
+    "leaves Project default without an icon when its agent is unavailable (%j)",
+    async (projectConfig) => {
+      serve({ owned: true, projectConfig });
+      const settings = renderSettings(null, {});
+      const trigger = within(settings).getByRole("combobox", { name: "Agent" });
+      await waitFor(() => expect(trigger).toBeEnabled());
+      fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
+      const option = await screen.findByRole("option", { name: "Project default" });
+      expect(option.querySelector("img, [data-harness-icon], .lucide-bot")).toBeNull();
+    },
+  );
+
   it("keeps ownership separate from a management-or-higher permission level", () => {
     expect(teamAccess(false, OWNER)).toEqual({ owner: false, canManage: true });
     expect(teamAccess(false, EDITOR)).toEqual({ owner: false, canManage: false });
@@ -415,7 +475,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toContain("redact_owner_settings=true");
+      ).toBe(`${PROJECT}/identities?limit=100`);
       expect(
         within(dialog).getByText("Set by owner: Agent, Permission mode, Workspace."),
       ).toBeInTheDocument();
@@ -438,7 +498,7 @@ describe("a role's session settings", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
       const [patch] = writes(recorded);
-      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`);
+      expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}`);
       expect(JSON.parse(patch.body!)).toEqual({
         session_overrides: {
           ...(!redacted && { permission_mode: "approve-for-me", workspace: "/work/design" }),
@@ -713,7 +773,7 @@ describe("a role's session settings", () => {
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities?redact_owner_settings=true`);
+    expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities`);
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       name: "PM",
       instructions: "",
@@ -796,7 +856,7 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/${DESIGNER_ID}?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}`,
         body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
       },
     ]);
@@ -1317,12 +1377,12 @@ describe("the Factory Team", () => {
     expect(writes(recorded)).toEqual([
       {
         method: "PATCH",
-        path: `${PROJECT}/identities/orchestrator?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/orchestrator`,
         body: JSON.stringify({ instructions: "Batch reviews daily." }),
       },
       {
         method: "POST",
-        path: `${PROJECT}/identities/${DESIGNER_ID}/retire?redact_owner_settings=true`,
+        path: `${PROJECT}/identities/${DESIGNER_ID}/retire`,
         body: JSON.stringify({ reason: "Design is done" }),
       },
       { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
@@ -1556,6 +1616,19 @@ describe("Factory routing and opt-in", () => {
       const recorded = serve({
         owned: true,
         override: (method, path) => {
+          if (method === "GET" && path === `${PROJECT}/identities` && !written) {
+            return [
+              200,
+              {
+                object: "list",
+                data: [LEAD, { ...DESIGNER, reviewer: true }, REVIEWER],
+                next_cursor: null,
+                router_identity_id: "orchestrator",
+                reviewer_identity_id: REVIEWER_ID,
+                reviewer_identity_ids: [REVIEWER_ID, DESIGNER_ID],
+              },
+            ];
+          }
           if (method === "PUT") written = true;
           return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
             ? [503, { error: { message: "Team unavailable" } }]
@@ -1564,6 +1637,9 @@ describe("Factory routing and opt-in", () => {
       });
       renderHome();
       const dialog = await openTeam();
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
+        REVIEWER_ID,
+      );
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Reviews changes" }), {
         target: { value: DESIGNER_ID },
       });
@@ -1602,7 +1678,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0]).toEqual({
       method: "POST",
-      path: `${PROJECT}/identities/${DESIGNER_ID}/restore?redact_owner_settings=true`,
+      path: `${PROJECT}/identities/${DESIGNER_ID}/restore`,
       body: undefined,
     });
     await within(dialog).findByRole("button", { name: "Retire…" });

@@ -1076,10 +1076,17 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Future lane filters. Keep unset columns out of ordinary reads and inserts
-    # until the schema and the service that maintains these values are deployed.
+    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
+    # Owner ids compare exactly on MySQL too. Its default collation ignores case
+    # and accents, so one owner filter or lane could match several people.
     owner_id: Mapped[str | None] = mapped_column(
-        String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+        # with_variant drops the evaluates_none flag, so set the flag last.
+        String(256)
+        .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
+        .evaluates_none(),
+        nullable=True,
+        deferred=True,
+        deferred_raiseload=True,
     )
     assignee_id: Mapped[str | None] = mapped_column(
         Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
@@ -1154,7 +1161,7 @@ class SqlProjectTicketEvent(OmnigentBase):
     SQLAlchemy model for the ``project_ticket_events`` table.
 
     One entry in a ticket's activity. Its content is immutable; the delivery worker
-    updates ``notification_state`` and the payload's reserved handoff metadata.
+    updates ``notification_state`` and the payload's reserved delivery metadata.
 
     :param position: The event's order within its ticket, from 0.
     :param kind: Event kind code, owned by the ticket store.
