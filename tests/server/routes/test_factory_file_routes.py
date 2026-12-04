@@ -252,11 +252,29 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     ticks = itertools.count(now_epoch())
     monkeypatch.setattr(ticket_store_module, "now_epoch", lambda: next(ticks))
     attachments = f"{tickets_url}/{ticket['id']}/attachments"
-    first = _created(await _upload(client, attachments, "trace.txt", b"trace", "text/plain"))
-    second = _created(
-        await _upload(client, attachments, "shot.png", PNG, "image/png", title="Bug")
-    )
-    _created(await _upload(client, f"{tickets_url}/{other['id']}/attachments"))
+    private = {
+        ticket_store_module.HANDOFF_PAYLOAD_KEY: {"pending": ["a" * 32]},
+        ticket_store_module.BATCH_PAYLOAD_KEY: {
+            "session_id": "a" * 32,
+            "members": [[ticket["id"], "b" * 32], [other["id"], "c" * 32]],
+            "text": "Private delivery snapshots from both tickets",
+        },
+    }
+    append_event = app.state.factory.tickets.append_event
+
+    def append_with_private_metadata(*args: Any, **kwargs: Any) -> Any:
+        return append_event(*args, **{**kwargs, "payload": {**kwargs["payload"], **private}})
+
+    # Seed a future worker's payload through the real store, without enabling its writes.
+    with monkeypatch.context() as future_worker:
+        future_worker.setattr(
+            app.state.factory.tickets, "append_event", append_with_private_metadata
+        )
+        first = _created(await _upload(client, attachments, "trace.txt", b"trace", "text/plain"))
+        second = _created(
+            await _upload(client, attachments, "shot.png", PNG, "image/png", title="Bug")
+        )
+        _created(await _upload(client, f"{tickets_url}/{other['id']}/attachments"))
     assert first["ticket_id"] == second["ticket_id"] == ticket["id"]
 
     events = _ok(await client.get(f"{tickets_url}/{ticket['id']}/events", headers=AS_ALICE))
@@ -279,6 +297,16 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
     listed = _ok(await client.get(attachments, headers=AS_ALICE))
     assert [item["file"]["id"] for item in listed["data"]] == [second["id"], first["id"]]
     assert listed["data"][0]["user_id"] == ALICE
+    assert all(not private.keys() & event["payload"].keys() for event in outputs)
+    assert [item["output"] for item in listed["data"]] == [
+        event["payload"] for event in reversed(outputs)
+    ]
+    stored = app.state.factory.tickets.list_events(project_id, ticket["id"]).items
+    assert all(
+        all(event.payload[key] == value for key, value in private.items())
+        for event in stored
+        if event.kind == "output"
+    )
     with recorded_statements(db_uri) as statements:
         filtered = _ok(
             await client.get(attachments, params={"kind": "artifact"}, headers=AS_ALICE)

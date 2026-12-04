@@ -94,6 +94,8 @@ NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+# Readers must hide this key before digest workers begin writing frozen manifests.
+BATCH_PAYLOAD_KEY = "notification_batch"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -268,6 +270,15 @@ class TicketEvent:
     payload: dict[str, Any]
     created_at: int
     notification_state: int
+
+
+def public_event_payload(event: TicketEvent) -> dict[str, Any]:
+    """An activity payload without the notification worker's private metadata."""
+    return {
+        key: value
+        for key, value in event.payload.items()
+        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY)
+    }
 
 
 @dataclass(frozen=True)
