@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
+import { useAppWindowFocused } from "@/lib/windowFocus";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
 import { useMarkOttoSeen, useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
@@ -67,11 +68,12 @@ export function OttoPage() {
   const { mutate: markSeen } = useMarkOttoSeen();
   const newestItemId = items.data?.at(-1)?.id ?? null;
   const unread = status.data?.unread === true;
+  const focused = useAppWindowFocused();
 
-  // Viewing the chat clears Otto's unread dot.
+  // Viewing the chat clears Otto's unread dot, but only in the window the person is looking at.
   useEffect(() => {
-    if (unread && newestItemId !== null) markSeen(newestItemId);
-  }, [unread, newestItemId, markSeen]);
+    if (focused && unread && newestItemId !== null) markSeen(newestItemId);
+  }, [focused, unread, newestItemId, markSeen]);
 
   useEffect(() => {
     const scroller = scrollRef.current;

@@ -21,6 +21,7 @@ function status(overrides: Partial<OttoStatus> = {}): OttoStatus {
     offlineReason: null,
     needsYouCount: 0,
     unread: false,
+    unreadItemId: null,
     firstRun: false,
     ...overrides,
   };

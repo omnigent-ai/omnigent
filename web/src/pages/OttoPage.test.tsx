@@ -14,6 +14,7 @@ import {
   sendToOtto,
   snoozeNeedsYou,
 } from "@/otto/ottoApi";
+import { useAppWindowFocused } from "@/lib/windowFocus";
 import { renderWithOtto } from "@/otto/testUtils";
 import { OttoPage } from "./OttoPage";
 import type * as OttoApiModule from "@/otto/ottoApi";
@@ -28,6 +29,7 @@ vi.mock("@/otto/ottoApi", async (importOriginal) => ({
   snoozeNeedsYou: vi.fn(),
 }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn(() => false) }));
+vi.mock("@/lib/windowFocus", () => ({ useAppWindowFocused: vi.fn(() => true) }));
 
 function status(overrides: Partial<OttoStatus> = {}): OttoStatus {
   return {
@@ -36,6 +38,7 @@ function status(overrides: Partial<OttoStatus> = {}): OttoStatus {
     offlineReason: null,
     needsYouCount: 0,
     unread: false,
+    unreadItemId: null,
     firstRun: false,
     ...overrides,
   };
@@ -50,6 +53,7 @@ function needsYou(id: string, overrides: Partial<NeedsYouItem> = {}): NeedsYouIt
     waitingSinceMs: Date.now() - 60 * 60 * 1000,
     why: "The Platform Engineer is blocked until you pick.",
     href: `/tickets/${id}`,
+    refs: { ticketId: id, sessionId: null, elicitationId: null },
     ...overrides,
   };
 }
@@ -239,7 +243,9 @@ describe("Needs you", () => {
     const item = await screen.findByRole("listitem", { name: "Choose T-14" });
     await user.click(within(item).getByRole("button", { name: "Not now" }));
     await user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
-    await waitFor(() => expect(snoozeNeedsYou).toHaveBeenCalledWith("T-14", expect.any(Date)));
+    await waitFor(() =>
+      expect(snoozeNeedsYou).toHaveBeenCalledWith("T-14", expect.any(Date), "hour"),
+    );
   });
 
   it("shows seven items and offers the rest", async () => {
@@ -267,6 +273,16 @@ describe("Needs you", () => {
     await waitFor(() =>
       expect(markOttoSeen).toHaveBeenCalledWith("assistant-Hello.", expect.anything()),
     );
+  });
+
+  it("leaves Otto's unread dot alone while the window isn't the one being looked at", async () => {
+    vi.mocked(useAppWindowFocused).mockReturnValue(false);
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ unread: true }));
+    vi.mocked(listOttoItems).mockResolvedValue([text("user", "Hi"), text("assistant", "Hello.")]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await screen.findByText("Hello.");
+    expect(markOttoSeen).not.toHaveBeenCalled();
+    vi.mocked(useAppWindowFocused).mockReturnValue(true);
   });
 
   it("says when nothing needs the person", async () => {

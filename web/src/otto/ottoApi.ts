@@ -16,6 +16,8 @@ export interface OttoStatus {
   needsYouCount: number;
   /** Otto has told the person something they haven't read yet. */
   unread: boolean;
+  /** Id of Otto's newest unread message, so a second one is told apart from the first. */
+  unreadItemId: string | null;
   /** Otto hasn't talked with the person yet, so the page greets them. */
   firstRun: boolean;
 }
@@ -35,6 +37,8 @@ export interface NeedsYouItem {
   why: string | null;
   /** In-app path straight to the item, or null when there's nothing to open. */
   href: string | null;
+  /** What the item is about, for telling it apart from the same ask shown elsewhere. */
+  refs: { ticketId: string | null; sessionId: string | null; elicitationId: string | null };
 }
 
 /** `GET /v1/assistant`. */
@@ -44,6 +48,7 @@ export interface OttoStatusWire {
   offline_reason?: string | null;
   needs_you_count: number;
   unread: boolean;
+  unread_item_id?: string | null;
   first_run: boolean;
 }
 
@@ -92,6 +97,7 @@ export function ottoStatusFromWire(wire: OttoStatusWire): OttoStatus {
     offlineReason: wire.offline_reason ?? null,
     needsYouCount: Math.max(0, wire.needs_you_count),
     unread: wire.unread,
+    unreadItemId: wire.unread ? (wire.unread_item_id ?? null) : null,
     firstRun: wire.first_run,
   };
 }
@@ -109,6 +115,11 @@ export function needsYouFromWire(rows: NeedsYouItemWire[]): NeedsYouItem[] {
       why: row.why ?? null,
       // Only in-app paths: an absolute URL from the server is not followed.
       href: row.href && row.href.startsWith("/") ? row.href : null,
+      refs: {
+        ticketId: row.refs?.ticket_id ?? null,
+        sessionId: row.refs?.session_id ?? null,
+        elicitationId: row.refs?.elicitation_id ?? null,
+      },
     }));
 }
 
@@ -239,6 +250,7 @@ function initialStubNeedsYou(nowS: number): NeedsYouItemWire[] {
       waiting_since: nowS - 5 * 60,
       why: null,
       href: "/c/stub-fix-flaky-test",
+      refs: { session_id: "stub-fix-flaky-test", elicitation_id: "stub-approval" },
     },
     {
       id: "needs-3",
@@ -315,7 +327,12 @@ export async function markOttoSeen(_itemId: string): Promise<void> {
   // The stub has no unread state to clear.
 }
 
-export async function snoozeNeedsYou(itemId: string, _until: Date): Promise<void> {
+/** `POST /v1/assistant/needs-you/{id}/snooze {until, choice}`. */
+export async function snoozeNeedsYou(
+  itemId: string,
+  _until: Date,
+  _choice: SnoozeChoice,
+): Promise<void> {
   const store = stubStore();
   store.needsYou = store.needsYou.filter((row) => row.id !== itemId);
 }

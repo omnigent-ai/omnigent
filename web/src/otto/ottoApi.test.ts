@@ -25,6 +25,7 @@ describe("Otto wire shapes", () => {
         state: "dreaming" as never,
         needs_you_count: -2,
         unread: true,
+        unread_item_id: "m9",
         first_run: false,
       }),
     ).toEqual({
@@ -33,6 +34,7 @@ describe("Otto wire shapes", () => {
       offlineReason: null,
       needsYouCount: 0,
       unread: true,
+      unreadItemId: "m9",
       firstRun: false,
     });
   });
@@ -52,6 +54,7 @@ describe("Otto wire shapes", () => {
         waitingSinceMs: 100_000,
         why: null,
         href: "/tickets/T-1",
+        refs: { ticketId: null, sessionId: null, elicitationId: null },
       },
       {
         id: "b",
@@ -61,6 +64,7 @@ describe("Otto wire shapes", () => {
         waitingSinceMs: 100_000,
         why: null,
         href: null,
+        refs: { ticketId: null, sessionId: null, elicitationId: null },
       },
     ]);
   });
@@ -83,6 +87,21 @@ describe("Needs-you list wire shape", () => {
     });
     expect(list.hasMore).toBe(true);
     expect(list.items[0]).not.toHaveProperty("project");
+  });
+});
+
+describe("Needs-you refs", () => {
+  it("keeps what an item is about", () => {
+    const [item] = needsYouFromWire([
+      {
+        id: "a",
+        kind: "approval",
+        title: "Approve",
+        waiting_since: 1,
+        refs: { session_id: "s1", elicitation_id: "e1" },
+      },
+    ]);
+    expect(item.refs).toEqual({ ticketId: null, sessionId: "s1", elicitationId: "e1" });
   });
 });
 
@@ -125,7 +144,7 @@ describe("the preview stub", () => {
 
   it("drops a snoozed item from Needs you and its count", async () => {
     const before = (await listNeedsYou()).items;
-    await snoozeNeedsYou(before[0].id, new Date());
+    await snoozeNeedsYou(before[0].id, new Date(), "hour");
     expect((await listNeedsYou()).items.map((item) => item.id)).not.toContain(before[0].id);
     expect((await getOttoStatus()).needsYouCount).toBe(before.length - 1);
   });
