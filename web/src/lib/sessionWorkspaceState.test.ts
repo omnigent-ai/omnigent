@@ -38,6 +38,19 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
+  it("remembers a selected space tab", () => {
+    writeSessionWorkspaceState("conv_space", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    expect(readSessionWorkspaceState("conv_space")).toEqual({
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    resetSessionWorkspaceTabSelections();
+    expect(readSessionWorkspaceState("conv_space")).toEqual({});
+  });
+
   it("remembers a selected GitHub tab", () => {
     writeSessionWorkspaceState("conv_github", { rightRailTab: "github" });
     expect(readSessionWorkspaceState("conv_github").rightRailTab).toBe("github");

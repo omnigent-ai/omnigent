@@ -1,6 +1,7 @@
+import { useLayoutEffect } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { setInnerWidth } from "./resizeHookTestHelpers";
 import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizableInlinePanel";
 
@@ -187,6 +188,33 @@ describe("useResizableInlinePanel persistence", () => {
     expect(second.result.current.panelWidth).toBe(600);
     expect(readSessionWorkspaceState("conv_other_root").widthPx).toBeUndefined();
     second.unmount();
+  });
+
+  it("resizes the incoming session even before its width-store effect runs", () => {
+    const from = "conv_width_from";
+    const to = "conv_width_to";
+    writeSessionWorkspaceState(from, { widthPx: 320 });
+    writeSessionWorkspaceState(to, { widthPx: 420 });
+    const { rerender } = renderHook(
+      ({ sessionId }) => {
+        const panel = useResizableInlinePanel(sessionId);
+        useLayoutEffect(() => {
+          if (sessionId === to) {
+            panel.handleProps.onKeyDown({
+              key: "ArrowLeft",
+              preventDefault: () => {},
+            } as React.KeyboardEvent);
+          }
+        }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+        return panel;
+      },
+      { initialProps: { sessionId: from } },
+    );
+
+    rerender({ sessionId: to });
+
+    expect(readSessionWorkspaceState(from).widthPx).toBe(320);
+    expect(readSessionWorkspaceState(to).widthPx).toBe(440);
   });
 
   it("re-derives from the preference on resize: clamps down on shrink, springs back on widen", () => {
@@ -583,6 +611,8 @@ describe("useResizableInlinePanel pointer drag", () => {
     rerender({ persistEnabled: false });
 
     expect(result.current.panelWidth).toBe(600);
+    rerender({ persistEnabled: true });
+    expect(result.current.panelWidth).toBe(600);
     expect(readSessionWorkspaceState(SESSION).widthPx).toBeUndefined();
     expect(overlaySelector()).toBeNull();
     expect(document.body.style.cursor).toBe("");
@@ -680,6 +710,43 @@ describe("useResizableInlinePanel pointer drag", () => {
     expect(readSessionWorkspaceState("conv_old").widthPx).toBeUndefined();
     expect(readSessionWorkspaceState("conv_new").widthPx).toBeUndefined();
   });
+
+  it.each([
+    [false, true],
+    [true, true],
+    [false, false],
+  ])(
+    "does not carry a drag across a session switch (same root: %s, pending: %s)",
+    (sameRoot, pending) => {
+      const from = "conv_drag_from";
+      const to = sameRoot ? from : "conv_drag_to";
+      writeSessionWorkspaceState(from, { widthPx: 320 });
+      if (!sameRoot) writeSessionWorkspaceState(to, { widthPx: 420 });
+      const { result, rerender } = renderHook(
+        ({ sessionId, persistEnabled }) =>
+          useResizableInlinePanel(sessionId, undefined, 0, true, persistEnabled),
+        { initialProps: { sessionId: from, persistEnabled: true } },
+      );
+      const handle = createPointerHandle();
+      act(() => {
+        result.current.handleProps.onPointerDown(pointerEvent(handle.element));
+        result.current.handleProps.onPointerMove(pointerEvent(handle.element, { clientX: 1200 }));
+      });
+      paintResizeFrame();
+      expect(result.current.panelWidth).toBe(800);
+      if (pending) rerender({ sessionId: to, persistEnabled: false });
+      rerender({ sessionId: to, persistEnabled: true });
+      expect(result.current.panelWidth).toBe(sameRoot ? 320 : 420);
+      act(() => {
+        result.current.handleProps.onPointerMove(pointerEvent(handle.element, { clientX: 1300 }));
+        result.current.handleProps.onPointerUp(pointerEvent(handle.element));
+      });
+      expect(readSessionWorkspaceState(from).widthPx).toBe(320);
+      expect(readSessionWorkspaceState(to).widthPx).toBe(sameRoot ? 320 : 420);
+      expect(result.current.isDragging).toBe(false);
+      expect(overlaySelector()).toBeNull();
+    },
+  );
 
   it("ignores additional pointers until the active drag ends", () => {
     // A second finger joining a live resize must not steal the stream —

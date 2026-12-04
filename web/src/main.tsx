@@ -35,6 +35,7 @@ import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginat
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
+import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
@@ -118,6 +119,8 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+// The floating panel is a second window on this origin; it follows a palette changed in another.
+followThemePaletteChanges();
 
 // Probe /v1/info BEFORE the first render so the route table knows
 // whether to mount accounts routes. The probe is unauthed and the

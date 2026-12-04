@@ -899,10 +899,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         codex_app_mod, "apply_codex_thread_collaboration_mode", _fake_apply_collaboration_mode
     )
     monkeypatch.setattr(runner_app_mod, "_codex_forward_known_thread", _fake_forward_known_thread)
-    configured_args = list(_FULL_ACCESS_ARGS) if codex_args_only else ["codex", "--"]
-    harness_override = (
-        {"args": configured_args} if codex_args_only else {"command": "codex-wrapper"}
+    wrapper_prefix = ["--", "MODE=test", "launcher", "--sandbox", "wrapper-only", "codex", "--"]
+    wrapper_codex_args = ["-c", 'approvals_reviewer="auto_review"', "--no-alt-screen"]
+    configured_args = (
+        list(_FULL_ACCESS_ARGS) if codex_args_only else [*wrapper_prefix, *wrapper_codex_args]
     )
+    harness_override = {"args": configured_args} if codex_args_only else {"command": "env"}
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_config",
@@ -921,7 +923,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     async def _fake_codex_cli_version(*argv: str) -> tuple[int, int, int] | None:
         if argv == (app_server.codex_path,):
             return app_server.codex_cli_version
-        assert argv == ("codex-wrapper", "codex", "--"), f"unexpected version probe: {argv!r}"
+        assert argv == ("env", *configured_args), f"unexpected version probe: {argv!r}"
         wrapper_probes.append(argv)
         return version
 
@@ -1014,12 +1016,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     assert len(launched_specs) == 1
     launched = launched_specs[0]
-    expected_command = app_server.codex_path if codex_args_only else "codex-wrapper"
+    expected_command = app_server.codex_path if codex_args_only else "env"
     assert launched.command == expected_command
-    assert wrapper_probes == ([] if codex_args_only else [("codex-wrapper", "codex", "--")])
+    assert wrapper_probes == ([] if codex_args_only else [("env", *configured_args)])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
+    if codex_args_only:
+        expected_prefix = []
+        preload_config_args = _FULL_ACCESS_ARGS
+    elif retain_subscription:
+        expected_prefix = [*wrapper_prefix, "--no-alt-screen"]
+        preload_config_args = wrapper_codex_args
+    else:
+        expected_prefix = configured_args
+        preload_config_args = []
     assert launched.args == [
-        *([] if codex_args_only else ["codex", "--"]),
+        *expected_prefix,
         "-c",
         "check_for_update_on_startup=false",
         "--dangerously-bypass-hook-trust",
@@ -1059,7 +1070,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             app_server.listen_url,
             thread_id,
             [
-                *(_FULL_ACCESS_ARGS if codex_args_only else []),
+                *preload_config_args,
                 "--config",
                 "approval_policy=on-request",
             ],
@@ -3741,7 +3752,10 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
 
     captured_spec: dict[str, Any] = {}
 
-    snapshot = {"workspace": str(tmp_path / "workspace")}
+    snapshot = {
+        "workspace": str(tmp_path / "workspace"),
+        "labels": {"omnigent.test/source": "web"},
+    }
 
     class _SnapshotServerClient:
         async def get(self, url: str, **_kwargs: Any) -> httpx.Response:
@@ -3795,6 +3809,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert relay_calls[0]["session_id"] == session_id
     assert relay_calls[0]["explicit_bridge_dir"] == bridge_dir
     assert relay_calls[0]["await_notify"] is False
+    assert relay_calls[0]["session_labels"] == {"omnigent.test/source": "web"}
 
     # 2) The relay mcp_config.json landed in the ISOLATED agy HOME, not ~/.gemini.
     mcp_config = iso_home / ".gemini" / "config" / "mcp_config.json"
@@ -3808,7 +3823,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
         "serve-mcp",
     ]
     assert str(bridge_dir) in server["args"]
-    assert "sys_session_create" in server["enabledTools"]
+    assert "enabledTools" not in server
     # The bridge token the shared relay needs was written into the bridge dir.
     assert (bridge_dir / "bridge.json").is_file()
 
@@ -3818,15 +3833,14 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) The session workspace is pre-trusted AND the feedback survey is disabled
-    #    in the SAME isolated settings.json agy reads under --gemini_dir (#1598 +
-    #    #1494), proving the trust seed and the survey-disable compose in the
-    #    isolated dir without one clobbering the other (the rebase conflict point).
+    # 4) The session workspace is pre-trusted, the Omnigent MCP relay is allowed,
+    #    and the feedback survey is disabled in the SAME isolated settings.json.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
     assert workspace_key in settings_data.get("trustedWorkspaces", [])
+    assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
 
 

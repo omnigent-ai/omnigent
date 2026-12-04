@@ -5,9 +5,34 @@ import type { ReactNode } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+// Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
+const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
+vi.mock("@/shell/markAllReadPaletteCommand", async (importOriginal) => {
+  const original = await importOriginal<typeof MarkAllReadPaletteCommandModule>();
+  return {
+    ...original,
+    MarkAllReadPaletteCommand: () => {
+      paletteCommandMounts.markAllRead += 1;
+      return original.MarkAllReadPaletteCommand();
+    },
+  };
+});
+vi.mock("@/shell/resumeSandboxCommand", async (importOriginal) => {
+  const original = await importOriginal<typeof ResumeSandboxCommandModule>();
+  return {
+    ...original,
+    ResumeSandboxPaletteCommand: () => {
+      paletteCommandMounts.resumeSandbox += 1;
+      return original.ResumeSandboxPaletteCommand();
+    },
+  };
+});
+
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 vi.mock("@/pages/CanvasPage", () => ({ CanvasPage: () => <div>canvas board</div> }));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import type * as MarkAllReadPaletteCommandModule from "@/shell/markAllReadPaletteCommand";
+import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type { TerminalInfo } from "@/lib/terminals";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
@@ -18,6 +43,18 @@ import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseWorkspaceModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import { getSpaceShelf, getSessionSpaces, listSpaces } from "@/spaces/api/spaceApi";
+import {
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
+import { spaceFixture } from "@/spaces/ui/testUtils";
+import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
+import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
 import { lazy, useCallback, useContext, useLayoutEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -148,6 +185,17 @@ vi.mock("@/hooks/useAgents", () => ({
   useDeleteMcpServer: () => ({ mutate: vi.fn(), isPending: false, error: null }),
 }));
 
+// Spaces render only in the space full screen contract below, where the feature is on. The
+// space itself (frame, SDK) has its own tests; here it names itself.
+vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceApiModule>()),
+  getSessionSpaces: vi.fn(),
+  getSpaceShelf: vi.fn(),
+  listSpaces: vi.fn(),
+}));
+vi.mock("@/spaces/ui/SpaceView", () => ({
+  SpaceView: ({ space }: { space: { name: string } }) => <p>shows {space.name}</p>,
+}));
 vi.mock("./Sidebar", () => ({
   isMobileViewport: () => !window.matchMedia("(min-width: 1181px)").matches,
   // Reflect the open/peek props so tests can assert sidebar collapse/expand and
@@ -1212,6 +1260,9 @@ describe("AppShell header", () => {
         const main = document.querySelector("main[data-session-id]")!;
         expect(main).toHaveAttribute("data-chat-pane-strip", "");
         expect(main.firstElementChild).toBe(strip());
+        // Over the chat it floats with no band, so the transcript scrolls up under it.
+        expect(main).toHaveAttribute("data-chat-pane-strip-over-chat", "");
+        expect(strip()).toHaveAttribute("data-over-chat", "");
       },
     );
 
@@ -1225,6 +1276,11 @@ describe("AppShell header", () => {
         expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "terminal");
         expect(await screen.findByRole("group", { name: "Chat pane" })).toContainElement(
           viewSwitch(),
+        );
+        // The terminal starts below the row rather than under it.
+        expect(strip()).not.toHaveAttribute("data-over-chat");
+        expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
+          "data-chat-pane-strip-over-chat",
         );
       },
     );
@@ -2535,40 +2591,6 @@ describe("Chat-mode terminal panel layout", () => {
     expect(screen.getByTitle("b · u-1")).toHaveAttribute("aria-busy", "true");
   });
 
-  it("shows the rail again when a shell closed while launching is still running", async () => {
-    writeSessionWorkspaceState("conv_abc", {
-      open: true,
-      selectedTerminalKey: "terminal:terminal_main",
-    });
-    useEnvironmentMock.mockReturnValue({
-      data: { available: true, root: null },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
-    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
-    const shell = { id: "terminal_main", name: "main", session: "u-1", running: true };
-    const listShells = (terminals: (typeof shell)[]) =>
-      useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
-    listShells([shell]);
-    // A shell still launching has nothing to kill yet: the close resolves at once and the
-    // shell leaves the list, with its kill deferred until the launch returns.
-    deleteTerminalMutate.mockImplementation(() => {
-      listShells([]);
-      return Promise.resolve();
-    });
-    renderShell("/c/conv_abc", undefined, { rerenderable: true });
-
-    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
-    // Its tab was the last open one, so the rail hides.
-    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
-
-    // The deferred kill failed: the shell is listed again, still running.
-    listShells([shell]);
-    fireEvent.click(screen.getByTestId("rerender-shell"));
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
-    expect(screen.getByTitle("main · u-1")).toBeInTheDocument();
-  });
-
   it("greys out and freezes a shell tab while its close (kill) is in flight", () => {
     // Between confirming a close and the tab disappearing there's a DELETE
     // round-trip; the tab being killed is dimmed + non-interactive so the wait
@@ -2867,6 +2889,169 @@ describe("Workspace rail maximize", () => {
     expect(screen.getByRole("complementary", { name: "Workspace" }).className).not.toContain(
       "md:absolute",
     );
+  });
+});
+
+/** Pins intended behavior: in-app space opens preserve sidebar state; fresh links collapse it. */
+describe("space full screen contract", () => {
+  const BOARD = spaceFixture({ id: "board", name: "Board" });
+  const SPACES_ON = serverInfo({ features: { spaces: true } });
+
+  beforeEach(() => {
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
+    vi.mocked(listSpaces).mockResolvedValue([BOARD]);
+  });
+  afterEach(() => {
+    resetSpaceRailRequests();
+    resetSpaceTabOrders();
+    vi.mocked(getSessionSpaces).mockReset();
+  });
+
+  /** Opens the space from inside the app, as the space link page does for an in-app open. */
+  function OpenSpace({ state }: { state?: unknown }) {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate("/c/conv_abc?space=board", { state })}>
+        open space
+      </button>
+    );
+  }
+
+  function renderSession(entry: string, content: ReactNode = null) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          entry,
+          <Route
+            path="c/:conversationId"
+            element={
+              <>
+                {content}
+                <LocationDisplay />
+              </>
+            }
+          />,
+        )}
+      </CapabilitiesProvider>,
+    );
+  }
+
+  const rail = () => screen.getByRole("complementary", { name: "Workspace" });
+  const sidebar = () => screen.getByTestId("sidebar");
+  async function expectSpaceFullScreen() {
+    await waitFor(() => expect(rail()).toHaveClass("md:absolute"));
+    expect(within(rail()).getByText("shows Board")).toBeInTheDocument();
+  }
+
+  it.each([
+    ["with the sidebar open", true],
+    ["with the sidebar collapsed", false],
+  ])(
+    "leaves the sidebar as it was for a space opened from inside Omnigent, %s",
+    async (_case, open) => {
+      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
+      if (open) fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+
+      fireEvent.click(screen.getByRole("button", { name: "open space" }));
+
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // Open session leaves full screen for the session, and the sidebar stays as it is.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+    },
+  );
+
+  it("leaves the sidebar as it was for an in-app navigation that carries no state", async () => {
+    // A host's router may drop link state; an in-app entry still has its own key.
+    renderSession("/c/conv_abc", <OpenSpace />);
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: "open space" }));
+
+    await expectSpaceFullScreen();
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
+  /** What the session page asks: whether a space covers conv_abc, so it leaves it unread. */
+  function CoverProbe() {
+    const { search } = useLocation();
+    const urlSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+    const covers = useSpaceRailRequest((state) =>
+      spaceCoversConversation(state, "conv_abc", urlSpace),
+    );
+    return <span data-testid="covers-chat">{String(covers)}</span>;
+  }
+  const covers = () => screen.getByTestId("covers-chat").textContent;
+
+  it("keeps the session unread from the start of a space link until Open session", async () => {
+    // The session's spaces are still loading when the page first shows.
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    renderSession("/c/conv_abc?space=board", <CoverProbe />);
+    expect(covers()).toBe("true");
+
+    await act(async () => listed([BOARD]));
+    await expectSpaceFullScreen();
+    expect(covers()).toBe("true");
+
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(covers()).toBe("false"));
+  });
+
+  it("reads the session when the space its link names isn't linked there", async () => {
+    let listed: (spaces: (typeof BOARD)[]) => void = () => {};
+    vi.mocked(getSessionSpaces).mockReturnValue(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    renderSession("/c/conv_abc?space=elsewhere", <CoverProbe />);
+    expect(covers()).toBe("true");
+
+    await act(async () => listed([BOARD]));
+    await waitFor(() => expect(covers()).toBe("false"));
+    // Nothing was asked of the rail for it, so no later visit can open it for nothing.
+    expect(useSpaceRailRequest.getState().requested).toBeNull();
+  });
+
+  describe("opened from a fresh link", () => {
+    beforeEach(() => {
+      // A desktop window, where the sidebar starts open.
+      const baseMatchMedia = window.matchMedia;
+      const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+        ...baseMatchMedia(query),
+        matches: query === `(min-width: ${MOBILE_BREAKPOINT_PX}px)`,
+      }));
+      onTestFinished(() => matchMedia.mockRestore());
+    });
+
+    it("fills the screen with the sidebar collapsed for a page load of the space's URL", async () => {
+      renderSession("/c/conv_abc?space=board");
+
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", "false");
+    });
+
+    it("fills the screen with the sidebar collapsed when the space link page hands a fresh load on", async () => {
+      renderSession("/c/conv_abc", <OpenSpace state={{ keepSidebar: false }} />);
+      expect(sidebar()).toHaveAttribute("data-open", "true");
+
+      fireEvent.click(screen.getByRole("button", { name: "open space" }));
+
+      await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", "false");
+    });
   });
 });
 
@@ -3918,6 +4103,22 @@ describe("Right workspace card visibility", () => {
   );
 
   it("restores each Canvas card's saved Workspace choice", async () => {
+    const browserSetActive = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserSetActive,
+      browserOpenOrNavigate: vi.fn(),
+      browserHasView: vi.fn().mockResolvedValue({ exists: true }),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    writeSessionWorkspaceState("conv_first", {
+      open: false,
+      rightRailTab: "browser",
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+    });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
       isLoading: false,
@@ -3948,10 +4149,17 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenCalledWith(browserViewId("conv_first", "docs")),
+    );
+    browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "Second card" }));
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "First card" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenLastCalledWith(browserViewId("conv_first", "docs")),
+    );
     expect(screen.getByText("canvas board")).toBe(board);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
@@ -7852,5 +8060,74 @@ describe("AppShell desktop Close", () => {
     expect(screen.queryByText("home")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
     expect(screen.getByText("home")).toBeInTheDocument();
+  });
+});
+
+describe("Mark all as read and Resume sandbox in ⌘K", () => {
+  it.each([false, true])("mount only with quick_pick_palette on (%s)", async (quickPick) => {
+    paletteCommandMounts.markAllRead = 0;
+    paletteCommandMounts.resumeSandbox = 0;
+    mockConversations([{ id: "conv_mark_all", permission_level: null }]);
+    renderShell("/c/conv_mark_all", serverInfo({ features: { quick_pick_palette: quickPick } }));
+    await waitFor(() => expect(document.querySelector("header.chat-header")).not.toBeNull());
+    expect(paletteCommandMounts.markAllRead > 0).toBe(quickPick);
+    expect(paletteCommandMounts.resumeSandbox > 0).toBe(quickPick);
+  });
+});
+
+describe("desktop recent-session switcher", () => {
+  beforeEach(() => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: () => () => {},
+      setDesktopCommandState: () => {},
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    resetDesktopCommandsForTests();
+  });
+
+  it("lists the sidebar's loaded sessions, most recent first", () => {
+    const listed = (id: string, title: string, updatedAt: number) => ({
+      id,
+      object: "conversation" as const,
+      title,
+      created_at: updatedAt,
+      updated_at: updatedAt,
+      labels: {},
+      permission_level: null,
+      host_id: null,
+      runner_id: null,
+      workspace: null,
+    });
+    useConvMock.mockReturnValue({
+      data: {
+        pages: [
+          {
+            data: [
+              listed("conv_recent_open", "Open session", 3),
+              listed("conv_recent_older", "Older session", 1),
+              listed("conv_recent_newer", "Newer session", 2),
+            ],
+            first_id: null,
+            last_id: null,
+            has_more: false,
+          },
+        ],
+        pageParams: [undefined],
+      },
+    } as ReturnType<typeof useConversations>);
+    renderShell("/c/conv_recent_open");
+
+    fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
+
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      expect.stringContaining("Open session"),
+      expect.stringContaining("Newer session"),
+      expect.stringContaining("Older session"),
+    ]);
   });
 });

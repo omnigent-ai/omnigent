@@ -501,6 +501,9 @@ _IDLE_WATCHER_JOIN_TIMEOUT_S = 1.0
 # (1024 chars ≤ 4KB packed). tmux writes each invocation's bytes to the
 # pane in submission order, so the program sees one contiguous stream.
 _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
+# The same cap covers the whole launch invocation, setup options included, so a
+# shell-quoted pane command above this size runs from a private script instead.
+_TMUX_INLINE_COMMAND_BYTES = 8192
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1258,6 +1261,7 @@ class TerminalInstance:
     _tcp_egress_broker: TcpEgressBroker | None = field(default=None, repr=False)
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _exec_launcher_path: Path | None = field(default=None, init=False, repr=False)
+    _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -1832,10 +1836,13 @@ class TerminalInstance:
         return launcher_path
 
     def _release_exec_launcher(self) -> None:
+        """Remove this launch's startup files: the exec launcher and any launch script."""
         launcher_path = self._exec_launcher_path
         if launcher_path is not None:
             launcher_path.unlink(missing_ok=True)
             self._exec_launcher_path = None
+        cleanup_private_tmpdir(self._launch_command_tmpdir)
+        self._launch_command_tmpdir = None
 
     def _bootstrap_optional_brokers(
         self, sandbox: SandboxPolicy, env: dict[str, str]
@@ -1938,6 +1945,18 @@ class TerminalInstance:
                 *inner_cmd,
             ]
         inner_str = shlex.join(inner_cmd)
+        # Encoded as subprocess arguments are, so undecodable filename bytes
+        # (surrogate escapes) survive both the size check and the script.
+        if len(os.fsencode(inner_str)) > _TMUX_INLINE_COMMAND_BYTES:
+            # Not under private_dir, which sandboxed pane processes can write, so
+            # nothing in the sandbox can alter the script before tmux runs it.
+            self._launch_command_tmpdir = create_private_tmpdir()
+            descriptor, script_path = tempfile.mkstemp(
+                prefix="launch-", suffix=".sh", dir=self._launch_command_tmpdir
+            )
+            with os.fdopen(descriptor, "wb") as script:
+                script.write(os.fsencode(f"exec {inner_str}\n"))
+            inner_str = shlex.join(["/bin/sh", script_path])
         if self.tmux_start_on_attach:
             inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
 
@@ -3141,7 +3160,7 @@ class TerminalInstance:
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
-        _, stderr = await proc.communicate()
+        _, stderr = await _communicate_or_kill(proc)
         if proc.returncode != 0:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
 

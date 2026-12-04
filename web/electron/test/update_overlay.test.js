@@ -240,6 +240,31 @@ describe("update overlay", () => {
     });
   });
 
+  it("keeps a collapsed overlay at least 1px tall when the parent resizes", () => {
+    const { controller, onHandlers } = makeOverlay();
+    const parent = new FakeWindow();
+    const overlay = controller.ensureOverlay(parent);
+    onHandlers.get("omnigent:overlay-height")({ sender: overlay.webContents }, 0);
+
+    parent.emit("resize");
+    assert.equal(overlay.bounds.height, 1);
+    assert.equal(overlay.bounds.width, OVERLAY_WIDTH);
+    assert.equal(
+      overlay.bounds.y,
+      parent.getContentBounds().y +
+        parent.getContentBounds().height -
+        overlay.bounds.height -
+        OVERLAY_INSET,
+    );
+
+    parent.emit("move");
+    assert.equal(overlay.bounds.height, 1);
+
+    onHandlers.get("omnigent:overlay-height")({ sender: overlay.webContents }, 180);
+    parent.emit("resize");
+    assert.equal(overlay.bounds.height, 180);
+  });
+
   it("opens About before starting a download from Update now", async () => {
     const { calls, controller, handleHandlers } = makeOverlay();
     const parent = new FakeWindow();

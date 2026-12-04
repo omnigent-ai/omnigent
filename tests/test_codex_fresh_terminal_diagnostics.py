@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, asdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import httpx
 import pytest
@@ -284,6 +284,24 @@ def test_original_count_one_oracle_and_bounded_history(scenario: _Scenario, matc
             assert scenario.ticks == 200
         assert all(sample.matching == matching for sample in samples)
         assert info.value.__cause__ is info.value.__context__ is None
+    # Any recorded request means the prompt was submitted, so Enter is not resent.
+    scenario.session.tmux.assert_not_called()
+    scenario.native.assert_not_called()
+
+
+def test_enter_is_resent_only_while_the_ledger_is_empty(scenario: _Scenario) -> None:
+    read = scenario.get
+
+    def get(path: str) -> httpx.Response:
+        if scenario.model.get.call_count > 25:
+            scenario.payload = {"requests": [{"prompt_cache_key": _PRIVATE}]}
+        return read(path)
+
+    scenario.model.get.side_effect = get
+    assert scenario.wait() is scenario.state
+    # Enter is resent once a second while the ledger is empty, and not after the request arrives.
+    assert scenario.session.tmux.call_args_list == [call("send-keys", "Enter")] * 2
+    assert scenario.model.get.call_count == 26
     scenario.native.assert_not_called()
 
 
@@ -385,14 +403,16 @@ def test_real_owning_case_keeps_input_order_cleanup_and_observer_gate(scenario: 
     info = _capture(scenario.owning_case)
     assert "input acceptance unknown" in str(info.value)
     calls = scenario.session.tmux.call_args_list
-    assert len(calls) == 2
+    # The prompt is typed once; Enter is resent at most ten times while no request arrives.
+    assert len(calls) == 12
     assert calls[0].args[:2] == ("send-keys", "-l")
     assert calls[0].args[2].startswith("Reply with FRESH_QUIET_")
-    assert calls[1].args == ("send-keys", "Enter")
+    assert calls[1:] == [call("send-keys", "Enter")] * 11
+    assert "Enter resubmissions', 10)" in str(info.value)
     assert scenario.events[0] == ("sleep", 0.5)
     assert scenario.events[1:3] == ["bridge", "get"]
     assert scenario.model.get.call_count == scenario.read.call_count == 200
-    assert [call.args[0] for call in scenario.model.post.call_args_list] == [
+    assert [posted.args[0] for posted in scenario.model.post.call_args_list] == [
         "/mock/reset",
         "/mock/configure",
         "/gate/release",
