@@ -15,6 +15,7 @@ import {
   listTicketEvents,
   markTicketSeen,
   type TicketEvent,
+  type TicketReadState,
 } from "@/lib/factoryApi";
 import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
@@ -101,6 +102,7 @@ function open({
   lastPosition = 10,
   queryClient,
   viewerId = null,
+  readState: initialReadState,
 }: {
   newest?: boolean;
   search?: string;
@@ -108,6 +110,7 @@ function open({
   lastPosition?: number;
   queryClient?: QueryClient;
   viewerId?: string | null;
+  readState?: TicketReadState;
 } = {}) {
   const client =
     queryClient ??
@@ -115,33 +118,74 @@ function open({
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     });
   clients.push(client);
+  if (initialReadState !== undefined) {
+    client.setQueryData([...factoryKeys.board("project"), "lane", "open"], {
+      pages: [{ tickets: [], readState: [initialReadState], unread: [], next_cursor: null }],
+      pageParams: [null],
+    });
+  }
+  let activityProps = { projectId: "project", ticketId: "ticket", viewerId };
+  const view = () => (
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          factory_ticket_events_newest_first: newest,
+          ticket_activity_push: push,
+        }}
+      >
+        <MemoryRouter initialEntries={[`/projects/Example?ticket=ticket${search}`]}>
+          <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
+          <Link to="?ticket=ticket&event=3">Jump to event 3</Link>
+          <div data-testid="activity-scroller" style={{ overflowY: "auto" }}>
+            <FactoryTicketActivity
+              projectId={activityProps.projectId}
+              ticketId={activityProps.ticketId}
+              lastPosition={lastPosition}
+              viewerId={activityProps.viewerId}
+            />
+          </div>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  const result = render(view());
   return {
     client,
-    ...render(
-      <QueryClientProvider client={client}>
-        <CapabilitiesProvider
-          info={{
-            ...FALLBACK_SERVER_INFO,
-            factory_ticket_events_newest_first: newest,
-            ticket_activity_push: push,
-          }}
-        >
-          <MemoryRouter initialEntries={[`/projects/Example?ticket=ticket${search}`]}>
-            <Link to="?ticket=ticket&event=2">Jump to event 2</Link>
-            <Link to="?ticket=ticket&event=3">Jump to event 3</Link>
-            <div data-testid="activity-scroller" style={{ overflowY: "auto" }}>
-              <FactoryTicketActivity
-                projectId="project"
-                ticketId="ticket"
-                lastPosition={lastPosition}
-                viewerId={viewerId}
-              />
-            </div>
-          </MemoryRouter>
-        </CapabilitiesProvider>
-      </QueryClientProvider>,
-    ),
+    ...result,
+    rerenderActivity(next: Partial<typeof activityProps>) {
+      activityProps = { ...activityProps, ...next };
+      result.rerender(view());
+    },
   };
+}
+
+function readState(
+  seenPosition: number | null,
+  lastPosition: number,
+  ticketId = "ticket",
+): TicketReadState {
+  return {
+    ticket_id: ticketId,
+    seen_position: seenPosition,
+    last_position: lastPosition,
+    unread: seenPosition === null || seenPosition < lastPosition,
+  };
+}
+
+function cacheReadState(client: QueryClient, state: TicketReadState, projectId = "project") {
+  client.setQueryData([...factoryKeys.board(projectId), "lane", "open"], {
+    pages: [{ tickets: [], readState: [state], unread: [], next_cursor: null }],
+    pageParams: [null],
+  });
+}
+
+function expectDividerBefore(position: number) {
+  const divider = screen.getByTestId("factory-ticket-unread-divider");
+  expect(divider.nextElementSibling).toHaveAttribute(
+    "data-ticket-event-position",
+    String(position),
+  );
 }
 
 function intersect() {
@@ -713,6 +757,62 @@ describe("Factory activity paging", () => {
     }
   });
 
+  it("places the divider only when an older page reaches the saved boundary", async () => {
+    fetchEvents
+      .mockResolvedValueOnce({ data: [entry(5), entry(4)], next_cursor: "4:cursor" })
+      .mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: null });
+    open({ readState: readState(1, 5) });
+
+    await screen.findByText("Comment 5");
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
+    intersect();
+    await screen.findByText("Comment 2");
+    expectDividerBefore(2);
+  });
+
+  it("keeps the pre-open divider stable after acknowledgement and newer activity", async () => {
+    fetchEvents.mockResolvedValueOnce({ data: [entry(3), entry(2)], next_cursor: null });
+    const { client } = open({ readState: readState(1, 3) });
+
+    await screen.findByText("Comment 3");
+    expectDividerBefore(2);
+    await waitFor(() => expect(markTicketSeen).toHaveBeenCalledWith("project", "ticket", 3));
+
+    cacheReadState(client, readState(3, 4));
+    client.setQueryData([...factoryKeys.ticket("project", "ticket"), "events", true], {
+      pages: [{ data: [entry(4), entry(3), entry(2)], next_cursor: null }],
+      pageParams: [null],
+    });
+    await screen.findByText("Comment 4");
+    expectDividerBefore(2);
+  });
+
+  it("resets the captured boundary across account, ticket, and project scopes", async () => {
+    fetchEvents.mockResolvedValue({
+      data: [entry(5), entry(4), entry(3), entry(2), entry(1), entry(0)],
+      next_cursor: null,
+    });
+    const { client, rerenderActivity } = open({ readState: readState(1, 5) });
+    await screen.findByText("Comment 5");
+    expectDividerBefore(2);
+
+    // Resolving the account that supplied the pre-open row does not replace its boundary.
+    cacheReadState(client, readState(3, 5));
+    rerenderActivity({ viewerId: "reader@example.test" });
+    expectDividerBefore(2);
+
+    rerenderActivity({ viewerId: "other@example.test" });
+    await waitFor(() => expectDividerBefore(4));
+
+    cacheReadState(client, readState(0, 5, "ticket-2"));
+    rerenderActivity({ ticketId: "ticket-2" });
+    await waitFor(() => expectDividerBefore(1));
+
+    cacheReadState(client, readState(1, 5, "ticket-2"), "other-project");
+    rerenderActivity({ projectId: "other-project" });
+    await waitFor(() => expectDividerBefore(2));
+  });
+
   it("requires another scroll between automatic pages and stops at the end", async () => {
     fetchEvents
       .mockResolvedValueOnce({ data: [entry(3)], next_cursor: "3:cursor" })
@@ -971,6 +1071,24 @@ describe("Factory activity presentation", () => {
     fireEvent.click(fold);
     expect(screen.getByRole("button", { name: "Hide 2 agent notes" })).toBeInTheDocument();
     expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(4);
+  });
+
+  it("keeps the unread boundary exact when it splits a run of folded agent notes", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [
+        activity(1, "comment", { text: "Read note", audience: "agents" }, { session: "eng-1" }),
+        activity(2, "comment", { text: "Unread note", audience: "agents" }, { session: "eng-1" }),
+        activity(3, "comment", { text: "New note", audience: "agents" }, { session: "eng-1" }),
+      ],
+      next_cursor: null,
+    });
+    open({ newest: false, readState: readState(1, 3) });
+
+    const readFold = await screen.findByRole("button", { name: "1 agent note" });
+    const unreadFold = screen.getByRole("button", { name: "2 agent notes" });
+    const divider = screen.getByTestId("factory-ticket-unread-divider");
+    expect(divider.previousElementSibling).toContainElement(readFold);
+    expect(divider.nextElementSibling).toContainElement(unreadFold);
   });
 
   it("keeps an open fold open, in place, when an earlier page adds notes to it", async () => {

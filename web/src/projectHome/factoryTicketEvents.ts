@@ -14,12 +14,15 @@ export function isAgentNote(event: TicketEvent): boolean {
 }
 
 /** The entries in order, with each run of consecutive agent notes collected into one array. */
-export function groupAgentNotes(events: readonly TicketEvent[]): (TicketEvent | TicketEvent[])[] {
+export function groupAgentNotes(
+  events: readonly TicketEvent[],
+  breakBeforePosition: number | null = null,
+): (TicketEvent | TicketEvent[])[] {
   const entries: (TicketEvent | TicketEvent[])[] = [];
   for (const event of events) {
     const last = entries.at(-1);
     if (!isAgentNote(event)) entries.push(event);
-    else if (Array.isArray(last)) last.push(event);
+    else if (Array.isArray(last) && event.position !== breakBeforePosition) last.push(event);
     else entries.push([event]);
   }
   return entries;
