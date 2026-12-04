@@ -5,6 +5,7 @@
 
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { isInAppPath } from "./ottoApi";
 
 export type ActivityKind = "message_in" | "message_out" | "notice" | "action" | "reminder";
 
@@ -81,7 +82,7 @@ const ACTIVITY_KINDS: readonly ActivityKind[] = [
 const TOLD_STATUSES: readonly ActivityTold["status"][] = ["told", "not_told", "pending"];
 
 function inAppPath(value: string | null | undefined): string | null {
-  return value && value.startsWith("/") ? value : null;
+  return value && isInAppPath(value) ? value : null;
 }
 
 /** Entries of a kind this client doesn't know are dropped rather than shown half-rendered. */

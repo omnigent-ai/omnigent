@@ -46,6 +46,15 @@ describe("Activity wire shape", () => {
           href: "/tickets/T-12",
         },
         { seq: 1, id: "b", at: 5, kind: "gossip" as never, text: "?" },
+        {
+          seq: 0,
+          id: "c",
+          at: 1,
+          kind: "action",
+          counterpart: { label: "x", href: "//example.com/" },
+          text: "Elsewhere",
+          href: "/\\example.com/",
+        },
       ],
       next_before: 1,
     });
@@ -64,6 +73,7 @@ describe("Activity wire shape", () => {
           told: { status: "not_told", reason: "Not news." },
           href: "/tickets/T-12",
         },
+        expect.objectContaining({ id: "c", counterpartHref: null, href: null }),
       ],
       nextBefore: 1,
     });
