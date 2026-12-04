@@ -175,7 +175,11 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. Activity names each entry's role or person, says what changed, tags
+  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  chosen field; **Save** keeps refused input for retry, and **Cancel** leaves the
+  comment draft alone. Inline edits resume after closing/reopening the ticket,
+  and a pending save stays disabled through a remount. Expansion preserves input
+  and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
