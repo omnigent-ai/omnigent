@@ -16,8 +16,10 @@ A shared response is also kept for a few seconds (``OMNIGENT_POLL_CACHE_TTL_S``,
 ``0`` turns it off) and carries a weak ETag; a matching ``If-None-Match`` gets a 304.
 A kept response is served only while nothing it depends on has been written since
 its read started: any non-GET request from the same credentials, one under the same
-project or session path, or one that changes sharing or permissions. Writes that
-don't come through those paths show up once the entry expires.
+project or session path, or one that changes sharing or permissions. A session's
+runner and agent traffic (events, MCP calls, policy checks) marks only that session,
+so the session list shows it once its kept entry expires, as it does any write that
+doesn't come through those paths.
 """
 
 from __future__ import annotations
@@ -106,6 +108,8 @@ _IDENTITY_HEADERS = frozenset(
 _ACCESS_WRITE = re.compile(r"/(shares|sharing|permissions|owner|transfer)(/|$)")
 _PROJECT_PATH = re.compile(r"^/v1/projects/([^/]+)")
 _SESSION_PATH = re.compile(r"^/v1/sessions/([^/]+)")
+# A session's steady runner and agent traffic: it changes that session, not the list.
+_SESSION_CHANNEL_WRITE = re.compile(r"^/v1/sessions/[^/]+/(events|mcp|policies/evaluate)(/|$)")
 
 
 def poll_cache_ttl_s() -> float:
@@ -130,11 +134,26 @@ def _viewer(scope: Scope) -> tuple[tuple[bytes, bytes], ...]:
     )
 
 
-def _scopes(path: str) -> tuple[tuple[str, ...], ...]:
-    """The data a path reads or writes: its project, its session, the session list."""
-    if path == "/v1/sessions" or path.startswith("/v1/sessions/"):
-        session = _SESSION_PATH.match(path)
-        return (("sessions",), ("session", session.group(1))) if session else (("sessions",),)
+def _read_scopes(path: str) -> tuple[tuple[str, ...], ...]:
+    """The data a polled read depends on: the session list, one session or one project."""
+    if path == "/v1/sessions":
+        return (("sessions",),)
+    session = _SESSION_PATH.match(path)
+    if session:
+        return (("session", session.group(1)),)
+    project = _PROJECT_PATH.match(path)
+    return (("project", project.group(1)),) if project else ()
+
+
+def _write_scopes(path: str) -> tuple[tuple[str, ...], ...]:
+    """The data a write changes; a session's channel traffic marks only that session."""
+    session = _SESSION_PATH.match(path)
+    if session:
+        if _SESSION_CHANNEL_WRITE.match(path):
+            return (("session", session.group(1)),)
+        return (("sessions",), ("session", session.group(1)))
+    if path == "/v1/sessions":
+        return (("sessions",),)
     project = _PROJECT_PATH.match(path)
     return (("project", project.group(1)),) if project else ()
 
@@ -255,7 +274,7 @@ class PollSingleFlightMiddleware:
         return any(route.match(path) for route in self._routes)
 
     def _read_keys(self, scope: Scope) -> tuple[Any, ...]:
-        return (("viewer", _viewer(scope)), ("access",), *_scopes(scope.get("path", "")))
+        return (("viewer", _viewer(scope)), ("access",), *_read_scopes(scope.get("path", "")))
 
     def _fresh(self, kept: _Kept, scope: Scope) -> bool:
         return kept.expires_at > self._clock() and all(
@@ -266,7 +285,7 @@ class PollSingleFlightMiddleware:
         if not self._ttl_s:
             return
         path = scope.get("path", "")
-        keys: list[Any] = [("viewer", _viewer(scope)), *_scopes(path)]
+        keys: list[Any] = [("viewer", _viewer(scope)), *_write_scopes(path)]
         if _ACCESS_WRITE.search(path):
             keys.append(("access",))
         now = self._clock()

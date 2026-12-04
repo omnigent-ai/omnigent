@@ -11,7 +11,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from omnigent.server.single_flight import PollSingleFlightMiddleware
+from omnigent.server.single_flight import (
+    PollSingleFlightMiddleware,
+    _read_scopes,
+    _write_scopes,
+)
 
 
 def _app(calls: list[str], release: asyncio.Event, *, status: int = 200) -> Starlette:
@@ -189,6 +193,9 @@ def _cached_app(
             Route("/v1/projects/{project}/identities", read),
             Route("/v1/projects/{project}/tickets", write, methods=["POST"]),
             Route("/v1/sessions/{session}/events", write, methods=["POST"]),
+            Route("/v1/sessions", read),
+            Route("/v1/sessions/{session}", read, methods=["GET"]),
+            Route("/v1/sessions/{session}", write, methods=["PATCH"]),
         ]
     )
     app.add_middleware(PollSingleFlightMiddleware, ttl_s=ttl_s, clock=clock)
@@ -240,6 +247,52 @@ def test_writes_from_the_same_caller_or_project_make_kept_reads_stale() -> None:
             return seen
 
     assert asyncio.run(run()) == [1, 2, 2, 3]
+
+
+def test_a_sessions_channel_traffic_marks_only_that_session() -> None:
+    calls: list[str] = []
+    clock = _Clock()
+
+    async def run() -> list[int]:
+        async with _client(_cached_app(calls, clock)) as client:
+            read = lambda path: client.get(path, headers=ALICE)  # noqa: E731
+            await read("/v1/sessions")  # 1
+            await read("/v1/sessions/a")  # 2
+            await read("/v1/sessions/b")  # 3
+            # Bob's runner posts events to session a: only a's kept read is stale.
+            await client.post("/v1/sessions/a/events", headers=BOB)
+            seen = [(await read(path)).json()["n"] for path in ("/v1/sessions", "/v1/sessions/b")]
+            seen.append((await read("/v1/sessions/a")).json()["n"])  # 4
+            # Renaming session b changes the list and b.
+            await client.patch("/v1/sessions/b", headers=BOB)
+            seen += [(await read(path)).json()["n"] for path in ("/v1/sessions", "/v1/sessions/b")]
+            # Alice's own event makes all her kept reads stale.
+            await client.post("/v1/sessions/a/events", headers=ALICE)
+            seen.append((await read("/v1/sessions")).json()["n"])  # 7
+            return seen
+
+    assert asyncio.run(run()) == [1, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize(
+    ("path", "reads", "writes"),
+    [
+        ("/v1/sessions", [("sessions",)], [("sessions",)]),
+        ("/v1/sessions/s1", [("session", "s1")], [("sessions",), ("session", "s1")]),
+        ("/v1/sessions/s1/labels", [("session", "s1")], [("sessions",), ("session", "s1")]),
+        ("/v1/sessions/s1/events", [("session", "s1")], [("session", "s1")]),
+        ("/v1/sessions/s1/mcp", [("session", "s1")], [("session", "s1")]),
+        ("/v1/sessions/s1/policies/evaluate", [("session", "s1")], [("session", "s1")]),
+        ("/v1/sessions/s1/policies", [("session", "s1")], [("sessions",), ("session", "s1")]),
+        ("/v1/projects/p1/tickets", [("project", "p1")], [("project", "p1")]),
+        ("/v1/hosts", [], []),
+    ],
+)
+def test_what_reads_depend_on_and_writes_mark(
+    path: str, reads: list[tuple[str, ...]], writes: list[tuple[str, ...]]
+) -> None:
+    assert list(_read_scopes(path)) == reads
+    assert list(_write_scopes(path)) == writes
 
 
 def test_kept_reads_never_cross_viewers() -> None:
