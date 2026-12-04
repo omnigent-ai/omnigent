@@ -322,13 +322,32 @@ it("reads ticket numbers in every written form and writes them as T-412", () => 
     expect(parseTicketNumber(other)).toBeNull();
 });
 
-it.each([404, 409])(
-  "reads no push-prefix report where the server has none (%i)",
-  async (status) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response('{"error": {}}', { status })),
-    );
-    expect(await getPushPrefix("p")).toBeNull();
-  },
-);
+function conflict(message: string): Response {
+  return new Response(JSON.stringify({ error: { code: "conflict", message } }), { status: 409 });
+}
+
+it("reads no push-prefix report without the feature or where landing can't work", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("{}", { status: 404 })),
+  );
+  expect(await getPushPrefix("p")).toBeNull();
+  const unavailable =
+    "The landing checkout `/app/site` isn't a worktree of this server's repository (`/src`).";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => conflict(unavailable)),
+  );
+  expect(await getPushPrefix("p")).toBeNull();
+});
+
+it.each([
+  "`origin/main` doesn't exist in the landing checkout: fetch it first",
+  "Couldn't read the landing branch: index.lock exists",
+])("keeps a passing push-prefix refusal an error to retry (%s)", async (message) => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => conflict(message)),
+  );
+  await expect(getPushPrefix("p")).rejects.toThrow(message);
+});

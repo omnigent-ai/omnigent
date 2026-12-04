@@ -402,13 +402,26 @@ export interface PushPrefix {
   tickets?: { ticket_id: string; verified: boolean }[];
 }
 
+// The server's refusals that mean landing can't work on it at all, unlike a passing one
+// such as a branch not fetched yet.
+const LANDING_UNAVAILABLE = [
+  "isn't a worktree of this server's repository",
+  "landing branch name is invalid",
+  "landing remote name is invalid",
+];
+
 /**
- * The project's push-prefix report, or null where the server doesn't provide one:
- * 404 without the feature, 409 where landing isn't set up on this server.
+ * The project's push-prefix report, or null where the server can't provide one:
+ * without the feature (404), or where landing can't work on this server (409).
  */
 export async function getPushPrefix(projectId: string): Promise<PushPrefix | null> {
   const response = await authenticatedFetch(`${path(projectId)}/push-prefix`);
-  if (response.status === 404 || response.status === 409) return null;
+  if (response.status === 404) return null;
+  if (response.status === 409) {
+    const error = await apiErrorFromResponse(response);
+    if (LANDING_UNAVAILABLE.some((reason) => error.message.includes(reason))) return null;
+    throw error;
+  }
   if (!response.ok) throw await apiErrorFromResponse(response);
   return (await response.json()) as PushPrefix;
 }

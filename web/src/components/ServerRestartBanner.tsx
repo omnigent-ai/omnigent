@@ -10,12 +10,18 @@ import {
 
 /** How often to check whether a restarting server is back. */
 const RESTART_POLL_MS = 2_000;
+/** How long one check may take before it counts as not back. */
+const HEALTH_CHECK_TIMEOUT_MS = 5_000;
 /** Failed requests in a row, with no answer between, before the banner shows. */
 export const RESTART_FAILURES_TO_SHOW = 3;
 
 async function serverIsBack(): Promise<boolean> {
   try {
-    const response = await authenticatedFetch("/health", { cache: "no-store" });
+    // A check that stalls counts as not back, so the next one can run.
+    const response = await authenticatedFetch("/health", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
+    });
     return response.ok;
   } catch {
     return false;
