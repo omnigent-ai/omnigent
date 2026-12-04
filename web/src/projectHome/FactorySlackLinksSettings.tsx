@@ -1,5 +1,12 @@
 import { useId, useState, type KeyboardEvent } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -39,17 +46,26 @@ function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
 
 function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
+  const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
   const linkErrorId = useId();
   const [draft, setDraft] = useState({ channel_id: "", team_id: "", channel_name: "" });
   const links = useInfiniteQuery({
-    queryKey: factoryKeys.slackLinks(projectId),
+    queryKey: linksKey,
     queryFn: ({ pageParam }) => {
       const current = queryClient.getQueryData<FactorySettings | null>(
         factoryKeys.optIn(projectId),
       );
-      if (current?.enabled !== true || current.beta_available !== true)
-        return { data: [], next_cursor: null };
+      if (current?.enabled !== true || current.beta_available !== true) {
+        const cached =
+          queryClient.getQueryData<
+            InfiniteData<Awaited<ReturnType<typeof listSlackLinks>>, string | null>
+          >(linksKey);
+        const pageIndex = cached?.pageParams.indexOf(pageParam) ?? -1;
+        const cachedPage = pageIndex >= 0 ? cached?.pages[pageIndex] : undefined;
+        if (cachedPage) return cachedPage;
+        throw new Error("Slack links are unavailable while Factory is off");
+      }
       return listSlackLinks(projectId, pageParam);
     },
     initialPageParam: null as string | null,
@@ -57,8 +73,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     retry: false,
     refetchOnWindowFocus: false,
   });
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: factoryKeys.slackLinks(projectId) });
+  const refresh = () => queryClient.invalidateQueries({ queryKey: linksKey });
   const link = useMutation({
     mutationFn: (submitted: SlackLinkInput) => linkSlackChannel(projectId, submitted),
     onSuccess: async (_created, submitted) => {
@@ -104,8 +119,8 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   return (
     <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
       <div>
-        <h3 id={titleId} className="font-medium text-ui">
-          Slack channels
+        <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
+          Slack channels <Badge variant="outline">Beta</Badge>
         </h3>
         <p className="text-muted-foreground text-sm">
           Link channels that should belong to this project. A channel can belong to only one

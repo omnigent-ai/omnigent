@@ -198,8 +198,11 @@ describe("Factory Slack link settings", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("starts no Slack request when Factory is disabled with the links mounted", async () => {
-    const recorded = serve({ initial: [slackLink("link_one", "C0FIRST", "project-updates")] });
+  it("preserves links without a request while Factory is disabled", async () => {
+    const recorded = serve({
+      initial: [slackLink("link_one", "C0FIRST", "project-updates")],
+      failRefresh: true,
+    });
     renderSettings(undefined, true);
     await screen.findByText("#project-updates");
     const slackReads = () =>
@@ -211,12 +214,23 @@ describe("Factory Slack link settings", () => {
     await waitFor(() => expect(screen.queryByText("Slack channels")).toBeNull());
     expect(recorded.some((call) => call.method === "PUT" && call.path === FACTORY)).toBe(true);
     expect(slackReads()).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked());
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
+    expect(await within(section).findByText("#project-updates")).toBeInTheDocument();
+    expect(await within(section).findByRole("alert")).toHaveTextContent(
+      "Couldn’t refresh linked channels: Refresh unavailable",
+    );
+    expect(within(section).queryByText("No Slack channels linked.")).toBeNull();
+    expect(slackReads()).toHaveLength(2);
   });
 
   it("lists, links and unlinks channels, refreshing after each success", async () => {
     const recorded = serve({ initial: [slackLink("link_one", "C0FIRST", "project-updates")] });
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
+    expect(within(section).getByText("Beta")).toBeInTheDocument();
     expect(await within(section).findByText("#project-updates")).toBeInTheDocument();
 
     fireEvent.change(within(section).getByLabelText("Channel ID"), {
@@ -247,7 +261,7 @@ describe("Factory Slack link settings", () => {
   it("shows a channel conflict without losing any form input", async () => {
     serve({ conflict: true });
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     expect(await within(section).findByText("No Slack channels linked.")).toBeInTheDocument();
     fireEvent.change(within(section).getByLabelText("Channel ID"), {
       target: { value: "C0CLAIMED" },
@@ -270,7 +284,7 @@ describe("Factory Slack link settings", () => {
     serve();
     const parentSubmit = vi.fn();
     renderSettings(parentSubmit);
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     await within(section).findByText("No Slack channels linked.");
     const channelId = within(section).getByLabelText("Channel ID");
     fireEvent.change(channelId, { target: { value: "C0ENTER" } });
@@ -285,7 +299,7 @@ describe("Factory Slack link settings", () => {
   ])("does not link on Enter during %s", async (_case, native) => {
     const recorded = serve();
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     await within(section).findByText("No Slack channels linked.");
     const channelId = within(section).getByLabelText("Channel ID");
     fireEvent.change(channelId, { target: { value: "C0COMPOSE" } });
@@ -320,7 +334,7 @@ describe("Factory Slack link settings", () => {
   it("shows a failed refresh beside the retained list and offers retry", async () => {
     serve({ initial: [slackLink("link_one", "C0FIRST", "project-updates")], failRefresh: true });
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     await within(section).findByText("#project-updates");
     fireEvent.change(within(section).getByLabelText("Channel ID"), {
       target: { value: "C0SECOND" },
@@ -339,7 +353,7 @@ describe("Factory Slack link settings", () => {
       unlinkMissing: true,
     });
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     await within(section).findByText("#project-updates");
     fireEvent.click(within(section).getByRole("button", { name: "Unlink #project-updates" }));
     expect(await within(section).findByText("No Slack channels linked.")).toBeInTheDocument();
@@ -359,21 +373,21 @@ describe("Factory Slack link settings", () => {
       </QueryClientProvider>,
     );
 
-    const sections = await screen.findAllByRole("region", { name: "Slack channels" });
+    const sections = await screen.findAllByRole("region", { name: /Slack channels/ });
     expect(sections).toHaveLength(2);
     const titleIds = sections.map((section) => section.getAttribute("aria-labelledby"));
     expect(titleIds[0]).toBeTruthy();
     expect(titleIds[1]).toBeTruthy();
     expect(titleIds[0]).not.toBe(titleIds[1]);
     for (const titleId of titleIds) {
-      expect(document.getElementById(titleId!)).toHaveTextContent("Slack channels");
+      expect(document.getElementById(titleId!)).toHaveTextContent("Slack channels Beta");
     }
   });
 
   it("shows a failed list with a retry and no empty-state lie", async () => {
     serve({ listFails: true });
     renderSettings();
-    const section = await screen.findByRole("region", { name: "Slack channels" });
+    const section = await screen.findByRole("region", { name: /Slack channels/ });
     expect(await within(section).findByRole("alert")).toHaveTextContent("Slack links unavailable");
     expect(within(section).queryByText("No Slack channels linked.")).toBeNull();
     expect(within(section).getByRole("button", { name: "Try again" })).toBeInTheDocument();
