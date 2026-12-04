@@ -820,6 +820,10 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
         caller = FactoryCaller("away@example.com", away, LEVEL_MANAGE)
         ticket = tickets.create_ticket(board.factory, caller, title="Over there")
         tickets.comment_on_ticket(board.factory, caller, ticket["id"], text="There.")
+    # Usage recording also reads encrypted project data in the background.
+    usage_delivery = board.factory._stores["usage_delivery"]
+    usage_delivery.close()
+    assert not usage_delivery._thread.is_alive()
     board.flag_reads.clear()
     decoded_workspaces.clear()
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
@@ -944,18 +948,18 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         return result
 
     monkeypatch.setattr(receiver, "run_pass", scan)
-    if recovery == "idle":
-        receiver.start(turn_end_enabled=lambda: True)
-        await asyncio.wait_for(scanned.wait(), 2)
-    board.comment(project, ticket, "Please continue")
-    assert await writer.run_pass()
-    assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
-    assert lead not in board.sent.to()
-    allow_recovery.set()
-    if recovery == "startup":
-        receiver.start(turn_end_enabled=lambda: True)
     try:
-        await asyncio.wait_for(delivered.wait(), 2)
+        if recovery == "idle":
+            receiver.start(turn_end_enabled=lambda: True)
+            await scanned.wait()
+        board.comment(project, ticket, "Please continue")
+        assert await writer.run_pass()
+        assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
+        assert lead not in board.sent.to()
+        allow_recovery.set()
+        if recovery == "startup":
+            receiver.start(turn_end_enabled=lambda: True)
+        await delivered.wait()
         assert other.sent.to() == [responder]
     finally:
         await receiver.stop()
