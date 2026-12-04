@@ -209,6 +209,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var SELECTION_PAUSE_MS = 250;
   // Boundary points of the range Escape dismissed. The page reapplying that same range is not a change.
   var dismissedRange = null;
+  // Boundary points of the selection last reported, which identify it.
+  var lastBounds = null;
   function boundsOf(range) {
     return { startContainer: range.startContainer, startOffset: range.startOffset, endContainer: range.endContainer, endOffset: range.endOffset };
   }
@@ -246,12 +248,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return 1;
     }
   }
-  function sendSelection(selection) {
-    var key = JSON.stringify(selection);
-    if (key === lastSelection || port === null || disposed) {
+  // Sends a selection unless it is the one already reported. Identity is the text and where it sits,
+  // not its rectangle: the same range at new coordinates (after a scroll) is not a new selection.
+  function sendSelection(selection, bounds) {
+    var identity = selection === null ? 'null' : JSON.stringify([selection.text, selection.occurrence, selection.ref || null, selection.label || null]);
+    var sameRange = bounds ? sameBounds(bounds, lastBounds) : true;
+    if ((identity === lastSelection && sameRange) || port === null || disposed) {
       return;
     }
-    lastSelection = key;
+    lastSelection = identity;
+    lastBounds = bounds || null;
     reportedThisGesture = true;
     call('ui.v1.selection', { selection: selection }, {}).then(null, function () {});
   }
@@ -279,8 +285,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       sendSelection(null);
       return;
     }
+    // A range Escape dismissed stays dismissed, however the release that reports it arrives.
+    var bounds = boundsOf(range);
+    if (sameBounds(bounds, dismissedRange)) return;
     var scope = selectionScope(node);
-    sendSelection(describe(scope, text, rectOf(range), occurrenceIn(scope, range, text)));
+    sendSelection(describe(scope, text, rectOf(range), occurrenceIn(scope, range, text)), bounds);
   }
   function scheduleSelectionReport(delay) {
     clearTimeout(selectionTimer);

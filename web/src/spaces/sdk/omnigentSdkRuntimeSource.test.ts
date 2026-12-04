@@ -1845,6 +1845,10 @@ describe("omnigent SDK selection reports", () => {
     await vi.advanceTimersByTimeAsync(300);
     reapply();
     await vi.advanceTimersByTimeAsync(300);
+    // The same range at new coordinates, as after a scroll, is still the same selection.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
+    reapply();
+    await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
   });
@@ -1983,6 +1987,22 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new Event("selectionchange"));
     await vi.advanceTimersByTimeAsync(100);
     doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("keeps Escape's dismissal through a pointer or mouse release that ends the gesture", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
     await vi.advanceTimersByTimeAsync(400);
 
     expect(selectionReports(hostPort)).toEqual([""]);
