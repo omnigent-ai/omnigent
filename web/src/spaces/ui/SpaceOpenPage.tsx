@@ -13,7 +13,13 @@ import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import { isSpaceListedIn, spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
+import {
+  isSpaceListedIn,
+  spaceContentQuery,
+  useLinkedSpacesSync,
+  useShowSpaceInSession,
+  useSpace,
+} from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
@@ -24,6 +30,8 @@ export function SpaceOpenPage() {
   // before the page moves there, so the link's answer is kept in the cache.
   useLinkedSpacesSync();
   const queryClient = useQueryClient();
+  // The background link goes through the shelf writes' queue, so a hide made meanwhile lands after it.
+  const { mutateAsync: showInSession } = useShowSpaceInSession();
   const navigate = useNavigate();
   const go = useCallback(
     (url: string) =>
@@ -52,13 +60,17 @@ export function SpaceOpenPage() {
       if (!cancelled) go(url);
     };
     const listedIn = (sessionId: string) => isSpaceListedIn(queryClient, data.id, sessionId);
-    openSpaceFullScreen(data, open, { keepSidebar, listedIn }).catch((error: unknown) => {
-      if (!cancelled) setOpenError(error);
-    });
+    const linkWhileOpening = (sessionId: string) =>
+      showInSession({ spaceId: data.id, sessionId, shown: true });
+    openSpaceFullScreen(data, open, { keepSidebar, listedIn, linkWhileOpening }).catch(
+      (error: unknown) => {
+        if (!cancelled) setOpenError(error);
+      },
+    );
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, attempt, queryClient]);
+  }, [data, go, keepSidebar, attempt, queryClient, showInSession]);
 
   const error = space.isError ? space.error : openError;
   if (error === undefined) {

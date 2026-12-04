@@ -280,6 +280,24 @@ describe("space session", () => {
     answerLink();
   });
 
+  it("links a listed space through the caller's link, not a request of its own", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+    );
+    const linkWhileOpening = vi.fn((_sessionId: string) => Promise.resolve({}));
+
+    await openSpaceFullScreen(EDITOR, navigate, {
+      listedIn: () => true,
+      linkWhileOpening,
+    });
+
+    expect(linkWhileOpening).toHaveBeenCalledWith("s_1");
+    expect(server.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+  });
+
   it("waits for the link before opening a session whose panel does not list the space yet", async () => {
     let answerLink: () => void = () => undefined;
     server.use(

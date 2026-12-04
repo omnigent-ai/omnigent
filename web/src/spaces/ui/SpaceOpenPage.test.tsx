@@ -2,9 +2,12 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { SpaceApiError, getSpace, getSpaceShelf } from "@/spaces/api/spaceApi";
+import { QueryClient } from "@tanstack/react-query";
+
+import { SpaceApiError, getSpace, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceOpenPage } from "./SpaceOpenPage";
+import { sessionSpacesKey } from "./spaceQueries";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -13,6 +16,7 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSpace: vi.fn(),
   getSpaceShelf: vi.fn(),
+  linkSpaceToSession: vi.fn(),
 }));
 vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceSessionModule>()),
@@ -48,7 +52,51 @@ describe("a space's link", () => {
     expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
       keepSidebar: false,
       listedIn: expect.any(Function),
+      linkWhileOpening: expect.any(Function),
     });
+  });
+
+  it("links a listed session in the background and caches what the link answers", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD]);
+    const queryClient = new QueryClient();
+    let linkWhileOpening: ((sessionId: string) => Promise<unknown>) | undefined;
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, _go, options) => {
+      linkWhileOpening = options?.linkWhileOpening;
+    });
+    renderWithSpaces(<SpaceOpenPage />, {
+      path: "/space/board",
+      route: "/space/:spaceId",
+      queryClient,
+    });
+
+    await waitFor(() => expect(linkWhileOpening).toBeDefined());
+    await linkWhileOpening!("conv_listed");
+    expect(linkSpaceToSession).toHaveBeenCalledWith("board", "conv_listed", true, {
+      handlesActions: true,
+    });
+    expect(queryClient.getQueryData(sessionSpacesKey("conv_listed"))).toEqual([BOARD]);
+  });
+
+  it("knows a session already lists the space only from that session's cached panel list", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(sessionSpacesKey("conv_listed"), [BOARD]);
+    queryClient.setQueryData(sessionSpacesKey("conv_other"), [spaceFixture({ id: "other" })]);
+    let listedIn: ((sessionId: string) => boolean) | undefined;
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, _go, options) => {
+      listedIn = options?.listedIn;
+    });
+    renderWithSpaces(<SpaceOpenPage />, {
+      path: "/space/board",
+      route: "/space/:spaceId",
+      queryClient,
+    });
+
+    await waitFor(() => expect(listedIn).toBeDefined());
+    expect(listedIn!("conv_listed")).toBe(true);
+    expect(listedIn!("conv_other")).toBe(false);
+    expect(listedIn!("conv_not_cached")).toBe(false);
   });
 
   it("leaves the sidebar as it was when opened from inside Omnigent", async () => {
@@ -70,6 +118,7 @@ describe("a space's link", () => {
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
         listedIn: expect.any(Function),
+        linkWhileOpening: expect.any(Function),
       }),
     );
     // The session's page is a new entry, so it carries the decision on.
@@ -102,6 +151,7 @@ describe("a space's link", () => {
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
         listedIn: expect.any(Function),
+        linkWhileOpening: expect.any(Function),
       }),
     );
   });
