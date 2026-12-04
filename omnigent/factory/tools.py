@@ -13,8 +13,8 @@ in process, so every level and rule is the service's own. A side chat of a role'
 session (the Lead or an identity) keeps the role's persona but not its authority, so
 it reads and comments but makes no coordination writes.
 
-Deleting, retiring and restoring identities, and choosing the router or Reviewer, take
-the owner in person, so no tool offers them. File names and contents that people and
+Deleting, retiring and restoring identities, and choosing the router or the reviewers,
+take the owner in person, so no tool offers them. File names and contents that people and
 agents wrote come back inside the fence for file data, marked as data, not instructions.
 """
 
@@ -507,7 +507,7 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or the project's Reviewer. Returns the ticket with completed_at, as "
+        "owner or one of the project's reviewers. Returns the ticket with completed_at, as "
         "ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
@@ -555,7 +555,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "identity_update",
         "Rename an identity an agent created, or change its project-specific instructions "
-        "or overrides (Manager). The Lead, the router and the Reviewer are the owner's to "
+        "or overrides (Manager). The Lead, the router and the reviewers are the owner's to "
         "edit, in person. Running sessions keep the old instructions until they're "
         "updated." + _SCOPE,
         _IdentityUpdate,
