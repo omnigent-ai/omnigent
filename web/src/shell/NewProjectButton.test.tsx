@@ -952,26 +952,58 @@ describe("Factory during project creation", () => {
     expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
   });
 
-  it("waits for the opt-in before closing and blocks duplicate attempts", async () => {
-    let confirm!: (value: { enabled: boolean }) => void;
-    mocks.setFactoryEnabled.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          confirm = resolve;
-        }),
-    );
-    offerFactory();
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
-    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
-    expect(screen.getAllByRole("button", { name: "Close" })[0]).toBeDisabled();
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-    expect(mocks.onCreated).not.toHaveBeenCalled();
-    expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(1);
-    await act(async () => confirm({ enabled: true }));
-    expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
-  });
+  it.each(["confirmed", "rejected"])(
+    "waits for the opt-in before closing and blocks duplicate attempts (%s)",
+    async (outcome) => {
+      let confirm!: (value: { enabled: boolean }) => void;
+      let rejectSetup!: (error: Error) => void;
+      mocks.setFactoryEnabled.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            confirm = resolve;
+            rejectSetup = reject;
+          }),
+      );
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true },
+      };
+      renderButton([laptop, desktop]);
+      chooseName();
+      const runOn = screen.getByRole("combobox", { name: "Run on" });
+      expect(runOn).toHaveTextContent("Laptop");
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+      expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+      expect(screen.getAllByRole("button", { name: "Close" })[0]).toBeDisabled();
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      expect(mocks.onCreated).not.toHaveBeenCalled();
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(1);
+      fireEvent.pointerDown(runOn, { button: 0, pointerType: "mouse", ctrlKey: false });
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.queryByRole("option", { name: "Desktop" })).toBeNull();
+      expect(runOn).toHaveTextContent("Laptop");
+
+      if (outcome === "confirmed") {
+        await act(async () => confirm({ enabled: true }));
+        expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden");
+        expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+      } else {
+        await act(async () => rejectSetup(new Error("Unavailable")));
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "The project was created, but Factory setup could not be confirmed.",
+        );
+        expect(screen.getByRole("button", { name: "Retry Factory setup" })).toBeEnabled();
+        expect(mocks.onCreated).not.toHaveBeenCalled();
+        fireEvent.pointerDown(runOn, { button: 0, pointerType: "mouse", ctrlKey: false });
+        expect(screen.queryByRole("listbox")).toBeNull();
+      }
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+      expect(mocks.createProject).toHaveBeenCalledTimes(1);
+      expect(mocks.cloneRepository).not.toHaveBeenCalled();
+    },
+  );
 
   it("creates normally without a Factory request when the toggle is turned off", async () => {
     offerFactory();

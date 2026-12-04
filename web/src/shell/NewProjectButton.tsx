@@ -665,7 +665,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               <Select
                 value={runOn ?? NO_RUN_ON_TARGET}
                 // Radix opens on pointerdown without checking the fieldset's disabled state.
-                disabled={repositorySubmitting}
+                disabled={repositorySubmitting || factoryProject !== null}
                 onValueChange={(next) => {
                   runOnPicked.current = true;
                   if (next !== runOn) {
