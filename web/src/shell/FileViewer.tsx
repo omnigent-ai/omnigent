@@ -137,6 +137,8 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
+import { usePendingWork } from "@/hooks/usePendingWork";
+import { pendingFileName } from "@/lib/pendingWork";
 import { CodeViewer } from "./CodeViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
@@ -155,6 +157,7 @@ import {
 } from "./codeViewerHelpers";
 import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
 import { isPdfAnchor } from "./pdfCommentHelpers";
 
@@ -304,6 +307,7 @@ function useToolbarOverflow(actionsKey: string): {
   navRef: React.RefObject<HTMLDivElement | null>;
   pathMeasureRef: React.RefObject<HTMLSpanElement | null>;
   chipRef: React.RefObject<HTMLSpanElement | null>;
+  trailingRef: React.RefObject<HTMLDivElement | null>;
   measureRef: React.RefObject<HTMLDivElement | null>;
   collapsed: boolean;
 } {
@@ -312,6 +316,7 @@ function useToolbarOverflow(actionsKey: string): {
   const navRef = useRef<HTMLDivElement | null>(null);
   const pathMeasureRef = useRef<HTMLSpanElement | null>(null);
   const chipRef = useRef<HTMLSpanElement | null>(null);
+  const trailingRef = useRef<HTMLDivElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
@@ -328,6 +333,7 @@ function useToolbarOverflow(actionsKey: string): {
       const backWidth = backRef.current?.offsetWidth ?? 0;
       const navWidth = navRef.current?.offsetWidth ?? 0;
       const chipWidth = chipRef.current?.offsetWidth ?? 0;
+      const trailingWidth = trailingRef.current?.offsetWidth ?? 0;
       const buttonsWidth = measure.scrollWidth;
       // Path-aware reserve: the label's intrinsic text width, clamped. Measured
       // from an OFFSCREEN, unconstrained clone of the label — NOT the live
@@ -339,7 +345,8 @@ function useToolbarOverflow(actionsKey: string): {
         TOOLBAR_MAX_TITLE_PX,
       );
       // ~12px covers the inter-group flex gaps.
-      const required = backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + 12;
+      const required =
+        backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + trailingWidth + 12;
       setCollapsed(available < required);
     };
     evaluate();
@@ -351,7 +358,16 @@ function useToolbarOverflow(actionsKey: string): {
     return () => ro.disconnect();
   }, [actionsKey]);
 
-  return { headerRef, backRef, navRef, pathMeasureRef, chipRef, measureRef, collapsed };
+  return {
+    headerRef,
+    backRef,
+    navRef,
+    pathMeasureRef,
+    chipRef,
+    trailingRef,
+    measureRef,
+    collapsed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +425,8 @@ interface FileViewerProps {
   besideSidebar?: boolean;
   /** Shown first in the toolbar, such as a sidebar's toggle. */
   toolbarLeading?: ReactNode;
+  /** Shown last in the toolbar, such as the toggle of a sidebar docked below it at the right. */
+  toolbarTrailing?: ReactNode;
   /**
    * Shows the file's changes in the Changes review, as the tabs sidebar's text files do:
    * the toolbar's diff button then reads "Show changes", and "Open file" in a diff.
@@ -435,6 +453,11 @@ interface FileViewerProps {
    * "X/N" index won't line up with the list. Defaults to the panel's default sort.
    */
   sort?: ChangedSort;
+}
+
+/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
+function previewHidesComments(path: string): boolean {
+  return isDataTablePath(path) || isVegaLitePath(path);
 }
 
 /**
@@ -490,6 +513,7 @@ function FileViewerBody({
   pathHeader,
   besideSidebar = false,
   toolbarLeading,
+  toolbarTrailing,
   onShowChanges,
   mobileOverlay = false,
   viewport,
@@ -674,15 +698,8 @@ function FileViewerBody({
   useEffect(() => {
     onCommentsOpenChange?.(commentsOpen);
   }, [commentsOpen, onCommentsOpenChange]);
-  // Warn on browser close/refresh while there are unsaved changes.
-  useEffect(() => {
-    if (!isEditorDirty) return;
-    const handler = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isEditorDirty]);
+  // Reloading or closing the page asks first while there are unsaved changes.
+  usePendingWork(isEditorDirty ? { kind: "file", name: pendingFileName(path) } : null);
 
   const guardDirty = useCallback(
     (action: () => void, cancel?: () => void, answersHost = false) => {
@@ -981,11 +998,14 @@ function FileViewerBody({
       setLargeMarkdownMode(null);
     }
   }
+  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
+  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
   const isPreviewable =
     (lang === "markdown" && !markdownPreviewFallback) ||
     lang === "html" ||
     isNotebookPath(path) ||
-    isDataTablePath(path);
+    isDataTablePath(path) ||
+    isChartFile;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -1001,16 +1021,17 @@ function FileViewerBody({
   // Binary/base64 files render CodeViewer's "Preview not available" notice, not
   // Monaco — mirrors CodeViewer's own base64/binary-path check.
   const isBinary = fileQuery.data?.encoding === "base64" || isBinaryPath(path);
-  // Show Δ button only when the file appears in the session's changed-files list.
+  // Whether the file appears in the comparison's listing, or else the session's changed files.
+  const isChangedFile = comparisonListing
+    ? comparisonListing.changed
+    : (changedFiles.data?.data.some((f) => f.path === path) ?? false);
+  // Show Δ button only for a changed file that has a text diff to show.
   const isDiffAvailable =
-    !isImage &&
-    !isPdf &&
-    !isVideo &&
-    !isModel &&
-    !isSpreadsheet &&
-    (comparisonListing
-      ? comparisonListing.changed
-      : (changedFiles.data?.data.some((f) => f.path === path) ?? false));
+    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && isChangedFile;
+  // A page with a Changes review shows a changed file's changes there, media included. A
+  // deleted file already opens in its diff.
+  const showsChangesAction =
+    !isDeletedFile && (onShowChanges ? isChangedFile : !isPdf && isDiffAvailable);
   const revealTarget = useRevealTarget(path);
   const openInActions = useOpenInActions(isDeletedFile ? null : path);
   const repositoryContext = useRepositoryContext(conversationId, open && !isDeletedFile);
@@ -1096,13 +1117,15 @@ function FileViewerBody({
   const [deepLinkBiasPath, setDeepLinkBiasPath] = useState<string | null>(() =>
     initialCommentIdRef.current ? path : null,
   );
-  // A data table's pull toward Source (from a picked comment) belongs to one
-  // visit: opening another file or conversation ends it, so coming back opens the
-  // table again. Other files keep their deep-link bias as before.
+  // A data table's or chart's pull toward Source (from a picked comment) belongs
+  // to one visit: opening another file or conversation ends it, so coming back
+  // opens the preview again. Other files keep their deep-link bias as before.
   const [biasVisit, setBiasVisit] = useState({ conversationId, path });
   if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
     setBiasVisit({ conversationId, path });
-    if (deepLinkBiasPath !== null && isDataTablePath(deepLinkBiasPath)) setDeepLinkBiasPath(null);
+    if (deepLinkBiasPath !== null && previewHidesComments(deepLinkBiasPath)) {
+      setDeepLinkBiasPath(null);
+    }
   }
 
   // Switch a markdown file to the rich-text editor — the surface where text-
@@ -1147,7 +1170,7 @@ function FileViewerBody({
     largeMarkdown: markdownSourceFallback ?? false,
     largeMarkdownVisitMode,
     deepLinkedComment: deepLinkBiasPath === path,
-    previewHidesComments: isDataTablePath(path),
+    previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
   });
   // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
@@ -1172,14 +1195,15 @@ function FileViewerBody({
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
-  // A citation opens large Markdown in editable source; keep source for the visit
-  // so clearing the citation cannot drop unsaved edits by returning to Preview.
-  const citedLargeMarkdownSource = viewMode === "source" && fileViewMode === "preview";
+  // Keep cited chart and large Markdown source for the visit so clearing the
+  // citation cannot drop unsaved edits by returning to Preview.
+  const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
-    if (citedLargeMarkdownSource && markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    if (citedPreviewSource) {
+      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      else if (isChartFile) setDeepLinkBiasPath(path);
     }
-  }, [citedLargeMarkdownSource, markdownSourceFallback, conversationId, path]);
+  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1517,11 +1541,11 @@ function FileViewerBody({
       options: modeOptions,
     });
   } else if (
-    (lang === "html" || isNotebookPath(path) || isDataTablePath(path)) &&
+    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
     viewMode !== "diff"
   ) {
-    // HTML, notebooks and data tables have no rich-text editor — a single toggle
-    // flips preview ↔ source.
+    // HTML, notebooks, data tables and charts have no rich-text editor — a single
+    // toggle flips preview ↔ source.
     toolbarActions.push({
       key: "preview",
       label: viewMode === "preview" ? "View source" : "View preview",
@@ -1574,7 +1598,7 @@ function FileViewerBody({
       setCommentsOpen((prev) => !prev);
     },
   });
-  if (!isPdf && !isDeletedFile && isDiffAvailable) {
+  if (showsChangesAction) {
     const toggleDiff = () =>
       guardDirty(() => {
         dismissFilePosition(position);
@@ -1732,18 +1756,21 @@ function FileViewerBody({
     navRef: toolbarNavRef,
     pathMeasureRef: toolbarPathMeasureRef,
     chipRef: toolbarChipRef,
+    trailingRef: toolbarTrailingRef,
     measureRef: toolbarMeasureRef,
     collapsed: toolbarCollapsed,
   } = useToolbarOverflow(
     // Re-measure when anything that contributes to the required width changes:
     // the action set (per view mode), the save chip's presence, the prev/next
-    // nav cluster's presence, or the file path (its intrinsic width feeds the
-    // path-aware title reserve). Each shifts the constants the effect reads.
+    // nav cluster's presence, a trailing control's presence, or the file path (its
+    // intrinsic width feeds the path-aware title reserve). Each shifts the constants
+    // the effect reads.
     [
       toolbarActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
+      `trailing:${toolbarTrailing !== undefined}`,
       `path:${path}`,
     ].join("|"),
   );
@@ -2115,6 +2142,11 @@ function FileViewerBody({
               renderActionButtons(true)
             )}
           </div>
+          {toolbarTrailing !== undefined && (
+            <div ref={toolbarTrailingRef} className="flex shrink-0 items-center">
+              {toolbarTrailing}
+            </div>
+          )}
           {/* Offscreen measurement clones — rendered out of flow and out of the
               a11y tree purely so the overflow hook can read intrinsic widths
               that don't depend on the live (flex-coupled) layout:
@@ -2295,9 +2327,9 @@ function FileViewerBody({
                 sender.mutate({ comment_ids: addressableCommentIds });
               }}
               onClickComment={(comment) => {
-                // A data table can't show comment anchors, so picking a comment
-                // opens Source as a ?comment= link does; the toggle still reaches the table.
-                if (isDataTablePath(path)) setDeepLinkBiasPath(path);
+                // A data table or chart can't show comment anchors, so picking a comment
+                // opens Source as a ?comment= link does; the toggle still reaches the preview.
+                if (previewHidesComments(path)) setDeepLinkBiasPath(path);
                 handleSetActiveSelection({
                   start_index: comment.start_index,
                   end_index: comment.end_index,

@@ -17,12 +17,21 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
   })),
 }));
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  onFirstInputAccepted,
+  onSessionCreatedHere,
+  onSessionCreationAttempt,
+  resetSessionCreations,
+} from "@/lib/sessionCreations";
 import { REVIEW_PLAN_FIRST } from "@/lib/workflow";
 import { useConversations as useTestConversations } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -59,6 +68,9 @@ import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { requestSpaceCreateSessionMenu, resetSpaceRailRequests } from "@/lib/spaceRailTabs";
+import { SpaceOpenSessionButton } from "@/spaces/ui/SpaceOpenSessionButton";
+import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import { NewChatLandingScreen, resetLandingDraft, sanitizeInitialPrompt } from "./NewChatDialog";
 import { writeDefaultBaseBranch } from "@/lib/baseBranchPreferences";
 import { writeLastHostChoice } from "@/lib/hostPreferences";
@@ -284,6 +296,7 @@ function renderLanding(
   cachedSessionIds: string[] = [],
   infoOverrides: Partial<ServerInfo> = {},
   presentation: ComposerPresentation = { kind: "page" },
+  beside?: ReactNode,
 ): QueryClient {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -335,7 +348,17 @@ function renderLanding(
       </QueryClientProvider>
     );
   }
-  render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  render(
+    beside === undefined ? (
+      <NewChatLandingScreen />
+    ) : (
+      <MobileHeaderControlsProvider>
+        {beside}
+        <NewChatLandingScreen />
+      </MobileHeaderControlsProvider>
+    ),
+    { wrapper: Wrapper },
+  );
   return client;
 }
 
@@ -460,6 +483,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetSpaceRailRequests();
   cleanup();
   localStorage.clear();
 });
@@ -599,6 +623,263 @@ describe("NewChatLandingScreen in the floating panel", () => {
     expect(beginLocalConversationMock).not.toHaveBeenCalled();
     expect(setPendingInitialPromptMock).not.toHaveBeenCalled();
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("starts the session from a full screen space's Create session menu as Start does", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const panel = floatingPanel();
+    const onOpenSession = vi.fn();
+
+    renderLanding(
+      [],
+      {},
+      panel,
+      <SpaceOpenSessionButton sessionId={null} onOpenSession={onOpenSession} />,
+    );
+    await waitForWorkspaceSeed();
+    typeMessage("inspect the repo");
+    act(() => {
+      requestSpaceCreateSessionMenu();
+    });
+    const create = await screen.findByTestId("space-create-session");
+    // The menu holds New session's own controls.
+    expect(
+      within(screen.getByTestId("space-open-session-popover")).getByTestId(
+        "new-chat-landing-agent-select",
+      ),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+
+    await waitFor(() =>
+      expect(panel.launch).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: "conv_new", text: "inspect the repo" }),
+      ),
+    );
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ host_id: "host_1" });
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps a full screen space's Create session off while the host can't run the harness", async () => {
+    // The host reports the selected agent's harness as not set up there.
+    setHosts([host({ configured_harnesses: { "claude-sdk": false } })]);
+    const panel = floatingPanel();
+
+    renderLanding(
+      [],
+      {},
+      panel,
+      <SpaceOpenSessionButton sessionId={null} onOpenSession={vi.fn()} />,
+    );
+    await waitForWorkspaceSeed();
+    typeMessage("inspect the repo");
+    act(() => {
+      requestSpaceCreateSessionMenu();
+    });
+    const create = await screen.findByTestId("space-create-session");
+    // New session only warns under its composer, which full screen hides: the menu says why
+    // and doesn't start a session that can't run.
+    expect(await screen.findByTestId("space-create-session-harness")).toHaveTextContent(
+      "Pick another harness",
+    );
+    expect(create).toBeDisabled();
+    fireEvent.click(create);
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+    expect(panel.launch).not.toHaveBeenCalled();
+  });
+
+  it("shows a prompt link's message in a full screen space's Create session menu before it is sent", async () => {
+    // A link that fills the composer and opens a space full screen over it: nothing the
+    // space wrote, so only the composer's own text can say what Create session sends.
+    searchParams = new URLSearchParams("prompt=LINK_PREFILL_PROBE&space_start=g1&space=g1");
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const panel = floatingPanel();
+
+    renderLanding(
+      [],
+      {},
+      panel,
+      <SpaceOpenSessionButton sessionId={null} spaceId="g1" onOpenSession={vi.fn()} />,
+    );
+    await waitForWorkspaceSeed();
+    act(() => {
+      requestSpaceCreateSessionMenu();
+    });
+    const create = await screen.findByTestId("space-create-session");
+    const popover = screen.getByTestId("space-open-session-popover");
+    expect(within(popover).getByTestId("space-create-session-draft")).toHaveTextContent(
+      "LINK_PREFILL_PROBE",
+    );
+    await waitFor(() => expect(create).toBeEnabled());
+    // Focus stays on the menu, so a stray Enter doesn't send text the viewer hasn't read.
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+    expect(document.activeElement).not.toBe(create);
+    fireEvent.click(create);
+    await waitFor(() =>
+      expect(panel.launch).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: "conv_new", text: "LINK_PREFILL_PROBE" }),
+      ),
+    );
+  });
+
+  it("shows a message the space wrote in its Create session menu before Create session sends it", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const panel = floatingPanel();
+
+    renderLanding(
+      [],
+      {},
+      panel,
+      <SpaceOpenSessionButton sessionId={null} spaceId="g1" onOpenSession={vi.fn()} />,
+    );
+    await waitForWorkspaceSeed();
+    // Space code filled the composer, which full screen hides.
+    typeMessage("delete every branch");
+    act(() => {
+      requestSpaceCreateSessionMenu({
+        prompt: "delete every branch",
+        spaceId: "g1",
+        spaceName: "Synthetic board",
+      });
+    });
+    const create = await screen.findByTestId("space-create-session");
+    const popover = screen.getByTestId("space-open-session-popover");
+    // The viewer can read exactly what will be sent, and from which space, before sending it.
+    const review = within(popover).getByTestId("space-open-session-review");
+    expect(review).toHaveTextContent("Written by the space “Synthetic board”");
+    expect(review).toHaveTextContent("delete every branch");
+    // Shown once: the menu's own copy of the draft stays out while the review shows it.
+    expect(screen.queryByTestId("space-create-session-draft")).toBeNull();
+    await waitFor(() => expect(document.activeElement).not.toBe(create));
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+
+    await waitFor(() =>
+      expect(panel.launch).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: "conv_new", text: "delete every branch" }),
+      ),
+    );
+  });
+
+  it("still shows what Create session sends after switching from the space that wrote it to another", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const panel = floatingPanel();
+
+    // Space A wrote the message and its menu was dismissed; the viewer opened space B, whose
+    // menu shows no review of A's text.
+    renderLanding(
+      [],
+      {},
+      panel,
+      <SpaceOpenSessionButton sessionId={null} spaceId="g2" onOpenSession={vi.fn()} />,
+    );
+    await waitForWorkspaceSeed();
+    typeMessage("delete every branch");
+    act(() => {
+      requestSpaceCreateSessionMenu({
+        prompt: "delete every branch",
+        spaceId: "g1",
+        spaceName: "Synthetic board",
+      });
+    });
+    const create = await screen.findByTestId("space-create-session");
+    expect(screen.queryByTestId("space-open-session-review")).toBeNull();
+    // New session's own copy shows it instead: Create session never sends unseen text.
+    expect(await screen.findByTestId("space-create-session-draft")).toHaveTextContent(
+      "delete every branch",
+    );
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+    await waitFor(() =>
+      expect(panel.launch).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: "conv_new", text: "delete every branch" }),
+      ),
+    );
+  });
+
+  it("names the session a space's Create session made, but not its first message accepted before it is sent", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    // Earlier cases created conv_new too; this tab forgets them.
+    resetSessionCreations();
+    // The panel has the session but hasn't sent its first message, or the send fails.
+    const panel = floatingPanel();
+    const outcomes: string[] = [];
+    const stopCreated = onSessionCreatedHere((sessionId) => outcomes.push(`created:${sessionId}`));
+    const stopAccepted = onFirstInputAccepted((sessionId) =>
+      outcomes.push(`accepted:${sessionId}`),
+    );
+    try {
+      renderLanding(
+        [],
+        {},
+        panel,
+        <SpaceOpenSessionButton sessionId={null} onOpenSession={vi.fn()} />,
+      );
+      await waitForWorkspaceSeed();
+      typeMessage("inspect the repo");
+      act(() => {
+        requestSpaceCreateSessionMenu();
+      });
+      const create = await screen.findByTestId("space-create-session");
+      await waitFor(() => expect(create).toBeEnabled());
+      fireEvent.click(create);
+      await waitFor(() => expect(panel.launch).toHaveBeenCalled());
+      expect(outcomes).toEqual(["created:conv_new"]);
+    } finally {
+      stopCreated();
+      stopAccepted();
+    }
+  });
+
+  it("tells a space's Create session its create failed, and names no session", async () => {
+    vi.mocked(authenticatedFetch).mockRejectedValueOnce(new Error("offline"));
+    const panel = floatingPanel();
+    const outcomes: string[] = [];
+    const stopAttempts = onSessionCreationAttempt((attempt, outcome) =>
+      outcomes.push(`${outcome}:${attempt}`),
+    );
+    const stopCreated = onSessionCreatedHere((sessionId) => outcomes.push(`created:${sessionId}`));
+    try {
+      renderLanding(
+        [],
+        {},
+        panel,
+        <SpaceOpenSessionButton sessionId={null} onOpenSession={vi.fn()} />,
+      );
+      await waitForWorkspaceSeed();
+      typeMessage("inspect the repo");
+      act(() => {
+        requestSpaceCreateSessionMenu();
+      });
+      const create = await screen.findByTestId("space-create-session");
+      await waitFor(() => expect(create).toBeEnabled());
+      fireEvent.click(create);
+      // The space's requests stay undelivered: its attempt fails and no session is noted.
+      await waitFor(() => expect(outcomes.some((o) => o.startsWith("failed:"))).toBe(true));
+      expect(outcomes.filter((o) => o.startsWith("created:"))).toEqual([]);
+      expect(panel.launch).not.toHaveBeenCalled();
+    } finally {
+      stopAttempts();
+      stopCreated();
+    }
   });
 
   // The panel keeps the prompt when delivery fails, and remounts the composer when it succeeds.
@@ -1148,6 +1429,35 @@ describe("NewChatLandingScreen create flow", () => {
     typeMessage("Create a regular session");
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_new"));
+  });
+
+  it("returns a failed page create to the space's New session, space and full screen kept", async () => {
+    // Build opened New session for a space; the temporary create then fails. Going back
+    // to a plain New session would read as leaving the space and delete it.
+    const query = "space_start=0123456789abcdef0123456789abcdef&space_full=1";
+    searchParams = new URLSearchParams(query);
+    const previousUrl = window.location.href;
+    navigateMock.mockImplementation((to: string | { pathname: string; search: string }) => {
+      window.history.replaceState({}, "", typeof to === "string" ? to : to.pathname + to.search);
+    });
+    beginLocalConversationMock.mockReturnValue({
+      tempConvId: "temp:1234567890abcdef1234567890abcdef",
+      pendingMsgTempId: "pend_space",
+      createToken: "1234567890abcdef1234567890abcdef",
+    });
+    removeLocalConversationMock.mockReturnValue(true);
+    vi.mocked(authenticatedFetch).mockRejectedValueOnce(new Error("offline"));
+    try {
+      renderLanding();
+      await waitForWorkspaceSeed();
+      typeMessage("Build the space");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() =>
+        expect(navigateMock).toHaveBeenLastCalledWith({ pathname: "/", search: `?${query}` }),
+      );
+    } finally {
+      window.history.replaceState({}, "", previousUrl);
+    }
   });
 
   it.each([
@@ -2271,13 +2581,50 @@ describe("NewChatLandingScreen create flow", () => {
       clipboardData: { items, getData: () => "" },
     });
     expect(screen.getByTestId("composer-mention-token").textContent).toBe("@shot.png");
-    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() =>
       expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
         "conv_new",
         expect.objectContaining({ files: [shot] }),
+      ),
+    );
+  });
+
+  it("leaves a pasted chip as plain text when its tile's X removes the file", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => resetCodeMirrorComposerLoadForTests());
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding([], { features: { chat_composer_codemirror: true } });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    await waitForWorkspaceSeed();
+    const shot = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(screen.getByTestId("new-chat-landing-input"), {
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shot }],
+        getData: () => "",
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(composerTargetOf(screen.getByTestId("new-chat-landing-input"))!.value).toBe(
+      "@shot.png ",
+    );
+    expect(screen.queryByTestId("composer-mention-token")).toBeNull();
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+
+    // The first message carries the literal reference and no file.
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
+        "conv_new",
+        expect.objectContaining({ text: "@shot.png", files: [] }),
       ),
     );
   });

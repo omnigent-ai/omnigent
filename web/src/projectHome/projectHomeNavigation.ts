@@ -10,6 +10,14 @@ export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;
 }
 
+/** The project home's query parameter naming the ticket in its side panel. */
+export const PROJECT_PANEL_TICKET_PARAM = "ticket";
+
+/** A relative link that opens a ticket in a Factory project home's side panel. */
+export function projectTicketPanelSearch(ticketId: string): string {
+  return `?${new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId })}`;
+}
+
 /** The project a `…/projects/<name>` pathname opens, under any mount path; null elsewhere. */
 export function projectNameFromHomePath(pathname: string): string | null {
   const match = /\/projects\/([^/]+)\/?$/.exec(pathname);

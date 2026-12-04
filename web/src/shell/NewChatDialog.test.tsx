@@ -36,9 +36,12 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useConversations as useTestConversations } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 import { useSkills } from "@/hooks/useSkills";
 
@@ -90,6 +93,7 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
+import { newSessionHoldsSpaceDraft } from "./landingDrafts";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -1447,6 +1451,12 @@ function LandingNavigationProbe() {
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
       </button>
+      <button
+        type="button"
+        onClick={() => navigate("?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B")}
+      >
+        Open a prompt link that adds to the message
+      </button>
     </>
   );
 }
@@ -1639,6 +1649,67 @@ describe("prompt URL handoff", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
   });
+
+  it("adds a link's added text after the message the viewer edited, or takes its prompt when empty", () => {
+    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+A");
+    const input = () => screen.getByTestId("new-chat-landing-input");
+    // The viewer removed the first quote and wrote their own words.
+    fireEvent.change(input(), { target: { value: "Start note\n\nMy comment" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\nMy comment\n\n> Card B");
+    expect(screen.getByTestId("landing-location")).not.toHaveTextContent("prompt_append");
+
+    fireEvent.change(input(), { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(input()).toHaveValue("Start note\n\n> Card B");
+  });
+
+  it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
+    renderLanding({}, "/?prompt=Start+note&space_start=app-1");
+    // Right away, before any edit: a second Reply then adds to this draft.
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open a prompt link that adds to the message" }),
+    );
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Start note\n\nMy comment" },
+    });
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    expect(newSessionHoldsSpaceDraft("app-2")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(false);
+  });
+
+  it.each([
+    ["with nothing here before", null, "Start note\n\n> Card B"],
+    ["after a parked draft", "My edited message", "My edited message\n\n> Card B"],
+  ])(
+    "adds a fresh mount's added text once under React's development replay, %s",
+    (_case, parkedText, expected) => {
+      if (parkedText !== null) {
+        const parked = renderLanding();
+        fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+          target: { value: parkedText },
+        });
+        parked.unmount();
+      }
+      renderLanding(
+        {},
+        "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B",
+        undefined,
+        true,
+      );
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(expected);
+    },
+  );
 
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
     const first = renderLanding();
@@ -4025,7 +4096,7 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-input")).not.toHaveClass("min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("md:min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass(
-      "max-h-[180px]",
+      "max-h-[min(180px,var(--composer-editor-max-height,180px))]",
       "overflow-y-auto",
       "p-0",
       "text-ui",
@@ -9983,13 +10054,13 @@ describe("NewChatLandingScreen attachments", () => {
   // the user never wanted.
   it("rejects an unsupported attachment instead of attaching it", () => {
     renderLanding();
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-attachment-error").textContent).toContain(
-      "archives, office documents, databases, and MP4 videos are supported",
+      "archives, office documents, databases, and MP4, MOV, and WebM videos are supported",
     );
   });
 
@@ -10016,12 +10087,12 @@ describe("NewChatLandingScreen attachments", () => {
     renderLanding();
     const composer = screen.getByTestId("new-chat-landing-composer");
     const ok = new File(["hello"], "notes.txt", { type: "text/plain" });
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.drop(composer, { dataTransfer: fileDrag([ok, clip]) });
     expect(screen.getByText("notes.txt")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-attachment-error").textContent).toContain(
-      "clip.webm",
+      "clip.avi",
     );
     // Removing the accepted chip clears the stale rejection notice too.
     fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
@@ -10033,7 +10104,7 @@ describe("NewChatLandingScreen attachments", () => {
     // nothing else clears the notice. Left sticky it reads as a blocker on a
     // composer that can actually be submitted.
     renderLanding();
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
@@ -10122,7 +10193,7 @@ describe("NewChatLandingScreen attachments", () => {
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [ok] },
     });
-    const clip = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const clip = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
       target: { files: [clip] },
     });
@@ -10139,7 +10210,7 @@ describe("NewChatLandingScreen attachments", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-error")).toBeTruthy());
     expect(screen.getByText("notes.txt")).toBeTruthy();
     expect(screen.getByTestId("new-chat-landing-attachment-error")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
   });
 });
 
@@ -10567,6 +10638,16 @@ describe("NewChatLandingScreen @-file-mention", () => {
       expect(input()).toHaveValue("Ask @Plan");
       // The replacement's "@Plan" is literal text, not the parked session.
       expect(await sentText()).toBe("Ask @Plan");
+    });
+
+    it("keeps the parked draft's tags when a link adds text after it on mount", async () => {
+      const parked = renderLanding();
+      tagPlan();
+      parked.unmount();
+      renderLanding({}, "/?prompt=Start+note&prompt_append=%3E+Card+B");
+      expect(input()).toHaveValue("Read @Plan\n\n> Card B");
+      expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Plan");
+      expect(await sentText()).toMatch(/^Read \[Session: "Plan" id=s_parked subagent=no\]/);
     });
 
     it("drops the tags when a prompt link replaces the text while mounted", async () => {

@@ -169,14 +169,10 @@ def test_right_panel_terminals_and_file_viewer(
         ).to_have_count(0)
         # Closing the tab kills the terminal; once the runner reads the shell idle
         # at its prompt, its "x" closes it without asking and the xterm unmounts.
-        # It was the last open tab, so the rail hides; reopen it for the Files steps.
+        # The rail stays open on its page for the Files steps below.
         wait_until_shells_read(base_url, session_id, ["idle"])
         rail.get_by_role("button", name="Close zsh · main", exact=True).click()
         expect(terminal_view).to_have_count(0, timeout=30_000)
-        # The tab leaves, and the rail hides, once the kill returns; wait for that
-        # before reopening it.
-        expect(page.get_by_role("button", name="Expand right panel")).to_be_visible(timeout=30_000)
-        open_right_rail(page)
 
         # Switch to the Files tab and open the seeded file. The
         # changed-file row renders two buttons carrying the filename: the

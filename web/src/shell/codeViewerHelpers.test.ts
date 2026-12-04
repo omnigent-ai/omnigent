@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import {
   MAX_PREVIEW_MARKDOWN_BYTES,
   MAX_RICH_MARKDOWN_BYTES,
+  createLruCache,
   isMarkdownTooLargeForPreview,
   isMarkdownTooLargeForRichView,
   resolveFileViewMode,
@@ -1071,6 +1072,47 @@ describe("hasRawHtmlNode", () => {
     [{ type: "root" }, false],
   ])("detects raw HTML in case %#", (tree, expected) => {
     expect(hasRawHtmlNode(tree)).toBe(expected);
+  });
+});
+
+describe("createLruCache", () => {
+  function setup(maxEntries: number, maxSize: number) {
+    const built: string[] = [];
+    const cache = createLruCache<string>(maxEntries, maxSize);
+    return {
+      built,
+      get: (key: string) =>
+        cache(key, () => {
+          built.push(key);
+          return key;
+        }),
+    };
+  }
+
+  it("evicts the least recently used entry past the entry cap", () => {
+    const { built, get } = setup(2, 100);
+    ["a", "b", "a", "c", "a", "c"].forEach(get);
+    expect(built).toEqual(["a", "b", "c"]);
+    get("b");
+    expect(built).toEqual(["a", "b", "c", "b"]);
+  });
+
+  it("keeps total key length within the size cap, and builds oversized or failing keys uncached", () => {
+    const { built, get } = setup(10, 10);
+    ["aaaaaa", "bbbbbb", "bbbbbb", "aaaaaa"].forEach(get);
+    expect(built).toEqual(["aaaaaa", "bbbbbb", "aaaaaa"]);
+    get("x".repeat(11));
+    get("x".repeat(11));
+    get("aaaaaa");
+    expect(built).toHaveLength(5);
+    const cache = createLruCache<string>(2, 10);
+    expect(() =>
+      cache("k", () => {
+        throw new Error("boom");
+      }),
+    ).toThrow("boom");
+    expect(cache("k", () => "built")).toBe("built");
+    expect(cache("k", () => "again")).toBe("built");
   });
 });
 

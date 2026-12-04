@@ -77,18 +77,24 @@ def is_mac(page: Page) -> bool:
 
 
 def open_workspace(
-    page: Page, base_url: str, session_id: str, *, quick_pick: bool = False
+    page: Page,
+    base_url: str,
+    session_id: str,
+    *,
+    quick_pick: bool = False,
+    viewport: Mapping[str, int] = _DESKTOP,
 ) -> Locator:
     """Open the session with ``workspace_sidebar_v2`` on; returns its Workspace sidebar.
 
-    ``quick_pick`` also turns on the QuickPick ⌘K palette, for journeys that run its settings.
+    ``quick_pick`` also turns on the QuickPick ⌘K palette, for journeys that run its settings;
+    ``viewport`` is the window it opens in, which sets the rail's default width.
     """
     if quick_pick:
         enable_quick_pick_palette(page, "workspace_sidebar_v2")
         _start_with_no_pinned_pages(page)
     else:
         _set_flag(page, True)
-    page.set_viewport_size(_DESKTOP)
+    page.set_viewport_size(dict(viewport))  # type: ignore[arg-type]
     page.goto(f"{base_url}/c/{session_id}")
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")

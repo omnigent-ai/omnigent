@@ -1011,19 +1011,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str

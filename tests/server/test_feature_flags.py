@@ -14,6 +14,7 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
+    factory_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -39,6 +40,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -52,15 +54,18 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_content_search": True,
         "grid_sessions_display_ui": True,
         "automations_v2": True,
+        "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
+        "spaces": False,
         "session_orchestration": True,
         "sibling_sessions": True,
         "codex_plan_at_launch": True,
@@ -71,6 +76,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "factory": False,
     }
 
 
@@ -95,6 +101,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -122,6 +129,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -144,6 +152,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -166,11 +175,20 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
 
-@pytest.mark.parametrize("override", ["custom_agents_settings_ui", "-custom_agents_settings_ui"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        "custom_agents_settings_ui",
+        "-custom_agents_settings_ui",
+        "gadgets",
+        "-gadgets",
+    ],
+)
 def test_retired_feature_is_ignored_with_warning(
     override: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -179,6 +197,13 @@ def test_retired_feature_is_ignored_with_warning(
 
     assert flags == resolve_feature_flags({FEATURES_ENV_VAR: "usage_page"})
     assert f"{override} has been retired" in caplog.text
+
+
+def test_retired_gadgets_flag_never_touches_spaces() -> None:
+    """The retired name's ``-gadgets`` kill switch doesn't disable ``spaces``."""
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "spaces,-gadgets"})
+
+    assert flags.enabled(Feature.SPACES)
 
 
 def test_removed_harness_install_variable_fails_with_migration_hint() -> None:
@@ -212,6 +237,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -272,24 +298,30 @@ def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
+    ("override", "enabled", "intent", "page_sees_equal"),
     [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC),
-        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF),
-        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF),
-        ("floating_panes", True, FeatureIntent.ON),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF),
+        ("", False, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
+        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
+        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
+        ("floating_panes", True, FeatureIntent.ON, False),
+        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
+        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
+        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
     ],
 )
 def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
-    override: str, enabled: bool, intent: FeatureIntent
+    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
 ) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
 
     assert flags.enabled(Feature.FLOATING_PANES) is enabled
     assert flags.frontend_dict()["floating_panes"] is enabled
     assert flags.intent(Feature.FLOATING_PANES) is intent
+    # The page sees only resolved values: equal ones take a device's sidebar override, an
+    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
+    page = flags.frontend_dict()
+    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
 
 
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
@@ -401,6 +433,24 @@ def test_release_flags_have_lifecycle_metadata_and_expected_defaults() -> None:
     assert FeatureFlags().enabled_features == frozenset()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unknown_identity_flags_only_skip_provably_disabled_snapshots(enabled: bool) -> None:
+    snapshot = FeatureFlags(frozenset({Feature.FACTORY}) if enabled else frozenset())
+    assert snapshot.may_be_enabled(Feature.FACTORY) is enabled
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return enabled and user_id == "owner@example.test"
+
+    class AmbientFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return enabled
+
+    assert OwnerFlags().may_be_enabled(Feature.FACTORY)
+    assert not OwnerFlags().enabled_for(Feature.FACTORY, None)
+    assert AmbientFlags().may_be_enabled(Feature.FACTORY)
+
+
 @pytest.mark.parametrize("master", [False, True, lambda: False, lambda: True])
 @pytest.mark.parametrize(
     "claude,codex", [(False, False), (True, False), (False, True), (True, True)]
@@ -444,3 +494,33 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_factory_is_off_by_default_and_frontend_visible() -> None:
+    flags = resolve_feature_flags({})
+
+    assert not flags.enabled(Feature.FACTORY)
+    assert not factory_enabled(flags)
+    assert flags.frontend_dict()["factory"] is False
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [("factory", True), ("factory,-factory", False), ("-factory", False)],
+)
+def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.FACTORY) is enabled
+    assert factory_enabled(flags) is enabled
+    assert flags.frontend_dict()["factory"] is enabled
+
+
+def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+    class Failing(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            raise RuntimeError("rollout service unavailable")
+
+    with caplog.at_level(logging.WARNING):
+        assert not factory_enabled(Failing())
+    assert "factory gate failed" in caplog.text

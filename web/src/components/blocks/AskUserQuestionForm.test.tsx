@@ -32,18 +32,25 @@ import { AskUserQuestionForm } from "./AskUserQuestionForm";
 const sessionList = vi.hoisted(() => ({ loaded: [] as unknown[] }));
 vi.mock("@/hooks/useSidebarData", async (importOriginal) => {
   // Like the app's context, the same value until the loaded list changes.
-  let cached: { list: unknown[]; value: object } | null = null;
+  let cached: {
+    list: unknown[];
+    value: { pages: { data: unknown[] }[]; pageParams: unknown[] };
+  } | null = null;
+  const useOptionalLoadedConversations = () => {
+    if (cached?.list !== sessionList.loaded) {
+      cached = {
+        list: sessionList.loaded,
+        value: { pages: [{ data: sessionList.loaded }], pageParams: [undefined] },
+      };
+    }
+    return cached.value;
+  };
   return {
     ...(await importOriginal<typeof UseSidebarDataModule>()),
-    useOptionalLoadedConversations: () => {
-      if (cached?.list !== sessionList.loaded) {
-        cached = {
-          list: sessionList.loaded,
-          value: { pages: [{ data: sessionList.loaded }], pageParams: [undefined] },
-        };
-      }
-      return cached.value;
-    },
+    useOptionalLoadedConversations,
+    ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+      useOptionalLoadedConversations,
+    ),
   };
 });
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
@@ -175,6 +182,41 @@ function stubMedia(matches: (query: string) => boolean) {
     matches: matches(query),
   }));
 }
+
+describe("AskUserQuestionForm — two copies of one question", () => {
+  it("keeps each copy's choice its own, so a label picks in the copy it belongs to", () => {
+    // The same prompt shows in the chat and in a space's answer popover at once.
+    const first = vi.fn();
+    const second = vi.fn();
+    const copy = (onSubmit: () => void, testId: string) => (
+      <div data-testid={testId}>
+        <AskUserQuestionForm
+          elicitationId="elic_shared"
+          questions={[framework]}
+          onSubmit={onSubmit}
+          onReject={vi.fn()}
+          keyboardActive={false}
+        />
+      </div>
+    );
+    render(
+      <>
+        {copy(first, "chat-copy")}
+        {copy(second, "popover-copy")}
+      </>,
+    );
+    const chat = within(screen.getByTestId("chat-copy"));
+    const popover = within(screen.getByTestId("popover-copy"));
+
+    fireEvent.click(popover.getByText("Vue"));
+    fireEvent.click(popover.getByTestId("ask-user-question-submit"));
+
+    expect(second).toHaveBeenCalledWith({ framework: "Vue" });
+    expect(first).not.toHaveBeenCalled();
+    expect(chat.getByLabelText("React")).toBeChecked();
+    expect(chat.getByLabelText("Vue")).not.toBeChecked();
+  });
+});
 
 describe("AskUserQuestionForm — Enter", () => {
   it("advances to the next question while answers are missing", () => {
