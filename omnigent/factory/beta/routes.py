@@ -4,9 +4,9 @@ A feature adds a function to :data:`ROUTES` that adds its routes to the beta
 router. Each route takes its caller from :meth:`BetaGate.project` as a dependency,
 which answers 404, as if Factory weren't there, until Factory is on for the caller
 and the project and the caller can open the project. The router maps the store's
-refusals and never retries one: a cap gives 409 naming the limit, and a rate limit
-gives 429 with ``Retry-After``. The routes are kept out of the public API reference
-while Factory is in beta.
+refusals and never retries one: a cap gives 409 naming the limit, a rate limit
+gives 429 with ``Retry-After``, and a cipher that can't be reached right now gives
+503. The routes are kept out of the public API reference while Factory is in beta.
 """
 
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
@@ -18,7 +18,9 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from sqlalchemy.exc import StatementError
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.memory import (
@@ -33,6 +35,8 @@ from omnigent.factory.beta.store import (
     BetaRateLimitError,
     BetaRevisionConflictError,
     BetaStoreError,
+    BetaUnreadableCounterError,
+    cipher_unavailable,
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
@@ -151,7 +155,16 @@ class BetaRoute(APIRoute):
                     f"Try again in {retry_after}s",
                     **{"Retry-After": retry_after},
                 )
-            except BetaStoreError as exc:
+            except (BetaStoreError, EnvelopeCipherUnavailableError, StatementError) as exc:
+                if cipher_unavailable(exc):
+                    # Let the application build its existing storage-outage response.
+                    underlying = exc.orig if isinstance(exc, StatementError) else exc
+                    if isinstance(underlying, BetaUnreadableCounterError):
+                        underlying = underlying.__cause__
+                    assert isinstance(underlying, EnvelopeCipherUnavailableError)
+                    raise underlying from None
+                if not isinstance(exc, BetaStoreError):
+                    raise
                 raise OmnigentError(
                     "The beta request could not be completed", code=ErrorCode.INVALID_INPUT
                 ) from exc
@@ -238,10 +251,12 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     from omnigent.factory.beta.cost import add_routes as add_cost_routes
     from omnigent.factory.beta.kpis import add_routes as add_kpi_routes
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
+    from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
     add_mandate_routes(router, gate)
+    add_slack_link_routes(router, gate)
     add_cost_routes(router, gate)
     add_kpi_routes(router, gate)
     for add_routes in ROUTES:

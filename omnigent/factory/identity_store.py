@@ -430,7 +430,12 @@ def delete_project_identities_batch(session: Session, project_id: str) -> int:
     )
     if ids:
         session.execute(
-            delete(SqlProjectIdentity).where(
+            delete(SqlProjectIdentity)
+            .prefix_with(
+                "/* queryName=omnigent.factory.identity_store.delete_project_identities */",
+                dialect="mysql",
+            )
+            .where(
                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                 SqlProjectIdentity.project_id == project_id,
                 SqlProjectIdentity.id.in_(ids),

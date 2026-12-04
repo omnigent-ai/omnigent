@@ -39,6 +39,9 @@ _PERMISSION_TITLE = "Push the release branch"
 _FORMAT_QUESTION = "Which format should the export use?"
 _FLAG_QUESTION = "Ship it behind a flag?"
 _UI_MS = 20_000
+# A re-asked question must reach the space within a few stream ticks. Keep this bound below
+# the minute-long list reconciliation, so a pass means the stream delivered the re-asked question.
+_REASK_SHOW_TIMEOUT_MS = 15_000
 # Set to a directory to save the task-row screenshot.
 _SHOTS = os.environ.get("SPACE_TEMPLATE_SHOTS")
 
@@ -126,7 +129,7 @@ def _create_where_was_i(page: Page, base: str) -> str:
     return str(space_id())
 
 
-def _write_scan(base: str, space_id: str, value: dict) -> None:
+def _write_scan(base: str, space_id: str, value: dict, operation_id: str = "seedscan0001") -> None:
     """Write a scan result to the radar record, as the space's session would."""
 
     def published() -> str | None:
@@ -145,7 +148,7 @@ def _write_scan(base: str, space_id: str, value: dict) -> None:
                 "collection": "radar",
                 "id": "current",
                 "value": value,
-                "operation_id": "seedscan0001",
+                "operation_id": operation_id,
             },
         },
         timeout=10.0,
@@ -153,7 +156,13 @@ def _write_scan(base: str, space_id: str, value: dict) -> None:
     assert resp.status_code == 200, resp.text
 
 
-def _seed_scan(base: str, space_id: str, question_id: str, permission_id: str) -> None:
+def _seed_scan(
+    base: str,
+    space_id: str,
+    question_id: str,
+    permission_id: str,
+    operation_id: str = "seedscan0001",
+) -> None:
     """Write the scan result the space's session would write, naming both sessions."""
     value = {
         "scanned_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -185,7 +194,7 @@ def _seed_scan(base: str, space_id: str, question_id: str, permission_id: str) -
             },
         ],
     }
-    _write_scan(base, space_id, value)
+    _write_scan(base, space_id, value, operation_id)
 
 
 def _when_armed(popover) -> None:
@@ -335,3 +344,56 @@ def test_task_row_answers_a_waiting_session_without_a_why_note(
     assert verdict["behavior"] == "allow", verdict
     assert verdict["updatedInput"]["answers"] == {_FORMAT_QUESTION: "Parquet"}, verdict
     expect(answer).to_have_count(0, timeout=10_000)
+
+
+@pytest.mark.timeout(400)
+def test_space_card_follows_a_question_asked_again_within_one_tick(
+    page: Page, spaces_server: str
+) -> None:
+    """A question answered from the space, then asked again at once: the space offers the new one.
+
+    The session's count reads 1 before the answer and 1 after the re-ask, so the space's
+    card has to be keyed on the pending revision. Otherwise the card keeps the answered
+    question, or offers nothing for the new one until the minute-long reconcile.
+    """
+    base = spaces_server
+    question_id = _session(base)
+    other_id = _session(base)
+    space_id = _create_where_was_i(page, base)
+    _seed_scan(base, space_id, question_id, other_id, operation_id="seedscan0002")
+    page.goto(f"{base}/space/{space_id}")
+    # The space document sits inside the host document that carries its frame policy.
+    frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
+    expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
+
+    frame.get_by_role("button", name="Show live status").click()
+    page.get_by_role("button", name="Allow", exact=True).click()
+    expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
+
+    question, question_sink = _park(base, question_id, _question(_FORMAT_QUESTION, "call_q1"))
+    card = _card(frame, _QUESTION_TITLE)
+    expect(card.get_by_role("button", name="Answer")).to_be_visible(timeout=_UI_MS)
+    card.get_by_role("button", name="Answer").click()
+    popover = page.locator(_POPOVER)
+    form = popover.locator(_FORM)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)
+    _when_armed(popover)
+    form.get_by_role("radio", name="Parquet").check()
+    _when_armed(popover)
+    form.locator(_SUBMIT).click()
+    first = _answered(question, question_sink)["hookSpecificOutput"]["decision"]
+    assert first["behavior"] == "allow", first
+
+    # Ask again at once: no settle, so the drain and the new prompt share one stream tick.
+    again, again_sink = _park(base, question_id, _question(_FLAG_QUESTION, "call_q2"))
+    expect(card.get_by_role("button", name="Answer")).to_be_visible(timeout=_REASK_SHOW_TIMEOUT_MS)
+    card.get_by_role("button", name="Answer").click()
+    expect(form.get_by_text(_FLAG_QUESTION)).to_be_visible(timeout=_UI_MS)
+    expect(form.get_by_text(_FORMAT_QUESTION)).to_have_count(0)
+    _when_armed(popover)
+    form.get_by_role("radio", name="CSV").check()
+    _when_armed(popover)
+    form.locator(_SUBMIT).click()
+    verdict = _answered(again, again_sink)["hookSpecificOutput"]["decision"]
+    assert verdict["behavior"] == "allow", verdict
+    assert verdict["updatedInput"]["answers"] == {_FLAG_QUESTION: "CSV"}, verdict

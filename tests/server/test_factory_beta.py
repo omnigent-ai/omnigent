@@ -22,9 +22,11 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import APIRouter, Depends, FastAPI, Request
+from sqlalchemy.exc import StatementError
 
 import omnigent
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import hooks, kinds, routes, tools, workers
 from omnigent.factory.beta.cost import total_key
@@ -43,6 +45,7 @@ from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
+    BetaUnreadableCounterError,
     day_of,
 )
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall, BetaToolProvider
@@ -205,6 +208,30 @@ async def test_store_refusals_map_to_409_and_429_and_are_never_retried(
         assert response.status_code == status
         assert response.json()["error"]["message"] == message
         assert "private details" not in response.text
+
+    unavailable = EnvelopeCipherUnavailableError("private details")
+    counter = BetaUnreadableCounterError(0, project)
+    counter.__cause__ = unavailable
+    failures = [
+        unavailable,
+        StatementError("cipher failure", None, None, unavailable),
+        counter,
+        StatementError("counter failure", None, None, counter),
+    ]
+    cipher_attempts = []
+    for error in failures:
+
+        def refuse_cipher(*_args: Any, failure: Exception = error) -> None:
+            cipher_attempts.append(failure)
+            raise failure
+
+        monkeypatch.setattr(app.state.factory.beta, "put_doc", refuse_cipher)
+        response = await client.put(f"{url}/k1")
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "storage_unavailable"
+        assert response.headers["Retry-After"] == "1"
+        assert "private details" not in response.text
+    assert cipher_attempts == failures
 
 
 @pytest.mark.asyncio
