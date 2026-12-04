@@ -25,6 +25,7 @@ const FORWARD: PortForwardState = {
 function installBridge(
   forwards: PortForwardState[] = [FORWARD],
   trusted: { server_url: string; host_id: string }[] = [],
+  discovered: number[] | null = [3000, 5173],
 ) {
   const bridge = {
     kind: "electron",
@@ -55,6 +56,11 @@ function installBridge(
       list: vi.fn().mockResolvedValue({ ok: true, forwards }),
       stopForSession: vi.fn(),
       onChanged: vi.fn().mockReturnValue(() => {}),
+      ...(discovered === null
+        ? {}
+        : {
+            listListeningPorts: vi.fn().mockResolvedValue({ ok: true, ports: discovered }),
+          }),
     },
   };
   (window as unknown as Record<string, unknown>).omnigentDesktop = bridge;
@@ -136,6 +142,43 @@ describe("PortForwardPanel", () => {
     await screen.findByText(/127\.0\.0\.1:3000/);
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
     expect(onOpenUrl).toHaveBeenCalledWith("http://127.0.0.1:3000");
+  });
+
+  it("lists discovered ports, hides forwarded ones, and forwards a discovered port", async () => {
+    const bridge = installBridge();
+    render(<PortForwardPanel conversationId={SESSION} onOpenUrl={() => {}} />);
+    expect(await screen.findByText("Listening in this sandbox")).toBeInTheDocument();
+    expect(screen.getByText(":5173")).toBeInTheDocument();
+    // 3000 is discovered too, but already forwarded for this session.
+    expect(screen.queryByText(":3000")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("port-forward-discovered-5173"));
+    await waitFor(() =>
+      expect(bridge.portForward.start).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: SESSION, hostId: "host-1", remotePort: 5173 }),
+      ),
+    );
+  });
+
+  it("refreshes the discovered ports list", async () => {
+    const bridge = installBridge([], [], [3000]);
+    render(<PortForwardPanel conversationId={SESSION} onOpenUrl={() => {}} />);
+    await screen.findByText("Listening in this sandbox");
+    expect(bridge.portForward.listListeningPorts).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("port-forward-refresh-ports"));
+    await waitFor(() => expect(bridge.portForward.listListeningPorts).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows no discovered ports when nothing is listening", async () => {
+    installBridge([], [], []);
+    render(<PortForwardPanel conversationId={SESSION} onOpenUrl={() => {}} />);
+    expect(await screen.findByText(/Nothing listening yet/)).toBeInTheDocument();
+  });
+
+  it("hides the discovered section on shells without discovery", async () => {
+    installBridge([FORWARD], [], null);
+    render(<PortForwardPanel conversationId={SESSION} onOpenUrl={() => {}} />);
+    await screen.findByText(/127\.0\.0\.1:3000/);
+    expect(screen.queryByText("Listening in this sandbox")).not.toBeInTheDocument();
   });
 
   it("renders nothing outside the desktop shell", () => {

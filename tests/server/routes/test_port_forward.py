@@ -13,13 +13,15 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.entities import Conversation, SessionPermission
-from omnigent.runtime import _globals, set_runner_ws_factory
+from omnigent.runner.routing import RoutedRunner
+from omnigent.runtime import _globals, set_runner_router, set_runner_ws_factory
 from omnigent.server._runner_ws_tunnel import _RUNNER_PATH_RE
 from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.auth import (
@@ -157,6 +159,35 @@ def runner_factory_reset() -> Iterator[None]:
     set_runner_ws_factory(None)
     yield
     set_runner_ws_factory(prior)
+
+
+@pytest.fixture
+def runner_router_reset() -> Iterator[None]:
+    """Clear the runner router at test start and restore it after."""
+    prior = _globals._runner_router
+    set_runner_router(None)
+    yield
+    set_runner_router(prior)
+
+
+class _FakeRunnerRouter:
+    """Stand-in for RunnerRouter serving one canned HTTP client."""
+
+    def __init__(self, handler) -> None:
+        self._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="http://runner",
+        )
+        self.calls: list[tuple[str, Conversation | None]] = []
+
+    def client_for_session_resources(
+        self,
+        conversation_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> RoutedRunner:
+        self.calls.append((conversation_id, conversation))
+        return RoutedRunner(runner_id="runner_a", client=self._client)
 
 
 def _make_app(
@@ -427,3 +458,166 @@ async def test_port_forward_limiter_release_is_idempotent() -> None:
     limiter = PortForwardLimiter(max_per_user=1, max_per_runner=1)
     await limiter.release("alice@example.com", "runner_a")
     assert await limiter.acquire("alice@example.com", "runner_a")
+
+
+# ── List: GET /sessions/{id}/resources/ports ────────────────
+
+
+def _list_ports(
+    app: FastAPI,
+    path: str,
+    *,
+    token: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+):
+    """GET the listening-ports list; the caller asserts on the response."""
+    headers: dict[str, str] = {}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
+    return TestClient(app).get(path, headers=headers)
+
+
+def test_list_listening_ports_requires_bearer(runner_router_reset: None) -> None:
+    """No Authorization header means no list, even for the owner."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+
+    assert _list_ports(app, "/v1/sessions/conv_alice/resources/ports").status_code == 403
+
+
+def test_list_listening_ports_read_grant_refused(runner_router_reset: None) -> None:
+    """A READ grantee may not list listening ports."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"bob@example.com": LEVEL_READ})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    set_runner_router(_FakeRunnerRouter(lambda request: httpx.Response(200, json={"ports": []})))
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_user_token(provider, "bob@example.com"),
+    )
+    assert resp.status_code == 403
+
+
+def test_list_listening_ports_runner_token_refused(runner_router_reset: None) -> None:
+    """A runner-minted owner token cannot list listening ports."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    set_runner_router(_FakeRunnerRouter(lambda request: httpx.Response(200, json={"ports": []})))
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_runner_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 403
+
+
+def test_list_listening_ports_unknown_session_is_404(runner_router_reset: None) -> None:
+    """A session with no conversation row is 404, not 403."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_missing/resources/ports",
+        token=_user_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 404
+
+
+def test_list_listening_ports_owner_gets_proxied_list(runner_router_reset: None) -> None:
+    """The owner receives the runner's list, via the session's runner."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    seen: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"ports": [3000, 8080]})
+
+    router = _FakeRunnerRouter(_handler)
+    set_runner_router(router)
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_user_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ports": [3000, 8080]}
+    assert [request.url.path for request in seen] == ["/v1/sessions/conv_alice/resources/ports"]
+    assert router.calls[0][0] == "conv_alice"
+    assert router.calls[0][1] is not None and router.calls[0][1].id == "conv_alice"
+
+
+def test_list_listening_ports_runner_failure_is_502(runner_router_reset: None) -> None:
+    """A failing runner endpoint is a 502, not a leaked runner error."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    set_runner_router(
+        _FakeRunnerRouter(lambda request: httpx.Response(500, json={"detail": "boom"}))
+    )
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_user_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 502
+
+
+def test_list_listening_ports_malformed_runner_body_is_502(
+    runner_router_reset: None,
+) -> None:
+    """A runner body that is not {"ports": [ints]} is a 502."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    set_runner_router(
+        _FakeRunnerRouter(lambda request: httpx.Response(200, json={"ports": ["3000"]}))
+    )
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_user_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 502
+
+
+def test_list_listening_ports_without_router_lists_locally(
+    runner_router_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no runner router, in-process setups list this host's ports."""
+    provider = _accounts_provider()
+    perm_store, conv_store = _StubPermissionStore(), _StubConversationStore()
+    _seed(perm_store, conv_store, grants={"alice@example.com": LEVEL_OWNER})
+    app = _make_app(provider=provider, perm_store=perm_store, conv_store=conv_store)
+    monkeypatch.setattr(
+        "omnigent.server.routes.port_forward.list_loopback_listening_ports",
+        lambda: [5173],
+    )
+
+    resp = _list_ports(
+        app,
+        "/v1/sessions/conv_alice/resources/ports",
+        token=_user_token(provider, "alice@example.com"),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ports": [5173]}

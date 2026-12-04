@@ -6333,6 +6333,19 @@ function registerIpc() {
     if (!checked.ok) return checked;
     return { ok: true, forwards: portForwards.list() };
   });
+  ipcMain.handle("omnigent:port-forward-list-ports", async (event, sessionId) => {
+    const checked = portForwardChecked(event);
+    if (!checked.ok) return checked;
+    try {
+      const ports = await portForwards.listListeningPorts({
+        serverUrl: checked.serverUrl,
+        sessionId: typeof sessionId === "string" ? sessionId : "",
+      });
+      return { ok: true, ports };
+    } catch (error) {
+      return { ok: false, error: error?.message ?? "Couldn't list listening ports." };
+    }
+  });
   ipcMain.handle("omnigent:port-forward-start", async (event, args) => {
     const checked = portForwardChecked(event);
     if (!checked.ok) return checked;

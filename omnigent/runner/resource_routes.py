@@ -67,7 +67,7 @@ from omnigent.runner.native import (
     _resolved_spec_workdir,
     _unwrap_resolved_spec,
 )
-from omnigent.runner.port_forward import relay_loopback_port
+from omnigent.runner.port_forward import list_loopback_listening_ports, relay_loopback_port
 from omnigent.runner.resource_registry import (
     CLAUDE_NATIVE_TERMINAL_ROLE,
     CODEX_NATIVE_TERMINAL_ROLE,
@@ -1139,6 +1139,18 @@ def register_resource_routes(
         await relay_loopback_port(websocket, session_id, port)
 
     app.state.port_forward_handler = port_forward_connect_ws
+
+    @app.get("/v1/sessions/{session_id}/resources/ports")
+    async def list_listening_ports(
+        session_id: str,  # noqa: ARG001 -- path param; the list is host-wide
+    ) -> JSONResponse:
+        """List loopback TCP ports listening on this host.
+
+        Same network namespace the relay dials, so every listed port
+        is one the relay can reach. The server authorizes callers
+        before proxying here; this route lists, never dials.
+        """
+        return JSONResponse({"ports": list_loopback_listening_ports()})
 
     async def _require_os_env(session_id: str) -> AgentSpec | None:
         spec = await _resolve_session_agent_spec(session_id)

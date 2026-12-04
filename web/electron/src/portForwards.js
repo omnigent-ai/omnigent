@@ -21,11 +21,16 @@
 // sent: the route only requires a non-empty Bearer header there, and
 // identity comes from the local fallback / proxy, not the token.
 //
-// No discovery: nothing in the server or runner reports which loopback
-// ports are listening, so a forward is user-entered. The probe on start
-// tells the panel whether anything is listening yet (4407): the listener
-// stays up either way, so a dev server started after the forward still
-// works — each new connection re-dials the sandbox loopback.
+// Discovery: the server's `GET /v1/sessions/{id}/resources/ports` route
+// lists the loopback TCP ports listening in the session's sandbox (see
+// `listListeningPorts` below), so the panel can offer a Forward button
+// per discovered port instead of only user-entered ports. Discovery sees
+// only TCP LISTEN sockets in the runner's network namespace — it cannot
+// name the process behind a port, cannot see UDP, and is empty where the
+// runner has no `/proc/net`. The probe on start still tells the panel
+// whether anything is listening yet (4407): the listener stays up
+// either way, so a dev server started after the forward still works —
+// each new connection re-dials the sandbox loopback.
 
 const net = require("node:net");
 
@@ -106,6 +111,7 @@ function validateRelayUrl(relayUrl, serverUrl, sessionId, remotePort) {
  *   createServer?: typeof net.createServer,
  *   WebSocket?: typeof WebSocket,
  *   getBearerToken?: (serverUrl: string) => Promise<string | null>,
+ *   fetch?: typeof fetch,
  *   now?: () => number,
  *   probeTimeoutMs?: number,
  * }} [deps]
@@ -114,6 +120,7 @@ function createPortForwards(deps = {}) {
   const createServer = deps.createServer ?? net.createServer;
   const WebSocketCtor = deps.WebSocket ?? require("ws");
   const getBearerToken = deps.getBearerToken ?? (async () => null);
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
   const now = deps.now ?? (() => Date.now());
   const probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
 
@@ -418,6 +425,67 @@ function createPortForwards(deps = {}) {
     return stopped;
   }
 
+  /**
+   * List the loopback ports listening in a session's sandbox, via the
+   * server's `GET /v1/sessions/{id}/resources/ports` route. Same Bearer
+   * token as the relay; no Origin header — `fetch` sends none, and the
+   * route rejects browser Origins.
+   *
+   * @param {{ serverUrl: string, sessionId: string }} args
+   * @returns {Promise<number[]>} Sorted listening loopback ports.
+   * @throws {Error} On auth, an unknown session, or a runner failure.
+   */
+  async function listListeningPorts({ serverUrl, sessionId }) {
+    if (typeof sessionId !== "string" || !sessionId) {
+      throw new Error("A session is required to list its listening ports.");
+    }
+    let url;
+    try {
+      url = new URL(`/v1/sessions/${encodeURIComponent(sessionId)}/resources/ports`, serverUrl);
+    } catch {
+      throw new Error("That server URL isn't valid.");
+    }
+    const token = await getBearerToken(serverUrl);
+    let response;
+    try {
+      response = await fetchImpl(url.href, {
+        headers: { Authorization: `Bearer ${token ?? NO_COOKIE_BEARER}` },
+      });
+    } catch (error) {
+      throw new Error(`Couldn't reach the server: ${error.message}`, { cause: error });
+    }
+    if (!response.ok) {
+      if (response.status === 403) {
+        throw new Error(
+          "You're not allowed to list listening ports on this session. Check that you're signed in and own it, or have edit access.",
+        );
+      }
+      if (response.status === 404) {
+        throw new Error(
+          "That session isn't known to the server. Close and reopen it, then try again.",
+        );
+      }
+      if (response.status === 502) {
+        throw new Error("The session's runner isn't reachable right now. Try again in a moment.");
+      }
+      throw new Error(`The server couldn't list listening ports (HTTP ${response.status}).`);
+    }
+    let body;
+    try {
+      body = await response.json();
+    } catch {
+      throw new Error("The server answered with a list of ports that couldn't be read.");
+    }
+    if (!body || typeof body !== "object" || !Array.isArray(body.ports)) {
+      throw new Error("The server answered with a list of ports that couldn't be read.");
+    }
+    const ports = body.ports.filter((port) => isValidPort(port));
+    if (ports.length !== body.ports.length) {
+      throw new Error("The server answered with a list of ports that couldn't be read.");
+    }
+    return [...new Set(ports)].sort((a, b) => a - b);
+  }
+
   /** Synchronous, for quit: refuse new work and kill every listener now. */
   function closeAll() {
     for (const forward of [...forwards.values()]) destroy(forward);
@@ -431,6 +499,7 @@ function createPortForwards(deps = {}) {
     stopForScope,
     closeAll,
     list,
+    listListeningPorts,
     onChanged,
   };
 }

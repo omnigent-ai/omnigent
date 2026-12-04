@@ -10,6 +10,7 @@ const {
   validateRelayUrl,
   isValidPort,
   INTERNAL_ORIGIN,
+  NO_COOKIE_BEARER,
 } = require("../src/portForwards");
 
 const SERVER = "https://server.example.com";
@@ -346,5 +347,82 @@ describe("port forwards", () => {
       unsubscribe();
       manager.closeAll();
     }
+  });
+
+  it("lists listening ports with the cookie Bearer token and no Origin", async () => {
+    const calls = [];
+    const token = "cookie-jwt";
+    const fakeFetch = async (url, options) => {
+      calls.push({ url, options });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ports: [8080, 3000, 3000] }),
+      };
+    };
+    const manager = createPortForwards({
+      fetch: fakeFetch,
+      getBearerToken: async () => token,
+    });
+    const ports = await manager.listListeningPorts({ serverUrl: SERVER, sessionId: SESSION });
+    assert.deepEqual(ports, [3000, 8080]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://server.example.com/v1/sessions/session-1/resources/ports");
+    assert.equal(calls[0].options.headers.Authorization, `Bearer ${token}`);
+    assert.equal(calls[0].options.headers.Origin, undefined);
+  });
+
+  it("lists listening ports with the placeholder Bearer token when signed out", async () => {
+    const calls = [];
+    const fakeFetch = async (url, options) => {
+      calls.push({ url, options });
+      return { ok: true, status: 200, json: async () => ({ ports: [] }) };
+    };
+    const manager = createPortForwards({ fetch: fakeFetch });
+    assert.deepEqual(
+      await manager.listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      [],
+    );
+    assert.equal(calls[0].options.headers.Authorization, `Bearer ${NO_COOKIE_BEARER}`);
+  });
+
+  it("maps list-listening-ports failures to user-facing messages", async () => {
+    const managerFor = (status, body) =>
+      createPortForwards({
+        fetch: async () => ({ ok: false, status, json: async () => body }),
+      });
+    await assert.rejects(
+      managerFor(403).listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /not allowed to list listening ports/,
+    );
+    await assert.rejects(
+      managerFor(404).listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /isn't known to the server/,
+    );
+    await assert.rejects(
+      managerFor(502).listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /isn't reachable/,
+    );
+    await assert.rejects(
+      managerFor(500).listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /HTTP 500/,
+    );
+  });
+
+  it("rejects a malformed listening-ports body", async () => {
+    const manager = createPortForwards({
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ ports: ["3000"] }) }),
+    });
+    await assert.rejects(
+      manager.listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /couldn't be read/,
+    );
+    const noPorts = createPortForwards({
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
+    await assert.rejects(
+      noPorts.listListeningPorts({ serverUrl: SERVER, sessionId: SESSION }),
+      /couldn't be read/,
+    );
   });
 });

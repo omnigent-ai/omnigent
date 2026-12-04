@@ -17,11 +17,15 @@ import { COMMON_DEV_PORTS, buildPortForwardUrl, parsePortForwardInput } from "@/
  * the active forwards. Desktop-only: the main process binds the local
  * listener and dials the server relay, so this panel only names the port.
  *
- * Discovery is user-entered, not scanned: nothing in the server or
- * runner reports which loopback ports are listening. The panel shows
- * whether a dev server answered the last relay dial ("Listening" vs
- * "Waiting for a dev server"), and a forward started before the dev
- * server still works once it starts — each new connection re-dials.
+ * The panel lists the loopback ports listening in the sandbox (fetched
+ * on open, refreshable), each with a one-tap Forward button, alongside
+ * manual entry and common-port chips. Discovery sees only TCP LISTEN
+ * sockets in the runner's network namespace: it cannot name the
+ * process behind a port, cannot see UDP, and misses ports that listen
+ * briefly between polls. The panel shows whether a dev server answered
+ * the last relay dial ("Listening" vs "Waiting for a dev server"), and
+ * a forward started before the dev server still works once it starts —
+ * each new connection re-dials.
  *
  * A forward stops on user Stop, on window close (main process), and when
  * the session moves to a different host (checked when this panel loads
@@ -45,6 +49,9 @@ export function PortForwardPanel({
   const [error, setError] = useState<string | null>(null);
   const [needsTrust, setNeedsTrust] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  /** Listening loopback ports in the sandbox; null until the first fetch. */
+  const [discoveredPorts, setDiscoveredPorts] = useState<number[] | null>(null);
+  const [discovering, setDiscovering] = useState(false);
 
   useEffect(() => {
     if (!bridge) {
@@ -67,6 +74,15 @@ export function PortForwardPanel({
         if (cancelled) return;
         setHostId(resolvedHostId);
         if (listed.ok) setForwards(listed.forwards ?? []);
+        if (bridge.listListeningPorts) {
+          const discovered = await bridge.listListeningPorts(sessionId);
+          if (cancelled) return;
+          if (discovered.ok) {
+            setDiscoveredPorts(discovered.ports ?? []);
+          } else {
+            setError(discovered.error ?? "Could not list listening ports.");
+          }
+        }
         const trustBridge = trustedRemoteHostsBridge();
         if (trustBridge) {
           const trustedList = await trustBridge.list();
@@ -100,42 +116,66 @@ export function PortForwardPanel({
     setNotice("Stopped a forward: this session moved to a different host.");
   }, [bridge, forwards, hostId, sessionId]);
 
+  const refreshDiscovered = useCallback(async () => {
+    if (!bridge?.listListeningPorts || discovering) return;
+    setDiscovering(true);
+    try {
+      const discovered = await bridge.listListeningPorts(sessionId);
+      if (discovered.ok) {
+        setDiscoveredPorts(discovered.ports ?? []);
+      } else {
+        setError(discovered.error ?? "Could not list listening ports.");
+      }
+    } catch {
+      setError("Could not list listening ports.");
+    } finally {
+      setDiscovering(false);
+    }
+  }, [bridge, discovering, sessionId]);
+
+  const startPort = useCallback(
+    async (port: number) => {
+      if (!bridge || busy || hostId === null) return;
+      setBusy(true);
+      setError(null);
+      setNeedsTrust(false);
+      setNotice(null);
+      try {
+        const result = await bridge.start({
+          sessionId,
+          hostId,
+          remotePort: port,
+          relayUrl: buildPortForwardUrl(sessionId, port, hostId),
+        });
+        if (result.ok) {
+          if (result.forward) {
+            setForwards((current) => {
+              const next = current.filter((forward) => forward.id !== result.forward!.id);
+              return [...next, result.forward!];
+            });
+          }
+          setPortInput("");
+        } else {
+          setError(result.error ?? "Couldn't start the forward.");
+          setNeedsTrust(result.needsTrust === true);
+        }
+      } catch {
+        setError("Couldn't start the forward.");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [bridge, busy, hostId, sessionId],
+  );
+
   const start = useCallback(async () => {
-    if (!bridge || busy || hostId === null) return;
     const parsed = parsePortForwardInput(portInput);
     if ("error" in parsed) {
       setError(parsed.error);
       return;
     }
-    setBusy(true);
-    setError(null);
-    setNeedsTrust(false);
-    setNotice(null);
-    try {
-      const result = await bridge.start({
-        sessionId,
-        hostId,
-        remotePort: parsed.port,
-        relayUrl: buildPortForwardUrl(sessionId, parsed.port, hostId),
-      });
-      if (result.ok) {
-        if (result.forward) {
-          setForwards((current) => {
-            const next = current.filter((forward) => forward.id !== result.forward!.id);
-            return [...next, result.forward!];
-          });
-        }
-        setPortInput("");
-      } else {
-        setError(result.error ?? "Couldn't start the forward.");
-        setNeedsTrust(result.needsTrust === true);
-      }
-    } catch {
-      setError("Couldn't start the forward.");
-    } finally {
-      setBusy(false);
-    }
-  }, [bridge, busy, hostId, portInput, sessionId]);
+    await startPort(parsed.port);
+  }, [portInput, startPort]);
 
   const trustHost = useCallback(async () => {
     const trustBridge = trustedRemoteHostsBridge();
@@ -175,6 +215,11 @@ export function PortForwardPanel({
   if (!supportsBrowser() || !bridge) return null;
 
   const sessionForwards = forwards.filter((forward) => forward.sessionId === sessionId);
+  /** Discovered ports not already forwarded for this session. */
+  const undiscovered =
+    discoveredPorts?.filter(
+      (port) => !sessionForwards.some((forward) => forward.remotePort === port),
+    ) ?? null;
 
   return (
     <div
@@ -235,6 +280,50 @@ export function PortForwardPanel({
               </button>
             ))}
           </div>
+          {bridge.listListeningPorts && (
+            <div className="mt-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-medium text-xs">Listening in this sandbox</p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy || discovering}
+                  onClick={() => void refreshDiscovered()}
+                  data-testid="port-forward-refresh-ports"
+                >
+                  {discovering ? "Refreshing…" : "Refresh"}
+                </Button>
+              </div>
+              {undiscovered === null ? (
+                <p className="mt-1 text-muted-foreground text-xs">
+                  Checking which ports are listening…
+                </p>
+              ) : undiscovered.length === 0 ? (
+                <p className="mt-1 text-muted-foreground text-xs">
+                  Nothing listening yet — start a dev server in the sandbox, then refresh.
+                </p>
+              ) : (
+                <ul className="mt-1 divide-y divide-border">
+                  {undiscovered.map((port) => (
+                    <li key={port} className="flex items-center justify-between gap-2 py-1.5">
+                      <p className="font-mono text-sm">:{port}</p>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void startPort(port)}
+                        data-testid={`port-forward-discovered-${port}`}
+                      >
+                        Forward
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           {needsTrust && (
             <div className="mt-2 flex flex-col gap-1">
               <p className="text-sm">

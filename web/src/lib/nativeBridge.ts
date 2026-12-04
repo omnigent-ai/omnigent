@@ -281,6 +281,12 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
     list: () => Promise<PortForwardListResult>;
     stopForSession: (sessionId: string) => Promise<PortForwardResult>;
     onChanged: (callback: (forwards: PortForwardState[]) => void) => () => void;
+    /**
+     * List the loopback ports listening in a session's sandbox; absent
+     * on older shells. Callers must optional-chain: a missing method
+     * means no discovery in this shell, not no forwarding.
+     */
+    listListeningPorts?: (sessionId: string) => Promise<PortForwardListeningPortsResult>;
   };
   /** Connect the user's Arca instance to the window's server as a host. */
   connectArcaHost?: () => Promise<ArcaConnectResult>;
@@ -749,6 +755,13 @@ export interface PortForwardListResult {
   ok: boolean;
   error?: string;
   forwards?: PortForwardState[];
+}
+
+/** Result of listing a session's listening loopback ports. */
+export interface PortForwardListeningPortsResult {
+  ok: boolean;
+  error?: string;
+  ports?: number[];
 }
 
 /** This machine's identity, read from local config (fast — no subprocess). */
@@ -1856,6 +1869,8 @@ export function trustedRemoteHostsBridge(): {
  * The port-forward bridge, or null outside the shell / on shells too old
  * to offer it. Callers must optional-chain and gate on the `portForwarding`
  * desktop feature; a missing bridge means no forwarding in this shell.
+ * `listListeningPorts` is optional: shells that predate discovery still
+ * forward ports, they just cannot list listening ones.
  */
 export function portForwardBridge(): {
   start: (args: PortForwardStartArgs) => Promise<PortForwardResult>;
@@ -1863,6 +1878,7 @@ export function portForwardBridge(): {
   list: () => Promise<PortForwardListResult>;
   stopForSession: (sessionId: string) => Promise<PortForwardResult>;
   onChanged: (callback: (forwards: PortForwardState[]) => void) => () => void;
+  listListeningPorts?: (sessionId: string) => Promise<PortForwardListeningPortsResult>;
 } | null {
   const electron = electronApi();
   if (
@@ -1881,6 +1897,9 @@ export function portForwardBridge(): {
     list: () => bridge.list(),
     stopForSession: (sessionId) => bridge.stopForSession(sessionId),
     onChanged: (callback) => bridge.onChanged(callback),
+    ...(bridge.listListeningPorts
+      ? { listListeningPorts: (sessionId) => bridge.listListeningPorts!(sessionId) }
+      : {}),
   };
 }
 

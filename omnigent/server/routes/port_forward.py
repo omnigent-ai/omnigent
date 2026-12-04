@@ -33,12 +33,23 @@ import time
 from collections.abc import Callable
 from typing import Any, Final
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, WebSocketException
+import httpx
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+)
+from fastapi.responses import JSONResponse
 from starlette import status
 
 from omnigent.debug_logging import debug_event, set_current_user_id
+from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.runner.port_forward import validate_loopback_port
+from omnigent.runner.port_forward import list_loopback_listening_ports, validate_loopback_port
 from omnigent.runtime import get_runner_router, get_runner_ws_factory
 from omnigent.server._runner_ws_tunnel import (
     RunnerRuntimeSupportWSError,
@@ -303,6 +314,82 @@ def create_port_forward_router(
                 ),
             )
 
+    @router.get("/sessions/{session_id}/resources/ports")
+    async def list_listening_ports_by_session(
+        request: Request,
+        session_id: str,
+    ) -> JSONResponse:
+        """List loopback TCP ports listening in a session's sandbox.
+
+        Same authorization as the relay (owner or direct EDIT /
+        MANAGE, Bearer only, no browser Origin, no runner-minted
+        token). Proxies the runner's list over the tunnel; with no
+        runner router configured (in-process / local setups) it
+        lists this host's own listeners instead.
+        """
+        user_id, conversation = await _authorize_port_forward_http(
+            request,
+            session_id=session_id,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            conversation_store=conversation_store,
+        )
+        set_current_user_id(user_id)
+        runner_router = get_runner_router()
+        if runner_router is None:
+            return JSONResponse({"ports": list_loopback_listening_ports()})
+        try:
+            routed = await asyncio.to_thread(
+                runner_router.client_for_session_resources,
+                session_id,
+                conversation=conversation,
+            )
+        except (OmnigentError, httpx.HTTPError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="session runner is not available",
+            ) from exc
+        try:
+            resp = await routed.client.get(
+                f"/v1/sessions/{session_id}/resources/ports",
+                timeout=10.0,
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="session runner is not available",
+            ) from exc
+        if resp.status_code != 200:
+            _logger.warning(
+                "listening ports: runner returned %d for session=%s",
+                resp.status_code,
+                session_id,
+                extra={"session_id": session_id},
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="runner listening-ports endpoint failed",
+            )
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="runner listening-ports endpoint returned malformed response",
+            ) from exc
+        ports = _validate_listening_ports_body(body)
+        if ports is None:
+            _logger.warning(
+                "listening ports: malformed runner response for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="runner listening-ports endpoint returned malformed response",
+            )
+        return JSONResponse({"ports": ports})
+
     return router
 
 
@@ -365,6 +452,83 @@ async def _authorize_port_forward(
             reason="not authorized",
         )
     return user_id
+
+
+async def _authorize_port_forward_http(
+    request: Request,
+    *,
+    session_id: str,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None,
+) -> tuple[str | None, Conversation | None]:
+    """Authorize a port-forward list call, mirroring the relay route.
+
+    Bearer only, no browser ``Origin``, no runner-minted token,
+    and — when permissions are enabled — only the session owner
+    or a direct EDIT / MANAGE grantee. Admin status and public
+    grants deliberately do not qualify. Raises 403 for a refused
+    caller and 404 for an unknown session.
+
+    :returns: The caller id and the loaded conversation (``None``
+        when no conversation store is configured).
+    """
+    origin = request.headers.get("origin")
+    if origin is not None and origin != OMNIGENT_INTERNAL_WS_ORIGIN:
+        raise HTTPException(
+            status_code=403,
+            detail="browser origin not allowed on the port-forward list",
+        )
+    auth_header = request.headers.get("authorization", "")
+    if not auth_header.startswith("Bearer ") or not auth_header[7:].strip():
+        raise HTTPException(status_code=403, detail="Bearer authentication required")
+    if RUNNER_TUNNEL_TOKEN_HEADER in request.headers:
+        raise HTTPException(
+            status_code=403,
+            detail="runner tokens cannot list listening ports",
+        )
+    if auth_provider is not None and getattr(auth_provider, "is_runner_token", None) is not None:
+        if auth_provider.is_runner_token(request):  # type: ignore[attr-defined]
+            raise HTTPException(
+                status_code=403,
+                detail="runner-minted tokens cannot list listening ports",
+            )
+    conversation: Conversation | None = None
+    if conversation_store is not None:
+        conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="session not found")
+    if permission_store is None:
+        user_id = auth_provider.get_user_id(request) if auth_provider is not None else None
+        return user_id, conversation
+    if auth_provider is None or conversation_store is None:
+        raise HTTPException(
+            status_code=403,
+            detail="port forward authorization is not configured",
+        )
+    user_id = auth_provider.get_user_id(request)
+    if user_id is None:
+        raise HTTPException(status_code=403, detail="authentication required")
+    if not await _has_port_forward_access(
+        user_id, session_id, permission_store, conversation_store
+    ):
+        raise HTTPException(status_code=403, detail="not authorized")
+    return user_id, conversation
+
+
+def _validate_listening_ports_body(body: object) -> list[int] | None:
+    """Validate a runner ``{"ports": [...]}`` body, or return ``None``."""
+    if not isinstance(body, dict):
+        return None
+    ports = body.get("ports")
+    if not isinstance(ports, list):
+        return None
+    validated: list[int] = []
+    for port in ports:
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            return None
+        validated.append(port)
+    return validated
 
 
 async def _has_port_forward_access(

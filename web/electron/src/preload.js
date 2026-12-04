@@ -355,6 +355,9 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     stop: (id) => ipcRenderer.invoke("omnigent:port-forward-stop", id),
     /** List this window's forwards; resolves `{ ok, forwards? }`. */
     list: () => ipcRenderer.invoke("omnigent:port-forward-list"),
+    /** List listening loopback ports in a session's sandbox; resolves `{ ok, ports?, error? }`. */
+    listListeningPorts: (sessionId) =>
+      ipcRenderer.invoke("omnigent:port-forward-list-ports", sessionId),
     /** Stop every forward for one session; resolves `{ ok, stopped? }`. */
     stopForSession: (sessionId) =>
       ipcRenderer.invoke("omnigent:port-forward-stop-for-session", sessionId),

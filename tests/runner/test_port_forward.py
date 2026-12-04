@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socketserver
 import threading
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from omnigent.runner.port_forward import (
+    list_loopback_listening_ports,
     parse_port_denylist,
     port_forward_denylist,
     relay_loopback_port,
@@ -124,3 +126,74 @@ def test_port_forward_denylist_reads_environment(monkeypatch: pytest.MonkeyPatch
     assert port_forward_denylist() == frozenset({6767, 8080})
     monkeypatch.delenv("OMNIGENT_PORT_FORWARD_DENYLIST")
     assert port_forward_denylist() == frozenset()
+
+
+# ── Listening-port discovery ────────────────────────────────
+
+_PROC_NET_HEADER = (
+    "  sl  local_address rem_address   st tx_queue rx_queue "
+    "tr tm->when retrnsmt   uid  timeout inode\n"
+)
+
+# /proc/net/tcp6 local addresses, as printed: each 4-byte group is
+# word-wise little-endian, so ::1 ends in "01000000".
+_TCP6_LOOPBACK = "00000000000000000000000001000000"
+_TCP6_WILDCARD = "00000000000000000000000000000000"
+_TCP6_LINK_LOCAL = "000080FE000000000000000001000000"
+_TCP6_REMOTE = "00000000000000000000000000000000"
+
+
+def _proc_net_dir(tmp_path: Path, *, tcp: str = "", tcp6: str = "") -> Path:
+    """A fake ``/proc/net`` holding the given ``tcp`` / ``tcp6`` rows."""
+    proc_net = tmp_path / "proc_net"
+    proc_net.mkdir()
+    if tcp:
+        (proc_net / "tcp").write_text(_PROC_NET_HEADER + tcp, encoding="ascii")
+    if tcp6:
+        (proc_net / "tcp6").write_text(_PROC_NET_HEADER + tcp6, encoding="ascii")
+    return proc_net
+
+
+def test_list_loopback_listening_ports_reports_loopback_and_wildcard(
+    tmp_path: Path,
+) -> None:
+    """Loopback and wildcard LISTEN sockets are listed; others are not."""
+    proc_net = _proc_net_dir(
+        tmp_path,
+        tcp=(
+            "   0: 0100007F:0BB8 00000000:0000 0A\n"  # 127.0.0.1:3000 LISTEN
+            "   1: 00000000:1F90 00000000:0000 0A\n"  # 0.0.0.0:8080 LISTEN
+            "   2: 0501A8C0:2328 00000000:0000 0A\n"  # 192.168.1.5:9000 LISTEN
+            "   3: 0100007F:1435 00000000:0000 01\n"  # 127.0.0.1:5173, not LISTEN
+        ),
+        tcp6=(
+            # ::1:5173 LISTEN, and ::1:3000 again (deduplicated below).
+            f"   0: {_TCP6_LOOPBACK}:1435 {_TCP6_REMOTE}:0000 0A\n"
+            f"   1: {_TCP6_LOOPBACK}:0BB8 {_TCP6_REMOTE}:0000 0A\n"
+            f"   2: {_TCP6_WILDCARD}:2328 {_TCP6_REMOTE}:0000 0A\n"  # :::9000 LISTEN
+            f"   3: {_TCP6_LINK_LOCAL}:1770 {_TCP6_REMOTE}:0000 0A\n"  # fe80::1:6000 LISTEN
+        ),
+    )
+    assert list_loopback_listening_ports(proc_net) == [3000, 5173, 8080, 9000]
+
+
+def test_list_loopback_listening_ports_skips_malformed_lines(tmp_path: Path) -> None:
+    """Garbage rows are skipped; a valid row still reports its port."""
+    proc_net = _proc_net_dir(
+        tmp_path,
+        tcp=(
+            "not a proc line\n"
+            "   0: ZZZZZZZZ:0BB8 00000000:0000 0A\n"
+            "   1: 0100007F 00000000:0000 0A\n"
+            "   2: 0100007F:0BB8 00000000:0000 0A\n"
+        ),
+    )
+    assert list_loopback_listening_ports(proc_net) == [3000]
+
+
+def test_list_loopback_listening_ports_missing_proc_net_returns_empty(
+    tmp_path: Path,
+) -> None:
+    """No /proc/net (non-Linux runners) means no discovered ports."""
+    assert list_loopback_listening_ports(tmp_path / "no-such-dir") == []
+    assert list_loopback_listening_ports(tmp_path) == []
