@@ -3907,20 +3907,22 @@ async def test_owner_lookup_and_capability_discovery_do_not_delay_registration(
 
 async def test_launch_waits_for_a_pending_owner_lookup(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A launch racing the background owner lookup still attributes its runner."""
     from omnigent.host.connect import USER_ID_ENV_VAR
 
     host = _make_host_process()
-    owner_release = asyncio.Event()
+    launch_waiting = asyncio.Event()
 
-    async def _owner(*, headers: dict[str, str] | None = None) -> None:
-        del headers
-        await owner_release.wait()
-        host._owner_user_id = "owner@example.com"
+    class _ObservedLookup(asyncio.Future[None]):
+        """Pending owner lookup that reports when a launch starts waiting on it."""
 
-    monkeypatch.setattr(host, "_ensure_owner_user_id", _owner)
+        def add_done_callback(self, fn, *, context=None):  # type: ignore[no-untyped-def]
+            launch_waiting.set()
+            return super().add_done_callback(fn, context=context)
+
+    owner_lookup = _ObservedLookup()
+    host._owner_lookup_task = owner_lookup  # type: ignore[assignment]
     workspace = tmp_path / "project"
     workspace.mkdir()
     spawned_envs: list[dict[str, str]] = []
@@ -3932,7 +3934,6 @@ async def test_launch_waits_for_a_pending_owner_lookup(
             ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-    host._start_owner_lookup({})
     try:
         with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
             launch = asyncio.create_task(
@@ -3944,9 +3945,10 @@ async def test_launch_waits_for_a_pending_owner_lookup(
                     )
                 )
             )
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(launch_waiting.wait(), timeout=2.0)
             assert spawned_envs == []
-            owner_release.set()
+            host._owner_user_id = "owner@example.com"
+            owner_lookup.set_result(None)
             result = await asyncio.wait_for(launch, timeout=2.0)
         assert result.status == "launched"
         assert spawned_envs[0][USER_ID_ENV_VAR] == "owner@example.com"
