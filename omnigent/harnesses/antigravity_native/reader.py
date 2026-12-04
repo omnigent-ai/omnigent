@@ -65,6 +65,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
@@ -1893,14 +1894,45 @@ def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict
     return {**step, "type": _TYPE_USER_INPUT, "userInput": {"userResponse": content}}
 
 
-def _subagent_has_pending_schedule(steps: list[dict[str, object]]) -> bool:
-    """A background schedule keeps working even when its cascade yields."""
-    return any(
-        isinstance(step, dict)
-        and step.get("status") == "CORTEX_STEP_STATUS_RUNNING"
-        and (_tool_call_block(step) or {}).get("name") == "schedule"
-        for step in steps
-    )
+def _subagent_schedule_state(
+    steps: list[dict[str, object]],
+) -> Literal["running", "awaiting_notification"] | None:
+    """Find active schedules and fired timers whose own notification has yet to arrive."""
+    fired: set[str] = set()
+    notified: set[str] = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        message = step.get("systemMessage")
+        if isinstance(message, dict) and message.get("eventType") == "task_notification":
+            agent_message = message.get("agentMessage")
+            if isinstance(agent_message, dict) and isinstance(
+                sender := agent_message.get("sender"), str
+            ):
+                notified.add(sender)
+        if (_tool_call_block(step) or {}).get("name") != "schedule":
+            continue
+        if step.get("status") == "CORTEX_STEP_STATUS_RUNNING":
+            return "running"
+        generic = step.get("generic")
+        details = step.get("taskDetails")
+        if (
+            step.get("status") != _STATUS_DONE
+            or not isinstance(generic, dict)
+            or not isinstance(details, dict)
+        ):
+            continue
+        result = generic.get("result")
+        payload = result.get("payload") if isinstance(result, dict) else None
+        task_id = details.get("id")
+        if (
+            isinstance(task_id, str)
+            and isinstance(payload, dict)
+            and payload.get("mode") == "timer"
+            and payload.get("outcome") == "fired"
+        ):
+            fired.add(task_id)
+    return "awaiting_notification" if fired - notified else None
 
 
 async def _mirror_subagent_cascade(
@@ -1978,14 +2010,14 @@ async def _mirror_subagent_cascade(
                     turn_opened = True
             if turn_opened and not child_state.turn_active:
                 return  # terminal planner error already posted
-            pending_schedule = _subagent_has_pending_schedule(steps)
+            schedule_state = _subagent_schedule_state(steps)
             if len(child_state.seen) != mirrored_before:
                 quiet_polls = 0
-                # A finished schedule can precede its wake. Only a new reply merits a quick check.
-                quiescent_window = 1 if new_reply else _SUBAGENT_QUIESCENT_POLLS
-                check_idle = new_reply and child_state.turn_active and not pending_schedule
+                # A fired timer may be visible before its wake, even on the very first poll.
+                check_idle = new_reply and child_state.turn_active and schedule_state is None
+                quiescent_window = 1 if check_idle else _SUBAGENT_QUIESCENT_POLLS
                 continue
-            if idle and not pending_schedule:
+            if idle and schedule_state != "running":
                 _logger.info(
                     "agy sub-agent finished: child=%s session=%s",
                     child_cascade_id,
@@ -1996,7 +2028,7 @@ async def _mirror_subagent_cascade(
             quiet_polls += 1
             check_idle = (
                 child_state.turn_active
-                and not pending_schedule
+                and schedule_state != "running"
                 and quiet_polls >= quiescent_window
             )
             if check_idle:

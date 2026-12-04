@@ -5253,10 +5253,43 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
     )
 
 
-@pytest.mark.parametrize("fails", [False, True], ids=["scheduled-wake", "planner-failure"])
+@pytest.mark.parametrize(
+    ("mode", "outcome", "expected"),
+    [
+        ("timer", "fired", "awaiting_notification"),
+        ("timer", "cancelled", None),
+        ("watch", "fired", None),
+    ],
+)
+def test_subagent_schedule_matches_each_fired_timer_to_its_notification(
+    mode: str,
+    outcome: str,
+    expected: str | None,
+) -> None:
+    first = {
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"toolCall": {"name": "schedule"}},
+        "taskDetails": {"id": "child/task-1"},
+        "generic": {"result": {"payload": {"mode": "timer", "outcome": "fired"}}},
+    }
+    second = {
+        **first,
+        "taskDetails": {"id": "child/task-2"},
+        "generic": {"result": {"payload": {"mode": mode, "outcome": outcome}}},
+    }
+    notification = {
+        "systemMessage": {
+            "eventType": "task_notification",
+            "agentMessage": {"sender": "child/task-1"},
+        }
+    }
+    assert reader._subagent_schedule_state([first, second, notification]) == expected
+
+
+@pytest.mark.parametrize("scenario", ["scheduled-wake", "late-mirror", "planner-failure"])
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
-    fails: bool,
+    scenario: str,
 ) -> None:
     """A child can reply, yield with an active timer, and do more work on waking."""
     sink = _PostSink()
@@ -5271,19 +5304,31 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     }
     waiting = _done_planner("Waiting for the timer.", step_index=3)
     sleeping = [prompt, timer, waiting]
-    fired = [prompt, {**timer, "status": "CORTEX_STEP_STATUS_DONE"}, waiting]
+    task_id = "child-aaa/task-2"
+    fired_timer = {
+        **timer,
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "taskDetails": {"id": task_id},
+        "generic": {"result": {"payload": {"mode": "timer", "outcome": "fired"}}},
+    }
+    fired = [prompt, fired_timer, waiting]
     waking = [
         *fired,
         {
             "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
             "status": "CORTEX_STEP_STATUS_DONE",
-            "systemMessage": {"eventType": "task_notification"},
+            "systemMessage": {
+                "eventType": "task_notification",
+                "agentMessage": {"sender": task_id},
+            },
             "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 4}},
         },
         tool,
     ]
     final = _done_planner("Task complete.", step_index=9)
-    if fails:
+    if scenario == "late-mirror":
+        snapshots = [fired, fired, [*waking, final]]
+    elif scenario == "planner-failure":
         error = {**final, "status": "CORTEX_STEP_STATUS_ERROR"}
         snapshots = [sleeping] * 4 + [[*sleeping, error]]
     else:
@@ -5292,7 +5337,7 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     script = _StepScript(snapshots)
 
     def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
-        if script.calls == 3:
+        if scenario != "late-mirror" and script.calls == 3:
             assert sink.statuses() == ["running"]
             assert sink.message_roles() == ["user", "assistant"]
         return script(port, cascade_id)
@@ -5321,12 +5366,12 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
             timeout=_MIRROR_HANG_GUARD_S,
         )
 
-    if fails:
+    if scenario == "planner-failure":
         assert script.calls == 5
         assert sink.statuses() == ["running", "failed"]
         return
 
-    assert script.calls > 9
+    assert script.calls > len(snapshots)
     messages = [
         cast(dict[str, Any], data["item_data"])["content"][0]["text"]
         for event, data in sink.posts
