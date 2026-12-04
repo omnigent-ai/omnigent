@@ -1532,6 +1532,15 @@ async def test_resolve_url_allows_native_cost_popup_verdict(
     assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
 
 
+def test_approval_refusal_treats_a_non_http_context_as_an_agent() -> None:
+    """Only a person's HTTP request may answer; any other caller context is refused."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes.scheduled_task_permissions import refuse_agent_approval
+
+    with pytest.raises(OmnigentError, match="Agents cannot answer approval prompts"):
+        refuse_agent_approval(SimpleNamespace(headers={}))
+
+
 async def test_approval_event_allows_person_caller(client: httpx.AsyncClient) -> None:
     """
     The in-band ``approval`` event resolves a parked prompt for a person.

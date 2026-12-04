@@ -121,15 +121,17 @@ def refuse_agent_without_source(request: Request, action: str) -> None:
         raise OmnigentError(f"{action} require the calling session", code=ErrorCode.FORBIDDEN)
 
 
-def refuse_agent_approval(request: HTTPConnection) -> None:
+def refuse_agent_approval(request: object) -> None:
     """Refuse an agent's answer to an approval prompt, its own included.
 
-    People answer prompts in the web UI, the native terminal or a client. Applies
-    whether Factory is on or off, since it keys on the runner's headers alone.
+    People answer prompts in the web UI, the native terminal or a client, always over
+    HTTP. Applies whether Factory is on or off, since it keys on the runner's headers
+    alone. Any context that isn't an HTTP connection is treated as an agent's.
 
-    :raises OmnigentError: 403 when a runner marks the request as an agent's.
+    :raises OmnigentError: 403 when a runner marks the request as an agent's, or when
+        *request* isn't an HTTP connection.
     """
-    if request_from_agent(request):
+    if not isinstance(request, HTTPConnection) or request_from_agent(request):
         raise OmnigentError("Agents cannot answer approval prompts", code=ErrorCode.FORBIDDEN)
 
 

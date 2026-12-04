@@ -2730,9 +2730,8 @@ def register_events_routes(
                 pass
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
-            # Only HTTP requests can carry this type; runner-tunnel batches reject it.
-            if isinstance(request, Request):
-                refuse_agent_approval(request)
+            # Only a person's HTTP request may answer; any other context is refused.
+            refuse_agent_approval(request)
             # Deliver the verdict through the shared resolver: it
             # sets any server-side harness Future (owner-checked),
             # clears the sidebar badge, and forwards
