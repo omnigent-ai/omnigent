@@ -1544,7 +1544,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
           </div>
         )}
         {visibilityToggle}
-        <div className="flex max-w-full flex-col items-end gap-1 pt-1 mobile-app:py-0">
+        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
           {awaitingAgent && (
             <span
               tabIndex={!text && !isMobile ? 0 : undefined}
