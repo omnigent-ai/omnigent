@@ -29,10 +29,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.assistant_access import (
-    refuse_grant_outside_assistant_owner,
-    refuse_non_owner_of_assistant,
-)
+from omnigent.server.assistant_access import refuse_grant_outside_assistant_owner
 from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -164,12 +161,7 @@ def register_permissions_routes(
         require_grantee_id_fits(grantee)
         # Otto's session is its owner's alone: no grant to anyone else, public included.
         await asyncio.to_thread(
-            refuse_grant_outside_assistant_owner,
-            request.app,
-            session_id,
-            grantee,
-            user_id,
-            auth_provider,
+            refuse_grant_outside_assistant_owner, request.app, session_id, grantee, auth_provider
         )
         if grantee == user_id:
             raise OmnigentError(
@@ -259,14 +251,6 @@ def register_permissions_routes(
             LEVEL_READ if leaving_self else LEVEL_MANAGE,
             permission_store,
             conversation_store,
-        )
-        await asyncio.to_thread(
-            refuse_non_owner_of_assistant,
-            request.app,
-            session_id,
-            user_id,
-            auth_provider,
-            action="Changing Otto's sharing",
         )
         if permission_store is None:
             raise OmnigentError(

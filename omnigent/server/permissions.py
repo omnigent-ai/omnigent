@@ -16,6 +16,10 @@ from typing import Protocol
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
+from omnigent.server.assistant_ownership import (
+    is_assistant_non_owner,
+    load_conversation_for_access,
+)
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
@@ -144,19 +148,20 @@ def check_session_access(
     if conversation is not None and conversation.id != conversation_id:
         return False
 
-    if user_id is not None:
-        if user_is_admin is None:
-            user_is_admin = acts_as_admin(user_id, permission_store)
-        if user_is_admin:
-            return True
+    if user_id is not None and user_is_admin is None:
+        user_is_admin = acts_as_admin(user_id, permission_store)
 
-    conv = conversation or (
-        conversation_store.get_conversation(conversation_id)
-        if label_keys is None
-        else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+    # The Otto label is read with the row, so the owner rule costs no extra query.
+    conv = conversation or load_conversation_for_access(
+        conversation_store, conversation_id, label_keys
     )
     if conv is None:
+        return bool(user_id is not None and user_is_admin)
+    # Otto's session is its owner's alone: no source, admins included, reaches anyone else.
+    if is_assistant_non_owner(conv.labels, user_id):
         return False
+    if user_id is not None and user_is_admin:
+        return True
 
     if conv.parent_conversation_id is not None:
         return check_session_access(

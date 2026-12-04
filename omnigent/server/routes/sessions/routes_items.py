@@ -31,7 +31,6 @@ from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     visible_sessions,
 )
-from omnigent.server.assistant_access import refuse_non_owner_of_assistant
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -226,14 +225,6 @@ def register_items_routes(
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        await asyncio.to_thread(
-            refuse_non_owner_of_assistant,
-            request.app,
-            session_id,
-            user_id,
-            auth_provider,
-            action="Reading Otto's transcript",
         )
         if access.conversation is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)

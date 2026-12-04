@@ -28,6 +28,10 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.entities.agent import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.assistant_ownership import (
+    is_assistant_non_owner,
+    load_conversation_for_access,
+)
 from omnigent.server.auth import (
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
@@ -270,20 +274,27 @@ def accessible_loaded_sessions(
     if user_is_admin is None:
         user_is_admin = acts_as_admin(user_id, permission_store)
     if user_is_admin:
-        return {conversation.id for conversation in conversations}
-    top_level = [c.id for c in conversations if c.parent_conversation_id is None]
-    allowed = permission_store.accessible_sessions(user_id, top_level, required_level)
-    for conversation in conversations:
-        if conversation.parent_conversation_id is not None and check_session_access(
-            user_id,
-            conversation.id,
-            required_level,
-            permission_store,
-            conversation_store,
-            conversation=conversation,
-            user_is_admin=user_is_admin,
-        ):
-            allowed.add(conversation.id)
+        allowed = {conversation.id for conversation in conversations}
+    else:
+        top_level = [c.id for c in conversations if c.parent_conversation_id is None]
+        allowed = permission_store.accessible_sessions(user_id, top_level, required_level)
+        for conversation in conversations:
+            if conversation.parent_conversation_id is not None and check_session_access(
+                user_id,
+                conversation.id,
+                required_level,
+                permission_store,
+                conversation_store,
+                conversation=conversation,
+                user_is_admin=user_is_admin,
+            ):
+                allowed.add(conversation.id)
+    # Otto's sessions are their owner's alone, whatever grant or project would reach them.
+    allowed.difference_update(
+        conversation.id
+        for conversation in conversations
+        if is_assistant_non_owner(conversation.labels, user_id)
+    )
     return allowed
 
 
@@ -291,6 +302,7 @@ def _get_permission_level_sync(
     user_id: str | None,
     conversation_id: str,
     permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None = None,
 ) -> int | None:
     """Synchronous core of ``get_permission_level``.
 
@@ -303,6 +315,11 @@ def _get_permission_level_sync(
     """
     if permission_store is None or user_id is None:
         return None
+    if conversation_store is not None:
+        # The level a non-owner holds on Otto's session is not shown.
+        otto = conversation_store.get_conversation(conversation_id)
+        if otto is not None and is_assistant_non_owner(otto.labels, user_id):
+            return None
     return permission_store.get_permission_level(user_id, conversation_id)
 
 
@@ -310,6 +327,7 @@ async def get_permission_level(
     user_id: str | None,
     conversation_id: str,
     permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None = None,
 ) -> int | None:
     """Return the user's numeric permission level, or ``None``.
 
@@ -325,6 +343,7 @@ async def get_permission_level(
     :param user_id: The authenticated user, or ``None``.
     :param conversation_id: The session to check.
     :param permission_store: Permission store, or ``None`` to skip.
+    :param conversation_store: Reads Otto's label, so a non-owner sees no level on it.
     :returns: Numeric level (1/2/3), or ``None``.
     """
     return await asyncio.to_thread(
@@ -332,6 +351,7 @@ async def get_permission_level(
         user_id,
         conversation_id,
         permission_store,
+        conversation_store,
     )
 
 
@@ -415,23 +435,24 @@ def require_access_and_level_sync(
         access = permission_store.resolve_access(user_id, conversation_id)
         level = resolved_level(access)
 
-        # Admins bypass the conversation lookup entirely (mirrors
-        # check_session_access's admin short-circuit, which never reads the
-        # conversation). A missing conversation is left for the snapshot builder
-        # to 404 on, exactly as today.
+        # Admins skip the grant checks, but not Otto's owner rule: the label is read
+        # here, and a missing conversation is left for the snapshot builder to 404 on.
         if effective_admin(access.is_admin):
+            otto = conversation_store.get_conversation(conversation_id)
+            if otto is not None and is_assistant_non_owner(otto.labels, user_id):
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
             return SessionAccess(level=level, conversation=None)
 
-        conv = (
-            conversation_store.get_conversation(conversation_id)
-            if label_keys is None
-            else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
-        )
+        conv = load_conversation_for_access(conversation_store, conversation_id, label_keys)
         if conv is None:
             raise OmnigentError(
                 "Conversation not found",
                 code=ErrorCode.NOT_FOUND,
             )
+        # Otto's session is its owner's alone; a caller who is not gets no access from any
+        # source, so it reads as a session with no access at all.
+        if is_assistant_non_owner(conv.labels, user_id):
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
 
         via_project: int | None = None
         if conv.parent_conversation_id is None:

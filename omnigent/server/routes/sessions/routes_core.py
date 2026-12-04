@@ -109,7 +109,8 @@ from omnigent.server.agent_session_scope import (
     require_session_scope,
     scope_session_create,
 )
-from omnigent.server.assistant_access import refuse_non_owner_of_assistant
+from omnigent.server.assistant_access import refuse_placing_assistant_session
+from omnigent.server.assistant_sessions import ASSISTANT_AGENT_IDS
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -2139,6 +2140,11 @@ def register_core_routes(
 
         await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
+        # Otto's session is created outside every project; no project may be named for it.
+        if body.project_id is not None and normalize_uuid(body.agent_id) in ASSISTANT_AGENT_IDS:
+            raise OmnigentError(
+                "Otto's session can't be filed into a project", code=ErrorCode.INVALID_INPUT
+            )
         main_creation = await _prepare_main(
             request, user_id, body, initial_project=payload_override is not None
         )
@@ -3337,15 +3343,6 @@ def register_core_routes(
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
 
         access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
-        # Otto's session is read by its owner alone.
-        await asyncio.to_thread(
-            refuse_non_owner_of_assistant,
-            request.app,
-            session_id,
-            user_id,
-            auth_provider,
-            action="Reading Otto's session",
-        )
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
@@ -5498,6 +5495,14 @@ def register_core_routes(
                 request, conv, conversation_store, runner_router
             )
 
+        if set_project or set_nest:
+            placed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            refuse_placing_assistant_session(placed.labels if placed is not None else None)
+            if set_nest and body.nest_source_id is not None:
+                source = await asyncio.to_thread(
+                    conversation_store.get_conversation, body.nest_source_id
+                )
+                refuse_placing_assistant_session(source.labels if source is not None else None)
         if set_project or family_pin_value is not None:
             members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
             if family_pin_value is not None and (conv is None or conv.family_id is None):
@@ -6892,7 +6897,9 @@ def register_core_routes(
             limit=100,
             order="desc",
         )
-        level = await _get_permission_level(user_id, new_conv.id, permission_store)
+        level = await _get_permission_level(
+            user_id, new_conv.id, permission_store, conversation_store
+        )
         response = _build_session_response(
             new_conv,
             list(reversed(fork_items.data)),
@@ -7169,7 +7176,9 @@ def register_core_routes(
                 provider=body.sandbox_provider,
             ),
         )
-        level = await _get_permission_level(user_id, session_id, permission_store)
+        level = await _get_permission_level(
+            user_id, session_id, permission_store, conversation_store
+        )
         return await _get_session_snapshot(
             conversation_store,
             session_id,
