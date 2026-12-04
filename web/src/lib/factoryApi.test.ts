@@ -18,6 +18,7 @@ import {
   deleteProjectFileComment,
   deleteProjectFolder,
   getProjectFile,
+  factoryFilesUnsupported,
   listProjectFileComments,
   listProjectFiles,
   listProjectFolders,
@@ -28,6 +29,7 @@ import {
   updateProjectFileComment,
   uploadProjectFile,
 } from "./factoryApi";
+import { ApiError } from "./sessionsApi";
 
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -189,6 +191,14 @@ describe("searchTickets", () => {
 });
 
 describe("Factory file contracts", () => {
+  it("distinguishes an unsupported route from denied projects and deleted files", () => {
+    expect(factoryFilesUnsupported(new ApiError("Not Found", 404, null))).toBe(true);
+    expect(factoryFilesUnsupported(new ApiError("Project not found", 404, "not_found"))).toBe(
+      false,
+    );
+    expect(factoryFilesUnsupported(new ApiError("File not found", 404, "not_found"))).toBe(false);
+    expect(factoryFilesUnsupported(new ApiError("Not Found", 403, "forbidden"))).toBe(false);
+  });
   it.each([
     [listProjectFiles, "/v1/projects/project/files"],
     [listProjectFolders, "/v1/projects/project/files/folders"],

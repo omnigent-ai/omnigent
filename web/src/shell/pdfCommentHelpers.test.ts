@@ -28,6 +28,13 @@ function makeComment(overrides: Partial<Comment> = {}): Comment {
 }
 
 describe("encodePdfAnchor / decodePdfAnchor", () => {
+  it("accepts finite PDF geometry that extends outside the page box", () => {
+    const selection = encodePdfAnchor(1, [{ x: -0.01, y: 0.2, w: 1.02, h: 0.04 }], "Quote");
+    expect(decodePdfAnchor(selection.anchor_content)?.rects).toEqual([
+      { x: -0.01, y: 0.2, w: 1.02, h: 0.04 },
+    ]);
+  });
+
   const rects = [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }];
 
   it("round-trips page, rects, and text", () => {
@@ -71,12 +78,6 @@ describe("displayAnchorContent", () => {
     expect(displayAnchorContent("__pdf__null")).toBe("");
   });
 
-  it("accepts finite PDF geometry that extends outside the page box", () => {
-    const selection = encodePdfAnchor(1, [{ x: -0.01, y: 0.2, w: 1.02, h: 0.04 }], "Quote");
-    expect(decodePdfAnchor(selection.anchor_content)?.rects).toEqual([
-      { x: -0.01, y: 0.2, w: 1.02, h: 0.04 },
-    ]);
-  });
   it("returns the selected text for PDF anchors", () => {
     const sel = encodePdfAnchor(1, [{ x: 0, y: 0, w: 1, h: 0.1 }], "Hello");
     expect(displayAnchorContent(sel.anchor_content)).toBe("Hello");

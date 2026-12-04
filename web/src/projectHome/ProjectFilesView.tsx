@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   createProjectFolder,
+  factoryFilesUnsupported,
   deleteProjectFolder,
   factoryKeys,
   listProjectFiles,
@@ -16,6 +17,7 @@ import {
   ProjectFileList,
   ProjectFileUpload,
   fileReadDenied,
+  refreshProjectFileLists,
 } from "./ProjectFiles";
 import { ProjectFileViewer } from "./ProjectFileViewer";
 
@@ -49,14 +51,14 @@ export function ProjectFilesView({
   const [newFolder, setNewFolder] = useState("");
   const client = useQueryClient();
   const files = useInfiniteQuery({
-    queryKey: [...factoryKeys.files(projectId), "list"],
+    queryKey: factoryKeys.fileList(projectId),
     queryFn: ({ pageParam }) => listProjectFiles(projectId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     retry: false,
   });
   const folders = useInfiniteQuery({
-    queryKey: [...factoryKeys.files(projectId), "folders"],
+    queryKey: factoryKeys.folders(projectId),
     queryFn: ({ pageParam }) => listProjectFolders(projectId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
@@ -72,7 +74,7 @@ export function ProjectFilesView({
     (path) => path.slice(0, Math.max(0, path.lastIndexOf("/"))) === folder,
   );
   const visible = entries.filter((entry) => (entry.folder ?? "") === folder);
-  const refresh = () => client.invalidateQueries({ queryKey: factoryKeys.files(projectId) });
+  const refresh = () => refreshProjectFileLists(client, projectId);
   const changeFolder = (path: string) => {
     const next = new URLSearchParams(search);
     if (path) next.set("folder", path);
@@ -90,10 +92,19 @@ export function ProjectFilesView({
   const remove = useMutation({
     mutationFn: () => deleteProjectFolder(projectId, folder),
     onSuccess: () => {
-      changeFolder("");
+      changeFolder(folder.slice(0, Math.max(0, folder.lastIndexOf("/"))));
       void refresh();
     },
   });
+  if (factoryFilesUnsupported(files.error) || factoryFilesUnsupported(folders.error)) {
+    return (
+      <section aria-label="Project files" className="p-4">
+        <p role="status" className="text-sm text-muted-foreground">
+          Files are not available on this server.
+        </p>
+      </section>
+    );
+  }
   return (
     <section
       aria-label="Project files"
@@ -156,7 +167,7 @@ export function ProjectFilesView({
           )}
         </form>
       )}
-      {canEdit && folder && (
+      {canEdit && !accessLost && folder && registered.includes(folder) && (
         <p className="text-xs text-muted-foreground">
           Removing a folder placeholder keeps its files and subfolders.
         </p>

@@ -140,9 +140,8 @@ export function PdfDocumentViewer({
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
-  canComment,
+  canComment: canEdit,
 }: Omit<PdfViewerProps, "conversationId"> & { canComment: boolean }) {
-  const canEdit = canComment;
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
   const [scale, setScale] = useState(1);

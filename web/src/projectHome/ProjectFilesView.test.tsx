@@ -2,12 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectFilesView, projectFolderPaths } from "./ProjectFilesView";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { ProjectFileViewer } from "./ProjectFileViewer";
+import { encodePdfAnchor } from "@/shell/pdfCommentHelpers";
+import type { ActiveSelection } from "@/shell/codeViewerHelpers";
+
+const { pdfSelectionEffect } = vi.hoisted(() => ({ pdfSelectionEffect: vi.fn() }));
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
@@ -19,16 +24,23 @@ vi.mock("@/shell/PdfViewer", () => ({
     data,
     canComment,
     comments,
+    activeSelection,
   }: {
     data: { content_type: string };
     canComment: boolean;
     comments: { anchor_content: string | null }[];
-  }) => (
-    <p>
-      PDF {data.content_type} {String(canComment)}{" "}
-      {JSON.stringify(comments.map((comment) => comment.anchor_content))}
-    </p>
-  ),
+    activeSelection: ActiveSelection | null;
+  }) => {
+    useEffect(() => {
+      if (activeSelection) pdfSelectionEffect();
+    }, [activeSelection]);
+    return (
+      <p>
+        PDF {data.content_type} {String(canComment)}{" "}
+        {JSON.stringify(comments.map((comment) => comment.anchor_content))}
+      </p>
+    );
+  },
 }));
 
 const file: ProjectFile = {
@@ -64,10 +76,16 @@ const comment = {
   updated_at: 0,
 };
 
-function serve(override?: (path: string, init?: RequestInit, url?: URL) => Response | undefined) {
+function serve(
+  override?: (
+    path: string,
+    init?: RequestInit,
+    url?: URL,
+  ) => Response | undefined | Promise<Response | undefined>,
+) {
   vi.mocked(authenticatedFetch).mockImplementation(async (path, init) => {
     const url = new URL(String(path), "https://example.test");
-    const response = override?.(url.pathname, init, url);
+    const response = await override?.(url.pathname, init, url);
     if (response) return response;
     if (url.pathname === `${base}/files`) return json(page([file]));
     if (url.pathname === `${base}/files/folders`)
@@ -109,6 +127,7 @@ beforeEach(() => serve());
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("Factory files", () => {
@@ -194,6 +213,96 @@ describe("Factory files", () => {
     expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
   });
 
+  it("hides an already loaded preview, comments and writes after permission is revoked", async () => {
+    let refused = false;
+    serve((path) => {
+      if (path.endsWith("/comments")) return json(page([comment]));
+      if (path.endsWith("/content") && refused)
+        return json({ error: { code: "forbidden", message: "Access removed" } }, 403);
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+    );
+    await screen.findByText("<script>unsafe()</script>");
+    expect(await screen.findByText("Review this")).toBeInTheDocument();
+    refused = true;
+    await client.invalidateQueries({
+      queryKey: [...factoryKeys.file("project", "file"), "content"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+    expect(screen.queryByText("<script>unsafe()</script>")).toBeNull();
+    expect(screen.queryByText("Review this")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+    expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  });
+
+  it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
+    let removed = false;
+    const attached = { ...file, ticket_id: "ticket" };
+    serve((path, init) => {
+      if (path.endsWith("/attachments"))
+        return json(
+          page([
+            { event_id: "event", output: { title: file.title }, file: removed ? null : attached },
+          ]),
+        );
+      if (path === `${base}/files/file`) {
+        if (init?.method === "DELETE") {
+          removed = true;
+          return json({ deleted: true });
+        }
+        return json(attached);
+      }
+      return undefined;
+    });
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    expect(await screen.findByText("Design notes — File no longer available")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+    ).toHaveLength(1);
+  });
+
+  it("creates and removes a nested folder placeholder, returning to its inferred parent", async () => {
+    let paths = ["design/research"];
+    serve((path, init, url) => {
+      if (path !== `${base}/files/folders`) return undefined;
+      if (init?.method === "POST") {
+        const created = JSON.parse(init.body as string).path as string;
+        paths.push(created);
+        return json({ path: created });
+      }
+      if (init?.method === "DELETE") {
+        paths = paths.filter((entry) => entry !== url?.searchParams.get("path"));
+        return json({ deleted: true });
+      }
+      return json(page(paths.map((entry) => ({ path: entry, created_at: 0 }))));
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /📁 design/ }));
+    expect(
+      screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
+    ).toBeNull();
+    fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: "notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+    fireEvent.click(await screen.findByRole("button", { name: /📁 notes/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /\/ notes/ })).toBeNull());
+    expect(screen.getByRole("button", { name: /\/ design/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /📁 research/ })).toBeInTheDocument();
+  });
+
   it("shows a deleted historical attachment as unavailable", async () => {
     serve((path) =>
       path === `${base}/files/file`
@@ -212,6 +321,12 @@ describe("Factory files", () => {
         ? json(
             page([
               {
+                event_id: "live",
+                position: 4,
+                output: { file_id: file.id },
+                file: { ...file, ticket_id: "ticket" },
+              },
+              {
                 event_id: "deleted",
                 position: 3,
                 output: { file_id: "gone", title: "Earlier report", filename: "report.txt" },
@@ -226,6 +341,73 @@ describe("Factory files", () => {
       await screen.findByText("Earlier report — File no longer available"),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Earlier report/ })).toBeNull();
+    const section = screen.getByRole("region", { name: "Attachments" });
+    expect(section.querySelectorAll("ul")).toHaveLength(1);
+    expect(section.querySelectorAll("li")).toHaveLength(2);
+    expect(screen.queryByRole("link", { name: "Ticket" })).toBeNull();
+  });
+
+  it("keeps a newly selected range while the previous comment post finishes", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path.endsWith("/comments") && init?.method === "POST" ? pending : undefined,
+    );
+    show(
+      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+    );
+    const text = await screen.findByText("<script>unsafe()</script>");
+    const selectRange = (start: number, end: number) => {
+      const range = document.createRange();
+      range.setStart(text.firstChild!, start);
+      range.setEnd(text.firstChild!, end);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      fireEvent.mouseUp(text);
+    };
+    selectRange(0, 2);
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    selectRange(3, 6);
+    finish(json({ ...comment, body: "First" }));
+    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue(""));
+    expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
+    window.getSelection()!.removeAllRanges();
+  });
+
+  it("clears a revoked image URL when a replacement preview fails", async () => {
+    const create = vi
+      .fn()
+      .mockReturnValueOnce("blob:preview")
+      .mockImplementationOnce(() => {
+        throw new Error("Preview failed");
+      });
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = create;
+        static override revokeObjectURL = revoke;
+      },
+    );
+    serve((path) =>
+      path === `${base}/files/file` ? json({ ...file, content_type: "image/png" }) : undefined,
+    );
+    const client = show(
+      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_READ} onClose={() => {}} />,
+    );
+    expect(await screen.findByRole("img", { name: "Design notes" })).toHaveAttribute(
+      "src",
+      "blob:preview",
+    );
+    await client.invalidateQueries({
+      queryKey: [...factoryKeys.file("project", "file"), "content"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Preview failed");
+    expect(screen.queryByRole("img", { name: "Design notes" })).toBeNull();
+    expect(revoke).toHaveBeenCalledWith("blob:preview");
   });
 
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
@@ -279,6 +461,25 @@ describe("Factory files", () => {
     expect(await screen.findByText(/PDF application\/pdf false \[\]/)).toBeInTheDocument();
     expect(screen.getByText("Review this")).toBeInTheDocument();
     expect(screen.queryByText(/__pdf__/)).toBeNull();
+  });
+
+  it("keeps the PDF selection effect stable while typing a file comment", async () => {
+    const anchor = encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], "Quote");
+    serve((path) => {
+      if (path === `${base}/files/file`) return json({ ...file, content_type: "application/pdf" });
+      if (path.endsWith("/comments")) return json(page([{ ...comment, ...anchor }]));
+      if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
+      return undefined;
+    });
+    show(
+      <ProjectFileViewer projectId="project" fileId="file" level={LEVEL_EDIT} onClose={() => {}} />,
+    );
+    await screen.findByText(/PDF application\/pdf true/);
+    fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    await waitFor(() => expect(pdfSelectionEffect).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+    expect(pdfSelectionEffect).toHaveBeenCalledTimes(1);
   });
 
   it("keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion", async () => {
@@ -348,11 +549,16 @@ describe("Factory files", () => {
     ).toHaveLength(1);
   });
 
-  it("pages comments through an empty page and replies with the stored offsets", async () => {
+  it.each([
+    { start_index: 17, end_index: 25, anchor_content: "__pdf__[redacted]" },
+    { start_index: 0, end_index: 0, anchor_content: null },
+    { start_index: 17, end_index: 25, anchor_content: null },
+  ])("pages comments and preserves reply offsets/anchor: %j", async (anchor) => {
+    const reply = { ...comment, ...anchor };
     serve((path, init, url) => {
       if (path.endsWith("/comments")) {
         if (init?.method === "POST") return json({ ...comment, body: "Reply" });
-        return json(url?.searchParams.get("after") ? page([comment]) : page([], "comments next"));
+        return json(url?.searchParams.get("after") ? page([reply]) : page([], "comments next"));
       }
       return undefined;
     });
@@ -366,6 +572,8 @@ describe("Factory files", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
     fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    if (anchor.start_index === 0 && anchor.end_index === 0 && anchor.anchor_content === null)
+      expect(screen.queryByText(/Comment on selected range/)).toBeNull();
     fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Reply" } });
     fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
     await waitFor(() =>
@@ -378,9 +586,7 @@ describe("Factory files", () => {
       .mock.calls.find(([, request]) => request?.method === "POST")!;
     expect(JSON.parse(init!.body as string)).toEqual({
       body: "Reply",
-      start_index: 17,
-      end_index: 25,
-      anchor_content: "__pdf__[redacted]",
+      ...anchor,
     });
   });
 });

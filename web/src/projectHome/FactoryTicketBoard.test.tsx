@@ -592,22 +592,29 @@ describe("Factory project home gate", () => {
     },
   );
 
-  it("keeps the sessions board and makes no Factory request while the flag is off", async () => {
-    const recorded = serve({ owned: true, level: LEVEL_MANAGE });
-    renderHome(false, `/projects/Payments?view=files&ticket=${TICKET_ID}`);
-    expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
+  it.each([
+    "/projects/Payments",
+    "/projects/Payments?view=files",
+    `/projects/Payments?view=files&ticket=${TICKET_ID}`,
+  ])(
+    "keeps the sessions board and makes no Factory request while the flag is off: %s",
+    async (entry) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+      renderHome(false, entry);
+      expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
       });
-    });
-    expect(factoryRequests(recorded)).toEqual([]);
-    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
-    expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
-  });
+      expect(factoryRequests(recorded)).toEqual([]);
+      expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+    },
+  );
 
   it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
     serve({ owned: false, level: LEVEL_READ });
@@ -620,6 +627,32 @@ describe("Factory project home gate", () => {
     renderHome(false, undefined, { factoryAvailable: true });
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
     expect(factoryRequests(recorded)).toEqual([]);
+  });
+
+  it("keeps tickets usable when an older Factory server lacks file routes", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        /\/files(?:\/|$)|\/attachments$/.test(path) ? [404, { detail: "Not Found" }] : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    expect(await within(panel).findByText("It loops after sign-in.")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
+    );
+    expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Edit" })).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Project views" })).getByRole("button", {
+        name: "Files",
+      }),
+    );
+    expect(await screen.findByText("Files are not available on this server.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Upload file" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
   });
 
   it.each([false, undefined])(
@@ -1838,6 +1871,8 @@ describe("Factory board cursor and draft handling", () => {
       expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
       expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      if (entry.includes("view=files"))
+        expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     },
   );
 
@@ -1852,6 +1887,22 @@ describe("Factory board cursor and draft handling", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
     expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+  });
+
+  it("switches to Files while the session composer is open", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    useProjectComposerStore.getState().setOpen(true);
+    renderHome(true);
+    expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+    fireEvent.click(
+      within(await screen.findByRole("navigation", { name: "Project views" })).getByRole("button", {
+        name: "Files",
+      }),
+    );
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   });
 
   it.each([

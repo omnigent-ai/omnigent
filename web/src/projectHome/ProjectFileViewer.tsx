@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -35,10 +35,11 @@ import {
 import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
-import { ApiError } from "@/lib/sessionsApi";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
-import { FileError, FilePages } from "./ProjectFiles";
+import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
+
+type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content: string | null };
 
 const PdfViewer = lazy(() =>
   import("@/shell/PdfViewer").then((module) => ({ default: module.PdfDocumentViewer })),
@@ -49,12 +50,12 @@ const MarkdownPreview = lazy(() =>
 
 /** Adapt raw authorized bytes to the existing PDF viewer's filesystem-independent data shape. */
 async function pdfContent(blob: Blob, file: ProjectFile): Promise<FileContentResponse> {
-  const content = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-    reader.onerror = () => reject(reader.error ?? new Error("Couldn’t read the PDF"));
-    reader.readAsDataURL(blob);
-  });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 0x8000)));
+  }
+  const content = btoa(chunks.join(""));
   return {
     object: "session.environment.filesystem.file_content",
     path: file.filename,
@@ -132,7 +133,7 @@ function FileBody({
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [selection, setSelection] = useState<ActiveSelection | null>(null);
+  const [selection, setSelection] = useState<FileSelection | null>(null);
   const [body, setBody] = useState("");
   const [editingComment, setEditingComment] = useState<string | null>(null);
   const [editedBody, setEditedBody] = useState("");
@@ -168,6 +169,7 @@ function FileBody({
   useEffect(() => {
     if (!isImage || !content.data) return;
     const controller = new AbortController();
+    setImageUrl(null);
     setImageError(null);
     let objectUrl: string | null = null;
     void loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
@@ -199,10 +201,6 @@ function FileBody({
     );
     setPostedComments((current) => current.filter((comment) => !loadedIds.has(comment.id)));
   }, [comments.data]);
-  const refreshLists = () => {
-    void client.invalidateQueries({ queryKey: [...factoryKeys.files(projectId), "list"] });
-    void client.invalidateQueries({ queryKey: [...factoryKeys.files(projectId), "folders"] });
-  };
   const change = useMutation({
     mutationFn: async (edit: { kind: "move" } | { kind: "delete" }) => {
       if (edit.kind === "move") return moveProjectFile(projectId, file.id, folder);
@@ -214,7 +212,7 @@ function FileBody({
         onClose();
         client.removeQueries({ queryKey: factoryKeys.file(projectId, file.id) });
       } else if (result) client.setQueryData(factoryKeys.file(projectId, file.id), result);
-      refreshLists();
+      void refreshProjectFileLists(client, projectId);
       if (file.ticket_id)
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
     },
@@ -222,7 +220,7 @@ function FileBody({
   const commentWrite = useMutation({
     mutationFn: (
       write:
-        | { kind: "add"; body: string; selection: ActiveSelection | null }
+        | { kind: "add"; body: string; selection: FileSelection | null }
         | { kind: "edit"; comment: Comment; body: string }
         | { kind: "status"; comment: Comment }
         | { kind: "delete"; comment: Comment },
@@ -273,7 +271,7 @@ function FileBody({
       );
       if (write.kind === "add") {
         setBody((current) => (current === write.body ? "" : current));
-        setSelection(null);
+        setSelection((current) => (current === write.selection ? null : current));
       }
       if (write.kind === "edit") setEditingComment(null);
       void client.invalidateQueries({ queryKey: key });
@@ -292,11 +290,16 @@ function FileBody({
       ),
     ).values(),
   ].sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
-  const lostAccess = [content.error, comments.error, download.error].some(
-    (error) => error instanceof ApiError && [401, 403, 404].includes(error.status),
-  );
+  const lostAccess = [content.error, comments.error, download.error].some(fileReadDenied);
   // A redacted PDF anchor may retain offsets but no longer contain valid geometry.
   const pdfComments = entries.filter((comment) => decodePdfAnchor(comment.anchor_content) !== null);
+  const pdfSelection = useMemo(
+    () =>
+      selection && decodePdfAnchor(selection.anchor_content)
+        ? (selection as ActiveSelection)
+        : null,
+    [selection],
+  );
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
@@ -388,7 +391,7 @@ function FileBody({
                   data={content.data.pdf}
                   canComment={canEdit}
                   comments={pdfComments}
-                  activeSelection={selection}
+                  activeSelection={pdfSelection}
                   onSetActiveSelection={canEdit ? setSelection : undefined}
                 />
               </Suspense>
@@ -495,7 +498,7 @@ function FileBody({
                         setSelection({
                           start_index: comment.start_index,
                           end_index: comment.end_index,
-                          anchor_content: comment.anchor_content ?? "",
+                          anchor_content: comment.anchor_content,
                         })
                       }
                     >
@@ -538,19 +541,22 @@ function FileBody({
                 if (body.trim()) commentWrite.mutate({ kind: "add", body, selection });
               }}
             >
-              {selection && (
-                <div className="text-xs">
-                  Comment on selected range ({selection.start_index}–{selection.end_index}){" "}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setSelection(null)}
-                  >
-                    Clear selection
-                  </Button>
-                </div>
-              )}
+              {selection &&
+                (selection.start_index !== 0 ||
+                  selection.end_index !== 0 ||
+                  selection.anchor_content) && (
+                  <div className="text-xs">
+                    Comment on selected range ({selection.start_index}–{selection.end_index}){" "}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSelection(null)}
+                    >
+                      Clear selection
+                    </Button>
+                  </div>
+                )}
               <Textarea
                 aria-label="File comment"
                 placeholder="Add a file comment"

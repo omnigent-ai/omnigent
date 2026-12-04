@@ -268,6 +268,7 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  // Tickets and the composer temporarily cover Files; closing them restores its folder.
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -283,8 +284,10 @@ function FactoryProjectHome({
             aria-current={(filesOpen ? "files" : "tickets") === view.id ? "page" : undefined}
             onClick={() => {
               const next = new URLSearchParams(searchParams);
-              if (view.id === "files") next.set("view", "files");
-              else next.delete("view");
+              if (view.id === "files") {
+                next.set("view", "files");
+                useProjectComposerStore.getState().setOpen(false);
+              } else next.delete("view");
               next.delete(PROJECT_PANEL_TICKET_PARAM);
               next.delete(PROJECT_PANEL_CHAT_PARAM);
               replaceSearchParams(next);
@@ -305,97 +308,97 @@ function FactoryProjectHome({
           />
         ) : (
           <>
-      <div
-        hidden={expanded}
-        className={cn(
-          "relative min-h-0 min-w-0 flex-1",
-          expanded ? "hidden" : ticketId !== null ? "hidden md:flex" : "flex",
-        )}
-      >
-        <TicketCardRelationsProvider>
-          <FactoryNewTicketDialog projectId={projectId}>
-            <FactoryTicketBoard
-              projectId={projectId}
-              projectName={projectName}
-              stages={stages}
-              initialStageId={initialStageId}
-              canEdit={canEditBoard(level)}
-              groupings={ticketGroupings(settings.data)}
-              groupingsReported={settings.data.ticket_filter_groups !== undefined}
-              searchQuery={searchQuery}
-              selectedTicketId={ticketId}
-              betaViews={
-                settings.data.beta_available === true ? (
-                  <>
-                    <FactoryProjectSpend projectId={projectId} />
-                    <FactoryProjectInsights projectId={projectId} />
-                  </>
-                ) : null
-              }
-              teamButton={
-                <FactoryTeamButton
-                  projectId={projectId}
-                  projectName={projectName}
-                  settings={settings.data}
-                  access={teamAccess(owner, level)}
-                />
-              }
-              shareButton={
-                <FactoryShareButton
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  level={level}
-                />
-              }
-              overlayClearance={overlayClearance}
-            />
-          </FactoryNewTicketDialog>
-        </TicketCardRelationsProvider>
-        {composer}
-      </div>
-      {ticketId !== null && (
-        <aside
-          aria-label="Ticket"
-          data-escape-owner=""
-          className={cn(
-            "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
-            expanded ? "flex-1" : "w-full shrink-0 md:w-[28rem] md:max-w-[45vw] md:pl-0",
-          )}
-        >
-          {chatSessionId !== null && (
-            <ProjectSessionPanel
-              key={chatSessionId}
-              sessionId={chatSessionId}
-              onClose={closeChat}
-            />
-          )}
-          {/* Kept under the chat so its drafts survive, with its activity (and read marks) paused. */}
-          <div
-            hidden={chatSessionId !== null}
-            className={chatSessionId !== null ? undefined : "contents"}
-          >
-            <FactoryTicketPanel
-              key={ticketId}
-              projectId={projectId}
-              ticketId={ticketId}
-              stages={stages}
-              canEdit={canEditBoard(level)}
-              permissionLevel={level}
-              activityPaused={chatSessionId !== null}
-              onClose={closePanel}
-              returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
-              onFocusReturned={clearChatReturn}
-              boardHref={boardHref}
-              expanded={expanded}
-              onExpandedChange={(next) => {
-                if (next) useProjectComposerStore.getState().setOpen(false);
-                setExpansion({ ticketId, expanded: next });
-              }}
-            />
-          </div>
-        </aside>
-      )}
+            <div
+              hidden={expanded}
+              className={cn(
+                "relative min-h-0 min-w-0 flex-1",
+                expanded ? "hidden" : ticketId !== null ? "hidden md:flex" : "flex",
+              )}
+            >
+              <TicketCardRelationsProvider>
+                <FactoryNewTicketDialog projectId={projectId}>
+                  <FactoryTicketBoard
+                    projectId={projectId}
+                    projectName={projectName}
+                    stages={stages}
+                    initialStageId={initialStageId}
+                    canEdit={canEditBoard(level)}
+                    groupings={ticketGroupings(settings.data)}
+                    groupingsReported={settings.data.ticket_filter_groups !== undefined}
+                    searchQuery={searchQuery}
+                    selectedTicketId={ticketId}
+                    betaViews={
+                      settings.data.beta_available === true ? (
+                        <>
+                          <FactoryProjectSpend projectId={projectId} />
+                          <FactoryProjectInsights projectId={projectId} />
+                        </>
+                      ) : null
+                    }
+                    teamButton={
+                      <FactoryTeamButton
+                        projectId={projectId}
+                        projectName={projectName}
+                        settings={settings.data}
+                        access={teamAccess(owner, level)}
+                      />
+                    }
+                    shareButton={
+                      <FactoryShareButton
+                        projectId={projectId}
+                        projectName={projectName}
+                        owner={owner}
+                        level={level}
+                      />
+                    }
+                    overlayClearance={overlayClearance}
+                  />
+                </FactoryNewTicketDialog>
+              </TicketCardRelationsProvider>
+              {composer}
+            </div>
+            {ticketId !== null && (
+              <aside
+                aria-label="Ticket"
+                data-escape-owner=""
+                className={cn(
+                  "flex min-h-0 min-w-0 flex-col pt-1 pr-4 pb-4 pl-4",
+                  expanded ? "flex-1" : "w-full shrink-0 md:w-[28rem] md:max-w-[45vw] md:pl-0",
+                )}
+              >
+                {chatSessionId !== null && (
+                  <ProjectSessionPanel
+                    key={chatSessionId}
+                    sessionId={chatSessionId}
+                    onClose={closeChat}
+                  />
+                )}
+                {/* Kept under the chat so its drafts survive, with its activity (and read marks) paused. */}
+                <div
+                  hidden={chatSessionId !== null}
+                  className={chatSessionId !== null ? undefined : "contents"}
+                >
+                  <FactoryTicketPanel
+                    key={ticketId}
+                    projectId={projectId}
+                    ticketId={ticketId}
+                    stages={stages}
+                    canEdit={canEditBoard(level)}
+                    permissionLevel={level}
+                    activityPaused={chatSessionId !== null}
+                    onClose={closePanel}
+                    returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
+                    onFocusReturned={clearChatReturn}
+                    boardHref={boardHref}
+                    expanded={expanded}
+                    onExpandedChange={(next) => {
+                      if (next) useProjectComposerStore.getState().setOpen(false);
+                      setExpansion({ ticketId, expanded: next });
+                    }}
+                  />
+                </div>
+              </aside>
+            )}
           </>
         )}
       </div>

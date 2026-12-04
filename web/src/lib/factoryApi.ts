@@ -265,7 +265,10 @@ export const factoryKeys = {
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
   files: (projectId: string) => ["factory", projectId, "files"] as const,
-  file: (projectId: string, fileId: string) => ["factory", projectId, "files", fileId] as const,
+  fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
+  file: (projectId: string, fileId: string) =>
+    ["factory", projectId, "files", "detail", fileId] as const,
 };
 
 /** One owner-managed Slack channel link for a Factory project. */
@@ -290,6 +293,16 @@ export function writeErrorMessage(error: unknown): string {
   if (error instanceof ApiError && error.status === 403) return `You can't do this: ${message}`;
   if (error instanceof ApiError && error.status === 409) return `Not saved: ${message}`;
   return message;
+}
+
+/** Missing FastAPI routes have no error code; denied or deleted resources keep theirs. */
+export function factoryFilesUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    error.code === null &&
+    error.message === "Not Found"
+  );
 }
 
 const PAGE = 50;

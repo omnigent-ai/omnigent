@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
+import { factoryFilesUnsupported, factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
-import { FilePages, ProjectFileList, ProjectFileUpload, fileReadDenied } from "./ProjectFiles";
+import { FilePages, ProjectFileRow, ProjectFileUpload, fileReadDenied } from "./ProjectFiles";
 import { ProjectFileViewer } from "./ProjectFileViewer";
 
 export function FactoryTicketAttachments({
@@ -26,17 +26,28 @@ export function FactoryTicketAttachments({
   });
   const accessLost = fileReadDenied(attachments.error);
   const entries = accessLost ? [] : (attachments.data?.pages.flatMap((page) => page.data) ?? []);
+  if (factoryFilesUnsupported(attachments.error)) return null;
   return (
     <section aria-label="Attachments" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Attachments</h3>
-      {entries.map((entry) =>
-        entry.file ? (
-          <ProjectFileList key={entry.event_id} files={[entry.file]} onOpen={setFileId} />
-        ) : (
-          <p key={entry.event_id} className="text-sm text-muted-foreground">
-            {entry.output.title || entry.output.filename || "Attachment"} — File no longer available
-          </p>
-        ),
+      {entries.length > 0 && (
+        <ul className="divide-y rounded-lg border">
+          {entries.map((entry) =>
+            entry.file ? (
+              <ProjectFileRow
+                key={entry.event_id}
+                file={entry.file}
+                onOpen={setFileId}
+                showTicketLink={false}
+              />
+            ) : (
+              <li key={entry.event_id} className="p-3 text-sm text-muted-foreground">
+                {entry.output.title || entry.output.filename || "Attachment"} — File no longer
+                available
+              </li>
+            ),
+          )}
+        </ul>
       )}
       {!attachments.isPending && !attachments.isError && entries.length === 0 && (
         <p className="text-sm text-muted-foreground">No attachments loaded.</p>
