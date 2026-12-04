@@ -33,7 +33,11 @@ import {
 } from "./lib/uiFontPreferences";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { registerCachedBrandTheme } from "./lib/brandTheme";
-import { reloadThemePalette, syncServerBrandTheme } from "./store/themePalette";
+import {
+  followThemePaletteChanges,
+  reloadThemePalette,
+  syncServerBrandTheme,
+} from "./store/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
 import "katex/dist/katex.min.css";
@@ -121,6 +125,8 @@ migrateLegacyProjectFolderPagination();
 registerCachedBrandTheme();
 applyCustomTheme(readCustomTheme());
 reloadThemePalette();
+// The floating panel is a second window on this origin; it follows a palette changed in another.
+followThemePaletteChanges();
 
 // Probe /v1/info BEFORE the first render so the route table knows
 // whether to mount accounts routes. The probe is unauthed and the

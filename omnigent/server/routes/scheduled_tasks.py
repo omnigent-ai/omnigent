@@ -86,6 +86,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     without_legacy_sandbox_workspace,
 )
 from omnigent.server.scheduled.harness_settings import (
+    role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
@@ -1338,6 +1339,15 @@ def create_scheduled_tasks_router(
 
         # _require_source_session rejects a session without an agent.
         assert source.agent_id is not None
+        source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
+        role_options = await role_source_launch_options(
+            source,
+            source_agent,
+            None,
+            agent_cache,
+            harness_override=source.harness_override,
+            preserve_source_permissions=True,
+        )
         try:
             copy = await asyncio.to_thread(
                 copy_session,
@@ -1353,9 +1363,15 @@ def create_scheduled_tasks_router(
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
                 # tools from the creating request, not from the source.
-                labels={SCHEDULED_TASK_SOURCE_LABEL_KEY: task_id, **browser_labels},
+                labels={
+                    SCHEDULED_TASK_SOURCE_LABEL_KEY: task_id,
+                    **browser_labels,
+                    **(role_options[1] if role_options is not None else {}),
+                },
                 dropped_label_keys=BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
                 up_to_response_id=up_to,
+                terminal_launch_args=role_options[0] if role_options is not None else None,
+                override_terminal_launch_args=role_options is not None,
             )
         except SourceCopyIncompleteError as exc:
             await _delete_session_quietly(exc.copy.id)
@@ -1747,6 +1763,7 @@ def create_scheduled_tasks_router(
                         owner,
                         cloned_task_id=cloned_from.id if cloned_from is not None else None,
                     )
+                    await role_source_launch_options(source, agent, permission_mode, agent_cache)
                     # Runs rebuild the copied history in the task's agent, so it must carry one,
                     # and open the files it refers to.
                     await _source_history_carry(agent)
@@ -2541,6 +2558,20 @@ def create_scheduled_tasks_router(
                     agent=agent,
                     agent_cache=agent_cache,
                     continues_session=continues_session,
+                )
+        if existing.source_session_id is not None and (
+            agent_changed or "permission_mode" in fields
+        ):
+            source = await asyncio.to_thread(
+                conversation_store.get_conversation, existing.source_session_id
+            )
+            if source is not None:
+                target_agent = await asyncio.to_thread(agent_store.get, target_agent_id)
+                await role_source_launch_options(
+                    source,
+                    target_agent,
+                    fields.get("permission_mode", existing.permission_mode),
+                    agent_cache,
                 )
         if "mcp_services" in fields or (
             existing.mcp_services

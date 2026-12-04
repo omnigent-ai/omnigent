@@ -1,0 +1,130 @@
+<!--
+Upload this page as a revision with these declarations (the page depends on them):
+  capabilities: ["data.read", "data.write"]
+  collections: {"ideas": {"type": "object", "required": ["title"], "additionalProperties": false,
+    "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 200}}}}
+  actions: [{"name": "summarize", "description": "Summarize the ideas; put the summary on the action."}]
+-->
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  .pending { opacity: 0.6; }
+  .error { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Ideas</h1>
+<input id="title" placeholder="New idea" data-omnigent-requires="write">
+<button type="button" id="add" data-omnigent-requires="write">Add</button>
+<p id="error" class="error" role="alert"></p>
+<ul id="list"></ul>
+<button type="button" id="summarize" data-omnigent-requires="action">Summarize</button>
+<p id="status" role="status"></p>
+<script>
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const OPEN = ["pending", "queued", "running", "needs_input"];
+  const client = await window.omnigent.connect();
+  const ideas = client.data.collection("ideas");
+  let docs = [];
+  const adding = [];
+
+  function render() {
+    const rows = docs.map((doc) => {
+      const li = document.createElement("li");
+      li.textContent = doc.value.title;
+      li.dataset.omnigentRef = "ideas/" + doc.id;
+      li.dataset.omnigentLabel = doc.value.title;
+      return li;
+    });
+    for (const title of adding) {
+      const li = document.createElement("li");
+      li.className = "pending";
+      li.textContent = title + " (Adding…)";
+      rows.push(li);
+    }
+    $("list").replaceChildren(...rows);
+  }
+
+  ideas.watch((snapshot) => {
+    if (snapshot.status === "live") {
+      docs = snapshot.items;
+      render();
+    }
+  });
+
+  // Shows the status of one action and returns whether it is still open.
+  function showStatus(progress) {
+    const open = OPEN.includes(progress.status);
+    $("summarize").disabled = open;
+    $("status").textContent = open
+      ? progress.status + "…"
+      : progress.status + (progress.summary ? ": " + progress.summary : "");
+    return open;
+  }
+
+  // On load, show the last summary. Without actionIds the watch follows the viewer's
+  // recent actions, so a reloaded page shows them again. It stops once this page
+  // requests an action, and the request's own watch takes over.
+  let restore = client.agent.watch((snapshot) => {
+    const latest = snapshot.items
+      .filter((item) => item.action === "summarize")
+      .sort((a, b) => (b.requestedAt ?? "").localeCompare(a.requestedAt ?? ""))[0];
+    if (latest) showStatus(latest);
+  });
+
+  async function add() {
+    const title = $("title").value.trim();
+    if (!title) return;
+    $("title").value = "";
+    adding.push(title);
+    render();
+    try {
+      const doc = await ideas.create({ title });
+      docs = [...docs.filter((item) => item.id !== doc.id), doc];
+      $("error").textContent = "";
+    } catch (error) {
+      $("error").textContent = "Could not add “" + title + "”: " + error.message;
+    } finally {
+      adding.splice(adding.indexOf(title), 1);
+      render();
+    }
+  }
+  $("add").addEventListener("click", add);
+  $("title").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") add();
+  });
+
+  let following = null;
+  $("summarize").addEventListener("click", async () => {
+    if (restore) restore.dispose();
+    restore = null;
+    if (following) following.dispose();
+    following = null;
+    $("summarize").disabled = true;
+    $("status").textContent = "Requesting…";
+    try {
+      const { actionId } = await client.agent.request("summarize", {});
+      // Follow this action by its ID: the ledger keeps it even after it leaves the
+      // recent actions, which an untargeted watch would drop.
+      const watch = client.agent.watch((snapshot) => {
+        const progress = snapshot.items.find((item) => item.id === actionId);
+        if (!progress) return;
+        if (!showStatus(progress)) {
+          watch.dispose();
+          if (following === watch) following = null;
+        }
+      }, { actionIds: [actionId] });
+      following = watch;
+    } catch (error) {
+      $("status").textContent = "Could not request it: " + error.message;
+      $("summarize").disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

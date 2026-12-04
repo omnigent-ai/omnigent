@@ -3,7 +3,13 @@
 // test suite runs that source and checks it against these interfaces. No React or
 // app dependencies, so app authors can copy this file into their own project.
 
-import type { SpaceCapability, SpaceNavigationDisplay, SpaceWireErrorCode } from "./spaceProtocol";
+import type {
+  SpaceCapability,
+  SpaceNavigationDisplay,
+  SpacePendingInputItem,
+  SpaceViewerSession,
+  SpaceWireErrorCode,
+} from "./spaceProtocol";
 
 export type {
   SpaceCapability,
@@ -141,10 +147,51 @@ export interface OmnigentClientContext {
   preview: boolean;
 }
 
+/**
+ * One of the viewer's sessions waiting for their answer: a question or a permission approval.
+ * Only which session and what kind; the question, its options and the answer stay in Omnigent.
+ */
+export type OmnigentPendingInput = Readonly<SpacePendingInputItem>;
+
+/** One of the viewer's own sessions, newest first in `list`. */
+export type OmnigentSessionItem = Readonly<SpaceViewerSession>;
+
+export interface OmnigentSessionListPage {
+  items: OmnigentSessionItem[];
+  /** Pass as `after` to read the next page, or null at the end. */
+  nextCursor: string | null;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
-  list: (params?: Record<string, JsonValue>, options?: OmnigentCallOptions) => Promise<JsonValue>;
+  /** Newest first. `limit` is 1–100 (default 50); pass `nextCursor` as `after` for the next page. */
+  list: (
+    params?: { limit?: number; after?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentSessionListPage>;
+  /** The viewer's sessions waiting for their answer, the same ones the Inbox lists. */
+  pendingInput: (options?: OmnigentCallOptions) => Promise<{ items: OmnigentPendingInput[] }>;
+  /**
+   * Calls `listener` with the sessions waiting for the viewer's answer, now and whenever that
+   * changes, including answers given in the session or the Inbox. `onError` hears a failed start
+   * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions, or
+   * `DEADLINE_EXCEEDED` when they took longer to decide); nothing retries it, so call
+   * `onPendingInputChange` again to try again. Returns a function that stops the calls.
+   */
+  onPendingInputChange: (
+    listener: (items: readonly OmnigentPendingInput[]) => void,
+    onError?: (error: OmnigentError) => void,
+  ) => () => void;
+  /**
+   * Shows the session's own answer UI beside `anchor`, after a click in the space. Omnigent draws
+   * it and takes the answer; the space never sees what was asked or answered. Resolves when it
+   * closes: `answered` is true once the session no longer waits for the viewer.
+   */
+  showPendingInput: (
+    sessionId: string,
+    options: { anchor: Element } & OmnigentCallOptions,
+  ) => Promise<{ answered: boolean }>;
 }
 
 /** Opens Omnigent pages in a new tab. Each call must follow a click inside the app. */
@@ -275,7 +322,10 @@ export interface OmnigentAgent {
     options?: OmnigentCallOptions,
   ) => Promise<{ items: OmnigentActionProgress[] }>;
   /**
-   * Polls progress every `intervalMs` (default 3000) and calls `listener` with each snapshot,
+   * Polls progress every `intervalMs` (default 3000) while an action is open. While none is, it
+   * waits at least 30 seconds between polls, or `intervalMs` if that is longer. A request this page
+   * queues makes each watch without `actionIds` poll at once, then at `intervalMs` for a minute; an
+   * action started elsewhere shows at the next idle poll. Calls `listener` with each snapshot,
    * starting with `loading`. It is not an async iterator. Without `actionIds` it follows the
    * viewer's recent actions, so a reloaded space shows them again. Example:
    *

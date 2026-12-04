@@ -17,7 +17,7 @@ const STORAGE_KEY = "omnigent:ui-theme-palette";
 
 type Rgb = [number, number, number];
 
-/** Parses the `#rrggbb` and `rgba(r, g, b, a)` forms the palettes use. */
+/** Parses the `#rrggbb`, `rgba(r, g, b, a)` and `rgb(r g b / a%)` forms the palettes use. */
 function parseColor(value: string): { rgb: Rgb; alpha: number } {
   const hex = /^#([0-9a-f]{6})$/i.exec(value);
   if (hex) {
@@ -25,10 +25,17 @@ function parseColor(value: string): { rgb: Rgb; alpha: number } {
     return { rgb: rgb as Rgb, alpha: 1 };
   }
   const rgba = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(value);
-  if (!rgba) throw new Error(`unsupported color: ${value}`);
+  if (rgba) {
+    return {
+      rgb: [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])],
+      alpha: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    };
+  }
+  const spaced = /^rgb\(([\d.]+) ([\d.]+) ([\d.]+) \/ ([\d.]+)%\)$/.exec(value);
+  if (!spaced) throw new Error(`unsupported color: ${value}`);
   return {
-    rgb: [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])],
-    alpha: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    rgb: [Number(spaced[1]), Number(spaced[2]), Number(spaced[3])],
+    alpha: Number(spaced[4]) / 100,
   };
 }
 
@@ -242,6 +249,20 @@ describe("themePalette", () => {
     for (const mode of ["light", "dark"] as const) {
       expect(palette.tokens[mode].sidebarActive).toContain("var(--primary)");
       expect(palette.tokens[mode].sidebarActiveForeground).toBe("var(--primary)");
+    }
+  });
+
+  // A muted session's sidebar title differs from other titles only in this colour
+  // while a status badge hides its bell, so it must stay visibly dimmer.
+  it.each(PALETTES)("keeps $label muted sidebar titles visibly dimmer", (palette) => {
+    for (const mode of ["light", "dark"] as const) {
+      const { background, sidebar, sidebarForeground, mutedForeground } = palette.tokens[mode];
+      const label = `${palette.label} ${mode}`;
+      const surface = composite(parseColor(sidebar), parseColor(background).rgb);
+      const title = composite(parseColor(sidebarForeground), surface);
+      const muted = composite(parseColor(mutedForeground), surface);
+      expect(contrast(muted, surface), label).toBeLessThan(contrast(title, surface));
+      expect(contrast(title, muted), label).toBeGreaterThanOrEqual(1.5);
     }
   });
 

@@ -25,12 +25,8 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import clear_engine_cache, get_or_create_engine
-from tests.db.test_migration_scheduled_tasks import (
-    _migrate_on_one_connection,
-)
-from tests.db.test_migration_scheduled_tasks import (
-    dispatch_migration_engine as dispatch_migration_engine,
-)
+from tests._helpers.migrations import scratch_migration_engine
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "84d572255c16"
 _REVISION = "b6331f2646e7"
@@ -65,6 +61,18 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+@pytest.fixture
+def dispatch_migration_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
+    """Keep the shared worker database at head while testing an earlier revision."""
+    with scratch_migration_engine(
+        tmp_path / "agents.db", request.param, root_uri=os.environ.get("OMNIGENT_TEST_DB_URI")
+    ) as engine:
+        try:
+            yield engine
+        finally:
+            clear_engine_cache()
 
 
 _PREVIOUS_SCHEMA = pytest.mark.parametrize(
@@ -202,7 +210,9 @@ def test_upgrade_keeps_existing_agents_and_changes_only_the_new_column_and_index
     ]
 
 
-@pytest.mark.parametrize("leftover", ["column", "column_and_index", "invalid_index"])
+@pytest.mark.parametrize(
+    "leftover", ["column", "column_and_index", "invalid_index", "other_invalid_index"]
+)
 @_PREVIOUS_SCHEMA
 def test_upgrade_completes_after_a_failed_attempt(
     dispatch_migration_engine: Engine, leftover: str
@@ -211,7 +221,8 @@ def test_upgrade_completes_after_a_failed_attempt(
     already made, and rebuilds an index a failed concurrent build left INVALID. On
     PostgreSQL the column commits before that build, so a failure leaves it behind."""
     engine = dispatch_migration_engine
-    if leftover == "invalid_index" and engine.dialect.name != "postgresql":
+    other_schema_index = leftover in ("invalid_index", "other_invalid_index")
+    if other_schema_index and engine.dialect.name != "postgresql":
         pytest.skip("only PostgreSQL builds indexes concurrently")
     _insert_agent(engine, b"\x05" * 16)
     column_type = Uuid16().compile(dialect=engine.dialect)
@@ -219,6 +230,16 @@ def test_upgrade_completes_after_a_failed_attempt(
         conn.execute(sa.text(f"ALTER TABLE agents ADD COLUMN project_id {column_type} NULL"))
         if leftover != "column":
             conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON agents ({', '.join(_INDEX_COLUMNS)})"))
+        if other_schema_index:
+            conn.execute(sa.text("CREATE SCHEMA other"))
+            conn.execute(sa.text("CREATE TABLE other.unrelated (value int)"))
+            conn.execute(sa.text(f"CREATE INDEX {_INDEX} ON other.unrelated (value)"))
+            conn.execute(
+                sa.text(
+                    "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:name)"
+                ),
+                {"name": f"other.{_INDEX}"},
+            )
         if leftover == "invalid_index":
             conn.execute(
                 sa.text(
@@ -241,6 +262,19 @@ def test_upgrade_completes_after_a_failed_attempt(
                 sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"),
                 {"name": _INDEX},
             ).scalar_one()
+            if other_schema_index:
+                assert (
+                    conn.execute(
+                        sa.text(
+                            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
+                        ),
+                        {"name": f"other.{_INDEX}"},
+                    ).scalar_one()
+                    is False
+                )
+                assert sa.inspect(conn).get_indexes("unrelated", schema="other")[0][
+                    "column_names"
+                ] == ["value"]
     assert revision == _REVISION
 
 
