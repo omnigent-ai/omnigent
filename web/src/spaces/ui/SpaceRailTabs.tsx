@@ -1,5 +1,5 @@
 // Session space tabs and the space beside New session.
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { MaximizeIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -893,7 +893,7 @@ const HANDOFF_SETTLE_MS = 150;
  * session's side panel, or filling the screen, with the same full screen toggle. Phones show it
  * only full screen; after Open session a chip above New session brings it back.
  */
-export function SpaceNewSessionPanel({
+export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
   active,
   sidebarOpen,
   onOpenSidebar,
@@ -1192,4 +1192,4 @@ export function SpaceNewSessionPanel({
       </RenderErrorBoundary>
     </aside>
   );
-}
+});

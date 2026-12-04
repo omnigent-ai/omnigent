@@ -568,6 +568,10 @@ export function SpaceFrame({
     }
     return selectionPopupPosition(area, selection.rect);
   }, [selection]);
+  const selectionAnnouncement =
+    selection === null
+      ? ""
+      : `Text selected. Actions: Reply, Ask in side chat${onAddComment ? ", Add comment" : ""}.`;
 
   const actionProgress = useCallback(async (actionIds: string[], signal: AbortSignal) => {
     const items = await getSpaceActionProgress(latestRef.current.app.id, actionIds, signal);
@@ -993,6 +997,10 @@ export function SpaceFrame({
           onClose={closePendingInput}
         />
       )}
+      {/* The selection actions render in a portal; this announces them for screen readers. */}
+      <div role="status" className="sr-only">
+        {selectionAnnouncement}
+      </div>
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}

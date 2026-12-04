@@ -38,18 +38,33 @@ export interface FactorySettings {
   enabled: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
+  /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
+  review_stage?: string | null;
   permission_level: number;
 }
 
 export interface TicketLabel {
   key: string;
   value: string;
+  /** On a role assignee, as reads show it: the role's id, and whether it's retired or removed. */
+  identity_id?: string;
+  retired?: boolean;
+  removed?: boolean;
 }
 
-/** The open ask on a ticket: why it waits on a person, and its question. */
+/** The open ask on a ticket: why it waits on a person, who it's routed to, and its question. */
 export interface TicketAsk {
+  /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  /** The people the server routed it to. */
+  responders?: string[];
+  /** Where its `ask` event sits in the ticket's activity. */
+  position?: number | null;
+  raised_at?: number | null;
+  /** The person who raised it; null when an agent did. */
+  raised_by_user_id?: string | null;
+  raised_by_session_id?: string | null;
 }
 
 export interface Ticket {
@@ -63,6 +78,8 @@ export interface Ticket {
   comment_count: number;
   last_position: number;
   updated_at: number;
+  /** The tickets this one lists as related, by id. */
+  related_ids?: string[];
   /** Present on single-ticket reads and writes. */
   ask?: TicketAsk | null;
   /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
@@ -82,6 +99,17 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+}
+
+/** One linked pull request's live GitHub state, read as the viewer and up to a minute old. */
+export interface TicketPullRequestStatus {
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  is_draft: boolean;
+  merge_state_status: string | null;
+  /** False when GitHub wouldn't show the head commit's checks. */
+  checks_supported?: boolean;
+  checks: { failing: number; pending: number; total: number; partial?: boolean };
 }
 
 export interface TicketReadState {
@@ -104,6 +132,9 @@ export interface TicketEdit {
   title?: string;
   description?: string;
   stage_id?: string;
+  /** Labels to add, replacing same-key ones; the server guards sign-offs and caps the count. */
+  add_labels?: TicketLabel[];
+  remove_labels?: string[];
 }
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
@@ -113,6 +144,9 @@ export const factoryKeys = {
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  /** The ticket's linked pull requests, under its `ticket` key. */
+  ticketPullRequests: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
 };
@@ -229,6 +263,24 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+}
+
+/** One page of the ticket's linked pull requests, newest first; a link can recur later. */
+export function listTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<{ url: string }>> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests${query({ after })}`));
+}
+
+/** The linked pull requests on the page at *after* that GitHub shows; others are left out. */
+export function getTicketPullRequestStatuses(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<{ data: TicketPullRequestStatus[] }> {
+  return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
 /** File a ticket in the project's first stage. */
@@ -495,4 +547,21 @@ export function setFactoryReviewer(
   identityId: string | null,
 ): Promise<{ identity_id: string | null }> {
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
+}
+
+/** Most labels a ticket holds; the server refuses more. */
+export const TICKET_LABELS_MAX = 20;
+
+/** One page of the existing tickets *ticketId* lists as related, by id. */
+export function listRelatedTickets(
+  projectId: string,
+  ticketId: string,
+  after: string | null = null,
+): Promise<Page<Ticket>> {
+  return request(ticketPath(projectId, ticketId, `/related${query({ after, limit: PAGE })}`));
+}
+
+/** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
+export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }

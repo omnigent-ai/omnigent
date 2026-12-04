@@ -170,15 +170,30 @@ the header menu), and each place is a separate entry point.
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban. Selecting a card opens ticket details, comments and
-  linked sessions. Viewers can read; Editors and Managers can create, edit and
-  move tickets. Older servers without ticket-service availability retain the
-  sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  linked sessions. Details render the description as Markdown and show labels,
+  the assignee, the open question (one-click answers for the person it waits on,
+  a "Waiting on" line for others), each role's session status and related
+  tickets. Activity names each entry's role or person, says what changed, tags
+  final and work updates, renders comments as Markdown with **Show more** for
+  long ones, and folds runs of agent notes until opened or linked to. Viewers can
+  read; Editors and Managers can create, edit, label, assign and move tickets, and
+  the server still refuses protected labels. Older servers without
+  ticket-service availability retain the sessions board
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
+  `web/src/projectHome/FactoryTicketDetails.test.tsx`,
+  `web/src/projectHome/FactoryTicketActivity.test.tsx`).
   The board’s **Team** button opens the mandate, roles and role-session controls.
   The owner’s **Factory** switch in Project settings enables or disables the board
   (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+- `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
+  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
+  plus merge conflicts and CI while open. Without a status the link stays
+  plain; older servers show no section
+  (`web/src/projectHome/FactoryTicketPullRequests.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -531,17 +546,33 @@ the header menu), and each place is a separate entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. Choose **Expand** for more room, then **Restore**
-  to return to the side panel; unsaved title, description and comment drafts
-  survive both actions. Expanded panels at least 900 px wide show properties in
-  a separately scrolling column; narrower panels and phones use one column.
+  sessions from ticket detail. A role card's **Open chat** or **Respond** opens
+  that session's chat over the ticket (`?chat=<session-id>`; full session on
+  phones); Escape or **Close** returns to the ticket. The link button copies the
+  ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
+  pick the role from **Assignee**. The person an open question waits on answers it
+  with one of its choice buttons. Related tickets open in the panel, and file paths
+  in the description open in the Lead's session when the viewer can read it.
+  Under **Pull requests**, each linked PR opens on its code host and shows its
+  Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
+  answers; **Show older pull requests** loads earlier links.
+  Choose **Expand** for more room, then **Restore** to return to the side panel;
+  unsaved title, description and comment drafts survive both actions. Expanded
+  panels at least 900 px wide show properties in a separately scrolling column;
+  narrower panels and phones use one column.
   The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
   in any end stage to move it to the first active stage; the stage picker lists
   end stages under **Finish as**. A finished ticket's properties show when it
   entered its end stages, and reopening clears that. Several end stages fold
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
-  Cancelled outcomes from the project menu's **Edit stages**.
+  Cancelled outcomes from the project menu's **Edit stages**, which also sets
+  each stage's color and icon and, for the owner, the **Review stage**. Lane
+  headers show each stage's color, icon and, on hover, its instructions. Editors
+  drag a card to another lane to move it (the ticket's Stage picker stays the
+  keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
+  lanes that don't fit collapse from the right. Phones show one stage at a time
+  from tabs that remember the last one.
   Managers, the owner included, choose **Share** beside **Team** in the board
   header to see who has access and grant, change or remove it.
   On desktop personal project boards, dismiss the
@@ -748,7 +779,9 @@ use Settings → Appearance → Sidebar. Opening a session never opens its folde
 a collapsed folder holding the open, unpinned session lists that session and
 its family under its header until you open another session, so nested agents
 stay reachable; a family you collapsed stays collapsed. Moving a session into a
-project still opens that folder.
+project still opens that folder. Folders keep listing your sessions while the
+sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
+sessions." with Retry below any rows it already lists, instead of "No sessions".
 
 **Pinned section drag:** drag a pinned row onto another pinned row to reorder
 the Pinned section, or drop an unpinned row onto a pinned row to pin it into
@@ -1145,7 +1178,7 @@ plain `uv run pytest`, which starts a private server for the test.
 
 For the Factory board's gates, draft retention, ticket creation/search/detail and
 linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx`.
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactoryTicketDetails.test.tsx`.
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
@@ -1775,6 +1808,13 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/Sidebar.test.tsx` ("sidebar_grouping_ui release flag") check
   that the flag-off sidebar ignores stored view options; "Sidebar view options"
   covers the phone-layout submenus opening in place with their back row.
+- **`project-show-more`, folder load errors:** component tests in
+  `web/src/shell/Sidebar.test.tsx` ("offers a retry instead of the empty state
+  when a folder's fetch fails", "keeps a folder's listed sessions alongside the
+  retry when its fetch fails"). By hand, block the folder's
+  `GET /v1/sessions?project=` request in browser devtools and expand the folder:
+  expect "Couldn't load sessions." with Retry. Unblock it, click Retry, and
+  expect the folder's sessions to replace the error.
 - **`project-show-more`:** no browser test drives it. Component tests in
   `web/src/shell/Sidebar.test.tsx` ("Sidebar project Show more") cover paging,
   the next server page, the slide and its reduced-motion skip, the open-session
