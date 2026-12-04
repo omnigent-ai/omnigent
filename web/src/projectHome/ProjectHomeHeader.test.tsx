@@ -496,7 +496,9 @@ describe("ProjectNewSessionButton", () => {
     expect(screen.queryByRole("button", { name: "Connect source" })).toBeNull();
     const newSession = screen.getByRole("link", { name: "New Session" });
     expect(newSession.querySelector(".lucide-message-circle-plus")).not.toBeNull();
-    expect(newSession.nextElementSibling).toBe(newTicket);
+    // Connections sit between New Session and the primary New ticket.
+    expect(newSession.nextElementSibling).toHaveAccessibleName("Project sources");
+    expect(newSession.nextElementSibling?.nextElementSibling).toBe(newTicket);
     expect(newSession).toHaveAttribute("data-variant", "outline");
     fireEvent.click(newSession);
     expect(screen.getByTestId("location")).toHaveTextContent(

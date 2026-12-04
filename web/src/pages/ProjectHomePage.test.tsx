@@ -361,7 +361,7 @@ describe("ProjectHomePage agent side chats", () => {
     expect(screen.queryByTestId("ticket-board")).toBeNull();
     expect(selectedTab()).toBe(tab);
     fireEvent.click(screen.getByRole("button", { name: close }));
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.queryByRole("complementary", { name: panel })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
       new RegExp(`^/projects/Payments\\?tab=${tab.toLowerCase()}$`),
     );
@@ -645,7 +645,7 @@ describe("ProjectHomePage tickets", () => {
     expect(screen.queryByRole("tab", { name: "Board" })).toBeNull();
     expect(screen.getByRole("complementary", { name: "Ticket details" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Back to board" }));
-    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.queryByRole("complementary", { name: "Ticket details" })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?tab=summary");
     expect(screen.queryByRole("button", { name: "Back to board" })).toBeNull();
   });
