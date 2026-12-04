@@ -1674,10 +1674,10 @@ def register_events_routes(
         starts_turn = (
             body.type not in _RUNNER_SESSION_EVENT_TYPES
             and body.type not in _STOPPING_EVENT_TYPES
-            and (
-                body.type not in _HOSTED_PROMPT_EVENT_TYPES
-                or not isinstance(request, Request)
-                or not hosted_by_requesting_runner(request, conv)
+            and not (
+                isinstance(request, Request)
+                and body.type in _HOSTED_PROMPT_EVENT_TYPES
+                and hosted_by_requesting_runner(request, conv)
             )
             and body.type != "compaction"
         )
