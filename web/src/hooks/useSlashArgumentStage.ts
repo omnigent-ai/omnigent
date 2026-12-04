@@ -103,8 +103,7 @@ export function useSlashArgumentStage({
   const retryIndex =
     stage !== null && stage.status === "error" && stage.retry ? stage.options.length : -1;
   const count = (stage?.options.length ?? 0) + (retryIndex >= 0 ? 1 : 0);
-  // Reset the highlight whenever the filter, session, choices or Retry row changes,
-  // even if the same rows later return.
+  // Any draft edit, session switch or row/Retry change resets the highlight.
   const rowsKey = stage
     ? JSON.stringify([
         draftKey,

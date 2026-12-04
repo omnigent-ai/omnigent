@@ -2562,7 +2562,7 @@ function isSavedDraftEmpty(saved: SessionDraft | undefined): boolean {
   );
 }
 
-/** Exposed for tests that seed a pending recovery directly. */
+/** @internal Seeds a pending recovery for tests. */
 export function setLoopCommandFeedbackForTests(
   sessionId: string,
   feedback: LoopCommandFeedback,
@@ -2987,8 +2987,6 @@ function ComposerImpl(
   const composerBranch = useChatStore((s) => s.gitBranch);
   const claudePermissionMode = useChatStore((s) => s.claudePermissionMode);
   const codexApprovalMode = useChatStore((s) => s.codexApprovalMode);
-  // Config flights are scoped to their originating session and survive
-  // composer remounts.
   const configFlights = useConfigFlights((flights) => flights.get(conversationId));
   const configBusy = (configFlights ?? 0) > 0;
   // Read-only for the picker's single-flight guard; flights begin and end

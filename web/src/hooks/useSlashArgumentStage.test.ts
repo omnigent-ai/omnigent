@@ -133,13 +133,16 @@ it("a stage locked after capture ignores choose and retry", () => {
 });
 it("only plain arrows and Ctrl-N/P navigate; send chord bypasses selection", () => {
   const view = stage();
-  for (const modifier of [
-    { shiftKey: true },
-    { metaKey: true },
-    { altKey: true },
-    { ctrlKey: true },
-  ])
-    expect(view.result.current.handleKey(key("ArrowDown", modifier), intent)).toBe(false);
+  const before = view.result.current.index;
+  for (const arrow of ["ArrowDown", "ArrowUp"])
+    for (const modifier of [
+      { shiftKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { ctrlKey: true },
+    ])
+      expect(view.result.current.handleKey(key(arrow, modifier), intent)).toBe(false);
+  expect(view.result.current.index).toBe(before);
   act(() => void view.result.current.handleKey(key("n", { ctrlKey: true }), intent));
   expect(view.result.current.index).toBe(0);
   act(() => void view.result.current.handleKey(key("p", { ctrlKey: true }), intent));

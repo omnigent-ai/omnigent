@@ -108,7 +108,6 @@ export function SlashArgumentMenu({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const rowsKey = JSON.stringify(stage.options.map((option) => option.key));
-  // Keep the highlighted row in view as the arrows move past the visible window.
   useEffect(() => {
     if (activeIndex < 0) return;
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });

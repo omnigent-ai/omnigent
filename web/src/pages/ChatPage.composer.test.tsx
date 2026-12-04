@@ -11835,18 +11835,10 @@ describe("Composer with the CodeMirror release flag on", () => {
       fireEvent.keyDown(editor, { key: "ArrowUp" });
       await waitFor(() => expect(screen.getByTestId("slash-argument-menu")).toBeInTheDocument());
       await waitFor(() => expect(targetOf(editor).selectionStart).toBe("/model one".length));
-      // Modified arrows belong to the editor while the list is open: no
-      // history recall changes the draft.
+      // Shift is the one modifier history recall accepts, so it is the case to guard here.
       for (const key of ["ArrowDown", "ArrowUp"]) {
-        for (const modifiers of [
-          { shiftKey: true },
-          { ctrlKey: true },
-          { metaKey: true },
-          { altKey: true },
-        ]) {
-          fireEvent.keyDown(editor, { key, ...modifiers });
-          expect(targetOf(editor).value).toBe("/model one");
-        }
+        fireEvent.keyDown(editor, { key, shiftKey: true });
+        expect(targetOf(editor).value).toBe("/model one");
       }
       // The editor may have moved or extended the caret; put it back at the
       // end and re-type the command so the list reopens.

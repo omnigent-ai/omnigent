@@ -171,7 +171,6 @@ it("applies a ⌘K choice whose key survived a catalog reorder and growth", asyn
       { id: "gemini", displayName: "Gemini" },
     ]),
   );
-  // A key captured before the reorder must still pick the same row.
   const freshSetting = settingIn(registeredPaletteCommands(), "Model");
   const freshChoice = freshSetting.choices.find((choice) => choice.value === staleKey);
   expect(freshChoice?.label).toBe("One 2");
