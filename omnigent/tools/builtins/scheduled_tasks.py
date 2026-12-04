@@ -31,6 +31,8 @@ MIN_REMINDER_DELAY = timedelta(minutes=15)
 _WHOLE_MINUTE_OFFSET = re.compile(r"(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$")
 # Well under a year, so the rule's month, day and time occur only once after creation.
 MAX_REMINDER_DELAY = timedelta(days=90)
+# Pending reminders one session may hold; agents set them without an approval prompt.
+MAX_PENDING_REMINDERS = 20
 REMINDER_NAME_CHARS = 60
 _TOO_SOON = (
     f"A reminder must be at least {MIN_REMINDER_DELAY.seconds // 60} minutes in the future."
@@ -628,7 +630,8 @@ class SysReminderSetTool(Tool):
             "is rounded up to the next minute, which can add less than a minute; the "
             f"result must be at least {MIN_REMINDER_DELAY.seconds // 60} minutes away. "
             "Write the message for your future self: "
-            "say what to check or do. The Automations page doesn't list "
+            f"say what to check or do. A session may hold up to {MAX_PENDING_REMINDERS} pending "
+            "reminders, and setting one needs no approval. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
             "scheduled_task_id. Works in top-level sessions you own on a "
@@ -665,9 +668,8 @@ class SysReminderSetTool(Tool):
                         "delay_seconds": {
                             "type": "number",
                             "description": (
-                                "When to fire, as seconds from when the call runs (after "
-                                "its approval), e.g. 2700 for 45 minutes. Do not set at "
-                                "with it."
+                                "When to fire, as seconds from when the call runs, e.g. "
+                                "2700 for 45 minutes. Do not set at with it."
                             ),
                         },
                     },

@@ -105,7 +105,7 @@ def _build_app(
     tmp_path: Path,
     *,
     persistent: bool = False,
-    one_time: bool = False,
+    one_time: bool | None = False,
     local_single_user: bool = False,
     projects: bool = True,
     automations: bool | Callable[[], bool] | None = None,
@@ -136,7 +136,9 @@ def _build_app(
                 "OMNIGENT_FEATURES": (
                     ("automations_v2" if persistent else "-automations_v2")
                     + ("" if automations_feature else ",-automations")
-                    + (",one_time_automations" if one_time else "")
+                    + {True: ",one_time_automations", False: ",-one_time_automations"}.get(
+                        one_time, ""
+                    )
                     + (",workflows" if workflows else "")
                 )
             }
@@ -156,13 +158,18 @@ def auth_app(
 ) -> FastAPI:
     # ``True`` turns on the database scheduler; ``"one_time"`` also enables
     # one-time automations on it; ``"one_time_without_dispatch"`` enables only
-    # the release feature, which needs the database scheduler to take effect.
+    # the release feature, which needs the database scheduler to take effect;
+    # ``"one_time_default"`` runs the database scheduler with the feature's default.
     param = getattr(request, "param", False)
     app = _build_app(
         db_uri,
         tmp_path,
-        persistent=param in (True, "one_time"),
-        one_time=param in ("one_time", "one_time_without_dispatch"),
+        persistent=param in (True, "one_time", "one_time_default"),
+        one_time=(
+            None
+            if param == "one_time_default"
+            else param in ("one_time", "one_time_without_dispatch")
+        ),
     )
     _make_user(db_uri)
     _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
@@ -855,6 +862,14 @@ def _one_time_rule_in(hours: int) -> tuple[str, int]:
     return reminder_rrule(when), int(when.timestamp())
 
 
+@pytest.mark.parametrize("auth_app", ["one_time_default"], indirect=True)
+async def test_one_time_reminders_are_on_by_default_with_the_database_scheduler(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_one_time"] is True
+
+
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 async def test_database_scheduler_accepts_a_one_time_rule(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
@@ -918,6 +933,55 @@ async def test_the_reminder_tools_request_continues_its_session(
     assert (task.session_mode, task.session_id, task.kind) == ("continue", session_id, "reminder")
     assert task.agent_id == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
     assert (task.permission_mode, task.state, task.next_run_at) == (None, "active", fire_at)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_an_agent_reminds_only_its_own_session_up_to_the_cap(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Agents set reminders without approval, so each wakes only its own session, 20 at most."""
+    from omnigent.tools.builtins.scheduled_tasks import MAX_PENDING_REMINDERS
+
+    token = "reminder-runner-token"
+    own = _owned_session(db_uri)
+    other = _owned_session(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_runner_id(own, token_bound_runner_id(token))
+    agent = {**_headers(), ORCHESTRATION_SOURCE_HEADER: own, RUNNER_TUNNEL_TOKEN_HEADER: token}
+
+    async def remind(session_id: str, hours: int, headers: dict[str, str]) -> httpx.Response:
+        rule, fire_at = _one_time_rule_in(hours=hours)
+        return await auth_client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "Reminder: check CI",
+                "prompt": "check CI",
+                "rrule": rule,
+                "timezone": "UTC",
+                "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+                "session_mode": "continue",
+                "session_id": session_id,
+                "kind": "reminder",
+                "first_run_at": fire_at,
+            },
+            headers=headers,
+        )
+
+    elsewhere = await remind(other, 1, agent)
+    assert elsewhere.status_code == 403, elsewhere.text
+    assert "only for its own session" in elsewhere.text
+    created = []
+    for hour in range(1, MAX_PENDING_REMINDERS + 1):
+        response = await remind(own, hour, agent)
+        assert response.status_code == 200, response.text
+        created.append(response.json()["id"])
+    over = await remind(own, MAX_PENDING_REMINDERS + 1, agent)
+    assert over.status_code == 409, over.text
+    assert f"already has {MAX_PENDING_REMINDERS} pending reminders" in over.text
+    # The cap is per session, and a cancelled reminder frees its place.
+    assert (await remind(other, 1, _headers())).status_code == 200
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{created[0]}", headers=agent)
+    assert deleted.status_code == 200, deleted.text
+    assert (await remind(own, MAX_PENDING_REMINDERS + 1, agent)).status_code == 200
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)

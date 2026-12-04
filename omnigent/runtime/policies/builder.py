@@ -90,8 +90,8 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS:
 # an agent cannot create unattended work, or widen what a task may do, without
-# user approval. Routine edits to its own project's tasks, and listing and
-# deleting tasks, stay ungated.
+# user approval. Routine edits to its own project's tasks, a reminder for its own
+# session, and listing and deleting tasks, stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
     on=None,

@@ -116,6 +116,7 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
 )
+from omnigent.tools.builtins.scheduled_tasks import MAX_PENDING_REMINDERS
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
@@ -1186,6 +1187,37 @@ def create_scheduled_tasks_router(
                 f"cannot continue this session: {problem[0]}", code=ErrorCode.INVALID_INPUT
             )
 
+    async def _require_reminder_room(
+        owner: str, session_id: str | None, source_session: str | None
+    ) -> None:
+        """Refuse an agent's reminder for another session, or one over the session's cap.
+
+        Agents set reminders without an approval prompt, which is safe only while a
+        reminder wakes the session that set it.
+        """
+        target = normalize_uuid(session_id) if session_id else None
+        if source_session is not None and target != normalize_uuid(source_session):
+            raise OmnigentError(
+                "An agent can set a reminder only for its own session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        tasks = await asyncio.to_thread(store.list, owner_user_id=owner_id)
+        pending = sum(
+            1
+            for task in tasks
+            if task.kind == "reminder"
+            and task.state == "active"
+            and task.session_id is not None
+            and normalize_uuid(task.session_id) == target
+        )
+        if pending >= MAX_PENDING_REMINDERS:
+            raise OmnigentError(
+                f"This session already has {pending} pending reminders, the most it can "
+                "hold; cancel one with sys_scheduled_task_delete first",
+                code=ErrorCode.CONFLICT,
+            )
+
     @router.post("/scheduled-tasks")
     async def create_scheduled_task(
         request: Request,
@@ -1193,7 +1225,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a scheduled task and arm it on the live scheduler."""
         owner = _owner(request)
-        require_agent_origin(
+        source_session = require_agent_origin(
             request,
             action=_AGENT_AUTOMATION_ACTION,
             owner=owner,
@@ -1201,6 +1233,8 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        if body.kind == "reminder":
+            await _require_reminder_room(owner, body.session_id, source_session)
         refuse_role_side_chat(
             request,
             action="Creating scheduled tasks",

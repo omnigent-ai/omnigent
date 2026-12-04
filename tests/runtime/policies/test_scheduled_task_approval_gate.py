@@ -61,10 +61,11 @@ def _no_guardrails_spec(
             },
             PolicyAction.ASK,
         ),
+        # A reminder only wakes the calling session, so it needs no approval.
         (
             "sys_reminder_set",
             {"message": "Check CI on PR #12.", "delay_seconds": 2700},
-            PolicyAction.ASK,
+            PolicyAction.ALLOW,
         ),
     ],
     ids=["add_policy_control", "create", "update", "reminder"],

@@ -693,7 +693,11 @@ def scheduled_task_update_approval_reason(
 
 
 def _reminder_review(args: dict[str, object]) -> PolicyResponse:
-    """ASK to set a reminder, showing when it fires and its full message."""
+    """Allow a valid reminder without asking; DENY one the tool would refuse.
+
+    ``sys_reminder_set`` only ever wakes the calling session with text that session
+    wrote, so it grants no new access; the server enforces that and a per-session cap.
+    """
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return {
@@ -704,32 +708,17 @@ def _reminder_review(args: dict[str, object]) -> PolicyResponse:
 
     from omnigent.tools.builtins.scheduled_tasks import resolve_reminder_time
 
-    # Resolve the time exactly as the tool will, so padding or a long fraction in
-    # the raw argument can't hide the moment being approved.
     resolved = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(resolved, str):
         return {"result": "DENY", "reason": f"Cannot set a reminder. {resolved}"}
-    if args.get("at") is not None:
-        when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
-    else:
-        when = f"{args['delay_seconds']} seconds after approval, rounded up to the next minute"
-    # Quote every line, so a multiline message can't pass for the prompt's own text.
-    quoted = "\n".join(f"> {line}" for line in message.splitlines())
-    return {
-        "result": "ASK",
-        "reason": (
-            f"Agent wants to set a reminder for this session {when}.\n"
-            "When it fires, this message is sent into the session as a new turn, "
-            "even if nobody is watching (each line quoted with '> '):\n"
-            f"{quoted}\n"
-            "Approve?"
-        ),
-    }
+    return _ALLOW
 
 
 def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
-    """ASK for user approval before an agent creates or updates a scheduled task,
-    or sets a reminder (a one-time task that continues the session).
+    """ASK for user approval before an agent creates or updates a scheduled task.
+
+    A reminder for the agent's own session (``sys_reminder_set``) is only checked
+    for valid input; see :func:`_reminder_review`.
 
     An update to a task in the agent's own project is allowed without asking when the
     server's stored-task facts show it's routine; see
@@ -741,8 +730,8 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     only removes future runs instead of scheduling new unattended work.
 
     :param event: Policy event dict.
-    :returns: ASK if a scheduled task is being created or updated, ALLOW
-        otherwise.
+    :returns: ASK if a scheduled task is being created or updated, DENY for an
+        invalid reminder, ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
         return _ALLOW
