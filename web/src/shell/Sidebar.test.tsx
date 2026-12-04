@@ -12,7 +12,11 @@ import { conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import {
+  clearRecentlyCreated,
+  markRecentlyCreated,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
@@ -3552,25 +3556,26 @@ describe("Sidebar project Show more", () => {
     ]);
   });
 
-  // A fork made in this tab arrives filed with its source, created after Custom started.
+  // A fork filed with its source, created after Custom started.
+  const fork = conv("conv_fork", "Claude Code", {
+    labels: { omni_project: "Customer X" },
+    created_at: 2000,
+    updated_at: 2000,
+  });
+  // A fork made in this tab arrives.
   const forkArrives = (refresh: () => void) => {
     rememberForkSource("conv_fork", "conv_filed_1");
-    projectSessionsMock.current["Customer X"] = [
-      conv("conv_fork", "Claude Code", {
-        labels: { omni_project: "Customer X" },
-        created_at: 2000,
-        updated_at: 2000,
-      }),
-      ...filedSessions(3),
-    ];
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
     refresh();
   };
-
-  it("saves a fork made in this tab right below its source in a Custom-order folder", () => {
+  const startCustom = () =>
     localStorage.setItem(
       "omnigent:sidebar-view",
       JSON.stringify({ ordering: "custom", custom: { base: "updated", since: 1000, ids: [] } }),
     );
+
+  it("saves a fork made in this tab right below its source in a Custom-order folder", () => {
+    startCustom();
     projectsMock.push("Customer X");
     mockConversations([conv("conv_unfiled", "Claude Code")]);
     projectSessionsMock.current["Customer X"] = filedSessions(3);
@@ -3579,6 +3584,48 @@ describe("Sidebar project Show more", () => {
 
     forkArrives(refresh);
     expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("places a fork its folder listed before the fork request returned", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = [fork, ...filedSessions(3)];
+    renderGroupingSidebar();
+    toggleFolder();
+    expect(folderRowIds()).toEqual(["conv_fork", ...filedIds(3)]);
+
+    // Remembering the source re-renders nothing else: no list changes.
+    act(() => rememberForkSource("conv_fork", "conv_filed_1"));
+    expect(folderRowIds()).toEqual(["conv_filed_0", "conv_filed_1", "conv_fork", "conv_filed_2"]);
+  });
+
+  it("keeps a fork's slot when a session from Custom's cutoff second arrives with it", () => {
+    startCustom();
+    projectsMock.push("Customer X");
+    mockConversations([conv("conv_unfiled", "Claude Code")]);
+    projectSessionsMock.current["Customer X"] = filedSessions(3);
+    const { refresh } = renderGroupingSidebar();
+    toggleFolder();
+
+    // Created in this tab in the second Custom started, then listed with the fork.
+    const cutoff = conv("conv_cutoff", "Claude Code", {
+      labels: { omni_project: "Customer X" },
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    markRecentlyCreated(cutoff);
+    onTestFinished(clearRecentlyCreated);
+    rememberForkSource("conv_fork", "conv_filed_1");
+    projectSessionsMock.current["Customer X"] = [fork, cutoff, ...filedSessions(3)];
+    refresh();
+    expect(folderRowIds()).toEqual([
+      "conv_cutoff",
+      "conv_filed_0",
+      "conv_filed_1",
+      "conv_fork",
+      "conv_filed_2",
+    ]);
   });
 
   it("leaves a fork at the top without starting Custom under Updated order", () => {

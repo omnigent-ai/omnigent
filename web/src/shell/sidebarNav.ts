@@ -442,14 +442,17 @@ export function placeForksBelowSources(
     const fork = rows.find((row) => row.id === forkId);
     const source = rows.find((row) => row.id === sourceId);
     if (!fork || !source || placed.ids.includes(forkId)) continue;
-    // An unsaved fork newer than the cutoff and its source sorts above the
-    // source, so the move lands it right below.
-    if (fork.created_at <= Math.max(order.since, source.created_at)) continue;
+    // A fork no newer than Custom's cutoff sorts as history; leave it to those rules.
+    if (fork.created_at <= order.since) continue;
     const sameList = lists.some(
       (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
     );
     if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
-    placed = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys) ?? placed;
+    const moved = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys);
+    // The drop lands a fork from above right below the source's slot, but one
+    // already below it (behind a row from the same second) above; skip that one.
+    const slot = moved?.ids.indexOf(customOrderId(fork)) ?? -1;
+    if (moved && slot > 0 && moved.ids[slot - 1] === customOrderId(source)) placed = moved;
   }
   return placed === order ? null : placed;
 }

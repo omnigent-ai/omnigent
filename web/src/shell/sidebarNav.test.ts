@@ -1111,20 +1111,33 @@ describe("Custom order", () => {
       ),
     ).toBeNull();
     expect(place({ unlisted: "s1" })).toBeNull();
-    // Best effort: a fork created in Custom's cutoff second, or in its source's
-    // second, keeps its slot.
-    const keepsSlot = (fork: Conversation, source: Conversation) =>
+    const placeOne = (fork: Conversation, ...listedRows: Conversation[]) =>
       placeForksBelowSources(
         order,
-        [fork, source],
-        [[fork, source]],
+        [fork, ...listedRows],
+        [[fork, ...listedRows]],
         null,
-        new Map([[fork.id, source.id]]),
+        new Map([[fork.id, listedRows[0].id]]),
         null,
         null,
       );
-    expect(keepsSlot(row("fork", 100), row("s1", 1))).toBeNull();
-    expect(keepsSlot(row("fork", 300), row("n1", 300))).toBeNull();
+    // Best effort: a fork created in Custom's cutoff second keeps its slot, as
+    // does one already below its source, behind a row from the same second.
+    expect(placeOne(row("fork", 100), row("s1", 1))).toBeNull();
+    expect(placeOne(row("fork", 300), row("n1", 300))).toBeNull();
+    // One from that second sorting above its source still moves below it.
+    expect(placeOne(row("z_fork", 300), row("n1", 300))?.ids).toEqual(["n1", "z_fork", "s1", "s2"]);
+    // An unsaved nest sorts by its newest member, so one from the fork's second
+    // can already put the fork below the nest, where it stays.
+    const newFamily = { id: "new_origin", representative_id: "m1", pinned: false };
+    expect(
+      placeOne(
+        row("fork", 200),
+        { ...row("m2", 150), family: newFamily },
+        { ...row("m1", 120), family: newFamily },
+        { ...row("m3", 200), family: newFamily },
+      ),
+    ).toBeNull();
 
     // A nested source puts the fork below its whole nest.
     const family = { id: "origin", representative_id: "n1", pinned: false };
