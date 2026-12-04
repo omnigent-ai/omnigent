@@ -713,10 +713,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (dirty) {
                 dirty = false;
                 poll();
-              } else if (changeFeed.state === 'live') {
-                scheduleSafetyRead();
-              } else {
+              } else if (changeFeed.state === 'unsupported') {
+                // A peer without the feed polls at the watch's own interval.
                 schedule(intervalMs);
+              } else {
+                // Live, or failing: the safety read still applies, whatever the interval.
+                scheduleSafetyRead();
               }
             },
             function (error) {
@@ -772,7 +774,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (record.deferred || failures > 0) {
               return;
             }
-            armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + intervalMs);
+            var fallbackMs = changeFeed.state === 'unsupported' ? intervalMs : CHANGE_SAFETY_MS;
+            armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + fallbackMs);
           },
           // The safety deadline, counted from the last read, once the feed answers again.
           safetyDue: function () {

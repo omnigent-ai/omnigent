@@ -278,6 +278,18 @@ def test_a_cursor_from_another_space_is_answered_with_resync(spaces: Fixture) ->
     assert changes(owner, app, "not-a-cursor")["resync"] is True
 
 
+def test_malformed_numeric_cursor_parts_are_answered_with_resync(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
+    for cursor in (
+        f"c2.{app['id']}.².0",
+        f"c2.{app['id']}.0.²",
+        f"c2.{app['id']}.-1.0",
+        f"c2.{app['id']}..0",
+    ):
+        assert changes(owner, app, cursor)["resync"] is True
+
+
 def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
     spaces: Fixture, clock: list[float]
 ) -> None:

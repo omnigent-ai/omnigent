@@ -304,6 +304,21 @@ async function failReadsWhileFeedIsHealthy(hostPort: FakePort, ticks: number): P
   return failReadsWhileFeedIsHealthy(hostPort, ticks - 1);
 }
 
+/** Advances in 1 s ticks: every change check fails, and every list read answers with an empty page. */
+async function succeedReadsWhileChecksFail(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  answerLatest(hostPort, "data.v1.changes", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  answerLatest(hostPort, "data.v1.list", { ok: true, result: { items: [], nextCursor: null } });
+  await vi.advanceTimersByTimeAsync(0);
+  return succeedReadsWhileChecksFail(hostPort, ticks - 1);
+}
+
 /** Answers every list read the frame has sent so far with an empty page. */
 async function answerListReads(hostPort: FakePort) {
   for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
@@ -1099,6 +1114,17 @@ describe("omnigent SDK runtime", () => {
 
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
       });
+      it("keeps the 60 s safety read while every change check fails and every list read succeeds", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // read at 0; the safety read is due at 60 s
+
+        // Each second: every change check fails, and every list read that was sent succeeds.
+        await succeedReadsWhileChecksFail(hostPort, 130);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3); // at 0, 60 and 120 s
+      });
+
       it("coalesces changes that arrive during an outstanding read into one follow-up read", async () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);

@@ -20,6 +20,7 @@ Entries are not removed, so the log grows with writes, as revisions already do.
 from __future__ import annotations
 
 import posixpath
+import re
 import time
 from dataclasses import dataclass
 from typing import Final
@@ -47,6 +48,7 @@ CHANGE_RETENTION_BUCKETS: Final = 60
 CHANGE_PAGE: Final = 500
 _APPEND_ATTEMPTS: Final = 16
 _CURSOR_PREFIX: Final = "c2"
+_DECIMAL: Final = re.compile(r"[0-9]{1,12}")
 
 
 def _wall_clock() -> float:
@@ -162,6 +164,6 @@ def decode_cursor(cursor: object, space_id: str) -> tuple[int, int] | None:
     parts = cursor.split(".")
     if len(parts) != 4 or parts[0] != _CURSOR_PREFIX or parts[1] != space_id:
         return None
-    if not (parts[2].isdigit() and parts[3].isdigit()):
+    if _DECIMAL.fullmatch(parts[2]) is None or _DECIMAL.fullmatch(parts[3]) is None:
         return None
     return int(parts[2]), int(parts[3])
