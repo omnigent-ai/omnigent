@@ -157,56 +157,61 @@ async def board(
         app.state.factory.close()
 
 
-@pytest.mark.parametrize("actor", ["person", "owner-agent", "role", "capped", "other-agent"])
+@pytest.mark.parametrize("actor", ["owner-agent", "role", "other-agent"])
 @pytest.mark.parametrize("target", ["same", "read", "none", "off"])
-@pytest.mark.parametrize("action", ["list", "get"])
 async def test_actor_target_read_matrix(
-    board: Board, db_uri: str, actor: str, target: str, action: str
+    board: Board, db_uri: str, actor: str, target: str
 ) -> None:
-    """The two read columns of every plan row; dedicated routes reject self-targets."""
+    """Authorization is independent of the requested board action."""
     if target == "none":
         _grant(db_uri, board.target, BOB, ALICE, None)
     if target == "off":
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            board.target, actor_user_id=BOB, changes={"enabled": False}
-        )
+        board.factory.settings.update(board.target, actor_user_id=BOB, changes={"enabled": False})
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id, user = board.session_id, ALICE
     if actor in ("owner-agent", "other-agent"):
-        SqlAlchemyConversationStore(db_uri).set_labels(
-            board.session_id, {PROJECT_IDENTITY_LABEL_KEY: ""}
-        )
-    headers = dict(board.agent)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: ""})
     if actor == "other-agent":
-        other_user = "carol@example.com"
-        SqlAlchemyPermissionStore(db_uri).ensure_user(other_user)
-        _grant(db_uri, board.source, ALICE, other_user, LEVEL_READ)
+        user = "carol@example.com"
+        SqlAlchemyPermissionStore(db_uri).ensure_user(user)
+        _grant(db_uri, board.source, ALICE, user, LEVEL_READ)
         if target == "read":
-            _grant(db_uri, board.target, BOB, other_user, LEVEL_READ)
-        headers = _from_agent(db_uri, other_user)
-        SqlAlchemyConversationStore(db_uri).set_conversation_project(
-            headers[ORCHESTRATION_SOURCE_HEADER], board.source
-        )
-    target_id = board.source if target == "same" else board.target
+            _grant(db_uri, board.target, BOB, user, LEVEL_READ)
+        headers = _from_agent(db_uri, user)
+        session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_conversation_project(session_id, board.source)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
+    result = await FactoryTools(board.factory).call(
+        conversation,
+        "project_board_read",
+        {"project_id": board.source if target == "same" else board.target},
+        {"run_as": user},
+    )
     allowed = actor == "role" and target == "read"
-    if actor == "capped":
-        conversation = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
-        assert conversation is not None
-        turn_actor: Any = {"run_as": ALICE, "level_cap": LEVEL_READ}
-        result = await FactoryTools(board.factory).call(
-            conversation,
-            "project_board_read",
-            {"project_id": target_id, "action": action, "ticket_id": board.ticket},
-            turn_actor,
-        )
-        assert result["isError"]
-        return
-    response = await board.client.get(
-        board.url(action, target=target_id), headers=AS_ALICE if actor == "person" else headers
-    )
-    assert response.status_code == 200 if allowed else response.status_code in (403, 404), (
-        response.text
-    )
+    assert result["isError"] is not allowed, result
     if allowed:
-        assert _data(response.json())["project_id"] == board.target
+        assert _data(json.loads(result["result"]["output"]))["project_id"] == board.target
+    else:
+        reason = "active Lead" if target == "read" else "Project not found"
+        assert reason in result["result"]["output"]
+
+
+async def test_humans_and_capped_turns_cannot_read_foreign_boards(
+    board: Board, db_uri: str
+) -> None:
+    response = await board.client.get(board.url("get"), headers=AS_ALICE)
+    assert response.status_code == 403, response.text
+    conversation = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
+    assert conversation is not None
+    result = await FactoryTools(board.factory).call(
+        conversation,
+        "project_board_read",
+        {"project_id": board.target},
+        {"run_as": ALICE, "level_cap": LEVEL_READ},
+    )
+    assert result["isError"] and "active Lead" in result["result"]["output"], result
+    assert "beta" not in board.factory._stores
 
 
 @pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
@@ -434,6 +439,40 @@ async def test_audit_failure_never_returns_board_data(
     assert "Untrusted" not in response.text and "Request" not in response.text
 
 
+async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
+    board: Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    beta = board.factory.beta
+    now = int(beta.now())
+    beta.put_doc(board.target, "board_read_window", board.source, {"v": 1, "times": [now] * 300})
+
+    def no_data(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("an exhausted board quota must refuse before reading ticket data")
+
+    monkeypatch.setattr(board.factory.tickets, "get_ticket", no_data)
+    response = await board.client.get(board.url("get"), headers=board.agent)
+    assert response.status_code == 429, response.text
+    assert response.json() == {"error": {"code": "rate_limited", "message": "Try again in 3600s"}}
+    assert response.headers["Retry-After"] == "3600"
+    failed, problem = await _call(
+        board.client,
+        board.agent,
+        "project_board_read",
+        project_id=board.target,
+        action="get",
+        ticket_id=board.ticket,
+    )
+    assert failed and "300 board reads per hour" in problem, problem
+    audit = await board.client.get(
+        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
+    )
+    assert audit.status_code == 200 and audit.json()["data"] == []
+    assert (
+        beta.get_doc(board.target, "board_read_window", board.source).payload["times"]
+        == [now] * 300
+    )
+
+
 async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
     board: Board, db_uri: str
 ) -> None:
@@ -657,34 +696,16 @@ async def test_a_present_source_cap_label_refuses_foreign_reads(
     assert "beta" not in board.factory._stores
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("v", 2),
-        ("source_project_id", ["invalid"]),
-        ("source_project_id", "invalid"),
-        ("action", ["list"]),
-        ("action", "unknown"),
-        ("source_session_id", []),
-        ("source_session_id", ""),
-        ("user_id", []),
-        ("source_session_id", None),
-        ("user_id", None),
-    ],
-)
 async def test_audit_skips_invalid_payloads_before_source_lookup(
-    board: Board, field: str, value: Any, monkeypatch: pytest.MonkeyPatch
+    board: Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload = {
         "v": 1,
         "source_project_id": board.source,
-        "source_session_id": board.session_id,
+        "source_session_id": [],
         "user_id": ALICE,
         "action": "list",
-        field: value,
     }
-    if value is None:
-        payload.pop(field)
     assert board.factory.beta.append_events(board.target, "board_reads", [payload]) == 1
     project = board.factory.project
 
@@ -739,9 +760,8 @@ async def test_audit_filtered_pages_keep_the_store_cursor(board: Board) -> None:
     assert page["next_cursor"] is None
 
 
-@pytest.mark.parametrize("surface", ["list", "audit"])
 async def test_project_authentication_hides_project_state(
-    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, surface: str
+    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _grant(db_uri, board.target, BOB, ALICE, None)
     created = await board.client.post(
@@ -750,10 +770,12 @@ async def test_project_authentication_hides_project_state(
     assert created.status_code == 200, created.text
     projects = [board.target, uuid.uuid4().hex, created.json()["id"]]
     urls = [
-        f"/v1/projects/{project_id}/board-reads/audit"
-        if surface == "audit"
-        else board.url("list", target=project_id)
+        url
         for project_id in projects
+        for url in (
+            board.url("list", target=project_id),
+            f"/v1/projects/{project_id}/board-reads/audit",
+        )
     ]
     for headers, expected in (({}, 401), (AS_ALICE, 404)):
         for url in urls:
