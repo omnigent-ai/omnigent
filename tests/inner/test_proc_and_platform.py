@@ -1028,6 +1028,7 @@ def test_malloc_tuning_env_honors_overrides(monkeypatch: pytest.MonkeyPatch) -> 
     }
 
 
+@pytest.mark.skipif(not _platform.IS_LINUX, reason="reads Linux procfs clock ticks")
 def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
     """Age is uptime minus the process start time, both boot-relative."""
     (tmp_path / "self").mkdir()
