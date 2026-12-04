@@ -284,6 +284,7 @@ export function SessionHarnessPicker({
         return {
           key: row.key,
           label: row.label,
+          keywords: [],
           checked: row.checked,
           disabled: row.disabled,
           onSelect: () => selectModel(row.value),
@@ -293,6 +294,7 @@ export function SessionHarnessPicker({
         return {
           key: row.key,
           label: row.label,
+          keywords: [row.id],
           checked: row.checked,
           disabled: true,
           className: "whitespace-normal break-words",

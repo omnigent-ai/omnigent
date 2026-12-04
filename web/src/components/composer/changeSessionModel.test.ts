@@ -196,31 +196,6 @@ it("skips routing off when a null source moves during the effort reset", async (
   expect(setCostControlMode).not.toHaveBeenCalled();
 });
 
-it("skips routing off when a null source moves during the effort reset", async () => {
-  let settleEffort!: () => void;
-  const setModel = vi.fn().mockResolvedValue(undefined);
-  const setEffort = vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        settleEffort = resolve;
-      }),
-  );
-  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
-  useChatStore.setState({ conversationId: null, setModel, setEffort, setCostControlMode });
-  const pending = changeSessionModel("fusion-a-sidekick-b", {
-    modelPickerKind: "devin",
-    selectedEffort: "high",
-    codexModelOptions: [],
-    costRoutingEligible: true,
-    routingOn: true,
-  });
-  await vi.waitFor(() => expect(setEffort).toHaveBeenCalled());
-  useChatStore.setState({ conversationId: "moved-to" });
-  settleEffort();
-  await expect(pending).resolves.toBeUndefined();
-  expect(setCostControlMode).not.toHaveBeenCalled();
-});
-
 it("tries routing off even when the effort reset refuses, reporting both", async () => {
   const setModel = vi.fn().mockResolvedValue(undefined);
   const setEffort = vi.fn().mockRejectedValue(new Error("Effort refused"));

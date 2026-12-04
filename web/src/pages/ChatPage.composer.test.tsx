@@ -323,7 +323,12 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
+import {
+  Composer,
+  computeIsWorking,
+  setLoopCommandFeedbackForTests,
+  takeSpaceComposerQuote,
+} from "./ChatPage";
 import {
   queueSpaceComposerQuote,
   resetSpaceComposerQuotes,
@@ -12033,6 +12038,31 @@ describe("Composer with the CodeMirror release flag on", () => {
       act(() => useChatStore.setState({ conversationId: "model-session" }));
       await waitFor(() => expect(targetOf(editor).value).toBe("a newer draft"));
     });
+    it("merges a model failure into a pending /loop failure on the same session", async () => {
+      let rejectModel!: (error: Error) => void;
+      const setModel = vi.fn(
+        () =>
+          new Promise<void>((_, rejectPromise) => {
+            rejectModel = rejectPromise;
+          }),
+      );
+      setComposerState({ setModel });
+      const first = await modelComposer();
+      type(first.editor, "/model two");
+      fireEvent.keyDown(first.editor, { key: "Enter" });
+      await waitFor(() => expect(setModel).toHaveBeenCalledOnce());
+      // The composer is replaced while the pick is in flight; a /loop failure
+      // lands first, then the model refusal — the feedback must join both.
+      first.unmount();
+      setLoopCommandFeedbackForTests("model-session", {
+        hint: "This session is archived, so it can't take timers",
+      });
+      await act(async () => rejectModel(new Error("Failed to set model")));
+      const second = await modelComposer();
+      await waitFor(() => expect(screen.getByText(/Failed to set model/)).toBeVisible());
+      expect(screen.getByText(/archived/)).toBeVisible();
+      expect(targetOf(second.editor).value).toBe("/model two");
+    });
     it("keeps the list closed and submits the skill when a longer skill matches /model's first words", async () => {
       const onSend = vi.fn();
       const onSendSlashCommand = vi.fn();
@@ -12155,7 +12185,9 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model ");
       const menu = screen.getByTestId("slash-argument-menu");
       expect(within(menu).getByRole("status")).toHaveTextContent("Unavailable");
-      expect(within(menu).getByRole("option", { name: "Unavailable" })).toBeVisible();
+      expect(
+        within(menu).getByText("Unavailable", { selector: "[role=presentation] > span" }),
+      ).toBeVisible();
       expect(screen.queryByTestId("slash-argument-retry")).toBeNull();
       // The session's error disables the rows, so a click applies nothing.
       const row = within(menu).getByTestId("slash-argument-option-one");
@@ -12173,7 +12205,11 @@ describe("Composer with the CodeMirror release flag on", () => {
       type(editor, "/model ");
       const loadingMenu = screen.getByTestId("slash-argument-menu");
       expect(within(loadingMenu).getByRole("status")).toHaveTextContent("Loading choices…");
-      expect(within(loadingMenu).getByRole("option", { name: "Loading choices…" })).toBeVisible();
+      expect(
+        within(loadingMenu).getByText("Loading choices…", {
+          selector: "[role=presentation] > span",
+        }),
+      ).toBeVisible();
       props.modelCatalogStatus = "error";
       props.onRetryModelCatalog = retry;
       props.inferenceError = "Catalog refused";

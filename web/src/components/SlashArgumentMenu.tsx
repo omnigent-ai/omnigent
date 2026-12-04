@@ -207,12 +207,7 @@ export function SlashArgumentMenu({
           </div>
         )}
         {showPlaceholderRow && (
-          <div
-            role="option"
-            aria-disabled="true"
-            aria-selected={false}
-            className={cn(ROW_CLASS, "text-muted-foreground")}
-          >
+          <div role="presentation" className={cn(ROW_CLASS, "text-muted-foreground")}>
             {status === "loading" && (
               <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
             )}

@@ -181,7 +181,12 @@ import {
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
-import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  getSessionDraft,
+  promoteSessionDraft,
+  setSessionDraft,
+  type SessionDraft,
+} from "@/lib/sessionDrafts";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
@@ -2549,6 +2554,22 @@ interface LoopCommandFeedback {
 }
 const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(() => new Map());
 
+/** Whether a session draft holds nothing the recovery may overwrite. */
+function isSavedDraftEmpty(saved: SessionDraft | undefined): boolean {
+  return (
+    saved === undefined ||
+    (saved.text === "" && saved.files.length === 0 && (saved.reviewComments?.length ?? 0) === 0)
+  );
+}
+
+/** Exposed for tests that seed a pending recovery directly. */
+export function setLoopCommandFeedbackForTests(
+  sessionId: string,
+  feedback: LoopCommandFeedback,
+): void {
+  setLoopCommandFeedback(sessionId, feedback);
+}
+
 function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
   useLoopCommandFeedback.setState((previous) => {
     const next = new Map(previous);
@@ -4026,12 +4047,7 @@ function ComposerImpl(
             if (!isCurrentCommand()) return;
             // Keep the draft available even while the session has no mounted
             // composer; a draft with only review comments is newer input.
-            const saved = getSessionDraft(loopSessionId);
-            if (
-              !saved?.text &&
-              !saved?.files.length &&
-              (saved?.reviewComments?.length ?? 0) === 0
-            ) {
+            if (isSavedDraftEmpty(getSessionDraft(loopSessionId))) {
               setSessionDraft(loopSessionId, { text: typed, files: [] });
             }
             report(err instanceof Error ? err.message : "Loop failed", typed);
@@ -4350,22 +4366,19 @@ function ComposerImpl(
           // the draft; a refused follow-up keeps it cleared because the model already applied.
           const followUp = error instanceof ModelFollowUpError;
           if (!followUp && sourceSessionId !== null) {
-            const stored = getSessionDraft(sourceSessionId);
-            if (
-              stored === undefined ||
-              (stored.text === "" &&
-                stored.files.length === 0 &&
-                (stored.reviewComments?.length ?? 0) === 0)
-            )
+            if (isSavedDraftEmpty(getSessionDraft(sourceSessionId)))
               setSessionDraft(sourceSessionId, { text: sourceText, files: [] });
           }
           // A switch has already reported through the toast, so its feedback
           // carries only the draft and returning does not repeat the error.
           const switched = useChatStore.getState().conversationId !== sourceSessionId;
           if (sourceSessionId !== null && (!switched || !followUp)) {
-            const feedback: LoopCommandFeedback = {};
-            if (!switched) feedback.hint = message;
-            if (!followUp) feedback.restoreDraft = sourceText;
+            // Merge with a pending entry (e.g. a /loop failure) so one does
+            // not erase the other: hints join, the first draft wins.
+            const pending = useLoopCommandFeedback.getState().get(sourceSessionId);
+            const feedback: LoopCommandFeedback = { ...pending };
+            if (!switched) feedback.hint = [feedback.hint, message].filter(Boolean).join(" ");
+            if (!followUp) feedback.restoreDraft ??= sourceText;
             setLoopCommandFeedback(sourceSessionId, feedback);
           }
           if (switched) toast.error(message);
