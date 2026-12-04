@@ -258,7 +258,7 @@ function sentMessageBubble(text = SENT_MESSAGE, itemId = "user_sent") {
 }
 
 // The same pills in a message another session sent, which the transcript shows collapsed by default.
-const AGENT_SENT_MESSAGE = `[Message from session s_src]\nAsk [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].`;
+const AGENT_SENT_MESSAGE = `[Message from session s_src]\nAsk [Session: "Fix CI" id=s_fix subagent=no] and [Attached: readme.md].\n\n${SESSION_MENTION_HINT}`;
 
 /** Selects the sent message's text and copies it, returning what the clipboard then holds. */
 function copySentMessage(): string {
@@ -2084,6 +2084,7 @@ describe("Composer pasted chips", () => {
   });
 
   it("pastes the pills of a message another session sent as plain text", async () => {
+    sessions.loaded = [sessionRow("s_fix", "Fix CI")];
     localStorage.setItem(PEER_SESSION_MESSAGES_STORAGE_KEY, "show");
     onTestFinished(() => localStorage.removeItem(PEER_SESSION_MESSAGES_STORAGE_KEY));
     await renderCodeMirrorComposer(
@@ -2091,6 +2092,10 @@ describe("Composer pasted chips", () => {
       {},
       sentMessageBubble(AGENT_SENT_MESSAGE, "user_origin"),
     );
+    const pills = screen
+      .getByTestId("user-message-content")
+      .querySelectorAll("[data-omnigent-mention]");
+    expect(Array.from(pills, (pill) => pill.textContent)).toEqual(["@Fix CI", "@readme.md"]);
     const copied = copySentMessage();
 
     paste({ text: copied });
