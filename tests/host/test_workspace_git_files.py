@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -207,26 +206,52 @@ def test_the_fast_parse_agrees_with_checking_each_record(output: bytes, chunk_si
     assert reader.finish() == sorted(files_module._checked_paths(output))
 
 
-def test_a_record_spanning_many_chunks_is_read_in_time_linear_in_its_length() -> None:
+def test_a_record_spanning_many_chunks_takes_linear_copying_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    copied = 0
+
+    class CountingBuffer(bytearray):
+        """Count bytes appended, rebuilt, or converted to bytes."""
+
+        def __init__(self, value: bytes | bytearray = b"") -> None:
+            nonlocal copied
+            copied += len(value)
+            super().__init__(value)
+
+        def __iadd__(self, other: bytes | bytearray) -> CountingBuffer:
+            nonlocal copied
+            copied += len(other)
+            super().__iadd__(other)
+            return self
+
+        def __add__(self, other: bytes | bytearray) -> CountingBuffer:
+            return CountingBuffer(super().__add__(other))
+
+        def __bytes__(self) -> bytes:
+            nonlocal copied
+            copied += len(self)
+            return bytes(memoryview(self))
+
+    monkeypatch.setattr(files_module, "bytearray", CountingBuffer, raising=False)
     chunk = b"x" * 65536
 
-    def seconds_to_read(chunks: int) -> float:
-        """The fastest of three reads of one name ``chunks`` long, as a crafted index holds."""
-        fastest = float("inf")
-        for _ in range(3):
-            reader = files_module._TrackedListReader(None)
-            started = time.perf_counter()
-            for _ in range(chunks):
-                reader.feed(chunk)
-            reader.feed(b"\0ok.txt\0")
-            fastest = min(fastest, time.perf_counter() - started)
-            assert [len(path) for path in reader.finish()] == [6, chunks * len(chunk)]
-        return fastest
+    def bytes_copied(chunks: int) -> int:
+        nonlocal copied
+        copied = 0
+        reader = files_module._TrackedListReader(None)
+        for _ in range(chunks):
+            reader.feed(chunk)
+        reader.feed(b"\0ok.txt\0")
+        assert [len(path) for path in reader.finish()] == [6, chunks * len(chunk)]
+        return copied
 
-    short, long = seconds_to_read(128), seconds_to_read(512)
+    short, long = bytes_copied(128), bytes_copied(512)
 
-    # Avoid quadratic copying of the pending record: 4x the name, not 16x the work.
-    assert long < 10 * short
+    # The counter must observe the pending record. Four times its length costs
+    # at most four times the copying work.
+    assert short >= 128 * len(chunk)
+    assert long <= 4 * short
 
 
 @pytest.mark.parametrize(
