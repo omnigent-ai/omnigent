@@ -206,6 +206,10 @@ export function usePinSpace() {
   });
 }
 
+// Writes to the viewer's session shelves run one at a time, in the order they were made, so a
+// show never lands before a hide made earlier and the final state is the last choice's.
+const SESSION_SHELF_SCOPE = { id: "spaces-session-shelf" } as const;
+
 /**
  * Shows a space beside a session, or hides it there (`shown: false`). Hiding only takes it off
  * this session's shelf: the space and its session are unchanged, and it stays one the viewer can
@@ -225,6 +229,7 @@ export function useShowSpaceInSession() {
       shown: boolean;
       handlesActions?: boolean;
     }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
+    scope: SESSION_SHELF_SCOPE,
     onSuccess: (spaces, { sessionId }) => {
       queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
@@ -234,22 +239,34 @@ export function useShowSpaceInSession() {
 
 /**
  * Brings a space into view in a session's side panel. The tab is requested before the show, so
- * choosing another tab meanwhile takes the request back. The panel's own list says whether a
- * show is needed; a choices list can lag.
+ * choosing another tab meanwhile takes the request back. The show itself is decided when its turn
+ * comes on the shelf's queue, from the panel's list then: a hide still in flight has settled by
+ * then, and a space the panel lists needs no show.
  */
 export function useRevealSpaceInSession(sessionId: string) {
   const queryClient = useQueryClient();
-  const { mutateAsync } = useShowSpaceInSession();
+  const reveal = useMutation({
+    mutationFn: ({ spaceId, sessionId: target }: { spaceId: string; sessionId: string }) => {
+      const listed = (queryClient.getQueryData<Space[]>(sessionSpacesKey(target)) ?? []).some(
+        (item) => item.id === spaceId,
+      );
+      return listed
+        ? Promise.resolve(null)
+        : linkSpaceToSession(spaceId, target, true, { handlesActions: true });
+    },
+    scope: SESSION_SHELF_SCOPE,
+    onSuccess: (spaces, { sessionId: target }) => {
+      if (spaces !== null) queryClient.setQueryData(sessionSpacesKey(target), spaces);
+      void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(target) });
+    },
+  });
+  const { mutateAsync } = reveal;
   return useCallback(
     async (space: { id: string; name: string }) => {
       requestSpaceRailTab(sessionId, spaceRailKey(space.id));
       const request = useSpaceRailRequest.getState().requested;
-      const listed = (queryClient.getQueryData<Space[]>(sessionSpacesKey(sessionId)) ?? []).some(
-        (item) => item.id === space.id,
-      );
-      if (listed) return;
       try {
-        await mutateAsync({ spaceId: space.id, sessionId, shown: true });
+        await mutateAsync({ spaceId: space.id, sessionId });
       } catch {
         // Only this request: the viewer may have asked for another space since.
         if (useSpaceRailRequest.getState().requested === request) clearSpaceRailRequest();

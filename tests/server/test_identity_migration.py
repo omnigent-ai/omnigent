@@ -239,7 +239,7 @@ def test_remap_goes_ahead_once_a_user_deleted_their_spaces_and_cleared_the_shelf
     assert accounts.get_user("alice@example.com") is not None
 
 
-@pytest.mark.parametrize("sessions", [49, 50, 51])
+@pytest.mark.parametrize("sessions", [49, 50, 51, 201, 260])
 def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_sessions(
     db_uri: str, tmp_path, sessions: int
 ) -> None:

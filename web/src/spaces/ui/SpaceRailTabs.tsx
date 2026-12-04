@@ -592,8 +592,8 @@ export function useSpaceRailTabState(
       // A space this session doesn't show (hidden from it, or not listed yet): the link shows
       // it again, as a link to a hidden space should, without taking its actions from the
       // session they belong to. A space the viewer can't read is refused, and the session shows.
-      // Asked for before the show, so a tab the viewer chooses meanwhile takes it back, and
-      // leaving this URL does too (see the effect below).
+      // Showing keeps the space's action session where it is. A later navigation or tab
+      // choice supersedes this request.
       requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
       const request = useSpaceRailRequest.getState().requested;
       urlRequestRef.current = request;

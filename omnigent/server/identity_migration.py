@@ -41,6 +41,7 @@ grants we still need).
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -235,6 +236,61 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
 # A shelf's session documents one check reads: pages, and documents per page.
 _SHELF_PAGES_CHECKED = 4
 _SHELF_SESSIONS_PER_PAGE = 50
+# A run removes at most this many dead session documents, reading at most this many pages.
+# Removed documents are not listed again, so repeated runs get through any number of them.
+_SHELF_PRUNE_PAGES = 10
+_SHELF_PRUNE_DOCUMENTS = 500
+
+
+def _prune_dead_shelf_documents(user: SqlUser, space_store: SpaceStore) -> None:
+    """Removes the user's session documents that name no space still there.
+
+    Those are the history of spaces since deleted, which strands nothing, but a check reads only a
+    few pages of documents: without this, enough of them would refuse the user's remap for good.
+    Bounded per run, as above.
+    """
+    from omnigent.db.account_authority import account_registration
+    from omnigent.spaces.access import workspace_registration
+    from omnigent.spaces.documents import ImmutableDocumentStore
+    from omnigent.spaces.service import _STATE_STORE_LIMITS, SHELF_ROOT
+
+    registration = workspace_registration(account_registration(user.created_at))
+    shelf = ImmutableDocumentStore(
+        space_store.user_files(user.id, owner_registration=registration),
+        SHELF_ROOT,
+        limits=_STATE_STORE_LIMITS,
+    )
+    try:
+        cursor = None
+        pruned = 0
+        for _ in range(_SHELF_PRUNE_PAGES):
+            page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
+            for document in page.items:
+                listed = [
+                    space_id
+                    for key in ("spaces", "hidden")
+                    if isinstance(document.value.get(key), list)
+                    for space_id in document.value[key]
+                    if isinstance(space_id, str)
+                ]
+                if listed and space_store.get_many(listed):
+                    continue
+                digest = hashlib.sha256(f"{document.id}\n{document.version}".encode()).hexdigest()
+                shelf.delete(
+                    "sessions",
+                    document.id,
+                    document.version,
+                    "sessions-prune-" + digest[:32],
+                    user.id,
+                )
+                pruned += 1
+                if pruned >= _SHELF_PRUNE_DOCUMENTS:
+                    return
+            cursor = page.next_cursor
+            if cursor is None:
+                return
+    except NotFound:
+        return
 
 
 def remap_identities(
@@ -289,6 +345,8 @@ def remap_identities(
                 report.skipped_missing.append(old_id)
                 continue
 
+            if not dry_run and space_store is not None:
+                _prune_dead_shelf_documents(old_user, space_store)
             if _holds_space_data(old_user, space_store):
                 report.refused_spaces.append(f"{old_id} -> {new_id}")
                 continue

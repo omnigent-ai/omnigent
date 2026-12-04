@@ -348,6 +348,42 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("shows a space the viewer chose while its hide was on its way, once the hide has settled", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD, REPORT]);
+    let settleHide: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(linkSpaceToSession)
+      .mockReturnValueOnce(
+        new Promise<Space[]>((resolve) => {
+          settleHide = resolve;
+        }),
+      )
+      .mockResolvedValueOnce([BOARD, REPORT]);
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    await screen.findByRole("tab", { name: "Report" });
+
+    fireEvent.click(hideTab("Report"));
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledTimes(1));
+    // The viewer shows Report again from the menu while the hide is still in flight.
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "new items" })).getByRole("button", {
+        name: "Report",
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // The show waits its turn behind the hide, so the server never sees them in the other order.
+    expect(linkSpaceToSession).toHaveBeenCalledTimes(1);
+
+    await act(async () => settleHide([BOARD]));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenLastCalledWith("2", "conv_1", true, {
+        handlesActions: true,
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Report" })).toBeInTheDocument());
+  });
+
   it("does not show a space the URL named once the viewer has navigated away", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     let answer: (spaces: Space[]) => void = () => undefined;
