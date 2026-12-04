@@ -99,7 +99,8 @@ _logger = logging.getLogger(__name__)
 PAGES_PER_PASS = 8
 #: Seconds before a pass retries events it couldn't deliver yet.
 RETRY_SECONDS = 30.0
-POLL_SECONDS = 5.0
+POLL_SECONDS = 30.0
+DIGEST_POLL_SECONDS = 5.0
 # Fixed rollout boundary, 2026-12-04 07:15 UTC; never derived from server startup.
 LEGACY_DIGEST_CUTOFF = 1796368500
 NO_ROUTER_MAX_AGE_SECONDS = 24 * 3600
@@ -261,12 +262,15 @@ class FactoryNotifications:
 
     async def _run(self) -> None:
         while True:
+            interval = POLL_SECONDS
             try:
                 await self.run_pass()
+                if await asyncio.to_thread(self._batch_writes_enabled):
+                    interval = DIGEST_POLL_SECONDS
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
+                await asyncio.wait_for(self._wake.wait(), interval)
             self._wake.clear()
 
     async def run_pass(self) -> bool:
@@ -433,19 +437,20 @@ class FactoryNotifications:
         chosen = effective_router(factory_settings(project.config), list(roles))
         return self._role_session(project, roles.get(chosen or ""))
 
-    def _digest_due(self, event: TicketEvent) -> bool:
+    @staticmethod
+    def _digest_window(event: TicketEvent) -> tuple[int, bool]:
+        """The grouping window and whether the event can be delivered immediately."""
         person = event.actor.session_id is None and event.actor.agent_id is None
-        if person and event.kind == "created":
-            return True
-        window = (
-            PERSON_UPDATE_SECONDS
-            if person and event.kind == "updated"
-            else BACKGROUND_DIGEST_SECONDS
-        )
-        return self._clock() >= (event.created_at // window + 1) * window
+        if person:
+            return PERSON_UPDATE_SECONDS, event.kind == "created"
+        return BACKGROUND_DIGEST_SECONDS, False
+
+    def _digest_due(self, event: TicketEvent) -> bool:
+        window, immediate = self._digest_window(event)
+        return immediate or self._clock() >= (event.created_at // window + 1) * window
 
     async def _digest_events(self, project: Project, events: list[TicketEvent]) -> bool:
-        groups: dict[tuple[str | None, bool, int], list[TicketEvent]] = {}
+        groups: dict[tuple[str | None, int, int], list[TicketEvent]] = {}
         again = False
         for event in events:
             if event.notification_state == NOTIFICATION_BATCH_PENDING:
@@ -463,9 +468,8 @@ class FactoryNotifications:
             elif not self._digest_due(event):
                 again = True
             else:
-                person = event.actor.session_id is None and event.actor.agent_id is None
-                window = PERSON_UPDATE_SECONDS if person else BACKGROUND_DIGEST_SECONDS
-                key = (event.actor.user_id, person, event.created_at // window)
+                window, _ = self._digest_window(event)
+                key = (event.actor.user_id, window, event.created_at // window)
                 groups.setdefault(key, []).append(event)
         for group in groups.values():
             if not await asyncio.to_thread(self._batch_writes_enabled):

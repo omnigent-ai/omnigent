@@ -1137,6 +1137,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     pending = env.conv_store.list_pending_inputs(session_id)
     assert len(pending) == len(texts)
     assert pending[-1].id == stable_id and pending[-1].created_by == "local"
+    assert pending[-1].data.startup_options.automatic == "ticket_update"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
     assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts

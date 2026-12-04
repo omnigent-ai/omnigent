@@ -1067,26 +1067,36 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("digest_writes, interval", [(False, 30.0), (True, 5.0)])
 async def test_background_recovery_reads_nothing_while_disabled(
-    board: _Board, db_uri: str
+    board: _Board,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    digest_writes: bool,
+    interval: float,
 ) -> None:
     from tests._helpers.statements import recorded_statements
 
     checked = asyncio.Event()
-    loop = asyncio.get_running_loop()
+    wait_for = asyncio.wait_for
+    intervals: list[float] = []
 
-    def disabled() -> bool:
-        loop.call_soon_threadsafe(checked.set)
-        return False
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await wait_for(awaitable, timeout)
 
+    monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: digest_writes)
     with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=disabled)
+        board.worker.start(turn_end_enabled=lambda: False)
         try:
-            await asyncio.wait_for(checked.wait(), 2)
+            await wait_for(checked.wait(), 2)
         finally:
             await board.worker.stop()
             board.factory.close()
     assert statements == []
+    assert intervals == [interval]
 
 
 @pytest.mark.asyncio
@@ -1321,7 +1331,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     assert board.sent.turns == []
     assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
     for event in board.factory.tickets.list_events(project.id, first["id"]).items:
-        # Fixed references to the pre-prerequisite activity and attachment readers.
+        # The disabled writer must not create metadata older readers would expose.
         old_activity_payload = {
             key: value for key, value in event.payload.items() if key != "notification_handoff"
         }
@@ -1388,21 +1398,36 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         NOTIFICATION_QUEUED,
     ]
 
-    # A singleton reserved before its sender became the router must not echo on retry.
+    # A singleton must not echo when its destination becomes its author after an attempt.
+    async def uncertain(session: Any, text: str, **options: Any) -> None:
+        await board.sent(session, text, **options)
+
+    monkeypatch.setattr(board.worker, "_deliver", uncertain)
     reserved = board.factory.tickets.append_event(
         project.id,
         ticket,
         kind="execution",
-        actor=board.agent(project, router).actor,
+        actor=board.agent(project, worker).actor,
         payload={"text": "Reserved router activity"},
         notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
     )
     assert reserved is not None
     await board.worker.run_pass()
-    assert board.sent.to() == [router]
-    assert board.states(project, ticket, "execution") == [NOTIFICATION_SKIPPED]
+    assert board.sent.to() == [router, router]
+    assert "Reserved router activity" in board.sent.turns[-1].text
+    assert board.states(project, ticket, "execution") == [
+        ticket_store.NOTIFICATION_SINGLETON_PENDING
+    ]
+    assert board.worker._retry_at
+    identity = role.id if configured else LEAD_IDENTITY_UUID
+    board.factory.identities.set_active_session(project.id, identity, worker)
+    board.conversations.set_labels(worker, {PROJECT_IDENTITY_LABEL_KEY: identity})
+    clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
-    assert board.sent.to() == [router]
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_SKIPPED]
+    assert not board.worker._retry_at
+    await board.worker.run_pass()
+    assert board.sent.to() == [router, router]
 
 
 @pytest.mark.asyncio
@@ -1420,6 +1445,14 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
         tickets.update_ticket(board.factory, board.person(project), ticket, title=f"Edit {number}")
     editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
     tickets.update_ticket(board.factory, editor, ticket, title="Editor edit")
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=EventActor(user_id=OWNER),
+        payload={"text": "Human activity"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
     agent = board.session(project)
     board.comment(project, ticket, "Background activity", by=agent)
     await board.worker.run_pass()
@@ -1435,6 +1468,7 @@ async def test_digest_windows_keep_authors_separate_and_recheck_their_access(
         assert snapshot in owner_text and snapshot not in editor_text
     assert '"title": "Editor edit"' in editor_text
     assert '"title": "Editor edit"' not in owner_text
+    assert "Human activity" in owner_text and "Human activity" not in editor_text
     assert "Background activity" not in owner_text + editor_text
     assert all(turn.session_id == lead for turn in board.sent.turns)
     assert all(len(turn.text.encode()) <= 8192 for turn in board.sent.turns)
@@ -1635,3 +1669,29 @@ async def test_legacy_backlog_cannot_starve_new_tickets_or_read_payloads_when_di
     assert board.sent.to() == [lead]
     assert new["id"] in board.sent.turns[0].text
     assert NOTIFICATION_SKIPPED in board.states(old, ticket, "execution")
+
+    legacy = board.factory.tickets.append_event(
+        project.id,
+        new["id"],
+        kind="execution",
+        actor=EventActor(user_id=OWNER),
+        payload={"text": "Recent legacy activity"},
+        notification_state=NOTIFICATION_DIGEST,
+    )
+    assert legacy is not None
+    # The recent event sits behind more than three legacy pages.
+    for _ in range(4):
+        await board.worker.run_pass()
+    assert (
+        board.factory.tickets.notification_event(legacy).notification_state
+        == NOTIFICATION_DIGEST_PENDING
+    )
+    assert board.sent.to() == [lead]
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    for _ in range(3):
+        await board.worker.run_pass()
+    assert board.sent.to() == [lead, lead]
+    assert "Recent legacy activity" in board.sent.turns[-1].text
+    assert (
+        board.factory.tickets.notification_event(legacy).notification_state == NOTIFICATION_QUEUED
+    )
