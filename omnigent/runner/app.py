@@ -2535,6 +2535,27 @@ def create_runner_app(
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
 
+        exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
+        exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
+
+        def _exit_still_owns_runtime() -> bool:
+            return (
+                _terminal_exit_still_owns_session(event, exit_turn_epoch)
+                and _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
+                is exited_app_server
+            )
+
+        async def _teardown_after_exit() -> None:
+            if not _exit_still_owns_runtime():
+                return
+            await _session_compaction.cancel(event.session_id)
+            if not event.expected_close and _exit_still_owns_runtime():
+                await _native_runtime.teardown_codex_native_app_server(event.session_id)
+
+        _teardown_task = asyncio.create_task(_teardown_after_exit())
+        _teardown_task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(_teardown_task)
+
         # Omnigent killed this pane after a delivery timeout. The turn's own
         # error is the failure; a terminal-exit failure would be a second one.
         if event.expected_close:
@@ -2550,23 +2571,6 @@ def create_runner_app(
             _required_terminal_exit_errors[event.session_id] = _build_delivery_timeout_error(event)
             _release_required_terminal_session(event, grace_s=_EXPECTED_CLOSE_RELEASE_GRACE_S)
             return
-
-        # A required terminal exit ends the session. Tear down any registered
-        # Codex app-server alongside it; this is a no-op for other harnesses.
-        exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
-        exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
-
-        async def _teardown_after_exit() -> None:
-            if (
-                _terminal_exit_still_owns_session(event, exit_turn_epoch)
-                and _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
-                is exited_app_server
-            ):
-                await _native_runtime.teardown_codex_native_app_server(event.session_id)
-
-        _teardown_task = asyncio.create_task(_teardown_after_exit())
-        _teardown_task.add_done_callback(_background_tasks.discard)
-        _background_tasks.add(_teardown_task)
 
         # A dead required terminal cannot still be working a turn.
         _forget_native_pane_status(event.session_id)
@@ -8758,6 +8762,7 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
+            await _session_compaction.cancel(conversation_id)
             _recovery_blocked_sessions.add(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
             _cancel_claude_prompt_waiter(conversation_id)

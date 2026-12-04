@@ -2380,9 +2380,17 @@ def build_native_controls(
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[conv_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(conv_id, 0) != _seq:
-                await _cond.wait()
+        try:
+            async with _cond:
+                while _ingest_now_serving.get(conv_id, 0) != _seq:
+                    if _ingest_cond.get(conv_id) is not _cond:
+                        return Response(status_code=410)
+                    await _cond.wait()
+                if _ingest_cond.get(conv_id) is not _cond:
+                    return Response(status_code=410)
+        except asyncio.CancelledError:
+            _retire_ingest_ticket(conv_id, _seq, _cond)
+            raise
         try:
             # A turn is already running: buffer so /compact runs as the next turn
             # rather than racing the live one; the buffer drains via
@@ -2426,7 +2434,7 @@ def build_native_controls(
                 _active_turns[conv_id] = _turn_task
                 _turn_task.add_done_callback(_background_tasks.discard)
                 _background_tasks.add(_turn_task)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 # Never strand the spinner if the turn fails to start.
                 _sdk_compact_inprogress.discard(conv_id)
                 _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
@@ -2434,8 +2442,9 @@ def build_native_controls(
             return Response(status_code=200)
         finally:
             async with _cond:
-                _ingest_now_serving[conv_id] = _seq + 1
-                _cond.notify_all()
+                if _ingest_cond.get(conv_id) is _cond:
+                    _ingest_now_serving[conv_id] = _seq + 1
+                    _cond.notify_all()
 
     def _retire_ingest_ticket(conv_id: str, seq: int, cond: asyncio.Condition) -> None:
         """Advance the ingest gate past an abandoned ticket once its turn comes."""
@@ -2446,7 +2455,10 @@ def build_native_controls(
                     if _ingest_cond.get(conv_id) is not cond:
                         return  # The session's gate was torn down meanwhile.
                     await cond.wait()
-                if _ingest_now_serving.get(conv_id, 0) == seq:
+                if (
+                    _ingest_cond.get(conv_id) is cond
+                    and _ingest_now_serving.get(conv_id, 0) == seq
+                ):
                     _ingest_now_serving[conv_id] = seq + 1
                     cond.notify_all()
 
