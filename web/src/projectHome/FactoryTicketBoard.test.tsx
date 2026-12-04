@@ -622,6 +622,7 @@ describe("Factory project spend", () => {
   );
 
   it("shows approximate daily USD totals to shared Viewers and removes them when beta closes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
@@ -652,6 +653,10 @@ describe("Factory project spend", () => {
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Project spend" })).toBeNull());
     expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(recorded.filter(({ path }) => path.startsWith(spendPath))).toHaveLength(1);
   });
 
   it.each([false, true])(
