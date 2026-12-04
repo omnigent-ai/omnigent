@@ -264,7 +264,9 @@ describe("Needs you", () => {
     vi.mocked(getOttoStatus).mockResolvedValue(status({ unread: true }));
     vi.mocked(listOttoItems).mockResolvedValue([text("user", "Hi"), text("assistant", "Hello.")]);
     renderWithOtto(<OttoPage />, { path: "/otto" });
-    await waitFor(() => expect(markOttoSeen).toHaveBeenCalledWith(2, expect.anything()));
+    await waitFor(() =>
+      expect(markOttoSeen).toHaveBeenCalledWith("assistant-Hello.", expect.anything()),
+    );
   });
 
   it("says when nothing needs the person", async () => {

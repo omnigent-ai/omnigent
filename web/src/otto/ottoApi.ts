@@ -309,8 +309,9 @@ export async function sendToOtto(text: string): Promise<void> {
   );
 }
 
-/** `POST /v1/assistant/seen`: the person has seen the chat up to `position` items. */
-export async function markOttoSeen(_position: number): Promise<void> {
+/** `POST /v1/assistant/seen {item_id}`: the person has seen the chat up to this item. The
+ * server keeps the newest position, so an older id changes nothing. */
+export async function markOttoSeen(_itemId: string): Promise<void> {
   // The stub has no unread state to clear.
 }
 

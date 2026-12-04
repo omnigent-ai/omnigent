@@ -65,13 +65,13 @@ export function OttoPage() {
   const entries = useMemo(() => toOttoChatEntries(items.data ?? []), [items.data]);
   const announcement = useNewestOttoAnnouncement(entries, items.isSuccess);
   const { mutate: markSeen } = useMarkOttoSeen();
-  const seenPosition = items.data?.length ?? 0;
+  const newestItemId = items.data?.at(-1)?.id ?? null;
   const unread = status.data?.unread === true;
 
   // Viewing the chat clears Otto's unread dot.
   useEffect(() => {
-    if (items.isSuccess && unread) markSeen(seenPosition);
-  }, [items.isSuccess, unread, seenPosition, markSeen]);
+    if (unread && newestItemId !== null) markSeen(newestItemId);
+  }, [unread, newestItemId, markSeen]);
 
   useEffect(() => {
     const scroller = scrollRef.current;
