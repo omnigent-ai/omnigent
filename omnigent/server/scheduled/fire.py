@@ -1154,6 +1154,18 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     return problem is None
 
 
+def _note_timer_prompt_sent(session_id: str, task_id: str, conv: Conversation) -> None:
+    """Note the prompt as waiting in a busy session; bookkeeping that never fails the run."""
+    from omnigent.server.routes._sessions.helpers import _native_coding_agent_for_session
+
+    try:
+        native = _native_coding_agent_for_session(conv) is not None
+    except (AttributeError, TypeError, ValueError, LookupError):
+        # Unknown harness: treat it as native, so only the agent reading input clears it.
+        native = True
+    session_queue_stats.note_timer_sent(session_id, task_id, native=native)
+
+
 async def _continue_session(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1248,7 +1260,7 @@ async def _continue_session(
         await recorder.finish(
             "skipped",
             conversation_id=session_id,
-            error="the session is still busy and hasn't taken this automation's previous "
+            error="The session is still busy and hasn't taken this automation's previous "
             "prompt yet, so this run's prompt wasn't sent again",
             error_code="previous_prompt_waiting",
         )
@@ -1271,7 +1283,7 @@ async def _continue_session(
         conv.labels[SCHEDULED_TASK_RUN_LABEL_KEY] = recorder.run_id
         start_fire_stage("runner_start", session_id=session_id)
         await dispatch(conv, task)
-        session_queue_stats.note_timer_sent(session_id, task.id)
+        _note_timer_prompt_sent(session_id, task.id, conv)
     except BaseException as exc:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):

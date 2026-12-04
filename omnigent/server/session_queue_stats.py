@@ -95,8 +95,10 @@ def _stats(session_id: str, now: float) -> _SessionStats:
 
 # Messages a non-native runner is holding for its next turn: (sender, from a peer).
 _buffered: WorkspaceScopedCache[str, list[tuple[str, bool]]] = WorkspaceScopedCache()
-# Scheduled tasks whose prompt went to the session while it was busy and still waits.
-_timers_waiting: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+# Scheduled tasks whose prompt went to the busy session and still waits, each marked
+# with whether the session is native: a native one has read it once its transcript shows
+# new input, a non-native one once its next turn starts.
+_timers_waiting: WorkspaceScopedCache[str, dict[str, bool]] = WorkspaceScopedCache()
 
 
 def record_status(session_id: str, status: str, *, now: float | None = None) -> None:
@@ -118,21 +120,41 @@ def turn_started(session_id: str) -> None:
     """
     with _lock:
         _buffered.pop(session_id, None)
+        _forget_timers_locked(session_id, native=False)
+
+
+def input_taken(session_id: str) -> None:
+    """A native session's transcript shows it read new input: its waiting prompts are taken.
+
+    Native runners start a new turn as soon as a prompt reaches the terminal, before the
+    agent reads it, so the turn start can't tell.
+    """
+    with _lock:
+        _forget_timers_locked(session_id, native=True)
+
+
+def _forget_timers_locked(session_id: str, *, native: bool) -> None:
+    waiting = _timers_waiting.get(session_id)
+    if waiting is None:
+        return
+    for task_id in [task for task, is_native in waiting.items() if is_native == native]:
+        del waiting[task_id]
+    if not waiting:
         _timers_waiting.pop(session_id, None)
 
 
-def note_timer_sent(session_id: str, task_id: str) -> None:
+def note_timer_sent(session_id: str, task_id: str, *, native: bool) -> None:
     """Note a scheduled task's prompt sent to the session; it waits if the session is busy."""
     with _lock:
         stats = _sessions.get(session_id)
         if stats is not None and stats.busy.open_since is not None:
-            _timers_waiting.setdefault(session_id, set()).add(task_id)
+            _timers_waiting.setdefault(session_id, {})[task_id] = native
 
 
 def timer_waiting(session_id: str, task_id: str) -> bool:
-    """Whether the task's last prompt to the session waits for the turn now running."""
+    """Whether the task's last prompt to the session hasn't been taken by the agent yet."""
     with _lock:
-        return task_id in _timers_waiting.get(session_id, set())
+        return task_id in _timers_waiting.get(session_id, {})
 
 
 def note_buffered(session_id: str, sender: str, *, from_peer: bool) -> None:

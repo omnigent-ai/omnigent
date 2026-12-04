@@ -167,7 +167,7 @@ def test_a_chained_turn_takes_what_was_buffered_and_waiting(session_id: str) -> 
     stats.record_status(session_id, "running", now=1000.0)
     for _ in range(3):
         stats.note_buffered(session_id, "ann", from_peer=False)
-    stats.note_timer_sent(session_id, "task_1")
+    stats.note_timer_sent(session_id, "task_1", native=False)
     stats.turn_started(session_id)
     assert stats.buffered(session_id) == []
     assert not stats.timer_waiting(session_id, "task_1")
@@ -190,3 +190,15 @@ def test_a_running_edge_for_a_new_turn_settles_buffered_messages(session_id: str
     finally:
         sessions_module._session_active_response_cache.pop(session_id, None)
         sessions_module._session_status_cache.pop(session_id, None)
+
+
+def test_a_native_sessions_waiting_prompt_clears_when_its_transcript_shows_input(
+    session_id: str,
+) -> None:
+    """A native runner starts a turn as the prompt reaches the terminal, before it's read."""
+    stats.record_status(session_id, "running", now=1000.0)
+    stats.note_timer_sent(session_id, "task_1", native=True)
+    stats.turn_started(session_id)
+    assert stats.timer_waiting(session_id, "task_1")
+    stats.input_taken(session_id)
+    assert not stats.timer_waiting(session_id, "task_1")

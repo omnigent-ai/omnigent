@@ -3854,6 +3854,8 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play.
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
+    if isinstance(item.data, MessageData) and item.data.role == "user":
+        session_queue_stats.input_taken(session_id)
     if drained is not None:
         pending_inputs.record_outcome(session_id, drained.pending_id, pending_inputs.DELIVERED)
     for skipped in skipped_pending:
