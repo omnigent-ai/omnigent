@@ -77,7 +77,7 @@ TICKET_SAMPLE_MAX = 20
 #: Reserve room for envelope framing and cipher metadata.
 MERGED_PR_PAYLOAD_MAX_BYTES = 8_192
 _PR_PATH = re.compile(
-    r"^/[^/]+/[^/]+(?:/[^/]+)*?/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
+    r"^/[^/]+/[^/]+(?:/[^/]+)*/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
     r"([0-9][^/]*)(?=/|$)"
 )
 
@@ -195,7 +195,13 @@ def _ticket_events(
 def derive(
     runtime: "FactoryRuntime", project: "Project", *, diagnostics: dict[str, int] | None = None
 ) -> dict[str, dict[str, Any]]:
-    """Read bounded project sources and return one encrypted payload per canonical URL."""
+    """Read bounded project sources and return one encrypted payload per canonical URL.
+
+    Choose the strongest source globally, then filter for the reader. A session-only
+    PR is omitted when its representative is unreadable, even if a weaker readable
+    claim exists. A ticket-backed PR remains visible with a null session ID. Reads
+    do not select from a union of readable claims or add disclosure counts.
+    """
     prs = open_store(runtime.conversation_store)
     if prs is None:
         raise BetaStoreError("Session PR storage is unavailable")
@@ -594,6 +600,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         after: str | None = None,
         limit: int = Query(50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
+        """Read keyset pages over the current merged-PR list.
+
+        Pagination is not a server-pinned snapshot across requests. Callers compare
+        ``refresh.generation`` across all gathered pages. If it changes, or any page
+        has missing or incomplete refresh metadata or no generation, discard all
+        gathered pages and the cursor, then restart from page 1. Never present mixed
+        pages as one complete list. The server returns the document cursor and the
+        refresh marker for each request; it does not reject a stale cursor.
+        """
+
         def read() -> dict[str, Any]:
             store = request.app.state.factory.beta
             marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")

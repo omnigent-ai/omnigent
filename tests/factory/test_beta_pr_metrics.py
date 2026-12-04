@@ -132,6 +132,13 @@ def test_urls_are_canonicalized_without_changing_repository_case(
         url.lower() for url in nested
     ]
     assert pr_key(nested[0] + gitlab_suffix) != pr_key(nested[1] + gitlab_suffix)
+    unconfigured = [url.replace("gitlab.com", "code.example.com") for url in nested]
+    assert [canonical_pr_url(url + suffix) for url in unconfigured] == unconfigured
+    assert [canonical_pr_url(url + "/diffs") for url in unconfigured] == unconfigured
+    assert pr_key(unconfigured[0] + suffix) != pr_key(unconfigured[1] + suffix)
+    for url in unconfigured:
+        with pytest.raises(BetaStoreError):
+            canonical_pr_url(url + "oops/diffs")
     for url, output_url, canonical in [
         (
             "https://github.com:443/Team/Repo/pull/7",
@@ -832,7 +839,14 @@ def test_line_stats_bound_the_input_batch(stats: list[dict[str, Any]]) -> None:
         RecordLineStats.model_validate({"stats": stats})
 
 
-@pytest.mark.parametrize("change", [{"v": 2}, {"ticket_ids": ["bad"]}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"v": 2},
+        {"ticket_ids": ["bad"]},
+        pytest.param({"ticket_ids": ["b" * 32], "ticket_count": 0}, id="sample-exceeds-count"),
+    ],
+)
 def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any]) -> None:
     doc = Doc(
         project_id="a" * 32,
@@ -854,14 +868,31 @@ def test_merged_pr_reader_rejects_invalid_payloads(change: dict[str, Any]) -> No
 
 
 @pytest.mark.parametrize(
-    "change", [{"v": 2}, {"count": "bad"}, {"complete": "yes"}, {"refreshed_at": float("nan")}]
+    "change",
+    [
+        {"v": 2},
+        {"count": "bad"},
+        {"complete": "yes"},
+        {"refreshed_at": float("nan")},
+        pytest.param({"refreshed_at": None, "count": None}, id="missing-completion-metadata"),
+    ],
 )
 def test_refresh_status_reader_rejects_invalid_payloads(change: dict[str, Any]) -> None:
     doc = Doc(
         project_id="a" * 32,
         kind="merged_prs_refresh",
         key="refresh",
-        payload={"v": 1, "complete": True, "refreshed_at": 1, "count": 0, **change},
+        payload={
+            key: value
+            for key, value in {
+                "v": 1,
+                "complete": True,
+                "refreshed_at": 1,
+                "count": 0,
+                **change,
+            }.items()
+            if value is not None
+        },
         updated_at=1,
         expires_day=None,
     )

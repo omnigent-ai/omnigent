@@ -1140,6 +1140,17 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     ticket_backed = _session(runtime, project, ticket_url, workspace="/home/alice")
     for session_id in (root.id, ticket_backed):
         permissions.grant(ALICE, session_id, LEVEL_OWNER)
+    # Readable weaker claims do not replace the globally chosen created sessions.
+    weaker_claims = {
+        _session(runtime, project, url, relationship="attached", workspace="/home/bob")
+        for url in (URL, ticket_url)
+    }
+    for session_id in weaker_claims:
+        permissions.grant(BOB, session_id, LEVEL_OWNER)
+    assert (
+        _readable_sessions(Request({"type": "http", "app": app}), BOB, weaker_claims)
+        == weaker_claims
+    )
     caller = FactoryCaller(ALICE, entity, LEVEL_MANAGE)
     ticket = tickets.create_ticket(runtime, caller, title="Ship a change")["id"]
     runtime.tickets.append_event(
@@ -1355,6 +1366,31 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
     body = response.json()
     assert len(body["items"]) == 1
     assert body["refresh"]["complete"] is False
+
+    if finish_after_page:
+        # This branch has a completed two-row generation for a cross-request continuation.
+        monkeypatch.setattr(store, "get_doc", original_get)
+        monkeypatch.setattr(store, "list_docs", original_list)
+        monkeypatch.setattr(store, "put_doc", original_put)
+        url = f"/v1/projects/{project}/factory/beta/merged-prs"
+        first_response = await client.get(url, params={"limit": 1})
+        assert first_response.status_code == 200
+        first_page = first_response.json()
+        assert len(first_page["items"]) == 1 and first_page["next_cursor"]
+        assert first_page["refresh"]["complete"] is True
+        generation_a = first_page["refresh"]["generation"]
+        _session(runtime, project, URL + "9")
+        completed = await asyncio.to_thread(pr_metrics.refresh, runtime, entity)
+        assert completed["complete"] is True and completed["generation"] != generation_a
+        second_response = await client.get(url, params={"after": first_page["next_cursor"]})
+        assert second_response.status_code == 200
+        second_page = second_response.json()
+        assert second_page["items"]
+        assert first_page["items"][0]["url"] not in {item["url"] for item in second_page["items"]}
+        assert second_page["refresh"]["complete"] is True
+        assert second_page["refresh"]["generation"] == completed["generation"]
+        assert second_page["refresh"]["generation"] != first_page["refresh"]["generation"]
+        assert second_page["refresh"]["count"] == completed["count"] == 3
 
 
 @pytest.mark.asyncio
