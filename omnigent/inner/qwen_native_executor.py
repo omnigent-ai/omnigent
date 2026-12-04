@@ -17,7 +17,6 @@ file append — no settle-detection, paste-commit polling, or draft-clearing. Se
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -39,7 +38,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 
-logger = logging.getLogger(__name__)
+_INPUT_READY_TIMEOUT_S = 120.0
 
 
 class QwenNativeExecutor(Executor):
@@ -73,24 +72,20 @@ class QwenNativeExecutor(Executor):
         for qwen's first ``system`` event on the events stream — emitted after the
         watcher is up — so the offset is taken on the still-empty input file.
 
-        Only latches ``_ready`` on a confirmed-ready result, so a warm session
-        never re-blocks but a *timeout* re-checks on the next turn (qwen is
-        almost certainly up by then). On timeout we log and let the caller submit
-        anyway — best-effort beats hanging the turn — but the warning makes the
-        rare dropped-first-message failure diagnosable rather than silent.
+        A timeout leaves readiness unlatched and the input file untouched. A
+        subsequent turn can try again when the native terminal is ready.
         """
         if self._ready:
             return
-        ready = await asyncio.to_thread(wait_for_ready, self._bridge_dir)
-        if ready:
-            self._ready = True
-        else:
-            logger.warning(
-                "qwen-native readiness gate timed out for %s; submitting anyway — "
-                "the first message may be dropped if qwen's input watcher is not up "
-                "yet (will re-check next turn)",
-                self._bridge_dir,
+        ready = await asyncio.to_thread(
+            wait_for_ready, self._bridge_dir, timeout_s=_INPUT_READY_TIMEOUT_S
+        )
+        if not ready:
+            raise RuntimeError(
+                "Qwen input bridge did not become ready within "
+                f"{_INPUT_READY_TIMEOUT_S:g} seconds. The message was not sent."
             )
+        self._ready = True
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — output is shown by the embedded terminal, not this executor."""

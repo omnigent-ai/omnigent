@@ -8,10 +8,13 @@ starts, so the executor must wait for qwen to be ready before the first append.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
+from omnigent.harnesses.qwen_native import bridge
 from omnigent.inner import qwen_native_executor as qne
 from omnigent.inner.executor import ExecutorError, TurnComplete
 
@@ -129,30 +132,68 @@ async def test_enqueue_session_message_injects(
     assert seen == ["steer"]
 
 
-async def test_ensure_ready_does_not_latch_on_timeout(
+async def test_cold_start_delivers_one_assignment_after_boot_signal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ready_calls = {"n": 0}
+    bridge.prepare_bridge_files(tmp_path)
+    polling = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
-    def _timeout(*_a: object, **_k: object) -> bool:
-        ready_calls["n"] += 1
-        return False  # readiness gate times out every time
+    def wait_for_test_signal(bridge_dir: Path, *, timeout_s: float) -> bool:
+        loop.call_soon_threadsafe(polling.set)
+        return bridge.wait_for_ready(bridge_dir, timeout_s=min(timeout_s, 5), poll_interval_s=0.01)
 
+    monkeypatch.setattr(qne, "wait_for_ready", wait_for_test_signal)
+    executor = qne.QwenNativeExecutor(bridge_dir=tmp_path)
+
+    async def send_assignment() -> list[qne.ExecutorEvent]:
+        return [event async for event in executor.run_turn(
+            [{"role": "user", "content": "cold assignment"}], [], ""
+        )]
+
+    delivery = asyncio.create_task(send_assignment())
+    try:
+        await asyncio.wait_for(polling.wait(), timeout=5)
+        assert bridge.input_file_path(tmp_path).read_bytes() == b""
+        bridge.events_file_path(tmp_path).write_text(
+            '{"type":"system","subtype":"session_start"}\n', encoding="utf-8"
+        )
+        events = await asyncio.wait_for(delivery, timeout=5)
+    finally:
+        if not delivery.done():
+            delivery.cancel()
+
+    assert len(events) == 1 and isinstance(events[0], TurnComplete)
+    commands = bridge.input_file_path(tmp_path).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in commands] == [
+        {"type": "submit", "text": "cold assignment"},
+    ]
+
+
+async def test_readiness_timeout_does_not_submit_and_next_turn_can_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signals = iter([False, False, True])
     submitted: list[str] = []
-    monkeypatch.setattr(qne, "wait_for_ready", _timeout)
+    monkeypatch.setattr(qne, "wait_for_ready", lambda *_a, **_kw: next(signals))
     monkeypatch.setattr(
-        qne, "submit_user_message", lambda _b, *, content: submitted.append(content)
+        qne, "submit_user_message", lambda _bridge, *, content: submitted.append(content)
     )
-    ex = qne.QwenNativeExecutor(bridge_dir=tmp_path)
-    async for _ in ex.run_turn([{"role": "user", "content": "a"}], [], ""):
-        pass
-    async for _ in ex.run_turn([{"role": "user", "content": "b"}], [], ""):
-        pass
-    # On timeout the gate is NOT latched — it re-checks each turn (qwen is almost
-    # certainly up by the next one) — yet still submits best-effort both times.
-    assert ready_calls["n"] == 2
-    assert submitted == ["a", "b"]
-    assert ex._ready is False
+    executor = qne.QwenNativeExecutor(bridge_dir=tmp_path)
+
+    failed = [event async for event in executor.run_turn(
+        [{"role": "user", "content": "first assignment"}], [], ""
+    )]
+    assert len(failed) == 1 and isinstance(failed[0], ExecutorError)
+    assert "message was not sent" in failed[0].message
+    assert await executor.enqueue_session_message("main", "steering while starting") is False
+    assert submitted == []
+
+    retried = [event async for event in executor.run_turn(
+        [{"role": "user", "content": "first assignment"}], [], ""
+    )]
+    assert len(retried) == 1 and isinstance(retried[0], TurnComplete)
+    assert submitted == ["first assignment"]
 
 
 async def test_ensure_ready_is_latched_across_turns(
