@@ -18,7 +18,9 @@ from functools import partial
 from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.beta import store as beta_store
+from omnigent.factory.beta.cleanup import delete_project_batch
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -73,9 +75,9 @@ class _Run:
         self.stopped = self.stopped or saved is None
         return saved
 
-    def finish(self) -> None:
+    def finish(self, *, completed: bool = False) -> None:
         with workspace_scope(DEFAULT_WORKSPACE_ID):
-            self._store.release_lease(self._lease, self._holder)
+            self._store.release_lease(self._lease, self._holder, completed=completed)
 
     def out_of_time(self) -> bool:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
@@ -155,8 +157,16 @@ def run_purge(
                     break
             steps = pending
     finally:
-        run.finish()
+        # A run that stops early keeps its lease's cursor, so the next run resumes there.
+        run.finish(completed=not run.stopped)
     return run.deleted
+
+
+def _delete_project_in_scope(
+    store: SqlAlchemyBetaFactoryStore, workspace: int, project: str
+) -> int:
+    with background_scope(workspace):
+        return delete_project_batch(store, project)
 
 
 def run_sweep(
@@ -180,6 +190,8 @@ def run_sweep(
     state = run.renew()
     if state is None:
         return 0
+    completed = False
+    unavailable_workspaces: set[int] = set()
     try:
         cursor = state.get("cursor")
         if cursor is not None:
@@ -209,9 +221,14 @@ def run_sweep(
             if run.slow(started):
                 break
             for workspace, project in missing:
-                with workspace_scope(workspace):
-                    while run.batch(partial(store.delete_project, project)):
+                if workspace in unavailable_workspaces:
+                    continue
+                try:
+                    while run.batch(partial(_delete_project_in_scope, store, workspace, project)):
                         pass
+                except BackgroundScopeUnavailableError:
+                    unavailable_workspaces.add(workspace)
+                    _logger.warning("Background principal unavailable in workspace %d", workspace)
             if run.stopped:
                 break
             state["cursor"] = cursor
@@ -223,8 +240,9 @@ def run_sweep(
         while state.get("projects_complete") is True and not run.out_of_time():
             run.batch(partial(store.sweep_queue, state), state=state)
             if state.get("queue_complete"):
-                run.renew({"cursor": None})
+                # A finished walk deletes its lease, so the next run starts over.
+                completed = True
                 break
     finally:
-        run.finish()
+        run.finish(completed=completed)
     return run.deleted

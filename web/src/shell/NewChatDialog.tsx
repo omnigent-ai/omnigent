@@ -7,6 +7,7 @@ import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages
 import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useComposerContext } from "@/hooks/useComposerContext";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useMcpRegistrySelection } from "@/hooks/useMcpRegistry";
@@ -2329,7 +2330,8 @@ function NewChatWorkspaceControls({ children }: { children: ReactNode }) {
 export function NewChatLandingScreen({
   projectName,
   onSessionStarted,
-}: { projectName?: string; onSessionStarted?: () => void } = {}) {
+  onClose,
+}: { projectName?: string; onSessionStarted?: () => void; onClose?: () => void } = {}) {
   const floating = useComposerPresentation().kind === "floating";
   const [params] = useSearchParams();
   const navigate = useNavigate();
@@ -2375,6 +2377,7 @@ export function NewChatLandingScreen({
       siblingSource={source.data}
       projectHomeName={projectName}
       onSessionStarted={onSessionStarted}
+      onClose={onClose}
     />
   );
   // The panel is a desktop window narrower than the mobile breakpoint by design.
@@ -2390,11 +2393,13 @@ function NewChatLandingContent({
   siblingSource,
   projectHomeName,
   onSessionStarted,
+  onClose,
 }: {
   siblingSourceId: string | null;
   siblingSource?: Awaited<ReturnType<typeof getSessionSlim>>;
   projectHomeName?: string;
   onSessionStarted?: () => void;
+  onClose?: () => void;
 }) {
   const [draftState] = useState<LandingDraftState>(() => {
     const state = landingDrafts.get(siblingSourceId) ?? { draft: null, revision: 0 };
@@ -2780,6 +2785,11 @@ function NewChatLandingContent({
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
+  // Stable, so typing doesn't re-render the memoized mic button.
+  const handleVoiceStart = useStableCallback(() => {
+    voiceSnapshotRef.current = message;
+  });
+  const handleVoiceDiscard = useStableCallback(() => setMessage(voiceSnapshotRef.current));
   const textareaRef = useRef<ComposerTextTarget | null>(null);
   // Held as state too, so an engine switch that replaces the input re-binds the mention mirror.
   const [textareaNode, setTextareaNode] = useState<ComposerTextTarget | null>(null);
@@ -7244,6 +7254,28 @@ function NewChatLandingContent({
     />
   );
 
+  const workspaceTrailingContent = (
+    <>
+      {mcpRegistryPicker}
+      {onClose && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="ml-auto shrink-0 text-muted-foreground"
+              aria-label="Close new session composer"
+              onClick={onClose}
+            >
+              <XIcon />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Close</TooltipContent>
+        </Tooltip>
+      )}
+    </>
+  );
   const workspaceControls = (
     <NewChatWorkspaceControls>
       {/* Keep the tray mounted while the execution target changes. */}
@@ -7252,7 +7284,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 mobile-app:[--composer-context-padding-block:2px] md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {/* Sandbox repository chip — the sandbox counterpart of the
         working-directory chip. There is no filesystem to browse
@@ -7356,7 +7388,7 @@ function NewChatLandingContent({
           key="workspace-controls"
           className="px-2 py-0.5 md:h-[37px] md:px-3 md:py-1.5"
           data-testid="new-chat-landing-workspace-controls"
-          trailingContent={mcpRegistryPicker}
+          trailingContent={workspaceTrailingContent}
         >
           {workspaceLoading && cachedWorkspace === null && (
             <NewChatPickerLoading
@@ -8417,10 +8449,8 @@ function NewChatLandingContent({
                       className="size-8 md:size-7"
                       enableHotkey
                       disabled={creating}
-                      onVoiceStart={() => {
-                        voiceSnapshotRef.current = message;
-                      }}
-                      onVoiceDiscard={() => setMessage(voiceSnapshotRef.current)}
+                      onVoiceStart={handleVoiceStart}
+                      onVoiceDiscard={handleVoiceDiscard}
                       inputRef={textareaRef}
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}

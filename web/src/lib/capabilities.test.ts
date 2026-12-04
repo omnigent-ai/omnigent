@@ -179,10 +179,26 @@ describe("resolveServerInfo sandbox_providers", () => {
     });
   });
 
+  it.each([undefined, false, true, "true", null])(
+    "requires explicit Factory ticket-service availability (%s)",
+    async (value) => {
+      expect((await probe({ factory_available: value })).factory_available).toBe(value === true);
+    },
+  );
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
       expect((await probe({ durable_initial_input: value })).durable_initial_input).toBe(
+        value === true,
+      );
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
+    "requires explicit ticket push support from the server (%s)",
+    async (value) => {
+      expect((await probe({ ticket_activity_push: value })).ticket_activity_push).toBe(
         value === true,
       );
     },

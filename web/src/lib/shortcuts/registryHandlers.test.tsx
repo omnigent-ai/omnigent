@@ -85,10 +85,12 @@ vi.mock("@/shell/commandContext", () => ({
 const submitApproval = vi.fn();
 vi.mock("@/store/chatStore", () => {
   const state = () => ({
+    conversationId: null,
     blocks: [{ type: "elicitation", elicitationId: "approval", status: "pending" }],
     submitApproval,
   });
   const useChatStore = (select: (current: ReturnType<typeof state>) => unknown) => select(state());
+  // No session is open, so a session's number key navigates without switching the store first.
   return { useChatStore: Object.assign(useChatStore, { getState: state }) };
 });
 

@@ -19,6 +19,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
@@ -807,8 +808,13 @@ async def test_stop_before_host_ready_cancels_all_saved_inputs(
     assert forwarded == []
 
 
+@pytest.mark.parametrize("recover_during_settlement", [False, True])
 async def test_stop_cancels_local_dispatch_and_clears_saved_input(
-    startup_env: _Env, scheduled_run_context, caplog
+    startup_env: _Env,
+    scheduled_run_context,
+    caplog,
+    monkeypatch: pytest.MonkeyPatch,
+    recover_during_settlement: bool,
 ) -> None:
     caplog.set_level(logging.INFO)
     env = startup_env
@@ -830,9 +836,32 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     startup.dispatch = dispatch
     delivery = asyncio.create_task(startup._deliver(env.app, session_id, entry))
     await asyncio.wait_for(entered.wait(), timeout=5)
-    response = await env.client.post(
-        f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+    settlement_entered, release_settlement = threading.Event(), threading.Event()
+    settle = env.conv_store.settle_pending_inputs
+
+    def held_settlement(session: str, *, cancel: bool = False) -> list[str]:
+        if cancel:
+            settlement_entered.set()
+            assert release_settlement.wait(10)
+        return settle(session, cancel=cancel)
+
+    if recover_during_settlement:
+        monkeypatch.setattr(env.conv_store, "settle_pending_inputs", held_settlement)
+    request = asyncio.create_task(
+        env.client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
     )
+    try:
+        if recover_during_settlement:
+            await poll_until_async(settlement_entered.is_set, timeout_s=5)
+            conversation = env.conv_store.get_conversation(session_id)
+            assert conversation is not None and conversation.host_id is not None
+            connection = _connect_host(env, conversation.host_id)
+            await startup._recover_session(env.app, session_id, connection)
+            assert list(startup._deliveries.values()) == [delivery]
+            assert not stopped.is_set()
+    finally:
+        release_settlement.set()
+        response = await asyncio.wait_for(request, timeout=5)
     assert response.status_code == 202, response.text
     assert stopped.is_set() and delivery.cancelled()
     assert env.conv_store.list_pending_inputs(session_id) == []
@@ -848,6 +877,120 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     assert not any(
         getattr(r, "event_name", None) == "scheduled_run_prompt_sent" for r in caplog.records
     )
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_stop_joins_a_claim_before_deciding_whether_to_clear_cancellation(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    entered, release = threading.Event(), threading.Event()
+    transition = env.conv_store.transition_pending_input
+
+    def held_claim(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("status") == "incomplete":
+            result = transition(*args, **kwargs) if committed else None
+            entered.set()
+            assert release.wait(10)
+            if committed:
+                assert result is not None
+                return result
+        return transition(*args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "transition_pending_input", held_claim)
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: Any) -> Any:
+        await context.claim(env.conv_store, session_id)
+        pytest.fail("A cancelled claim must not reach dispatch")
+
+    startup.dispatch = dispatch
+    delivery = asyncio.create_task(startup._deliver(env.app, session_id, entry))
+    stop = None
+    try:
+        await poll_until_async(entered.is_set, timeout_s=5)
+        stop = asyncio.create_task(startup.cancel(session_id))
+        await poll_until_async(lambda: delivery.cancelling() > 0, timeout_s=5)
+        await asyncio.sleep(0)
+        assert not stop.done()
+        release.set()
+        await asyncio.wait_for(stop, timeout=5)
+        assert delivery.cancelled()
+        remaining = env.conv_store.list_pending_inputs(session_id)
+        labels = env.conv_store.get_conversation(session_id).labels
+        if committed:
+            assert [item.status for item in remaining] == ["incomplete"]
+            assert labels[STARTUP_LABEL] == "cancelled"
+        else:
+            assert remaining == [] and STARTUP_LABEL not in labels
+        assert await startup.snapshot(session_id) == ([], [])
+        # Expiry of the stopped claim must not create a visible retryable failure.
+        await startup.shutdown()
+        monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+        await startup._expire_unconfirmed(session_id, entry.id, entry.id)
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert await startup.snapshot(session_id) == ([], [])
+    finally:
+        release.set()
+        for task in (delivery, stop):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id = await _create(env)
+    entry = _bind(env, session_id)
+    pending_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+    )
+    assert [item["pending_id"] for item in pending_inputs.snapshot_for(session_id)] == [pending_id]
+    settle = env.conv_store.settle_pending_inputs
+    late_inputs: list[str] = []
+
+    def claim_before_cleanup(session: str, *, cancel: bool = False) -> list[str]:
+        if cancel:
+            assert env.conv_store.transition_pending_input(
+                session, entry.id, expected="in_progress", status="incomplete"
+            )
+            late = env.conv_store.append(
+                session,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=entry.response_id,
+                        status="in_progress",
+                        stable_id=uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Late input"}]
+                        ),
+                    )
+                ],
+            )[0]
+            late_inputs.append(late.id)
+        return settle(session, cancel=cancel)
+
+    monkeypatch.setattr(env.conv_store, "settle_pending_inputs", claim_before_cleanup)
+    startup = env.app.state.startup_inputs
+    await startup.cancel(session_id)
+    assert pending_inputs.snapshot_for(session_id) == []
+    assert set(startup._receipt_watches) == {(current_workspace_id(), session_id, entry.id)}
+    assert len(late_inputs) == 1
+    assert env.conv_store.get_item(session_id, late_inputs[0]) is None
+    assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [entry.id]
+    await startup._finish(session_id)
+    assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "cancelled"
+    assert await startup.snapshot(session_id) == ([], [])
+    await startup.shutdown()
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    await startup._expire_unconfirmed(session_id, entry.id, pending_id)
+    assert env.conv_store.list_pending_inputs(session_id) == []
+    assert await startup.snapshot(session_id) == ([], [])
 
 
 @pytest.mark.parametrize("origin", [None, "loop"])
@@ -1788,7 +1931,7 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     woken: list[str] = []
     monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
     await startup._deliver(env.app, session_id, entry)
-    await asyncio.gather(*startup._receipt_watches)
+    await asyncio.gather(*startup._receipt_watches.values())
 
     [failed] = env.conv_store.list_pending_inputs(session_id)
     assert failed.id == entry.id and failed.status == "failed"
@@ -1962,7 +2105,7 @@ async def test_saved_delivery_identifies_failed_boundary(
     elif reported_stage == "post_delivery":
         monkeypatch.setattr(
             env.conv_store,
-            "set_labels",
+            "replace_label_if",
             Mock(
                 side_effect=(
                     asyncio.CancelledError("bookkeeping cancelled")

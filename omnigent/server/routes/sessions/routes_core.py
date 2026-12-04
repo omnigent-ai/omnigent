@@ -3710,6 +3710,11 @@ def register_core_routes(
           may be unchanged, so list membership must be re-read), and
           ``{"type": "heartbeat"}`` when idle.
 
+        Optional feature extensions accept additional watch fields. Factory accepts
+        ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
+        an empty list clears it. It emits ``ticket_activity`` with a position or
+        ``ticket_removed`` without one, rechecking access on every scan.
+
         Watched-row freshness is pull-based — each interval the server
         re-reads the watched ids (the same read ``GET /v1/sessions`` does)
         and emits only what changed. *Discovery* of sessions the client
@@ -3772,6 +3777,40 @@ def register_core_routes(
             await websocket.send_text(json.dumps(frame))
             last_send_monotonic = time.monotonic()
 
+        from omnigent.server.session_updates_extensions import SessionUpdatesExtension
+
+        extension_factory = getattr(websocket.app.state, "session_updates_extension", None)
+        extension: SessionUpdatesExtension | None = None
+        extension_ready = asyncio.Event()
+
+        async def _emit_extension(*, snapshot: bool = False) -> None:
+            if extension is None:
+                return
+            try:
+                async with contextlib.aclosing(extension.frames(snapshot=snapshot)) as frames:
+                    async for frame in frames:
+                        await _send(frame)
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                _logger.warning("session-updates extension read failed; retrying", exc_info=True)
+
+        async def _extension_wakes() -> None:
+            await extension_ready.wait()
+            assert extension is not None
+            while True:
+                try:
+                    await extension.wait()
+                    async with emit_lock:
+                        await _emit_extension()
+                except WebSocketDisconnect:
+                    raise
+                except Exception:
+                    _logger.warning(
+                        "session-updates extension wake failed; retrying", exc_info=True
+                    )
+                    await asyncio.sleep(1)
+
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
@@ -3807,7 +3846,7 @@ def register_core_routes(
 
         async def _reader() -> None:
             """Apply incoming watch-set updates and snapshot each one."""
-            nonlocal watched
+            nonlocal watched, extension
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -3862,6 +3901,17 @@ def register_core_routes(
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
                             del last_sent[stale]
                         await _emit_snapshot()
+                        if extension is None and extension_factory is not None:
+                            try:
+                                extension = extension_factory(websocket, user_id, msg)
+                                if extension is not None:
+                                    extension_ready.set()
+                            except Exception:
+                                _logger.warning(
+                                    "session-updates extension unavailable", exc_info=True
+                                )
+                        if extension is not None and extension.watch(msg):
+                            await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
@@ -3889,6 +3939,7 @@ def register_core_routes(
                             "session-updates delta tick failed; retrying next interval",
                             exc_info=True,
                         )
+                    await _emit_extension()
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
@@ -3962,9 +4013,11 @@ def register_core_routes(
         reader_task = asyncio.create_task(_reader(), name="session-updates-reader")
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
+        extension_task = asyncio.create_task(_extension_wakes(), name="session-updates-extension")
+        tasks = {reader_task, ticker_task, discovery_task, extension_task}
         try:
             done, pending = await asyncio.wait(
-                {reader_task, ticker_task, discovery_task},
+                tasks,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
@@ -3982,6 +4035,11 @@ def register_core_routes(
                         extra=debug_event("session_updates", phase="error"),
                     )
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if extension is not None:
+                extension.close()
             _logger.info(
                 "session-updates stream disconnected",
                 extra=debug_event("session_updates", phase="disconnected"),
@@ -6718,7 +6776,9 @@ def register_core_routes(
 
                 # A saved startup input still to be delivered is a turn waiting to
                 # start. Checked once moving, so no new one can be saved meanwhile.
-                startup = getattr(request.app.state, "startup_inputs", None)
+                from omnigent.server.startup_inputs import session_inputs
+
+                startup = session_inputs(request.app)
                 if startup is not None and await startup.has_undelivered(source.id):
                     raise OmnigentError(
                         f"Wait for this session's first message to start before running {command}.",

@@ -26,6 +26,7 @@ from omnigent.factory.instructions import (
     mandate_block,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_guidance import LEAD_SKILL, TICKET_WORK_INSTRUCTIONS
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.session_init_protocol import (
@@ -138,11 +139,17 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     def text(identity_id: str | None) -> str | None:
         return provider.current_instructions(_session(project_id, identity_id))
 
-    assert text(reviewer.id) == f"{mandate}\n\n{identity_block('Reviewer', 'Review every PR.')}"
-    assert text(LEAD_IDENTITY_UUID) == f"{mandate}\n\n{identity_block('Lead', 'Run the board.')}"
-    # No label, another project's identity or an unknown id: the mandate alone.
+    assert (
+        text(reviewer.id) == f"{mandate}\n\n{identity_block('Reviewer', 'Review every PR.')}"
+        f"\n\n{TICKET_WORK_INSTRUCTIONS}"
+    )
+    assert (
+        text(LEAD_IDENTITY_UUID)
+        == f"{mandate}\n\n{identity_block('Lead', 'Run the board.')}\n\n{LEAD_SKILL}"
+    )
+    # Unknown roles and ordinary sessions get the mandate and ticket guidance.
     for unrelated in (None, elsewhere.id, uuid.uuid4().hex, "not-an-id"):
-        assert text(unrelated) == mandate
+        assert text(unrelated) == f"{mandate}\n\n{TICKET_WORK_INSTRUCTIONS}"
 
 
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:
@@ -179,18 +186,27 @@ def test_the_notice_comes_first_and_the_blocks_after_it_stay_defused(
 
     text = provider.current_instructions(session)
     assert text == "\n\n".join(
-        (UNTRUSTED_INPUT_NOTICE, mandate_block(mandate), identity_block("Reviewer", instructions))
+        (
+            UNTRUSTED_INPUT_NOTICE,
+            mandate_block(mandate),
+            identity_block("Reviewer", instructions),
+            TICKET_WORK_INSTRUCTIONS,
+        )
     )
     assert text.startswith(f"{UNTRUSTED_INPUT_NOTICE}\n\n## Project mandate\n")
     assert text.count("<project_mandate>") == 1
     assert text.count("<project_identity_instructions>") == 1
     assert "‹" in text and text.count(UNTRUSTED_INPUT_NOTICE) == 1
-    # An identity block alone still follows the notice; with no block, there's no text.
+    # Guidance remains when the mandate or role is absent.
     settings.update(project_id, actor_user_id=None, changes={"mandate": None})
     assert provider.current_instructions(session) == (
         f"{UNTRUSTED_INPUT_NOTICE}\n\n{identity_block('Reviewer', instructions)}"
+        f"\n\n{TICKET_WORK_INSTRUCTIONS}"
     )
-    assert provider.current_instructions(_session(project_id)) is None
+    assert (
+        provider.current_instructions(_session(project_id))
+        == f"{UNTRUSTED_INPUT_NOTICE}\n\n{TICKET_WORK_INSTRUCTIONS}"
+    )
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])

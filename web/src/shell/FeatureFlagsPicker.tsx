@@ -2,6 +2,7 @@ import { FlagIcon, RotateCcwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { type QuickPickItem, QuickPickDialog, useQuickPickPages } from "@/components/ui/quick-pick";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { type FeatureKey, isFeatureEnabled } from "@/lib/capabilities";
 import {
@@ -18,6 +19,7 @@ import { currentChoiceLabel, type PaletteSetting } from "@/store/paletteSettings
 import type { PaletteTarget } from "./paletteTarget";
 import { settingFailedStatus } from "./settingChoiceStatus";
 import { choiceItemId, pageStatusSummary, settingChoiceItems } from "./settingChoicesPage";
+import { uiFeatureNote } from "./uiFeatureNotes";
 
 type PickerValue =
   { kind: "flag"; settingId: string } | { kind: "clear-overrides" } | PaletteTarget;
@@ -29,10 +31,17 @@ function featureChoice(override: boolean | undefined): string {
   return override ? "on" : "off";
 }
 
+/** The current value with the setting's note, the way the ⌘K settings pages show one. */
+function withNote(current: string | undefined, note: string | undefined): string | undefined {
+  if (!note) return current;
+  return current ? `${current} · ${note}` : note;
+}
+
 export function FeatureFlagsPicker() {
   const open = useFeatureFlagsPickerStore((state) => state.open);
   const replaced = useFeatureFlagsPickerStore((state) => state.replaced);
   const info = useServerInfo();
+  const touchClient = useTouchClient();
   const pages = useQuickPickPages<"flags" | "choices">("flags");
   const { reset, pop } = pages;
   const [opened, setOpened] = useState<string | null>(null);
@@ -62,6 +71,7 @@ export function FeatureFlagsPicker() {
         icon: FlagIcon,
         keywords: ["feature flag", entry.feature],
         current: featureChoice(override),
+        note: uiFeatureNote(info, entry.feature, touchClient),
         choices: [
           { value: "automatic", label: `Automatic (${automatic})`, description: entry.description },
           { value: "on", label: "On" },
@@ -70,7 +80,7 @@ export function FeatureFlagsPicker() {
         choose: () => undefined,
       };
     });
-  }, [available, info]);
+  }, [available, info, touchClient]);
 
   const setting = settings.find((entry) => entry.id === opened);
   const onChoices = pages.page.id === "choices";
@@ -91,7 +101,7 @@ export function FeatureFlagsPicker() {
       id: entry.id,
       label: entry.label,
       description: entry.id,
-      detail: currentChoiceLabel(entry),
+      detail: withNote(currentChoiceLabel(entry), entry.note),
       keywords: entry.keywords,
       icon: <FlagIcon aria-hidden className="size-4 text-muted-foreground" />,
       opensPage: true,
@@ -140,7 +150,11 @@ export function FeatureFlagsPicker() {
       label={onChoices ? "Choose a value" : "UI feature flags"}
       placeholder={onChoices ? "Choose a value…" : "Find a feature…"}
       backLabel="Back to features"
-      heading={setting ? { label: setting.label } : undefined}
+      heading={
+        setting
+          ? { label: setting.note ? `${setting.label} · ${setting.note}` : setting.label }
+          : undefined
+      }
       segments={[
         { sourceId: "flags", ranking: "client", items },
         {

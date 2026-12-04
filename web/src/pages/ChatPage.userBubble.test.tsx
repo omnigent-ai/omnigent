@@ -496,7 +496,8 @@ describe("UserBubble awaiting-agent marker", () => {
       expect(explanation.nextElementSibling).toBe(actions);
       expect(actions).not.toContainElement(explanation);
       expect(actions).toContainElement(screen.getByRole("button", { name: "Copy" }));
-      expect(row).toHaveClass("flex-col", "items-end", "pt-1");
+      expect(row).toHaveClass("items-center", "justify-end", "gap-3", "pt-1");
+      expect(row).not.toHaveClass("flex-col");
       for (const element of [explanation, actions]) {
         expect(element).toHaveClass(...(mobile ? ["opacity-100"] : hoverReveal));
         expect(element).not.toHaveClass("opacity-70");

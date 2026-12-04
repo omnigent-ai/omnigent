@@ -9636,22 +9636,24 @@ async def _relay_persist(
     conversation_store: ConversationStore | None,
     session_id: str,
     item: NewConversationItem,
-) -> None:
+) -> str | None:
     """
     Persist a single conversation item from the relay.
 
     :param conversation_store: Store instance, or ``None`` to skip.
     :param session_id: Session/conversation identifier.
     :param item: The item to persist.
+    :returns: Its persisted id, or None when persistence was unavailable.
     """
     if conversation_store is None:
-        return
+        return None
     try:
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             conversation_store.append,
             session_id,
             [item],
         )
+        return persisted[-1].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
             "Relay persist failed for session=%s",
@@ -9749,7 +9751,7 @@ async def _flush_relay_text(
     deny_reason: str | None = None,
     evaluate_response_phase: bool = False,
     turn_final: bool = False,
-) -> None:
+) -> str | None:
     """
     Persist buffered assistant text as a message item and clear the buffer.
 
@@ -9815,17 +9817,17 @@ async def _flush_relay_text(
         segment. Empty segments never invoke policies.
     """
     if not text_acc:
-        return
+        return None
     text = "".join(text_acc)
     if not text.strip():
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
         inflight_text.reset_text(session_id)
-        return
+        return None
     if conversation_store is None:
         text_acc.clear()
-        return
+        return None
     if deny_reason is None and evaluate_response_phase:
         deny_reason = await _relay_response_policy_deny_reason(
             conversation_store, session_id, text, turn_final=turn_final
@@ -9872,7 +9874,7 @@ async def _flush_relay_text(
             session_id,
             extra={"session_id": session_id},
         )
-        return
+        return None
     # Confirmed persisted — now safe to clear. Synchronous (no await before
     # the next yield), so no reconnect observes the committed message and a
     # stale replay together.
@@ -9888,6 +9890,8 @@ async def _flush_relay_text(
         item=persisted[0].to_api_dict(),
     )
     session_stream.publish(session_id, done_event.model_dump())
+
+    return persisted[-1].id if persisted else None
 
 
 def _agent_provider_family(agent: Agent) -> str | None:

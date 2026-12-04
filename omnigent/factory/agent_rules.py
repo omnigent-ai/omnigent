@@ -1,8 +1,11 @@
 """The agents a Factory project's identities may run.
 
-Identity sessions run with the owner's credentials, so an identity's session never
-starts with an agent, or a sub-agent, whose spec opts into skipping approval, read the
-way session create reads a spec's own launch settings.
+An identity may run the owner's personal agents, its project's agents and the
+server's agents; any other ``agent_id`` is ignored, so the identity inherits the
+project's agent. Identity sessions run with the owner's credentials, so an agent, or a
+sub-agent, whose spec opts into skipping approval, read the way session create reads a
+spec's own launch settings, is refused when an identity is set to use it and when an
+identity's session starts.
 """
 
 from __future__ import annotations
@@ -11,15 +14,17 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
-from omnigent.entities import Agent
+from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
+from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore
+from omnigent.stores.agent_store import is_original_agent
 
 # SDK modes must preserve their harness's permission or server-policy approval path.
 _DEFAULT_SDK_ROLE_MODES: frozenset[str | None] = frozenset({None, "default"})
@@ -54,7 +59,36 @@ def find_agent(factory: AgentSource, agent_id: str) -> Agent | None:
     """The agent *agent_id* names, or ``None`` when it isn't an agent id or has none."""
     if factory.agent_store is None or parse_id(agent_id) is None:
         return None
-    return factory.agent_store.get(agent_id)
+    return factory.agent_store.get_for_factory(agent_id)
+
+
+def agent_owner(project: Project) -> str | None:
+    """Who owns *project*'s agents: its owner, or the local user on a single-user server."""
+    if project.user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return project.user_id
+
+
+def is_owner_agent(agent: Agent, project: Project) -> bool:
+    """Whether *agent* is one the owner of *project* keeps: a user agent they own whose
+    bundle is stored under its own id, as their agent lists show.
+
+    A fork or switch copy that stores another agent's bundle doesn't count. A
+    conversation that uses an agent doesn't make it a copy, so it plays no part.
+    """
+    return (
+        agent.kind == "user"
+        and is_original_agent(agent.id, agent.bundle_location)
+        and agent.created_by == agent_owner(project)
+    )
+
+
+def usable_by_identities(agent: Agent, project: Project) -> bool:
+    """Whether *project*'s identities may run *agent*: a server agent, or one of the
+    owner's own agents that is personal or belongs to *project*."""
+    if agent.operator_authored:
+        return True
+    return is_owner_agent(agent, project) and agent.project_id in (None, project.id)
 
 
 def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None) -> bool:
@@ -168,3 +202,27 @@ def role_spec_launch_args(
     require_role_labels(labels)
     require_role_launch_flags(launch_args)
     return role_permission_args(_spec_harness(spec), spec.executor.config.get("permission_mode"))
+
+
+def require_identity_agent(
+    factory: AgentSource, project: Project, agent_id: str, whose: str
+) -> None:
+    """Refuse an identity's ``agent_id`` unless its identities may run it and it keeps
+    approval; for an identity's writes.
+
+    :raises OmnigentError: ``INVALID_INPUT`` otherwise.
+    """
+    agent = find_agent(factory, agent_id)
+    if agent is None or not usable_by_identities(agent, project):
+        raise _invalid(
+            "An identity can run one of your agents, one of this project's or a server agent"
+        )
+    require_agent_keeps_approval(factory, agent, whose)
+
+
+def resolved_agent_id(factory: AgentSource, project: Project, agent_id: str | None) -> str | None:
+    """Resolve the role's agent column, falling back to the project for unavailable agents."""
+    if agent_id is None:
+        return None
+    agent = find_agent(factory, agent_id)
+    return agent_id if agent is not None and usable_by_identities(agent, project) else None
