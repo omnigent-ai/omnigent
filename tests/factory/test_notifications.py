@@ -1849,6 +1849,10 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     assert "Later digest" in board.sent.turns[0].text
     assert "Could not reserve singleton notification" in caplog.text
     before = list(board.sent.turns)
+    assert worker._lane_cursors[1] is None
+    # Revisit the refused singleton before its retry delay has elapsed.
+    await worker.run_pass()
+    assert attempts == 1 and board.sent.turns == before
     clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
     await worker.run_pass()
     assert (
