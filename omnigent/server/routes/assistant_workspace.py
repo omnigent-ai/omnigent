@@ -195,6 +195,10 @@ def create_assistant_workspace_router(
             profiles=profiles,
             limit=limit,
             now=now_epoch(),
+            # Otto reads the same list the person sees, mailbox items included.
+            assistant_mail=getattr(
+                getattr(request.app.state, "assistant_mailbox", None), "store", None
+            ),
         )
         return {
             "object": "assistant.needs_you",

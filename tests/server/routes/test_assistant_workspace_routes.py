@@ -16,7 +16,11 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlAssistantMailbox
+from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.entities.assistant_mail import REMINDER_MIN_SECONDS
 from omnigent.entities.project_ticket import CreateTicket, TicketActor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -30,6 +34,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import _assistant_authority
 from omnigent.server.routes._assistant_authority import assistant_feature_gate
+from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from tests.server.assistant_support import build_app, fake_session_create
@@ -74,7 +79,7 @@ def _bind_runner(app: Any, session_id: str) -> None:
 
 @pytest_asyncio.fixture
 async def workspace(db_uri: str, tmp_path: Path) -> AsyncIterator[Workspace]:
-    app = build_app(db_uri, tmp_path, with_projects=True, features="factory")
+    app = build_app(db_uri, tmp_path, with_projects=True, features="factory", with_mailbox=True)
     fake_session_create(app, created=[])
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -529,6 +534,35 @@ async def test_a_flag_is_a_stable_needs_you_item_and_unflag_removes_it(
         headers=_as(ALICE, workspace.otto),
     )
     assert gone.status_code == 404
+
+
+async def test_needs_you_lists_flags_with_the_mailboxs_reminders_and_unreachable(
+    workspace: Workspace,
+) -> None:
+    client = workspace.client
+    project = await _project(client, ALICE, "Mixed board")
+    flag = await _agent_flag_project(workspace, project, "Look at the sync")
+    assert workspace.app.state.assistant_mailbox is not None
+    # Set an hour ago for a minute later, so it's due now.
+    hour_ago = now_epoch() - 3600
+    past = AssistantMailStore(workspace.db_uri, clock=lambda: hour_ago)
+    reminder, _ = past.add_reminder(
+        ALICE, text="Review the design", deliver_at=hour_ago + REMINDER_MIN_SECONDS
+    )
+    with Session(get_or_create_engine(workspace.db_uri)) as session:
+        box = session.get(SqlAssistantMailbox, (0, ALICE))
+        assert box is not None
+        box.unreachable_at = hour_ago
+        session.commit()
+    expected = {flag["id"], f"reminder:{reminder.seq}", "assistant_unreachable"}
+
+    listed = await _needs_you_ids(workspace)
+    assert expected <= set(listed)
+    agent_view = await client.get(AGENT_NEEDS_YOU_PATH, headers=_as(ALICE, workspace.otto))
+    assert agent_view.status_code == 200, agent_view.text
+    assert all(item_id in agent_view.json()["content"] for item_id in expected)
+    status = await client.get("/v1/assistant", headers=_as(ALICE))
+    assert status.json()["needs_you_count"] == len(listed)
 
 
 async def test_an_unflag_outcome_is_resolved_or_dismissed_and_nothing_else(

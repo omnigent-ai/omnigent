@@ -23,6 +23,7 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -57,6 +58,7 @@ def build_app(
     assistant_on: bool = True,
     with_projects: bool = False,
     features: str = "",
+    with_mailbox: bool = False,
 ) -> FastAPI:
     """An app with Otto's profile store, built-in agents seeded and session creation faked.
 
@@ -66,6 +68,7 @@ def build_app(
     :param with_projects: Whether the app has the project stores, so projects and their boards
         are served. Their Lead needs the native agents seeded.
     :param features: Other ``OMNIGENT_FEATURES`` for the app, e.g. ``"factory"``.
+    :param with_mailbox: Whether the app has Otto's mailbox, for reminders and unreachable.
     """
     enabled_features = [name for name in features.split(",") if name.strip()]
     if assistant_on:
@@ -85,6 +88,7 @@ def build_app(
         host_store=HostStore(db_uri),
         inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
         assistant_profile_store=AssistantProfileStore(db_uri),
+        assistant_mail_store=AssistantMailStore(db_uri) if with_mailbox else None,
         project_store=SqlAlchemyProjectStore(db_uri) if with_projects else None,
         auth_provider=(
             UnifiedAuthProvider(source="header", local_single_user=False)
