@@ -25,7 +25,8 @@ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversatio
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
-import { getOmnigentSpaceFrame } from "@/lib/host";
+import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
@@ -82,6 +83,7 @@ import type {
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
+  SpaceTheme,
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -90,6 +92,7 @@ import {
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
+import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
@@ -120,15 +123,56 @@ export const SPACE_FRAME_SANDBOX = "allow-scripts";
 const LEADING_DOCTYPE = /^\s*<!doctype[^>]*>/i;
 
 /**
- * The frame's document: the CSP and SDK bootstrap precede the space's content (after its
- * doctype, for standards mode), and DNS prefetching is off. A later frame navigation closes the
- * bridge (`handleFrameLoad`).
+ * The frame's document: the CSP, the design kit and the SDK bootstrap precede the space's content
+ * (after its doctype, for standards mode), and DNS prefetching is off. The kit's token values
+ * arrive from the host after connecting. A later frame navigation closes the bridge
+ * (`handleFrameLoad`).
  */
 export function buildSpaceFrameDocument(html: string, bootstrapScript: string): string {
   const doctype = LEADING_DOCTYPE.exec(html)?.[0].trim() ?? "<!DOCTYPE html>";
   const body = html.replace(LEADING_DOCTYPE, "");
   const policy = SPACE_CONTENT_SECURITY_POLICY.replace(/"/g, "&quot;");
-  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
+  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><style id="omni-kit">${SPACE_DESIGN_KIT_CSS}</style><style id="omni-theme"></style><script>${bootstrapScript}</script>\n${body}`;
+}
+
+/**
+ * The app's current look. An embedded app puts its theme on scoped roots rather than on the
+ * document, so the innermost root holds the values and the scheme may be on either root.
+ */
+export function currentSpaceTheme(): SpaceTheme {
+  const roots = getThemeRoots();
+  const root = roots[roots.length - 1] ?? document.documentElement;
+  // The document's own size is fixed for the layout grid; the app's text size lives on the body.
+  const text = root === document.documentElement ? document.body : root;
+  return readSpaceTheme({
+    root,
+    dark: roots.some((candidate) => candidate.classList.contains("dark")),
+    text,
+    computed: (element) => getComputedStyle(element as Element),
+  });
+}
+
+/**
+ * Calls `onChange` when a theme root or the document's own look changes, including the app's
+ * text size crossing its desktop/mobile breakpoint. Returns a stop function.
+ */
+export function watchSpaceTheme(onChange: () => void): () => void {
+  const observer = new MutationObserver(onChange);
+  const targets = new Set<Element>([document.documentElement, ...getThemeRoots()]);
+  for (const target of targets) {
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+  }
+  // The app's mobile breakpoint (index.css `--breakpoint-md`) changes the body's text size.
+  const mobileQuery =
+    typeof window.matchMedia === "function" ? window.matchMedia(UI_FONT_SIZE_MOBILE_QUERY) : null;
+  mobileQuery?.addEventListener("change", onChange);
+  return () => {
+    observer.disconnect();
+    mobileQuery?.removeEventListener("change", onChange);
+  };
 }
 
 /**
@@ -404,6 +448,12 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+
+  // A change of the app's scheme or palette reaches the frame live, without reloading it.
+  useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
+  useEffect(() => {
+    bridgeRef.current?.setTheme(currentSpaceTheme());
+  }, [colorScheme]);
 
   const htmlContent = useMemo(
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
@@ -782,6 +832,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
         // Space code never learns who the viewer is: the server's space-scoped ID and a real

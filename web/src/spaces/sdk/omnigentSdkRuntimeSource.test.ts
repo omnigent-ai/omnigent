@@ -134,7 +134,8 @@ function loadRuntime(
       data: { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: FRAME_ID, nonce: NONCE },
       ports: [framePort],
     });
-    hostPort.postMessage({ v: 1, kind: "init", context });
+    // A copy per connect: the runtime updates the scheme it was given, and tests must not share it.
+    hostPort.postMessage({ v: 1, kind: "init", context: structuredClone(context) });
     return hostPort;
   };
   return { sdk, frameWindow, parent, parentPosted, deliver, connectHost };
@@ -2498,5 +2499,110 @@ describe("buildOmnigentSdkBootstrapScript", () => {
 
     expect(script).not.toContain("</script>");
     expect(script).toContain("\\u003c/script>\\u003cimg>");
+  });
+});
+
+describe("space design theme", () => {
+  // The frame's theme style element, which the bootstrap writes the app's token values into.
+  function themeDocument() {
+    const elements: Record<string, { textContent: string }> = { "omni-theme": { textContent: "" } };
+    const document = {
+      visibilityState: "visible",
+      getElementById: (id: string) => elements[id] ?? null,
+    };
+    return { document: document as unknown as Document, style: elements["omni-theme"] };
+  }
+  const settle = () =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+  it("writes the theme the host sends with the context, and reports its scheme", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { client } = await connected(runtime, {
+      ...CONTEXT,
+      colorScheme: "light",
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#ffffff", "--omni-text": "#111111" } },
+    });
+    expect(style.textContent).toBe(
+      ":root{--omni-bg:#ffffff;--omni-text:#111111;--omni-scheme:light;}",
+    );
+    expect(client.ui.colorScheme).toBe("light");
+  });
+
+  it("keeps the scheme the host resolved at connect, even when the theme's root disagrees", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { client } = await connected(runtime, {
+      ...CONTEXT,
+      colorScheme: "dark",
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#ffffff" } },
+    });
+    expect(client.ui.colorScheme).toBe("dark");
+    expect(style.textContent).toContain("--omni-scheme:light;");
+  });
+
+  it("follows a theme change the host sends after connecting", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { client, hostPort } = await connected(runtime);
+    expect(client.ui.colorScheme).toBe("dark");
+
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "ui.theme",
+      theme: { colorScheme: "light", tokens: { "--omni-accent": "#df3c85" } },
+    });
+    await settle();
+
+    expect(client.ui.colorScheme).toBe("light");
+    expect(style.textContent).toBe(":root{--omni-accent:#df3c85;--omni-scheme:light;}");
+  });
+
+  it("applies only the token names the host lists and values that cannot end a declaration", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { hostPort } = await connected(runtime);
+
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "ui.theme",
+      theme: {
+        colorScheme: "dark",
+        tokens: {
+          "--omni-bg": "red;}body{display:none",
+          "--omni-text": "url(https://example.test/x.png)",
+          "--omni-link": "<b>",
+          "--omni-evil": "#000000",
+          "--omni-danger": "#c8324c",
+          // Escapes can spell url( without the characters, so a backslash is refused outright.
+          "--omni-hover": "u\\72l(https://example.test/x.png)",
+        },
+      },
+    });
+    await settle();
+
+    expect(style.textContent).toBe(":root{--omni-danger:#c8324c;--omni-scheme:dark;}");
+  });
+
+  it("keeps a non-ASCII font family name the app uses", async () => {
+    const { document, style } = themeDocument();
+    const runtime = loadRuntime({ document });
+    const { hostPort } = await connected(runtime);
+
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "ui.theme",
+      theme: { colorScheme: "light", tokens: { "--omni-font": '"游ゴシック", sans-serif' } },
+    });
+    await settle();
+
+    expect(style.textContent).toBe(
+      ':root{--omni-font:"游ゴシック", sans-serif;--omni-scheme:light;}',
+    );
   });
 });
