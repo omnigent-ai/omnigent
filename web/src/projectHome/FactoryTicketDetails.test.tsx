@@ -4,6 +4,8 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as WorkspaceFilesModule from "@/hooks/useWorkspaceChangedFiles";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type { FactoryStage } from "@/lib/factoryApi";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 
@@ -131,28 +133,30 @@ function serve(
 function renderPanel(canEdit: boolean, client = newClient()) {
   render(
     <QueryClientProvider client={client}>
-      <TooltipProvider>
-        <MemoryRouter initialEntries={[`/projects/Payments?ticket=${TICKET_ID}`]}>
-          <Routes>
-            <Route
-              path="/projects/:projectName"
-              element={
-                <FactoryTicketPanel
-                  projectId={PROJECT_ID}
-                  ticketId={TICKET_ID}
-                  stages={STAGES}
-                  canEdit={canEdit}
-                  boardHref="?"
-                  expanded={false}
-                  onExpandedChange={() => undefined}
-                  onClose={() => undefined}
-                />
-              }
-            />
-            <Route path="/c/:sessionId" element={<SessionPage />} />
-          </Routes>
-        </MemoryRouter>
-      </TooltipProvider>
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[`/projects/Payments?ticket=${TICKET_ID}`]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={
+                  <FactoryTicketPanel
+                    projectId={PROJECT_ID}
+                    ticketId={TICKET_ID}
+                    stages={STAGES}
+                    canEdit={canEdit}
+                    boardHref="?"
+                    expanded={false}
+                    onExpandedChange={() => undefined}
+                    onClose={() => undefined}
+                  />
+                }
+              />
+              <Route path="/c/:sessionId" element={<SessionPage />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
   return screen.findByRole("heading", { name: "Fix the login redirect" }).then(() => client);
@@ -299,11 +303,23 @@ describe("Factory ticket details", () => {
     ["a Lead session that's gone", 404, false, false],
     ["a cached Lead session the viewer can no longer read", 403, true, false],
   ])(
-    "binds description file paths to %s only once a read succeeds",
+    "binds description and comment file paths to %s only once a read succeeds",
     async (_name, status, cached, bound) => {
       const recorded = serve(
         { description: `The guard is in [redirect.ts](${LEAD_FILE}).` },
         (_method, path) => {
+          if (path === `${TICKET}/events`) {
+            const cites = {
+              id: "event-0",
+              position: 0,
+              kind: "comment",
+              user_id: null,
+              session_id: "eng-1",
+              payload: { text: `Fixed in [redirect.ts](${LEAD_FILE}).`, audience: "human" },
+              created_at: 1_700_000_000,
+            };
+            return [200, list([cites])];
+          }
           if (path === "/v1/sessions/lead-1") {
             return status === 200
               ? [200, { id: "lead-1", title: "Lead", status: "idle", labels: {} }]
@@ -335,6 +351,12 @@ describe("Factory ticket details", () => {
       );
       expect(workspace).toBe(bound);
       const description = screen.getByTestId("factory-ticket-description");
+      // The activity's comments open paths through the same Lead session, or not at all.
+      const comment = await screen.findByTestId("factory-ticket-event");
+      expect(comment).toHaveTextContent("Fixed in redirect.ts.");
+      expect(within(comment).queryAllByRole("button", { name: "redirect.ts" })).toHaveLength(
+        bound ? 1 : 0,
+      );
       if (!bound) {
         expect(within(description).queryByRole("button", { name: "redirect.ts" })).toBeNull();
         return;

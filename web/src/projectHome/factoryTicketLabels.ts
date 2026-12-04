@@ -64,6 +64,19 @@ export function labelRemoveEdit(key: string): TicketEdit {
   return { remove_labels: [key] };
 }
 
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+/** Whether a label's value is a commit, which reads in its short form. */
+export function isCommitSha(value: string): boolean {
+  return COMMIT_SHA.test(value);
+}
+
+/** A label as it reads: "kind: fix", a commit as its short SHA, a bare key alone. */
+export function labelText(label: TicketLabel): string {
+  if (!label.value) return label.key;
+  return `${label.key}: ${isCommitSha(label.value) ? label.value.slice(0, 7) : label.value}`;
+}
+
 /** Chips in reading order: who it needs and who has it first, then the rest as stored. */
 export function orderedLabels(labels: readonly TicketLabel[]): TicketLabel[] {
   const rank = (label: TicketLabel) =>
