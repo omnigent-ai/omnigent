@@ -112,6 +112,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     request_from_agent,
 )
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.single_flight import AsyncSharedBuilds
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_responder import assignee_name
 from omnigent.server.ticket_review import (
@@ -315,6 +316,12 @@ def _kept_card_activity(key: tuple[Any, ...], version: int) -> _CardActivity | N
             return None
         _card_activity.move_to_end(key)
         return kept[2]
+
+
+# Builds in progress by (key, version), so viewers whose lanes went stale together, as
+# every viewer's does after a ticket write, wait for one build instead of each running it.
+# custom-lint: disable-next=workspace-scoped-cache -- keys start with the workspace id
+_card_activity_builds: AsyncSharedBuilds[_CardActivity] = AsyncSharedBuilds()
 
 
 def _keep_card_activity(key: tuple[Any, ...], version: int, activity: _CardActivity) -> None:
@@ -1051,6 +1058,19 @@ def create_project_tickets_router(
         kept = _kept_card_activity(key, version)
         if kept is not None:
             return kept
+        # Another viewer's failed build, perhaps on its own access, means building our own.
+        return await _card_activity_builds.run(
+            (key, version),
+            lambda: build_card_activity(project_id, ticket_ids, who, key, version),
+        )
+
+    async def build_card_activity(
+        project_id: str,
+        ticket_ids: list[str],
+        who: TicketActor,
+        key: tuple[Any, ...],
+        version: int,
+    ) -> _CardActivity:
         links = await asyncio.to_thread(
             store.activity_sessions, project_id, ticket_ids, user_id=who.user_id
         )

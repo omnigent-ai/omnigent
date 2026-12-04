@@ -32,7 +32,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Awaitable, Callable, Hashable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -320,6 +320,42 @@ class SharedBuilds(Generic[_Built]):
                 if self._running.get(key) is running:
                     del self._running[key]
             running.done.set()
+
+
+class AsyncSharedBuilds(Generic[_Built]):
+    """
+    One build per key at a time on an event loop, for async callers.
+
+    A caller asking for a key that is being built waits for that build. The build runs
+    as its own task, shielded, so a caller that goes away doesn't cancel what others wait
+    for. If that build raised, a waiting caller builds its own.
+    """
+
+    def __init__(self) -> None:
+        self._running: dict[Hashable, asyncio.Task[_Built]] = {}
+
+    async def run(self, key: Hashable, build: Callable[[], Awaitable[_Built]]) -> _Built:
+        """*build*'s result for *key*, from the build already running if there is one."""
+        loop = asyncio.get_running_loop()
+        running = self._running.get(key)
+        if running is not None and running.get_loop() is loop and not running.done():
+            try:
+                return await asyncio.shield(running)
+            except Exception:  # noqa: BLE001 - only another caller's build failed
+                return await build()
+
+        async def leading() -> _Built:
+            return await build()
+
+        running = loop.create_task(leading())
+        self._running[key] = running
+
+        def finished(done: asyncio.Task[_Built]) -> None:
+            if self._running.get(key) is done:
+                del self._running[key]
+
+        running.add_done_callback(finished)
+        return await asyncio.shield(running)
 
 
 class PollSingleFlightMiddleware:

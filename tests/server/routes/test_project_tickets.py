@@ -1440,8 +1440,13 @@ async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sess
             )
         return original_links(store, project_id, ticket_ids, user_id=user_id)
 
+    slow_build = False
+
     def capture_activity(store, session_ids):
         builds.append(sorted(session_ids))
+        if slow_build:
+            # custom-lint: disable-next=sleep-then-assert -- holds a build open for a second read
+            time.sleep(0.3)
         return original_activity(store, session_ids)
 
     monkeypatch.setattr(ProjectTicketStore, "activity_sessions", capture_links)
@@ -1469,6 +1474,11 @@ async def test_viewers_share_one_card_activity_build_but_see_only_their_own_sess
     write_during_build = False
     assert await card(bob) == (None, identity)
     assert len(builds) == 3
+    # Viewers whose lanes went stale together wait for one build.
+    await client.post(f"{base}/{ticket['id']}/comments", json={"text": "More."}, headers=alice)
+    slow_build = True
+    assert await asyncio.gather(card(alice), card(bob)) == [(None, identity)] * 2
+    assert len(builds) == 4
     assert (await client.get(base, headers=_as_user("carol@example.com"))).status_code == 404
 
 

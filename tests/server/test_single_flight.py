@@ -620,3 +620,48 @@ def test_shared_builds_share_one_run_and_fall_back_when_it_fails_or_stalls():
     assert stalled.run("key", lambda: "own") == "own"
     hold.set()
     leader.join()
+
+
+async def test_async_shared_builds_share_one_run_survive_a_leaving_caller_and_fall_back():
+    from omnigent.server.single_flight import AsyncSharedBuilds
+
+    builds: AsyncSharedBuilds[str] = AsyncSharedBuilds()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def build(outcome: str = "ok") -> str:
+        calls.append(outcome)
+        await release.wait()
+        if outcome == "raise":
+            raise RuntimeError("leader failed")
+        return "shared"
+
+    async def own() -> str:
+        calls.append("own")
+        return "own"
+
+    # Two callers, one build; the first leaving early doesn't cancel it for the second.
+    first = asyncio.create_task(builds.run("key", build))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(builds.run("key", own))
+    await asyncio.sleep(0)
+    first.cancel()
+    release.set()
+    assert await second == "shared"
+    assert calls == ["ok"]
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    # A failed build makes the waiting caller build its own.
+    release.clear()
+    calls.clear()
+    leader = asyncio.create_task(builds.run("key", lambda: build("raise")))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(builds.run("key", own))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(RuntimeError):
+        await leader
+    assert await waiter == "own"
+    assert calls == ["raise", "own"]
+    assert builds._running == {}
