@@ -45,11 +45,7 @@ function frameRuleLabel(row: string): string | null {
   return match ? (match[1] ?? "") : null;
 }
 
-/**
- * Read Claude Code's chat input box: the rows between the last two frame rules,
- * led by the prompt glyph. Returns null for a shell-mode box, a scrolled or
- * clipped box, the history search, or a screen with no input box.
- */
+/** Claude Code's input box, or null when absent, scrolled, in shell mode or searching history. */
 export function readClaudeComposer(screen: TerminalScreen): ClaudeComposer | null {
   const { rows, typedRows } = screen;
   const rules = rows.flatMap((row, index) => (frameRuleLabel(row) === null ? [] : [index]));
@@ -91,11 +87,8 @@ export function composerShows(composer: ClaudeComposer, text: string): boolean {
   return shown.includes(PASTED_TEXT_MARKER) || comparable(shown).includes(comparable(text));
 }
 
-/**
- * The text a chat composer should take from the box. A single row is exact;
- * a taller draft only when it is the text moved in, since the screen cannot
- * tell a soft wrap from a line break.
- */
+// A screen cannot tell a soft wrap from a line break: take one row, or the text moved in.
+/** The text a chat composer should take from the box, or null when it cannot be read exactly. */
 export function composerDraftText(composer: ClaudeComposer, movedText?: string): string | null {
   const shown = composer.lines.join("\n");
   if (UNMOVABLE_MARKERS.some((marker) => shown.includes(marker))) return null;
@@ -212,10 +205,7 @@ function moveTerminalDraftToChat(sessionId: string): void {
   setSessionDraft(sessionId, { text, files: [] });
 }
 
-/**
- * Carry a Claude Code session's unsent draft to the view about to show, so one
- * draft follows the session across the Chat/Terminal switch.
- */
+/** Carry a Claude Code session's unsent draft to the view about to show. */
 export function handOffClaudeDraft(sessionId: string, view: "chat" | "terminal"): void {
   if (view === "terminal") moveChatDraftToTerminal(sessionId);
   else moveTerminalDraftToChat(sessionId);
