@@ -45,6 +45,7 @@ from omnigent.runner.identity import (
 from omnigent.server import session_live_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC, AuthProvider
 from omnigent.server.board_readers import validate_board_readers
+from omnigent.server.permissions import acts_as_admin
 from omnigent.server.persona_mentions import Mention, PersonaMentionTargets
 from omnigent.server.product_approval import OWNER_ONLY_CONFIG_KEYS
 from omnigent.server.project_agents import create_role_agent
@@ -58,6 +59,7 @@ from omnigent.server.project_identities import (
     session_state_of,
 )
 from omnigent.server.project_main_session import (
+    MainSessionState,
     ProjectSessionCreator,
     create_initial_main_session,
     creation_id,
@@ -980,6 +982,18 @@ def create_projects_router(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         return project
 
+    async def _owner_acts_as_admin(
+        project: Project, identities: list[ProjectIdentity]
+    ) -> bool | None:
+        """The owner's admin check, made once for every session state a listing reads."""
+        if project.user_id is None or permission_store is None:
+            return None
+        if project.main_session_id is None and not any(
+            identity.active_session_id for identity in identities
+        ):
+            return None
+        return await asyncio.to_thread(acts_as_admin, project.user_id, permission_store)
+
     def _identity_id(identity_id: str) -> str:
         normalized = normalize_uuid(identity_id)
         if normalized is None:
@@ -1233,20 +1247,30 @@ def create_projects_router(
         Each entry's ``router`` marks the one that receives routed events.
         """
         user_id = require_user(request, auth_provider)
-        project = await _owned_project(project_id, user_id)
-        identities = await asyncio.to_thread(
-            project_store.list_identities, project.id, user_id=user_id
-        )
+        # The kept team; the caller's access to it is still checked on every call.
+        team = await asyncio.to_thread(project_store.get_team, project_id, user_id=user_id)
+        if team is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        project, identities = team
+        owner = project.user_id
+        owner_is_admin = await _owner_acts_as_admin(project, identities)
         # Every identity keeps one live session; this listing is what the board polls.
-        project = await heal_main_session(request, project)
-        healed = await heal_identity_sessions(request, project, identities)
+        project, lead_state = await heal_main_session(
+            request, project, kept_identities=identities, owner_is_admin=owner_is_admin
+        )
+        if project.user_id != owner:
+            owner_is_admin = None
+        healed = await heal_identity_sessions(
+            request, project, identities, owner_is_admin=owner_is_admin
+        )
         identities = [identity for identity, _ in healed]
         data = [identity_response(identity, state) for identity, state in healed]
         if lead_present(project, identities):
-            lead = orchestrator_identity_response(
-                project, await main_session_state(project, conversation_store, permission_store)
-            )
-            data.insert(0, lead)
+            if lead_state is None:
+                lead_state = await main_session_state(
+                    project, conversation_store, permission_store, owner_is_admin=owner_is_admin
+                )
+            data.insert(0, orchestrator_identity_response(project, lead_state))
         router_id = choose_router(project, identities).identity_id
         for entry in data:
             entry["router"] = entry["id"] == router_id
@@ -1879,7 +1903,11 @@ def create_projects_router(
         return updated, True
 
     async def heal_identity_sessions(
-        request: Request, project: Project, identities: list[ProjectIdentity]
+        request: Request,
+        project: Project,
+        identities: list[ProjectIdentity],
+        *,
+        owner_is_admin: bool | None = None,
     ) -> list[tuple[ProjectIdentity, IdentitySessionState]]:
         """Give every identity without a live session a new one; failures retry later.
 
@@ -1890,6 +1918,7 @@ def create_projects_router(
             [identity.active_session_id for identity in identities],
             conversation_store,
             permission_store,
+            owner_is_admin=owner_is_admin,
         )
         healed = []
         for identity in identities:
@@ -1911,7 +1940,11 @@ def create_projects_router(
                 )
             else:
                 state = await identity_session_state(
-                    project, identity.active_session_id, conversation_store, permission_store
+                    project,
+                    identity.active_session_id,
+                    conversation_store,
+                    permission_store,
+                    owner_is_admin=owner_is_admin,
                 )
             healed.append((identity, state))
         return healed
@@ -1936,39 +1969,65 @@ def create_projects_router(
     main_heal_locks: dict[str, asyncio.Lock] = {}
     main_heal_not_before: dict[str, float] = {}
 
-    async def heal_main_session(request: Request, project: Project) -> Project:
+    async def heal_main_session(
+        request: Request,
+        project: Project,
+        *,
+        kept_identities: list[ProjectIdentity] | None = None,
+        owner_is_admin: bool | None = None,
+    ) -> tuple[Project, MainSessionState | None]:
         """Start a fresh Lead when the project's one is deleted or was never made.
 
         An archived main is left alone (a rollover keeps the pointer on its archived
-        predecessor until the switch), and so is any project mid-rollover.
+        predecessor until the switch), and so is any project mid-rollover. With
+        *kept_identities*, *project* is a kept team: a Lead healthy there needs no
+        fresh read. Returns the project and its Lead's state when that was read.
         """
         from omnigent.server.project_orchestrator_rollover import (
             rollover_in_progress,
             start_fresh_main_session,
         )
 
+        def paused(project_id: str) -> bool:
+            return rollover_in_progress(project_id) or time.monotonic() < (
+                main_heal_not_before.get(project_id, 0.0)
+            )
+
+        if kept_identities is not None:
+            if not lead_present(project, kept_identities):
+                return project, None
+            kept_state = await main_session_state(
+                project, conversation_store, permission_store, owner_is_admin=owner_is_admin
+            )
+            if kept_state not in ("absent", "missing"):
+                if not paused(project.id):
+                    await _retitle_legacy_lead(project)
+                return project, kept_state
         lock = main_heal_locks.setdefault(project.id, asyncio.Lock())
         async with lock:
             current = await asyncio.to_thread(
                 project_store.get, project.id, user_id=project.user_id
             )
             if current is None:
-                return project
-            if rollover_in_progress(current.id) or time.monotonic() < (
-                main_heal_not_before.get(current.id, 0.0)
-            ):
-                return current
+                return project, None
+            if paused(current.id):
+                return current, None
             if current.lead_removed:
                 identities = await asyncio.to_thread(
                     project_store.list_identities, current.id, user_id=current.user_id
                 )
                 # A removed Lead stays removed while another persona can route.
                 if not lead_present(current, identities):
-                    return current
-            state = await main_session_state(current, conversation_store, permission_store)
+                    return current, None
+            state = await main_session_state(
+                current,
+                conversation_store,
+                permission_store,
+                owner_is_admin=owner_is_admin if current.user_id == project.user_id else None,
+            )
             if state not in ("absent", "missing"):
                 await _retitle_legacy_lead(current)
-                return current
+                return current, state
             try:
                 await start_fresh_main_session(
                     request.app,
@@ -1990,7 +2049,7 @@ def create_projects_router(
             healed = await asyncio.to_thread(
                 project_store.get, current.id, user_id=current.user_id
             )
-            return healed or current
+            return healed or current, None
 
     @router.post("/projects/{project_id}/identities/{identity_id}/session")
     async def open_identity_session(
@@ -2275,7 +2334,7 @@ def create_projects_router(
     ) -> str | None:
         """The persona's current session, restored first if it was lost."""
         if mention.id == ORCHESTRATOR_IDENTITY_ID:
-            healed = await heal_main_session(request, project)
+            healed, _ = await heal_main_session(request, project)
             state = await main_session_state(healed, conversation_store, permission_store)
             return healed.main_session_id if state == "active" else None
         identity, _ = await ensure_identity_session(request, project, mention.id)

@@ -2102,6 +2102,75 @@ async def test_shared_members_read_the_description_but_cannot_edit_it(
     assert renamed.json()["description"] == "Mission."
 
 
+async def test_the_team_poll_reads_the_kept_team_and_checks_the_owner_admin_once(
+    multi_user_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One kept team read, one owner admin check and one Lead read; access stays live."""
+    client = multi_user_client
+    owner, bob = _as_user(ALICE), _as_user(BOB)
+    created = (await client.post("/v1/projects", json={"name": "Team"}, headers=owner)).json()
+    path = f"/v1/projects/{created['id']}"
+    await client.post(f"{path}/shares", json={"user_id": BOB}, headers=owner)
+    pm = (
+        await client.post(
+            f"{path}/identities", json={"name": "PM", "instructions": "Plan."}, headers=owner
+        )
+    ).json()
+    await client.get(f"{path}/identities", headers=owner)
+    team_reads: list[str] = []
+    admin_checks: list[str] = []
+    lead_reads: list[str] = []
+    get_team = SqlAlchemyProjectStore.get_team
+    is_admin = SqlAlchemyPermissionStore.is_admin
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def counted_team_read(self, project_id, *, user_id):  # type: ignore[no-untyped-def]
+        team_reads.append(project_id)
+        return get_team(self, project_id, user_id=user_id)
+
+    def counted_admin_check(self, user_id):  # type: ignore[no-untyped-def]
+        admin_checks.append(user_id)
+        return is_admin(self, user_id)
+
+    def counted_session_read(self, conversation_id, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if conversation_id == created["main_session_id"]:
+            lead_reads.append(conversation_id)
+        return get_conversation(self, conversation_id, *args, **kwargs)
+
+    def separate_read(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the team poll read the project or its roles separately")
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "get_team", counted_team_read)
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "is_admin", counted_admin_check)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_session_read)
+    for method in ("get", "list_identities"):
+        monkeypatch.setattr(SqlAlchemyProjectStore, method, separate_read)
+
+    for viewer in (owner, bob):
+        for calls in (team_reads, admin_checks, lead_reads):
+            calls.clear()
+        listed = await client.get(f"{path}/identities", headers=viewer)
+        assert [(row["name"], row["active_session_state"]) for row in listed.json()["data"]] == [
+            ("Lead", "active"),
+            ("PM", "idle"),
+        ]
+        assert (team_reads, admin_checks, lead_reads) == (
+            [created["id"]],
+            [ALICE],
+            [created["main_session_id"]],
+        )
+    assert (
+        await client.get(f"{path}/identities", headers=_as_user("carol@example.com"))
+    ).status_code == 404
+
+    monkeypatch.undo()
+    await client.patch(f"{path}/identities/{pm['id']}", json={"name": "Planner"}, headers=owner)
+    renamed = (await client.get(f"{path}/identities", headers=bob)).json()["data"]
+    assert [row["name"] for row in renamed] == ["Lead", "Planner"]
+    await client.delete(f"{path}/shares/{BOB}", headers=owner)
+    assert (await client.get(f"{path}/identities", headers=bob)).status_code == 404
+
+
 async def test_only_the_owner_changes_the_mandate_over_rest(
     multi_user_client: httpx.AsyncClient,
 ) -> None:

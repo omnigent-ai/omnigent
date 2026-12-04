@@ -65,14 +65,24 @@ async def main_session_state(
     project: Project,
     conversations: ConversationStore | None,
     permissions: PermissionStore | None,
+    *,
+    owner_is_admin: bool | None = None,
 ) -> MainSessionState:
-    """Resolve lifecycle and access without changing a stale pointer."""
+    """Resolve lifecycle and access without changing a stale pointer.
+
+    *owner_is_admin* is the project owner's admin check when the caller already made it.
+    """
     if project.main_session_id is None:
         return "absent"
     if conversations is None:
         return "unavailable"
     return await asyncio.to_thread(
-        _main_session_state, project, project.main_session_id, conversations, permissions
+        _main_session_state,
+        project,
+        project.main_session_id,
+        conversations,
+        permissions,
+        owner_is_admin,
     )
 
 
@@ -81,6 +91,7 @@ def _main_session_state(
     session_id: str,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    owner_is_admin: bool | None,
 ) -> MainSessionState:
     # One pooled connection for the session read and its access check.
     with shared_read_scope():
@@ -90,7 +101,12 @@ def _main_session_state(
         if conversation.project_id != project.id:
             return "unavailable"
         if not can_access_loaded_session(
-            project.user_id, conversation, LEVEL_READ, permissions, conversations
+            project.user_id,
+            conversation,
+            LEVEL_READ,
+            permissions,
+            conversations,
+            user_is_admin=owner_is_admin,
         ):
             return "unavailable"
     return "archived" if conversation.archived else "active"

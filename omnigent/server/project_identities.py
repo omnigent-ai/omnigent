@@ -30,9 +30,13 @@ async def identity_session_state(
     session_id: str | None,
     conversations: ConversationStore | None,
     permissions: PermissionStore | None,
+    *,
+    owner_is_admin: bool | None = None,
 ) -> IdentitySessionState:
     """Resolve the lifecycle of an identity's active session without changing it."""
-    states = await identity_session_states(project, [session_id], conversations, permissions)
+    states = await identity_session_states(
+        project, [session_id], conversations, permissions, owner_is_admin=owner_is_admin
+    )
     return session_state_of(states, session_id)
 
 
@@ -41,10 +45,13 @@ async def identity_session_states(
     session_ids: Sequence[str | None],
     conversations: ConversationStore | None,
     permissions: PermissionStore | None,
+    *,
+    owner_is_admin: bool | None = None,
 ) -> dict[str, IdentitySessionState]:
     """Resolve many identities' sessions at once: one batched read, one admin lookup.
 
     Keyed by session id; read a role's entry with :func:`session_state_of`.
+    *owner_is_admin* is the project owner's admin check when the caller already made it.
     """
     wanted = [session_id for session_id in session_ids if session_id is not None]
     if not wanted:
@@ -52,7 +59,7 @@ async def identity_session_states(
     if conversations is None:
         return dict.fromkeys(wanted, "unavailable")
     return await asyncio.to_thread(
-        _identity_session_states, project, wanted, conversations, permissions
+        _identity_session_states, project, wanted, conversations, permissions, owner_is_admin
     )
 
 
@@ -68,16 +75,14 @@ def _identity_session_states(
     session_ids: list[str],
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    owner_is_admin: bool | None,
 ) -> dict[str, IdentitySessionState]:
     owner = project.user_id
     # One pooled connection for the whole burst of reads.
     with shared_read_scope():
         rows = conversations.get_conversations(session_ids)
-        owner_is_admin = (
-            acts_as_admin(owner, permissions)
-            if owner is not None and permissions is not None and rows
-            else None
-        )
+        if owner_is_admin is None and owner is not None and permissions is not None and rows:
+            owner_is_admin = acts_as_admin(owner, permissions)
         in_project = [row for row in rows.values() if row.project_id == project.id]
         # The owner's access to every role's session, with the grants read in one batch.
         accessible = accessible_loaded_sessions(
