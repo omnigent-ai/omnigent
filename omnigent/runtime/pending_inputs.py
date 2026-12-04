@@ -110,6 +110,7 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Concatenate, Literal, ParamSpec, TypeVar
@@ -363,7 +364,7 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         )
     for pid in stale:
         entries.pop(pid, None)
-        _dropped.append((conversation_id, pid, "expired"))
+        _note_drop_locked(conversation_id, pid, "expired")
     if not entries:
         _pending.pop(conversation_id, None)
 
@@ -378,8 +379,9 @@ def make_pending_id(conversation_id: str, stable_id: str | None = None) -> str:
     return f"pending_{identifier.hex}"
 
 
-# Entries dropped by expiry or the cap, reported outside the lock: (conversation, pending id, why).
-_dropped: list[tuple[str, str, str]] = []
+# Per conversation, how many entries expiry or the cap dropped since they were last
+# reported, by (from a peer, why); reported outside the lock.
+_dropped: WorkspaceScopedCache[str, Counter[tuple[bool, str]]] = WorkspaceScopedCache()
 DropListener = Callable[[str, bool, str], None]
 _drop_listener: DropListener | None = None
 
@@ -402,24 +404,40 @@ def set_depth_listener(listener: DepthListener | None) -> None:
     _depth_listener = listener
 
 
+def _note_drop_locked(conversation_id: str, pending_id: str, reason: str) -> None:
+    """Count one dropped entry for its conversation. Caller must hold :data:`_lock`."""
+    from_peer = _senders.get((conversation_id, pending_id)) is not None
+    _dropped.setdefault(conversation_id, Counter())[(from_peer, reason)] += 1
+
+
 def _report_drops(conversation_id: str) -> None:
     """Tell the drop listener about this conversation's entries dropped since last time."""
     with _lock:
-        mine = [drop for drop in _dropped if drop[0] == conversation_id]
-        if not mine:
-            return
-        _dropped[:] = [drop for drop in _dropped if drop[0] != conversation_id]
-        reports = [
-            (_senders.get((conversation_id, pending_id)) is not None, reason)
-            for _, pending_id, reason in mine
-        ]
+        counts = _dropped.pop(conversation_id, None)
     listener = _drop_listener
-    for from_peer, reason in reports:
-        if listener is not None:
+    if not counts or listener is None:
+        return
+    for (from_peer, reason), count in counts.items():
+        for _ in range(count):
             try:
                 listener(conversation_id, from_peer, reason)
             except Exception:
                 logging.getLogger(__name__).debug("Drop listener failed", exc_info=True)
+
+
+def _reports_drops(
+    function: Callable[Concatenate[str, _Params], _Result],
+) -> Callable[Concatenate[str, _Params], _Result]:
+    """Report the entries a reading function's expiry sweep dropped, after it returns."""
+
+    @functools.wraps(function)
+    def wrapper(conversation_id: str, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        try:
+            return function(conversation_id, *args, **kwargs)
+        finally:
+            _report_drops(conversation_id)
+
+    return wrapper
 
 
 def _reports_depth(
@@ -530,7 +548,7 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     )
     for pending_id in unheld[:excess]:
         entries.pop(pending_id, None)
-        _dropped.append((conversation_id, pending_id, "over_cap"))
+        _note_drop_locked(conversation_id, pending_id, "over_cap")
 
 
 def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
@@ -804,6 +822,7 @@ def mark_uncertain(conversation_id: str) -> None:
                 entry.uncertain = True
 
 
+@_reports_drops
 def pending_ids(conversation_id: str) -> list[str]:
     """
     Return the ids of the session's queued, unheld entries, oldest first.
@@ -1055,6 +1074,7 @@ def resolve_matching_text(
         )
 
 
+@_reports_drops
 def has_pending(conversation_id: str) -> bool:
     """
     Report whether a session still holds an un-consumed message.
@@ -1071,6 +1091,7 @@ def has_pending(conversation_id: str) -> bool:
         return any(not entry.interrupted for entry in _pending.get(conversation_id, {}).values())
 
 
+@_reports_drops
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
     """
     Return un-consumed messages for one session, for snapshot replay.
@@ -1126,6 +1147,7 @@ class Outstanding:
     created_at: float
 
 
+@_reports_drops
 def outstanding(conversation_id: str) -> list[Outstanding]:
     """
     The session's messages still waiting for its agent, oldest first.

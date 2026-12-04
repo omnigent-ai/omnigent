@@ -127,3 +127,25 @@ def test_the_pending_index_reports_each_message_it_drops(
         pending_inputs.set_drop_listener(None)
         pending_inputs.reset_for_tests()
     assert dropped == [(session_id, False, "over_cap")]
+
+
+def test_a_plain_read_reports_entries_its_expiry_dropped(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    dropped: list[tuple[str, bool, str]] = []
+    pending_inputs.set_drop_listener(lambda *drop: dropped.append(drop))
+    try:
+        pending_inputs.record(session_id, [{"type": "input_text", "text": "old"}])
+        clock[0] += pending_inputs._TTL_S + 1
+        assert pending_inputs.outstanding(session_id) == []
+        assert dropped == [(session_id, False, "expired")]
+        # Reported once: a later read finds nothing new to report.
+        pending_inputs.snapshot_for(session_id)
+        assert len(dropped) == 1
+    finally:
+        pending_inputs.set_drop_listener(None)
+        pending_inputs.reset_for_tests()

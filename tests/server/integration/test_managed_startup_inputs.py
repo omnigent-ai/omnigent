@@ -2254,3 +2254,47 @@ async def test_peer_messages_in_the_saved_queue_count_as_peer_not_as_the_owners(
     await session_queue_limits.check_room(env.app, conv, input_class="person", user_id=None)
     followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
     assert followup.status_code == 202, followup.text
+
+
+async def test_a_typed_message_goes_out_before_an_automatic_one_queued_earlier(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """People's and other sessions' messages go first; automatic ones keep their order after."""
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", lambda _: None)
+    for text, automatic in (
+        ("Digest", "ticket_update"),
+        ("Typed", None),
+        ("Later digest", "ticket_update"),
+    ):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput.model_validate(
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                }
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+        )
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    queued = [
+        item
+        for item in env.conv_store.list_pending_inputs(session_id)
+        if item.data.content[-1]["text"] != _TEXT
+    ]
+    assert [item.data.content[-1]["text"] for item in queued] == [
+        "Digest",
+        "Typed",
+        "Later digest",
+    ]
+    deliver, waiting = startup._next_input(conv, queued)
+    assert (deliver.data.content[-1]["text"], waiting) == ("Typed", None)  # type: ignore[union-attr]
+    deliver, _ = startup._next_input(conv, [item for item in queued if item is not deliver])
+    assert deliver.data.content[-1]["text"] == "Digest"  # type: ignore[union-attr]
