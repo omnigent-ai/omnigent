@@ -597,24 +597,48 @@ describe("Factory project home gate", () => {
   });
 
   it("offers filing with the first stage's clear empty state", async () => {
+    let openTickets: ReturnType<typeof ticket>[] = [];
     serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (method, path) =>
+      override: (method, path, _body, url) =>
         method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
-          ? [200, { object: "list", data: [], next_cursor: null }]
+          ? [
+              200,
+              {
+                object: "list",
+                data: url.searchParams.get("stage_id") === "open" ? openTickets : [],
+                next_cursor: null,
+              },
+            ]
           : undefined,
     });
-    renderHome(true);
+    const client = renderHome(true);
 
     const open = await screen.findByRole("region", { name: "Open" });
     expect(await within(open).findByText("Nothing new right now.")).toBeVisible();
-    expect(await within(open).findByRole("button", { name: "New ticket" })).toBeVisible();
     expect(
       within(await screen.findByRole("region", { name: "Done" })).queryByRole("button", {
         name: "New ticket",
       }),
     ).toBeNull();
+    fireEvent.click(await within(open).findByRole("button", { name: "New ticket" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Keep this ticket draft" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "The lane can fill while this stays open." },
+    });
+    openTickets = [ticket({ title: "Filed meanwhile" })];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(await within(open).findByText("Filed meanwhile")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "New ticket" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Keep this ticket draft");
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "The lane can fill while this stays open.",
+    );
   });
 });
 
@@ -3778,8 +3802,48 @@ describe("Factory board controls", () => {
     expect(await screen.findByText("Nothing in Done right now.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
     cleanup();
-    serve({ owned: true, level: LEVEL_EDIT });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [200, { object: "list", data: [], next_cursor: null }]
+          : undefined,
+    });
     renderHome(true);
     expect(await screen.findByRole("tab", { selected: true })).toHaveTextContent("Done");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Open/ }));
+    const openPanel = await screen.findByRole("tabpanel");
+    expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
+    fireEvent.click(within(openPanel).getByRole("button", { name: "New ticket" }));
+    expect(await screen.findByRole("dialog", { name: "New ticket" })).toBeVisible();
+  });
+
+  it("keeps the phone first-lane action from Viewers", async () => {
+    viewport.phone = true;
+    localStorage.removeItem(`omnigent.factoryBoard.phoneLane.${PROJECT_ID}`);
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [200, { object: "list", data: [], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const openPanel = await screen.findByRole("tabpanel");
+    expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
+    expect(within(openPanel).queryByRole("button", { name: "New ticket" })).toBeNull();
   });
 });

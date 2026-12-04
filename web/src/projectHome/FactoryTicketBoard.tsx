@@ -47,7 +47,7 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectInsights } from "./FactoryProjectInsights";
-import { FactoryProjectActions } from "./FactoryProjectActions";
+import { FactoryNewTicketDialog, FactoryNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
@@ -274,42 +274,44 @@ function FactoryProjectHome({
         )}
       >
         <TicketCardRelationsProvider>
-          <FactoryTicketBoard
-            projectId={projectId}
-            projectName={projectName}
-            stages={stages}
-            initialStageId={initialStageId}
-            canEdit={canEditBoard(level)}
-            groupings={ticketGroupings(settings.data)}
-            groupingsReported={settings.data.ticket_filter_groups !== undefined}
-            searchQuery={searchQuery}
-            selectedTicketId={ticketId}
-            betaViews={
-              settings.data.beta_available === true ? (
-                <>
-                  <FactoryProjectSpend projectId={projectId} />
-                  <FactoryProjectInsights projectId={projectId} />
-                </>
-              ) : null
-            }
-            teamButton={
-              <FactoryTeamButton
-                projectId={projectId}
-                projectName={projectName}
-                settings={settings.data}
-                access={teamAccess(owner, level)}
-              />
-            }
-            shareButton={
-              <FactoryShareButton
-                projectId={projectId}
-                projectName={projectName}
-                owner={owner}
-                level={level}
-              />
-            }
-            overlayClearance={overlayClearance}
-          />
+          <FactoryNewTicketDialog projectId={projectId}>
+            <FactoryTicketBoard
+              projectId={projectId}
+              projectName={projectName}
+              stages={stages}
+              initialStageId={initialStageId}
+              canEdit={canEditBoard(level)}
+              groupings={ticketGroupings(settings.data)}
+              groupingsReported={settings.data.ticket_filter_groups !== undefined}
+              searchQuery={searchQuery}
+              selectedTicketId={ticketId}
+              betaViews={
+                settings.data.beta_available === true ? (
+                  <>
+                    <FactoryProjectSpend projectId={projectId} />
+                    <FactoryProjectInsights projectId={projectId} />
+                  </>
+                ) : null
+              }
+              teamButton={
+                <FactoryTeamButton
+                  projectId={projectId}
+                  projectName={projectName}
+                  settings={settings.data}
+                  access={teamAccess(owner, level)}
+                />
+              }
+              shareButton={
+                <FactoryShareButton
+                  projectId={projectId}
+                  projectName={projectName}
+                  owner={owner}
+                  level={level}
+                />
+              }
+              overlayClearance={overlayClearance}
+            />
+          </FactoryNewTicketDialog>
         </TicketCardRelationsProvider>
         {composer}
       </div>
@@ -482,6 +484,7 @@ function FactoryTicketBoard({
     projectId,
     stages.map((stage) => stage.id),
   );
+  const firstLaneAction = canEdit ? <FactoryNewTicketTrigger appearance="lane" /> : undefined;
   const toolbar = (
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {searchTerm !== "" && (
@@ -607,6 +610,7 @@ function FactoryTicketBoard({
                     countLabel={undefined}
                     cancelled={stageOutcome(stages, stage) === "cancelled"}
                     emptyLabel={emptyLaneLabel(stage, initialStageId)}
+                    emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     selectedTicketId={selectedTicketId}
                     overlayClearance={overlayClearance}
                   />
@@ -625,11 +629,7 @@ function FactoryTicketBoard({
                   countLabel={count && formatTicketCount(count)}
                   cancelled={cancelled}
                   emptyLabel={emptyLaneLabel(stage, initialStageId)}
-                  emptyAction={
-                    canEdit && stage.id === initialStageId ? (
-                      <FactoryProjectActions projectId={projectId} appearance="lane" />
-                    ) : undefined
-                  }
+                  emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                   onFold={fold.foldControlFor(stage)}
                   collapsed={collapsed.has(stage.id)}
                   onCollapsedChange={(collapse) => toggleLane(stage.id, collapse)}
