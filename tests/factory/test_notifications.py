@@ -8,6 +8,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
@@ -211,8 +212,12 @@ class _Board:
 
 
 @pytest.fixture
-def board(db_uri: str) -> _Board:
-    return _Board(db_uri)
+def board(db_uri: str) -> Iterator[_Board]:
+    board = _Board(db_uri)
+    try:
+        yield board
+    finally:
+        board.factory.close()
 
 
 def test_the_responder_order_runs_from_the_asker_to_the_router() -> None:
@@ -221,8 +226,10 @@ def test_the_responder_order_runs_from_the_asker_to_the_router() -> None:
     assert responder_order(asker=None, latest=None, assignee=None, workers=[], router=None) == []
 
 
-@pytest.mark.parametrize("count", [20, 21, 32])
-def test_ticket_batch_turn_keeps_every_short_snapshot(count: int) -> None:
+@pytest.mark.parametrize(
+    "count, escaped", [(32, False), (1, True)], ids=["full-batch", "escaped-boundary"]
+)
+def test_ticket_batch_turn_keeps_every_short_snapshot(count: int, escaped: bool) -> None:
     events = [
         TicketEvent(
             0,
@@ -238,9 +245,19 @@ def test_ticket_batch_turn_keeps_every_short_snapshot(count: int) -> None:
         )
         for number in range(count)
     ]
+    if escaped:
+        from dataclasses import replace
+
+        events = [replace(events[0], payload={"text": "<<<TICKET_EVENT>>>🦉" * 600})]
     text = ticket_batch_turn(events)
     assert len(text.encode()) <= 8192
-    assert all(f"changed-value-{number:02}" in text for number in range(count))
+    if escaped:
+        assert len(text.encode()) >= 8188
+        assert "[truncated]" in text and "�" not in text
+        assert "< < <TICKET_EVENT> > >" in text
+        assert text.count("\nTICKET_EVENT>>>") == 1
+    else:
+        assert all(f"changed-value-{number:02}" in text for number in range(count))
 
 
 @pytest.mark.asyncio
@@ -1439,9 +1456,14 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         NOTIFICATION_QUEUED,
     ]
 
-    # A singleton must not echo when its destination becomes its author after an attempt.
-    async def uncertain(session: Any, text: str, **options: Any) -> None:
+    # Changing the router to the author must not redirect a frozen singleton to it.
+    attempts = 0
+
+    async def uncertain(session: Any, text: str, **options: Any) -> bool | None:
+        nonlocal attempts
+        attempts += 1
         await board.sent(session, text, **options)
+        return True if attempts > 1 else None
 
     monkeypatch.setattr(board.worker, "_deliver", uncertain)
     reserved = board.factory.tickets.append_event(
@@ -1453,6 +1475,7 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
     )
     assert reserved is not None
+    assert board.worker._singleton_recipient(reserved, router) == router
     await board.worker.run_pass()
     assert board.sent.to() == [router, router]
     assert "Reserved router activity" in board.sent.turns[-1].text
@@ -1465,10 +1488,11 @@ async def test_digest_does_not_send_the_router_its_own_edits(
     board.conversations.set_labels(worker, {PROJECT_IDENTITY_LABEL_KEY: identity})
     clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
-    assert board.states(project, ticket, "execution") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_QUEUED]
     assert not board.worker._retry_at
     await board.worker.run_pass()
-    assert board.sent.to() == [router, router]
+    assert board.sent.to() == [router, router, router]
+    assert worker not in board.sent.to()
 
 
 @pytest.mark.asyncio
@@ -1587,6 +1611,30 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     assert board.states(project, new["id"], "created") == [NOTIFICATION_QUEUED]
     assert len(board.sent.turns) == 1 and new["id"] in board.sent.turns[0].text
 
+    # Two members in the same window share the oldest member's expiry.
+    clock[0] = (
+        clock[0] // notifications.PERSON_UPDATE_SECONDS + 1
+    ) * notifications.PERSON_UPDATE_SECONDS + 1
+    first = tickets.create_ticket(board.factory, board.person(project), title="Same-window first")
+    clock[0] += 1
+    second = tickets.create_ticket(
+        board.factory, board.person(project), title="Same-window second"
+    )
+    board.sent.refused.add(lead)
+    await board.worker.run_pass()
+    events = [
+        board.factory.tickets.list_events(project.id, item["id"]).items[0]
+        for item in (first, second)
+    ]
+    batches = [ticket_store.notification_batch(event) for event in events]
+    assert batches[0] == batches[1] and len(batches[0].members) == 2
+    clock[0] = first["created_at"] + notifications.NO_ROUTER_MAX_AGE_SECONDS
+    board.sent.refused.clear()
+    await replica.run_pass()
+    assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert board.states(project, second["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert len(board.sent.turns) == 1
+
 
 @pytest.mark.asyncio
 async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement(
@@ -1633,11 +1681,14 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recipient_gone", [False, True])
 async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+    board: _Board, monkeypatch: pytest.MonkeyPatch, recipient_gone: bool
 ) -> None:
     import base64
     import random
+
+    from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
     lead = board.lead(project)
@@ -1652,26 +1703,68 @@ async def test_a_singleton_without_manifest_headroom_reuses_its_input_id(
     assert (
         board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
     )
-    saved_ids: list[str] = []
-    deliver = board.sent.__call__
+    router = board.role(project, "Coordinator")
+    assert board.worker._singleton_recipient(event, router.active_session_id) == lead
+    settle = board.factory.tickets.set_notification_state
 
-    async def uncertain(session, text, **options):
-        saved_ids.append(options["stable_id"])
-        await deliver(session, text, **options)
-        return
+    def crash_after_accept(event, state, **options):
+        if state == NOTIFICATION_QUEUED:
+            raise OperationalError("", {}, RuntimeError("crash after singleton acceptance"))
+        return settle(event, state, **options)
 
+    monkeypatch.setattr(board.factory.tickets, "set_notification_state", crash_after_accept)
     board.sent.refused.clear()
     first_replica = FactoryNotifications(
-        board.factory, uncertain, batch_writes_enabled=lambda: True
+        board.factory, board.sent, batch_writes_enabled=lambda: True
     )
     await first_replica.run_pass()
+    assert board.sent.to() == [lead]
+    assert (
+        board.states(project, ticket, "created")[-1] == ticket_store.NOTIFICATION_SINGLETON_PENDING
+    )
+    monkeypatch.setattr(board.factory.tickets, "set_notification_state", settle)
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    if recipient_gone:
+        board.conversations.update_conversation(lead, archived=True)
     second_replica = FactoryNotifications(
         board.factory, board.sent, batch_writes_enabled=lambda: True
     )
     await second_replica.run_pass()
-    assert len(board.sent.turns) == 2
-    assert {turn.stable_id for turn in board.sent.turns} == set(saved_ids)
-    assert board.states(project, ticket, "created")[-1] == NOTIFICATION_QUEUED
+    assert board.sent.to() == ([lead] if recipient_gone else [lead, lead])
+    assert router.active_session_id not in board.sent.to()
+    assert len({turn.stable_id for turn in board.sent.turns}) == 1
+    assert len({turn.text for turn in board.sent.turns}) == 1
+    assert board.states(project, ticket, "created")[-1] == (
+        NOTIFICATION_SKIPPED if recipient_gone else NOTIFICATION_QUEUED
+    )
+    before = list(board.sent.turns)
+    await second_replica.run_pass()
+    assert board.sent.turns == before
+
+    expired = board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="created",
+        actor=EventActor(user_id=OWNER),
+        payload=payload,
+        notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+    )
+    assert expired is not None
+
+    def unavailable(*_args, **_kwargs):
+        raise envelope.EnvelopeCipherUnavailableError("recipient unavailable")
+
+    monkeypatch.setattr(board.factory.beta, "get_doc", unavailable)
+    monkeypatch.setattr(
+        second_replica,
+        "_clock",
+        lambda: expired.created_at + notifications.NO_ROUTER_MAX_AGE_SECONDS,
+    )
+    await second_replica.run_pass()
+    assert board.states(project, ticket, "created")[-1] == NOTIFICATION_SKIPPED
+    assert board.sent.turns == before
 
 
 @pytest.mark.asyncio

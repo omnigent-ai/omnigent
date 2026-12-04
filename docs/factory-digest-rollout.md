@@ -34,6 +34,23 @@ Do not enable the writer during a rolling upgrade that still has readers below
 this floor. The writing process's own serializer version is not sufficient.
 These instructions authorize no deployment or production change.
 
+## Singleton recipient reservations
+
+An event without room for a full manifest keeps its first recipient in a private
+beta document before any delivery attempt. The atomic reservation returns the
+existing recipient when another worker has already chosen one. Retries keep that
+recipient even after the configured router changes, and skip the notification if
+that recipient is gone. The document contains event identity and recipient only;
+it does not copy the event text. It expires one day after reservation, without
+renewal, and the event's existing 24-hour delivery deadline still applies.
+
+Keep a worker capable of reading these recipient reservations until pending
+singletons have drained or been explicitly settled before downgrading the worker.
+An older intermediate writer can ignore the saved recipient and reroute a retry.
+This worker requirement does not change the compatible-reader floor above.
+Missing recipient metadata is never reconstructed from the current router: the
+notification stays pending until metadata recovers or the event expires.
+
 ## Reservation expiry
 
 A frozen reservation expires 24 hours after its oldest member was written. All

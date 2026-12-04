@@ -248,6 +248,13 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # One rolling read window per source project, retained through a short outage.
     "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
+    # The first recipient of an oversized notification, without copying its payload.
+    "notification_singleton": DocKind(
+        code=117,
+        cap=20_000,
+        key=one_of(key_format(literal("r"), ID), key_format(literal("m"), ID)),
+        ttl_days=1,
+    ),
 }
 
 

@@ -40,6 +40,7 @@ DOC_KINDS = {
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
     "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
     "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
+    "notification_singleton": (117, 20000, "'r':id | 'm':id", "project", 2.0, 20, 1),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}
