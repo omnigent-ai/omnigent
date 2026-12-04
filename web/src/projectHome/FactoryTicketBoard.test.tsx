@@ -63,7 +63,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/files\b/;
 
 interface Recorded {
   method: string;
@@ -190,6 +190,7 @@ function serve({
     if (path === `${project}/factory`) {
       return optedIn ? [200, { ...settings, ...extraSettings?.() }] : [404, {}];
     }
+    if (path === `${project}/files` || path === `${project}/files/folders`) return [200, list([])];
     if (path === `${project}/tickets/summary`) {
       return [200, { stages: [{ id: "open", name: "Open", count: 1, more: false }] }];
     }
@@ -215,6 +216,7 @@ function serve({
       if (rest === "") return [200, ticket({ id })];
       if (rest === "/events") return [200, list(id === TICKET_ID ? events : [])];
       if (rest === "/sessions") return [200, list([])];
+      if (rest === "/attachments") return [200, list([])];
       if (rest === "/seen") return [200, { ticket_id: id, seen_position: 1 }];
       if (rest === "/comments") {
         return [200, { ticket: ticket({ id }), comment: { ...events[1], position: 2 } }];
@@ -592,7 +594,7 @@ describe("Factory project home gate", () => {
 
   it("keeps the sessions board and makes no Factory request while the flag is off", async () => {
     const recorded = serve({ owned: true, level: LEVEL_MANAGE });
-    renderHome(false);
+    renderHome(false, `/projects/Payments?view=files&ticket=${TICKET_ID}`);
     expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
     await act(async () => {
       await new Promise((resolve) => {
@@ -602,6 +604,9 @@ describe("Factory project home gate", () => {
     expect(factoryRequests(recorded)).toEqual([]);
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
     expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
   });
 
   it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
@@ -1815,22 +1820,38 @@ describe("Factory board cursor and draft handling", () => {
     ).toBe(false);
   });
 
-  it("offers New session in the New ticket split menu", async () => {
+  it.each(["/projects/Payments", "/projects/Payments?view=files"])(
+    "offers New session in the New ticket split menu from %s",
+    async (entry) => {
+      serve({ owned: true, level: LEVEL_EDIT });
+      renderHome(true, entry);
+      expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      const create = screen.getByRole("button", { name: "New ticket" });
+      fireEvent.click(create);
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(create).toHaveFocus());
+      fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
+        key: "ArrowDown",
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
+      expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    },
+  );
+
+  it("opens a newly created ticket from Files", async () => {
     serve({ owned: true, level: LEVEL_EDIT });
-    renderHome(true);
-    expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
-    const create = screen.getByRole("button", { name: "New ticket" });
-    fireEvent.click(create);
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(create).toHaveFocus());
-    fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
-      key: "ArrowDown",
+    renderHome(true, "/projects/Payments?view=files");
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Title" }), {
+      target: { value: "New work" },
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
-    expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
-    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
   });
 
   it.each([

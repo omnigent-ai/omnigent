@@ -76,6 +76,12 @@ export interface PdfViewerProps {
   onSetActiveSelection?: (sel: ActiveSelection | null) => void;
 }
 
+/** Workspace PDFs derive commenting access from their session. */
+export function PdfViewer(props: PdfViewerProps) {
+  const canComment = useCanEdit(props.conversationId);
+  return <PdfDocumentViewer {...props} canComment={canComment} />;
+}
+
 function centered(message: string, tone: "muted" | "error" = "muted") {
   return (
     <div
@@ -128,14 +134,15 @@ function PdfCommentHighlights({
   );
 }
 
-export function PdfViewer({
+/** Project previews supply their permission level without a session lookup. */
+export function PdfDocumentViewer({
   data,
-  conversationId,
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
-}: PdfViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  canComment,
+}: Omit<PdfViewerProps, "conversationId"> & { canComment: boolean }) {
+  const canEdit = canComment;
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
   const [scale, setScale] = useState(1);

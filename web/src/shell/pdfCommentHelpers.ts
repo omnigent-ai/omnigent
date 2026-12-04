@@ -30,7 +30,28 @@ export function isPdfAnchor(anchorContent: string | null | undefined): boolean {
 export function decodePdfAnchor(anchorContent: string | null | undefined): PdfAnchorData | null {
   if (!isPdfAnchor(anchorContent)) return null;
   try {
-    return JSON.parse(anchorContent!.slice(PDF_ANCHOR_PREFIX.length)) as PdfAnchorData;
+    const anchor = JSON.parse(
+      anchorContent!.slice(PDF_ANCHOR_PREFIX.length),
+    ) as Partial<PdfAnchorData> | null;
+    if (
+      !anchor ||
+      !Number.isInteger(anchor.page) ||
+      anchor.page! < 1 ||
+      typeof anchor.text !== "string" ||
+      !Array.isArray(anchor.rects)
+    )
+      return null;
+    if (
+      !anchor.rects.every(
+        (rect) =>
+          rect &&
+          [rect.x, rect.y, rect.w, rect.h].every(
+            (value) => typeof value === "number" && Number.isFinite(value),
+          ),
+      )
+    )
+      return null;
+    return anchor as PdfAnchorData;
   } catch {
     return null;
   }
@@ -38,9 +59,18 @@ export function decodePdfAnchor(anchorContent: string | null | undefined): PdfAn
 
 /** Human-readable anchor text for the comments panel and agent messages. */
 export function displayAnchorContent(anchorContent: string | null | undefined): string {
-  const decoded = decodePdfAnchor(anchorContent);
-  if (decoded) return decoded.text;
-  return anchorContent?.trim() ?? "";
+  if (!isPdfAnchor(anchorContent)) return anchorContent?.trim() ?? "";
+  try {
+    const anchor: unknown = JSON.parse(anchorContent!.slice(PDF_ANCHOR_PREFIX.length));
+    return anchor &&
+      typeof anchor === "object" &&
+      "text" in anchor &&
+      typeof anchor.text === "string"
+      ? anchor.text
+      : "";
+  } catch {
+    return "";
+  }
 }
 
 function computePdfStartIndex(page: number, rects: PdfNormalizedRect[]): number {

@@ -305,7 +305,7 @@ function renderMarkdown(content: string, chunked: boolean): ReactElement {
     : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
 }
 
-function MarkdownPreview({
+export function MarkdownPreview({
   content,
   path,
   rootRef,

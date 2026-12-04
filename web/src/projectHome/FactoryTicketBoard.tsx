@@ -53,6 +53,7 @@ import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryT
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
+import { ProjectFilesView } from "./ProjectFilesView";
 import { useProjectComposerStore } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
@@ -267,8 +268,43 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <nav aria-label="Project views" className="flex gap-2 px-4 pb-2">
+        {[
+          { id: "tickets", label: "Tickets" },
+          { id: "files", label: "Files" },
+        ].map((view) => (
+          <Button
+            key={view.id}
+            size="sm"
+            variant={(filesOpen ? "files" : "tickets") === view.id ? "secondary" : "ghost"}
+            aria-current={(filesOpen ? "files" : "tickets") === view.id ? "page" : undefined}
+            onClick={() => {
+              const next = new URLSearchParams(searchParams);
+              if (view.id === "files") next.set("view", "files");
+              else next.delete("view");
+              next.delete(PROJECT_PANEL_TICKET_PARAM);
+              next.delete(PROJECT_PANEL_CHAT_PARAM);
+              replaceSearchParams(next);
+            }}
+          >
+            {view.label}
+          </Button>
+        ))}
+      </nav>
+      <div className="flex min-h-0 min-w-0 flex-1">
+        {filesOpen ? (
+          <ProjectFilesView
+            key={projectId}
+            projectId={projectId}
+            projectName={projectName}
+            canEdit={canEditBoard(level)}
+            level={level}
+          />
+        ) : (
+          <>
       <div
         hidden={expanded}
         className={cn(
@@ -345,6 +381,7 @@ function FactoryProjectHome({
               ticketId={ticketId}
               stages={stages}
               canEdit={canEditBoard(level)}
+              permissionLevel={level}
               activityPaused={chatSessionId !== null}
               onClose={closePanel}
               returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
@@ -359,6 +396,9 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

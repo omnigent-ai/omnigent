@@ -1,0 +1,571 @@
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { triggerBrowserDownload, type FileContentResponse } from "@/hooks/useFileContent";
+import type { Comment } from "@/hooks/useComments";
+import {
+  addProjectFileComment,
+  canEditBoard,
+  deleteProjectFile,
+  deleteProjectFileComment,
+  factoryKeys,
+  getProjectFile,
+  listProjectFileComments,
+  moveProjectFile,
+  readProjectFileContent,
+  updateProjectFileComment,
+  type ProjectFile,
+  type Page,
+} from "@/lib/factoryApi";
+import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
+import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
+import type { ActiveSelection } from "@/shell/codeViewerHelpers";
+import { FileError, FilePages } from "./ProjectFiles";
+
+const PdfViewer = lazy(() =>
+  import("@/shell/PdfViewer").then((module) => ({ default: module.PdfDocumentViewer })),
+);
+const MarkdownPreview = lazy(() =>
+  import("@/shell/CodeViewer").then((module) => ({ default: module.MarkdownPreview })),
+);
+
+/** Adapt raw authorized bytes to the existing PDF viewer's filesystem-independent data shape. */
+async function pdfContent(blob: Blob, file: ProjectFile): Promise<FileContentResponse> {
+  const content = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error ?? new Error("Couldn’t read the PDF"));
+    reader.readAsDataURL(blob);
+  });
+  return {
+    object: "session.environment.filesystem.file_content",
+    path: file.filename,
+    content_type: file.content_type,
+    encoding: "base64",
+    content,
+    bytes: blob.size,
+  };
+}
+
+export function ProjectFileViewer({
+  projectId,
+  fileId,
+  level,
+  onClose,
+}: {
+  projectId: string;
+  fileId: string;
+  level: number;
+  onClose: () => void;
+}) {
+  const file = useQuery({
+    queryKey: factoryKeys.file(projectId, fileId),
+    queryFn: () => getProjectFile(projectId, fileId),
+    retry: false,
+  });
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent className="flex h-[85vh] max-w-[95vw] flex-col sm:max-w-6xl">
+        <DialogHeader>
+          <DialogTitle>{file.data?.title || file.data?.filename || "File"}</DialogTitle>
+          <DialogDescription>
+            {file.data?.description || "Project file preview and comments"}
+          </DialogDescription>
+        </DialogHeader>
+        {file.isPending && <p role="status">Loading file…</p>}
+        {file.isError && (
+          <>
+            <FileError error={file.error} />
+            <Button variant="outline" onClick={() => void file.refetch()}>
+              Retry file
+            </Button>
+          </>
+        )}
+        {file.data && !file.isError && (
+          <FileBody
+            key={fileId}
+            projectId={projectId}
+            file={file.data}
+            level={level}
+            onClose={onClose}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function FileBody({
+  projectId,
+  file,
+  level,
+  onClose,
+}: {
+  projectId: string;
+  file: ProjectFile;
+  level: number;
+  onClose: () => void;
+}) {
+  const canEdit = canEditBoard(level);
+  const [folder, setFolder] = useState(file.folder);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [selection, setSelection] = useState<ActiveSelection | null>(null);
+  const [body, setBody] = useState("");
+  const [editingComment, setEditingComment] = useState<string | null>(null);
+  const [editedBody, setEditedBody] = useState("");
+  const [source, setSource] = useState(false);
+  const [postedComments, setPostedComments] = useState<Comment[]>([]);
+  const client = useQueryClient();
+  const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
+  const mime = mimeEssence(file.content_type);
+  const isPdf = mime === "application/pdf";
+  const isImage = classifyImage(mime).kind === "raster";
+  const isMarkdown =
+    mime === "text/markdown" || (mime === "text/plain" && /\.md$/i.test(file.filename));
+  const isText =
+    (mime.startsWith("text/") && mime !== "text/html") ||
+    ["application/json", "application/xml"].includes(mime);
+  const previewable = isImage || isPdf || isText;
+  const content = useQuery({
+    queryKey: [...factoryKeys.file(projectId, file.id), "content"],
+    queryFn: async ({ signal }) => {
+      const blob = await readProjectFileContent(file.url, signal);
+      return {
+        blob,
+        text: isText ? await blob.text() : "",
+        pdf: isPdf ? await pdfContent(blob, file) : null,
+      };
+    },
+    retry: false,
+    gcTime: 0,
+    enabled: previewable,
+  });
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [imageError, setImageError] = useState<unknown>(null);
+  useEffect(() => {
+    if (!isImage || !content.data) return;
+    const controller = new AbortController();
+    setImageError(null);
+    let objectUrl: string | null = null;
+    void loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
+      .then((image) => {
+        if (controller.signal.aborted) URL.revokeObjectURL(image.url);
+        else {
+          objectUrl = image.url;
+          setImageUrl(image.url);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setImageError(error);
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [isImage, mime, content.data]);
+  const comments = useInfiniteQuery({
+    queryKey: [...factoryKeys.file(projectId, file.id), "comments"],
+    queryFn: ({ pageParam }) => listProjectFileComments(projectId, file.id, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    retry: false,
+  });
+  useEffect(() => {
+    const loadedIds = new Set(
+      comments.data?.pages.flatMap((page) => page.data.map((comment) => comment.id)),
+    );
+    setPostedComments((current) => current.filter((comment) => !loadedIds.has(comment.id)));
+  }, [comments.data]);
+  const refreshLists = () => {
+    void client.invalidateQueries({ queryKey: [...factoryKeys.files(projectId), "list"] });
+    void client.invalidateQueries({ queryKey: [...factoryKeys.files(projectId), "folders"] });
+  };
+  const change = useMutation({
+    mutationFn: async (edit: { kind: "move" } | { kind: "delete" }) => {
+      if (edit.kind === "move") return moveProjectFile(projectId, file.id, folder);
+      await deleteProjectFile(projectId, file.id);
+      return null;
+    },
+    onSuccess: (result, edit) => {
+      if (edit.kind === "delete") {
+        onClose();
+        client.removeQueries({ queryKey: factoryKeys.file(projectId, file.id) });
+      } else if (result) client.setQueryData(factoryKeys.file(projectId, file.id), result);
+      refreshLists();
+      if (file.ticket_id)
+        void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
+    },
+  });
+  const commentWrite = useMutation({
+    mutationFn: (
+      write:
+        | { kind: "add"; body: string; selection: ActiveSelection | null }
+        | { kind: "edit"; comment: Comment; body: string }
+        | { kind: "status"; comment: Comment }
+        | { kind: "delete"; comment: Comment },
+    ) => {
+      if (write.kind === "add")
+        return addProjectFileComment(projectId, file.id, {
+          body: write.body,
+          start_index: write.selection?.start_index ?? 0,
+          end_index: write.selection?.end_index ?? 0,
+          anchor_content: write.selection?.anchor_content ?? null,
+        });
+      if (write.kind === "delete")
+        return deleteProjectFileComment(projectId, file.id, write.comment.id).then(() => null);
+      if (write.kind === "edit")
+        return updateProjectFileComment(projectId, file.id, write.comment.id, { body: write.body });
+      return updateProjectFileComment(projectId, file.id, write.comment.id, {
+        status: write.comment.status === "draft" ? "addressed" : "draft",
+      });
+    },
+    onSuccess: (result, write) => {
+      const key = [...factoryKeys.file(projectId, file.id), "comments"];
+      if (write.kind === "delete") {
+        setPostedComments((current) =>
+          current.filter((comment) => comment.id !== write.comment.id),
+        );
+      } else if (result) {
+        setPostedComments((current) =>
+          write.kind === "add"
+            ? [...current.filter((comment) => comment.id !== result.id), result]
+            : current.map((comment) => (comment.id === result.id ? result : comment)),
+        );
+      }
+      client.setQueryData<InfiniteData<Page<Comment>>>(key, (current) =>
+        current
+          ? {
+              ...current,
+              pages: current.pages.map((page) => ({
+                ...page,
+                data:
+                  write.kind === "delete"
+                    ? page.data.filter((comment) => comment.id !== write.comment.id)
+                    : page.data.map((comment) =>
+                        result && comment.id === result.id ? result : comment,
+                      ),
+              })),
+            }
+          : current,
+      );
+      if (write.kind === "add") {
+        setBody((current) => (current === write.body ? "" : current));
+        setSelection(null);
+      }
+      if (write.kind === "edit") setEditingComment(null);
+      void client.invalidateQueries({ queryKey: key });
+    },
+  });
+  const download = useMutation({
+    mutationFn: async () => {
+      const blob = await readProjectFileContent(file.url);
+      triggerBrowserDownload(blob, file.filename);
+    },
+  });
+  const entries = [
+    ...new Map(
+      [...postedComments, ...(comments.data?.pages.flatMap((page) => page.data) ?? [])].map(
+        (comment) => [comment.id, comment],
+      ),
+    ).values(),
+  ].sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
+  const lostAccess = [content.error, comments.error, download.error].some(
+    (error) => error instanceof ApiError && [401, 403, 404].includes(error.status),
+  );
+  // A redacted PDF anchor may retain offsets but no longer contain valid geometry.
+  const pdfComments = entries.filter((comment) => decodePdfAnchor(comment.anchor_content) !== null);
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={download.isPending || lostAccess}
+          onClick={() => download.mutate()}
+        >
+          Download
+        </Button>
+        {isMarkdown && (
+          <Button size="sm" variant="outline" onClick={() => setSource((current) => !current)}>
+            {source ? "Preview Markdown" : "Show source"}
+          </Button>
+        )}
+        {canEdit && !lostAccess && (
+          <>
+            <Input
+              aria-label="Move to folder"
+              value={folder}
+              onChange={(event) => setFolder(event.target.value)}
+              placeholder="Folder path (empty for root)"
+              className="max-w-xs"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={change.isPending}
+              onClick={() => change.mutate({ kind: "move" })}
+            >
+              Move
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={change.isPending}
+              onClick={() => setConfirmDelete(true)}
+            >
+              Delete file…
+            </Button>
+            {confirmDelete && (
+              <>
+                <span className="text-sm">Permanently delete this file?</span>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={change.isPending}
+                  onClick={() => change.mutate({ kind: "delete" })}
+                >
+                  Delete permanently
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>
+                  Cancel
+                </Button>
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {change.isError && <FileError error={change.error} />}
+      {download.isError && <FileError error={download.error} />}
+      {imageError !== null && <FileError error={imageError} />}
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto md:flex-row">
+        <section
+          aria-label="File preview"
+          className="min-h-48 min-w-0 flex-1 overflow-auto rounded-lg border p-3"
+        >
+          {!previewable && <p>Preview unavailable for this file type. Download to open it.</p>}
+          {previewable && content.isPending && <p role="status">Loading preview…</p>}
+          {content.isError && (
+            <>
+              <FileError error={content.error} />
+              <Button variant="outline" onClick={() => void content.refetch()}>
+                Retry preview
+              </Button>
+            </>
+          )}
+          {!lostAccess &&
+            !content.isError &&
+            content.data &&
+            (isImage ? (
+              imageUrl && (
+                <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />
+              )
+            ) : isPdf && content.data.pdf ? (
+              <Suspense fallback={<p>Loading PDF…</p>}>
+                <PdfViewer
+                  data={content.data.pdf}
+                  canComment={canEdit}
+                  comments={pdfComments}
+                  activeSelection={selection}
+                  onSetActiveSelection={canEdit ? setSelection : undefined}
+                />
+              </Suspense>
+            ) : isMarkdown && !source ? (
+              <Suspense fallback={<p>Loading Markdown…</p>}>
+                <MarkdownPreview
+                  content={content.data.text}
+                  path={null}
+                  tocOpen={false}
+                  onTocOpenChange={() => {}}
+                />
+              </Suspense>
+            ) : (
+              <pre
+                className="whitespace-pre-wrap break-words text-sm"
+                onMouseUp={(event) => {
+                  if (!canEdit) return;
+                  const selected = window.getSelection();
+                  if (!selected?.rangeCount || selected.isCollapsed) return;
+                  const range = selected.getRangeAt(0);
+                  if (
+                    !event.currentTarget.contains(range.startContainer) ||
+                    !event.currentTarget.contains(range.endContainer)
+                  )
+                    return;
+                  const before = range.cloneRange();
+                  before.selectNodeContents(event.currentTarget);
+                  before.setEnd(range.startContainer, range.startOffset);
+                  const start = before.toString().length;
+                  setSelection({
+                    start_index: start,
+                    end_index: start + range.toString().length,
+                    anchor_content: range.toString().slice(0, 2000),
+                  });
+                }}
+              >
+                {content.data.text}
+              </pre>
+            ))}
+        </section>
+        <section aria-label="File comments" className="flex flex-col gap-3 md:w-80 md:shrink-0">
+          <h3 className="text-sm font-medium">Comments</h3>
+          {!lostAccess &&
+            entries.map((comment) => (
+              <article key={comment.id} className="space-y-2 rounded-lg border p-3 text-sm">
+                <p className="text-xs text-muted-foreground">
+                  {comment.created_by || "Unknown author"} ·{" "}
+                  {comment.status === "addressed" ? "Resolved" : "Open"}
+                </p>
+                {comment.anchor_content && (
+                  <blockquote className="break-words text-xs text-muted-foreground">
+                    {displayAnchorContent(comment.anchor_content)}
+                  </blockquote>
+                )}
+                {canEdit && editingComment === comment.id ? (
+                  <form
+                    className="space-y-2"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (editedBody.trim())
+                        commentWrite.mutate({ kind: "edit", comment, body: editedBody });
+                    }}
+                  >
+                    <Textarea
+                      aria-label="Edit file comment"
+                      maxLength={2000}
+                      value={editedBody}
+                      onChange={(event) => setEditedBody(event.target.value)}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={!editedBody.trim() || commentWrite.isPending}
+                    >
+                      Save comment
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={commentWrite.isPending}
+                      onClick={() => setEditingComment(null)}
+                    >
+                      Cancel edit
+                    </Button>
+                  </form>
+                ) : (
+                  <p className="whitespace-pre-wrap break-words">{comment.body}</p>
+                )}
+                {canEdit && (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={commentWrite.isPending}
+                      onClick={() => commentWrite.mutate({ kind: "status", comment })}
+                    >
+                      {comment.status === "draft" ? "Resolve" : "Reopen"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        setSelection({
+                          start_index: comment.start_index,
+                          end_index: comment.end_index,
+                          anchor_content: comment.anchor_content ?? "",
+                        })
+                      }
+                    >
+                      Reply
+                    </Button>
+                    {viewerId !== null && comment.created_by === viewerId && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={commentWrite.isPending}
+                        onClick={() => {
+                          setEditingComment(comment.id);
+                          setEditedBody(comment.body);
+                        }}
+                      >
+                        Edit comment
+                      </Button>
+                    )}
+                    {(level >= LEVEL_MANAGE ||
+                      (viewerId !== null && comment.created_by === viewerId)) && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={commentWrite.isPending}
+                        onClick={() => commentWrite.mutate({ kind: "delete", comment })}
+                      >
+                        Delete comment
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </article>
+            ))}
+          <FilePages query={comments} label="comments" />
+          {canEdit && !lostAccess && (
+            <form
+              className="space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (body.trim()) commentWrite.mutate({ kind: "add", body, selection });
+              }}
+            >
+              {selection && (
+                <div className="text-xs">
+                  Comment on selected range ({selection.start_index}–{selection.end_index}){" "}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelection(null)}
+                  >
+                    Clear selection
+                  </Button>
+                </div>
+              )}
+              <Textarea
+                aria-label="File comment"
+                placeholder="Add a file comment"
+                maxLength={2000}
+                value={body}
+                onChange={(event) => setBody(event.target.value)}
+              />
+              <Button type="submit" size="sm" disabled={!body.trim() || commentWrite.isPending}>
+                Post comment
+              </Button>
+            </form>
+          )}
+          {commentWrite.isError && <FileError error={commentWrite.error} />}
+        </section>
+      </div>
+    </>
+  );
+}
