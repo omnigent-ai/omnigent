@@ -43,6 +43,7 @@ function slackLink(id: string, channelId: string, name: string | null): Link {
 
 function serve({
   enabled = true,
+  betaAvailable = true,
   factoryMissing = false,
   initial = [],
   conflict = false,
@@ -52,6 +53,7 @@ function serve({
   unlinkMissing = false,
 }: {
   enabled?: boolean;
+  betaAvailable?: boolean | null;
   factoryMissing?: boolean;
   initial?: Link[];
   conflict?: boolean;
@@ -73,7 +75,12 @@ function serve({
       if (url.pathname === FACTORY && factoryMissing)
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       if (url.pathname === FACTORY)
-        return json({ enabled, stages: { stages: [] }, permission_level: 4 });
+        return json({
+          enabled,
+          ...(betaAvailable === null ? {} : { beta_available: betaAvailable }),
+          stages: { stages: [] },
+          permission_level: 4,
+        });
       if (url.pathname === LINKS && method === "GET") {
         linkReads += 1;
         if (listNotFound)
@@ -261,7 +268,21 @@ describe("Factory Slack link settings", () => {
     expect(recorded.some((call) => call.method === "POST")).toBe(false);
   });
 
-  it("hides the section when beta storage is unavailable", async () => {
+  it.each([
+    ["unavailable", false],
+    ["not reported by an older server", null],
+  ])("makes no Slack request when beta storage is %s", async (_case, betaAvailable) => {
+    const recorded = serve({ betaAvailable });
+    renderSettings(undefined, true);
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked());
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].path).toBe(FACTORY);
+    expect(recorded.some((call) => call.path.startsWith(LINKS))).toBe(false);
+    expect(screen.queryByText("Slack channels")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("hides the section if beta storage disappears after the availability read", async () => {
     const recorded = serve({ listNotFound: true });
     renderSettings();
     await waitFor(() =>

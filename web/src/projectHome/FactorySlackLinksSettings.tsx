@@ -32,7 +32,7 @@ function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
     queryFn: () => getFactoryOptInSettings(projectId),
     retry: false,
   });
-  if (settings.data?.enabled !== true) return null;
+  if (settings.data?.enabled !== true || settings.data.beta_available !== true) return null;
   return <EnabledSlackLinksSettings projectId={projectId} />;
 }
 
