@@ -7,11 +7,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import pytest
+from sqlalchemy import Engine, event
+from sqlalchemy.engine import Connection
 
 try:
     import resource as _resource  # POSIX-only; absent on Windows.
@@ -468,6 +472,22 @@ def _reset_databricks_auth_memory() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _forget_live_claude_discovery() -> Generator[None, None, None]:
+    """
+    Forget remembered live Claude model discoveries after every test.
+
+    They are process-global and keyed by profile and workspace URL, which tests
+    share, so one test's stubbed discovery would answer another test's resolve.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.harnesses.claude_native.main")
+    if module is not None:
+        module._live_claude_discovery.clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_claude_native_state(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
@@ -766,12 +786,14 @@ _DATABASE_STORE_CACHE_MODULES = (
 )
 
 
-def _clear_cached_database_stores(database_uri: str) -> None:
+def _clear_cached_database_stores(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
     """Release store references before the test database's engine is disposed."""
     for name in _DATABASE_STORE_CACHE_MODULES:
         module = sys.modules.get(name)
         if module is not None:
-            module.clear_store_cache(database_uri)
+            module.clear_store_cache(database_uri, predicate=predicate)
 
 
 def _cached_database_uris() -> set[str]:
@@ -786,13 +808,35 @@ def _cached_database_uris() -> set[str]:
         module = sys.modules.get(name)
         if module is None:
             continue
-        with module._stores_lock:
-            keys = list(module._stores)
-        for key in keys:
-            # Some caches key a store by a tuple that starts with the database URL.
-            parts = key if isinstance(key, tuple) else (key,)
-            database_uris.update(part for part in parts if isinstance(part, str))
+        database_uris.update(module.cached_database_urls())
     return database_uris
+
+
+_relative_sqlite_paths: WeakKeyDictionary[Engine, Path] = WeakKeyDictionary()
+_relative_sqlite_paths_lock = threading.Lock()
+
+
+@event.listens_for(Engine, "engine_connect")
+def _record_relative_sqlite_path(connection: Connection) -> None:
+    """Remember the opened file when a test uses a relative SQLite URL."""
+    engine = connection.engine
+    database = engine.url.database
+    if (
+        engine.dialect.name != "sqlite"
+        or not database
+        or database == ":memory:"
+        or Path(database).is_absolute()
+    ):
+        return
+    with _relative_sqlite_paths_lock:
+        if engine in _relative_sqlite_paths:
+            return
+        # The driver knows the file's absolute path even if the test has changed directory.
+        with contextlib.closing(connection.connection.cursor()) as cursor:
+            cursor.execute("PRAGMA database_list")
+            for _, name, filename in cursor.fetchall():
+                if name == "main" and filename:
+                    _relative_sqlite_paths[engine] = Path(filename).resolve()
 
 
 def _release_test_databases(test_dir: Path) -> None:
@@ -810,8 +854,10 @@ def _release_test_databases(test_dir: Path) -> None:
     from sqlalchemy.exc import ArgumentError
 
     root = test_dir.resolve()
+    with _relative_sqlite_paths_lock:
+        relative_paths = dict(_relative_sqlite_paths)
 
-    def in_test_dir(database_uri: str) -> bool:
+    def in_test_dir(database_uri: str, engines: list[Engine]) -> bool:
         try:
             url = make_url(database_uri)
         except ArgumentError:
@@ -819,14 +865,37 @@ def _release_test_databases(test_dir: Path) -> None:
         database = url.database
         if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
             return False
-        return Path(database).resolve().is_relative_to(root)
+        if Path(database).is_absolute():
+            return Path(database).resolve().is_relative_to(root)
+        matching_engines = [engine for engine in engines if engine.url == url]
+        if matching_engines:
+            return all(
+                (path := relative_paths.get(engine)) is not None and path.is_relative_to(root)
+                for engine in matching_engines
+            )
+        paths = {path for engine, path in relative_paths.items() if engine.url == url}
+        if len(paths) > 1:
+            return False
+        path = next(iter(paths), Path(database).resolve())
+        return path.is_relative_to(root)
 
-    for database_uri in sorted(filter(in_test_dir, _cached_database_uris())):
-        _clear_cached_database_stores(database_uri)
+    def store_engines(store: object) -> list[Engine]:
+        candidates = [getattr(store, "engine", None), getattr(store, "_engine", None)]
+        for name in ("_session", "_label_session"):
+            candidates.append(getattr(getattr(store, name, None), "engine", None))
+        return [engine for engine in candidates if isinstance(engine, Engine)]
+
+    for database_uri in sorted(_cached_database_uris()):
+        _clear_cached_database_stores(
+            database_uri,
+            predicate=lambda store, uri=database_uri: in_test_dir(uri, store_engines(store)),
+        )
         with _engine_lock:
-            engine = _engine_cache.pop(database_uri, None)
-        if engine is not None:
-            engine.dispose()
+            engine = _engine_cache.get(database_uri)
+            if engine is None or not in_test_dir(database_uri, [engine]):
+                continue
+            _engine_cache.pop(database_uri)
+        engine.dispose()
 
 
 @pytest.hookimpl(wrapper=True, specname="pytest_runtest_teardown")

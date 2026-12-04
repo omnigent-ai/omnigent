@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -35,13 +35,15 @@ FINAL = (
 
 
 @pytest.fixture
-def factory(db_uri: str) -> FactoryRuntime:
-    return FactoryRuntime(
+def factory(db_uri: str) -> Iterator[FactoryRuntime]:
+    runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
         access_provider=DefaultProjectAccessProvider(),
         conversation_store=SqlAlchemyConversationStore(db_uri),
     )
+    yield runtime
+    runtime.close()
 
 
 def _project(db_uri: str, factory: FactoryRuntime, owner: str | None = OWNER) -> Project:
@@ -1331,6 +1333,7 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             {"key": "needs-human", "value": "Proceed?"},
         ],
     )
+    assert factory._stores["usage_delivery"].flush()
     for detail, read in enumerate(
         (
             lambda: tickets.get_ticket(factory, caller, filed["id"]),
@@ -1357,6 +1360,7 @@ def test_ticket_views_batch_fields_role_names_and_latest_ask(
             assert view["ask"]["responders"] == filed["ask"]["responders"]
 
     unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    assert factory._stores["usage_delivery"].flush()
     seen = []
     cursor = None
     for _ in range(2):
@@ -1484,7 +1488,7 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
 @pytest.mark.parametrize(
     "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
 )
-def test_kind_labels_preserved_and_only_listed_ids_projected(
+def test_kind_labels_preserved_without_a_filter_projection(
     factory: FactoryRuntime, project: Project, kind: str
 ) -> None:
     caller = _as(project)
@@ -1502,5 +1506,4 @@ def test_kind_labels_preserved_and_only_listed_ids_projected(
                 SqlProjectTicket.project_id == project.id
             )
         )
-        expected = "bug" if kind == "bug" else None
-        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}
+        assert dict(rows.all()) == {created["id"]: None, ticket: None}
