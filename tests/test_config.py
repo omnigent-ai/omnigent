@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, local
+from typing import TypeVar
 
 import pytest
+import yaml
+from filelock import FileLock
 
 import omnigent.config as _config_module
 from omnigent.config import (
@@ -17,6 +23,9 @@ from omnigent.config import (
     save_global_config,
     set_github_account_preference,
 )
+
+_FirstResult = TypeVar("_FirstResult")
+_SecondResult = TypeVar("_SecondResult")
 
 
 @pytest.mark.parametrize("loader", ["shared", "cli"])
@@ -224,6 +233,199 @@ def test_save_global_config_respects_config_home(
     # Written to (and read back from) OMNIGENT_CONFIG_HOME/config.yaml.
     assert (tmp_path / "config.yaml").exists()
     assert github_account_preference("/Users/daniel.lok/omnigent") == "daniellok-db"
+
+
+def _during_config_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    first: Callable[[], _FirstResult],
+    second: Callable[[], _SecondResult],
+) -> tuple[_FirstResult, _SecondResult]:
+    """Pause one YAML publisher until another caller reads or requests its lock."""
+    publishing = Event()
+    second_attempted = Event()
+    finish_publication = Event()
+    caller = local()
+    dump = yaml.safe_dump
+    load = yaml.safe_load
+    acquire = FileLock.acquire
+
+    def paused_dump(*args, **kwargs):
+        if getattr(caller, "publisher", False):
+            publishing.set()
+            assert finish_publication.wait(5), "second config caller never reached its boundary"
+        return dump(*args, **kwargs)
+
+    def observed_load(*args, **kwargs):
+        result = load(*args, **kwargs)
+        if getattr(caller, "observer", False):
+            second_attempted.set()
+        return result
+
+    def observed_acquire(lock, *args, **kwargs):
+        if getattr(caller, "observer", False):
+            second_attempted.set()
+        return acquire(lock, *args, **kwargs)
+
+    def publish():
+        caller.publisher = True
+        return first()
+
+    def observe():
+        caller.observer = True
+        return second()
+
+    monkeypatch.setattr(yaml, "safe_dump", paused_dump)
+    monkeypatch.setattr(yaml, "safe_load", observed_load)
+    monkeypatch.setattr(FileLock, "acquire", observed_acquire)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first_result = workers.submit(publish)
+        try:
+            assert publishing.wait(5), "first config caller never reached publication"
+            second_result = workers.submit(observe)
+            assert second_attempted.wait(5), "second config caller never attempted its operation"
+        finally:
+            finish_publication.set()
+        return first_result.result(5), second_result.result(5)
+
+
+def test_concurrent_identity_creators_return_the_persisted_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.host.identity import load_or_create_host_identity
+
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
+    monkeypatch.setattr("socket.gethostname", lambda: "custom-host")
+    config = tmp_path / "config.yaml"
+    config.write_text("host:\n  name: custom-host\nsentinel: keep\n")
+
+    first, second = _during_config_publication(
+        monkeypatch,
+        lambda: load_or_create_host_identity(config),
+        lambda: load_or_create_host_identity(config),
+    )
+
+    assert first == second
+    assert load_global_config(config) == {
+        "host": {"host_id": first.host_id, "name": "custom-host"},
+        "sentinel": "keep",
+    }
+
+
+@pytest.mark.parametrize(
+    "writer,identity_operation",
+    [
+        ("runtime", "create"),
+        ("runtime", "reset"),
+        ("cli", "create"),
+        ("cli", "reset"),
+        ("cli", "read"),
+        ("import", "create"),
+        ("import", "reset"),
+    ],
+)
+def test_config_writers_preserve_concurrent_identity_operations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, writer: str, identity_operation: str
+) -> None:
+    from omnigent.cli import _save_global_config
+    from omnigent.configuration_commands import _import_snapshot
+    from omnigent.configuration_profile import ConfigurationSnapshot, PortableConfiguration
+    from omnigent.host.identity import load_or_create_host_identity, reset_host_id
+    from omnigent.preference_sync import PreferenceNamespace
+
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("socket.gethostname", lambda: "custom-host")
+    config = tmp_path / "config.yaml"
+    host = {"name": "custom-host"}
+    if identity_operation != "create":
+        host["host_id"] = "a" * 32
+    config.write_text(yaml.safe_dump({"host": host, "model": "old", "sentinel": "keep"}))
+    original = config.read_bytes()
+    snapshot = ConfigurationSnapshot(
+        identity=PreferenceNamespace(authority_id="authority", user_id="user", workspace_id="1"),
+        revision=1,
+        configuration=PortableConfiguration(model="new"),
+    )
+
+    def write_config():
+        if writer == "runtime":
+            save_global_config({"model": "new"}, path=config)
+        elif writer == "cli":
+            _save_global_config({"model": "new"})
+        else:
+            _import_snapshot(snapshot, None, {config: original})
+
+    def change_identity():
+        if identity_operation == "reset":
+            previous, current = reset_host_id(config)
+            assert previous == "a" * 32
+            return current
+        return load_or_create_host_identity(config).host_id
+
+    _, identity = _during_config_publication(monkeypatch, write_config, change_identity)
+
+    result = load_global_config(config)
+    assert result["host"] == {"host_id": identity, "name": "custom-host"}
+    assert result["model"] == "new"
+    assert result["sentinel"] == "keep"
+    if identity_operation == "read":
+        assert identity == "a" * 32
+
+
+def test_concurrent_account_preferences_preserve_both_workspaces(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("sentinel: keep\n")
+
+    _during_config_publication(
+        monkeypatch,
+        lambda: set_github_account_preference("/workspaces/first", "first-user", config),
+        lambda: set_github_account_preference("/workspaces/second", "second-user", config),
+    )
+
+    assert load_global_config(config) == {
+        "github": {
+            "accounts": {
+                "/workspaces/first": "first-user",
+                "/workspaces/second": "second-user",
+            }
+        },
+        "sentinel": "keep",
+    }
+
+
+@pytest.mark.parametrize("writer", ["runtime", "cli", "create"])
+def test_config_publication_failure_preserves_original(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, writer: str
+) -> None:
+    from omnigent.cli import _save_global_config
+    from omnigent.host.identity import load_or_create_host_identity
+
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    original = b"host:\n  name: custom-host\nsentinel: keep\n"
+    config.write_bytes(original)
+
+    def incomplete_dump(data, output, **kwargs):
+        output.write("host:")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(yaml, "safe_dump", incomplete_dump)
+    with pytest.raises(OSError, match="disk full"):
+        if writer == "runtime":
+            save_global_config({"model": "new"}, path=config)
+        elif writer == "cli":
+            _save_global_config({"model": "new"})
+        else:
+            load_or_create_host_identity(config)
+
+    assert config.read_bytes() == original
+    assert set(tmp_path.iterdir()) <= {config, tmp_path / "config.yaml.lock"}
 
 
 def test_load_local_config_returns_empty_when_cwd_deleted(
