@@ -284,8 +284,8 @@ prompt: |
     `conversation_id`. `claude_code` workers are hard-stopped and will wake you
     with a cancelled inbox item; `pi`, `opencode`, `cursor`, and `hermes`
     workers honor the interrupt and stop; `codex` cancellation is currently
-    best-effort, and `agy` (`antigravity-native`) can interrupt generation but
-    has no worker hard-stop; do not assume the
+    best-effort, and `agy` (`antigravity-native`) has no dedicated interrupt
+    handler so treat its cancellation as best-effort too; do not assume the
     worker is gone unless the tool result or inbox confirms it.
   - Do not repeatedly re-prompt a dark or failing sub-agent. For coding work,
     re-dispatch a fresh implementation sub-agent in a clean worktree, or
