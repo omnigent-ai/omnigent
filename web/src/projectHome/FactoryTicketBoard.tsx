@@ -55,6 +55,7 @@ import {
 import { endStages, stageOutcome } from "@/lib/factoryStages";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
@@ -293,6 +294,11 @@ function FactoryProjectHome({
           groupingsReported={settings.data.ticket_filter_groups !== undefined}
           searchQuery={searchQuery}
           selectedTicketId={ticketId}
+          spend={
+            settings.data.beta_available === true ? (
+              <FactoryProjectSpend projectId={projectId} />
+            ) : null
+          }
           teamButton={
             <FactoryTeamButton
               projectId={projectId}
@@ -364,6 +370,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 function FactoryTicketBoard({
   teamButton,
   shareButton,
+  spend,
   projectId,
   projectName,
   stages,
@@ -385,6 +392,7 @@ function FactoryTicketBoard({
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
   groupingsReported: boolean;
+  spend: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   overlayClearance?: string;
@@ -493,7 +501,7 @@ function FactoryTicketBoard({
   const foldFinished =
     searchTerm === "" && ends.length > 1 ? () => toggleFinished(false) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {searchTerm !== "" && (
         <p className="text-sm text-muted-foreground" aria-live="polite">
           {searchStatus}
@@ -516,6 +524,7 @@ function FactoryTicketBoard({
       )}
       {teamButton}
       {shareButton}
+      {spend}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}

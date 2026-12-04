@@ -322,9 +322,19 @@ async def test_the_spend_route_needs_read_access_and_returns_integer_micros(
     assert len(body["by_day"]) == 30 and body["by_day"][-1]["micros"] == 123
     assert body["unit"] == "micro_usd" and body["approximate"] is True
     assert body["approximation_reasons"] == ["lossy_collection"]
+    settings_url = f"/v1/projects/{project}/factory"
+    assert (await client.get(settings_url, headers=bob)).json()["beta_available"] is True
     assert (await client.get(url, params={"days": 400})).status_code == 200
     for days in (0, -1, 401):
         assert (await client.get(url, params={"days": days})).status_code == 400
+    app.state.factory_beta_ready = lambda: False
+    assert (await client.get(settings_url, headers=bob)).json()["beta_available"] is False
+    assert (await client.get(url, headers=bob)).status_code == 404
+    app.state.factory_beta_ready = lambda: True
+    disabled = await client.put(settings_url, json={"enabled": False})
+    assert disabled.status_code == 200 and disabled.json()["beta_available"] is False
+    assert (await client.get(settings_url, headers=bob)).status_code == 404
+    assert (await client.get(url, headers=bob)).status_code == 404
 
 
 # ── Tools ──────────────────────────────────────────────────────────────────

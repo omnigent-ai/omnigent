@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  formatMicroUsd,
+  formatUtcDay,
+  getFactorySpend,
   getTicketCounts,
   listCellTickets,
   listTicketEvents,
@@ -12,6 +15,31 @@ import { authenticatedFetch } from "./identity";
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
 afterEach(() => vi.resetAllMocks());
+
+it.each([
+  [0, "$0.00"],
+  [123, "<$0.01"],
+  [2_345_670, "$2.35"],
+] as const)("formats %s micro-dollars", (micros, expected) => {
+  expect(formatMicroUsd(micros)).toBe(expected);
+});
+
+it.each([
+  [0, "1970-01-01"],
+  [20000, "2024-10-04"],
+] as const)("formats UTC epoch day %s", (day, expected) => {
+  expect(formatUtcDay(day)).toBe(expected);
+});
+
+it("requests project spend using the beta route and requested UTC window", async () => {
+  const spend = { unit: "micro_usd", total_micros: 123 };
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(spend)));
+  await expect(getFactorySpend("project/name", 7)).resolves.toEqual(spend);
+  expect(authenticatedFetch).toHaveBeenCalledWith(
+    "/v1/projects/project%2Fname/factory/beta/spend?days=7",
+    undefined,
+  );
+});
 
 describe("listTicketEvents", () => {
   it.each([undefined, false, true])(

@@ -6,7 +6,12 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
-import { factoryKeys, type TicketGroupLane } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  type FactorySettings,
+  type FactorySpend,
+  type TicketGroupLane,
+} from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
@@ -115,12 +120,14 @@ function serve({
   optedIn = true,
   level,
   extraSettings,
+  betaAvailable,
   override,
 }: {
   owned: boolean;
   optedIn?: boolean;
   level: number;
   extraSettings?: () => Record<string, unknown>;
+  betaAvailable?: boolean;
   override?: (
     method: string,
     path: string,
@@ -132,6 +139,7 @@ function serve({
   const settings = {
     project_id: PROJECT_ID,
     enabled: true,
+    beta_available: betaAvailable,
     mandate: "",
     stages: {
       stages: [
@@ -313,6 +321,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   useProjectBoardSearchStore.setState({ query: "" });
 });
 
@@ -583,6 +592,190 @@ describe("Factory project home gate", () => {
     expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
     expect(screen.queryByTestId("sessions-board")).toBeNull();
     expect(await screen.findByRole("region", { name: "Done" })).toHaveTextContent("No tickets");
+  });
+});
+
+describe("Factory project spend", () => {
+  const spendPath = `/v1/projects/${PROJECT_ID}/factory/beta/spend`;
+  const spend: FactorySpend = {
+    unit: "micro_usd",
+    first_day: 20000,
+    last_day: 20006,
+    by_day: Array.from({ length: 7 }, (_, index) => ({
+      day: 20000 + index,
+      micros: index === 6 ? 2_345_670 : 0,
+    })),
+    total_micros: 2_345_670,
+    approximate: true,
+    approximation_reasons: ["lossy_collection", "unreadable_totals"],
+  };
+
+  it.each([false, undefined])(
+    "does not request or display spend when beta availability is %s",
+    async (betaAvailable) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
+      renderHome(true);
+      await screen.findByTestId("factory-ticket-board");
+      expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
+      expect(screen.queryByText(/spend/i)).toBeNull();
+    },
+  );
+
+  it("shows approximate daily USD totals to shared Viewers and removes them when beta closes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
+    });
+    const client = renderHome(false, undefined, { factoryAvailable: true });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
+    );
+    const details = await screen.findByRole("dialog", { name: "Project spend" });
+    expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
+    expect(within(details).getByRole("heading")).toHaveTextContent("Beta");
+    expect(within(details).getAllByRole("row")).toHaveLength(8);
+    expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
+    expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
+    expect(within(details).queryByText("No spend recorded in this window.")).toBeNull();
+    expect(details).toHaveTextContent("some usage may not have been collected");
+    expect(details).toHaveTextContent("Some recorded totals could not be read and are excluded.");
+    expect(
+      recorded.filter(({ path }) => path.startsWith(spendPath)).map(({ path }) => path),
+    ).toEqual([`${spendPath}?days=7`]);
+    await act(async () => {
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (data) => data && { ...data, beta_available: false },
+      );
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Project spend" })).toBeNull());
+    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(recorded.filter(({ path }) => path.startsWith(spendPath))).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "distinguishes an empty window from unreadable totals (unreadable %s)",
+    async (unreadable) => {
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === spendPath
+            ? [
+                200,
+                {
+                  ...spend,
+                  total_micros: 0,
+                  by_day: spend.by_day.map(({ day }) => ({
+                    day,
+                    micros: 0,
+                  })),
+                  approximation_reasons: unreadable
+                    ? ["lossy_collection", "unreadable_totals"]
+                    : ["lossy_collection"],
+                },
+              ]
+            : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
+      );
+      const details = await screen.findByRole("dialog", { name: "Project spend" });
+      expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
+        !unreadable,
+      );
+      expect(details.textContent?.includes("could not be read")).toBe(unreadable);
+    },
+  );
+
+  it.each([401, 403, 404, 500])(
+    "hides cached totals after a %s and offers retry only for a service error",
+    async (status) => {
+      let failed = false;
+      serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === spendPath
+            ? failed
+              ? [status, { error: { code: "unavailable", message: "Unavailable" } }]
+              : [200, spend]
+            : undefined,
+      });
+      const client = renderHome(true);
+      await screen.findByRole("button", { name: /Approximate spend/ });
+      failed = true;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.spend(PROJECT_ID, 7) });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull(),
+      );
+      expect(screen.queryByRole("button", { name: "Retry spend" }) !== null).toBe(status === 500);
+      if (status === 500) {
+        expect(screen.getByText("Spend unavailable")).toHaveAttribute("role", "status");
+      }
+    },
+  );
+
+  it("refreshes once a minute, stops after errors, resumes on retry and stops after leaving", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let failed = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) =>
+        path === spendPath
+          ? failed
+            ? [500, { error: { code: "unavailable", message: "Unavailable" } }]
+            : [200, spend]
+          : undefined,
+    });
+    renderHome(true);
+    await screen.findByRole("button", { name: /Approximate spend/ });
+    const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_000);
+    });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(reads()).toBe(2);
+    failed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await screen.findByText("Spend unavailable");
+    expect(reads()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(3);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
+    await screen.findByRole("button", { name: /Approximate spend/ });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    await screen.findByText("Elsewhere");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(5);
   });
 });
 
