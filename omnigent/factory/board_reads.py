@@ -86,7 +86,7 @@ def preflight(
 
 def _refused() -> OmnigentError:
     return OmnigentError(
-        "Only the project's active Lead may read another board", code=ErrorCode.FORBIDDEN
+        "Only the project's active Lead may act across projects", code=ErrorCode.FORBIDDEN
     )
 
 
@@ -95,9 +95,15 @@ def _has_level_cap(source: Conversation) -> bool:
     return "omnigent.turn_level_cap" in (source.labels or {})
 
 
-def _authorize(
-    factory: FactoryRuntime, source: Conversation, actor: dict[str, str] | None, target_id: str
+def authorize_lead(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_id: str,
+    *,
+    reading: bool = True,
 ) -> tuple[Project, Project, str | None]:
+    """Check the current Lead and live grants for a cross-project operation."""
     own, target = preflight(factory, source, target_id)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
@@ -112,9 +118,12 @@ def _authorize(
             raise not_found()
         if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if own.id not in (factory_settings(target.config).get("board_readers") or []):
+    if reading and own.id not in (factory_settings(target.config).get("board_readers") or []):
         raise not_found()
-    factory.require_coordination(source.id, "Reading another project's board")
+    factory.require_coordination(
+        source.id,
+        "Reading another project's board" if reading else "Filing in another project",
+    )
     router = router_identity(factory, own)
     role = factory.identities.get_identity(own.id, router) if router else None
     if (
@@ -191,7 +200,7 @@ def read_board(
     arguments: BoardRead,
 ) -> dict[str, Any]:
     """Authorize, audit and return one allowlisted page of foreign board data."""
-    own, target, user_id = _authorize(factory, source, actor, arguments.project_id)
+    own, target, user_id = authorize_lead(factory, source, actor, arguments.project_id)
     from omnigent.factory.beta.store import BetaRateLimitError
 
     try:

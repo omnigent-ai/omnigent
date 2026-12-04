@@ -230,6 +230,7 @@ class FactoryRuntime:
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.
+    :param authenticated: Whether an intake request must resolve a signed-in person.
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
     :param agent_store: Reads the agents identities run and keeps project agents;
@@ -255,6 +256,7 @@ class FactoryRuntime:
         may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
+        authenticated: bool = True,
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
@@ -279,6 +281,7 @@ class FactoryRuntime:
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
+        self.authenticated = authenticated
         self._project_store = project_store
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
@@ -301,6 +304,10 @@ class FactoryRuntime:
     def conversation_store(self) -> ConversationStore | None:
         """The session store used by gated beta callbacks."""
         return self._sessions
+
+    def owner_of_session(self, conversation: Conversation) -> str | None:
+        """Resolve ownership with the server's existing session-owner policy."""
+        return self._session_owner(conversation) if self._session_owner is not None else None
 
     @property
     def access_provider(self) -> ProjectAccessProvider:
@@ -514,7 +521,10 @@ class FactoryRuntime:
         if not isinstance(body, dict) or body.get("method") != "tools/call":
             return None
         params = body.get("params")
-        if not isinstance(params, dict) or params.get("name") != "project_board_read":
+        if not isinstance(params, dict) or params.get("name") not in (
+            "project_board_read",
+            "project_ticket_file",
+        ):
             return None
         if not self.may_be_enabled() or not self.beta_ready():
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
@@ -534,11 +544,34 @@ class FactoryRuntime:
             own, project = await asyncio.to_thread(
                 preflight, self, conversation, target if isinstance(target, str) else ""
             )
-            if own.id not in (factory_settings(project.config).get("board_readers") or []):
+            reading = params["name"] == "project_board_read"
+            if reading and own.id not in (
+                factory_settings(project.config).get("board_readers") or []
+            ):
                 return "Project not found"
-            await asyncio.to_thread(
-                project_access, self, project.id, (actor or {}).get("run_as") or None
-            )
+            if not reading:
+                from omnigent.factory.intake import authorize_person
+
+                try:
+                    await asyncio.to_thread(
+                        authorize_person,
+                        self,
+                        conversation,
+                        own,
+                        project,
+                        actor,
+                    )
+                except OmnigentError as exc:
+                    if exc.code == ErrorCode.FORBIDDEN:
+                        return exc.message
+                    raise
+            else:
+                await asyncio.to_thread(
+                    project_access,
+                    self,
+                    project.id,
+                    (actor or {}).get("run_as") or None,
+                )
         except OmnigentError as exc:
             if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
                 return "Project not found"
