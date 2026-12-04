@@ -12,12 +12,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from omnigent.runner.routing import routing_host_session
-from omnigent.stores.conversation_store import (
-    FORK_SOURCE_LABEL_KEY,
-    SIDE_CHAT_LABEL_KEY,
-    SIDE_CHAT_SOURCE_LABEL_KEY,
-)
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -39,9 +35,6 @@ FORK_ENVIRONMENT_INSTRUCTIONS = (
     "investigating why it is missing."
 )
 
-#: The source's labels routing reads; host and workspace are conversation columns.
-_ROUTING_LABEL_KEYS = (SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
-
 
 def _workspace_key(workspace: str | None) -> str | None:
     """Compare workspace paths without a trailing separator; ``None`` when unknown."""
@@ -57,7 +50,7 @@ def _environment(
 
     A side chat has no host or workspace of its own; it uses its source's.
     """
-    owner = routing_host_session(conversation, conversation_store)
+    owner = routing_host_session(conversation, conversation_store, label_keys=ROUTING_LABEL_KEYS)
     host_id = owner.host_id if owner is not None else None
     workspace = conversation.workspace or (owner.workspace if owner is not None else None)
     return host_id, _workspace_key(workspace)
@@ -81,7 +74,7 @@ def fork_runs_in_new_environment(
     fork_host, fork_workspace = _environment(fork, conversation_store)
     if fork_host is None:
         return False
-    source = conversation_store.get_conversation(source_id, label_keys=_ROUTING_LABEL_KEYS)
+    source = conversation_store.get_conversation(source_id, label_keys=ROUTING_LABEL_KEYS)
     if source is None:
         return False
     source_host, source_workspace = _environment(source, conversation_store)

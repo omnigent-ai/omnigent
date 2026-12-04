@@ -141,8 +141,8 @@ def test_a_side_chat_source_uses_its_host_session_s_environment(
     provider = ForkEnvironmentInstructionsProvider(store)
 
     assert provider.current_instructions(fork) == (FORK_ENVIRONMENT_INSTRUCTIONS if told else None)
-    # The source lookup loads only the routing labels, never all of the source's labels.
-    assert store.label_keys[0] == (SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+    # The source and its host session are read, each with only the routing labels.
+    assert store.label_keys == [(SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)] * 2
 
 
 def test_a_fork_whose_source_is_gone_is_not_told(db_uri: str) -> None:
