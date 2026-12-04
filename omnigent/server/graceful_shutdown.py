@@ -52,7 +52,8 @@ class ShutdownSignalingServer(uvicorn.server.Server):
 
     An optional :class:`~omnigent.server.https_listener.HttpsListener` serves the
     same app over HTTPS/HTTP-2. It starts once uvicorn's lifespan startup has
-    finished and stops after SSE streams drain, before uvicorn's own shutdown.
+    finished. On shutdown both ports stop accepting, then HTTPS drains before
+    uvicorn's own drain and lifespan shutdown, sharing one graceful window.
     """
 
     def __init__(
@@ -107,11 +108,36 @@ class ShutdownSignalingServer(uvicorn.server.Server):
             and self._https_task is not None
             and not self._https_failure_logged
         ):
-            try:
-                await self._https_listener.wait_stopped(self._https_task)
-            except Exception:
-                logger.exception("HTTPS listener failed during shutdown")
+            await self._drain_https(self._https_listener, self._https_task, sockets)
         await super().shutdown(sockets)
+
+    async def _drain_https(
+        self,
+        listener: HttpsListener,
+        task: asyncio.Task[None],
+        sockets: list[socket.socket] | None,
+    ) -> None:
+        """Drain HTTPS with the plain port already closed, inside one shared window.
+
+        The lifespan shutdown at the end of uvicorn's own shutdown must outlive
+        HTTPS requests, so the drains run in sequence and uvicorn gets only the
+        time the HTTPS drain left over.
+        """
+        import asyncio
+
+        for plain_server in self.servers:
+            plain_server.close()
+        for sock in sockets or []:
+            sock.close()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            await listener.wait_stopped(task)
+        except Exception:
+            logger.exception("HTTPS listener failed during shutdown")
+        window = self.config.timeout_graceful_shutdown
+        if window is not None:
+            self.config.timeout_graceful_shutdown = max(0, int(window - (loop.time() - started)))
 
 
 def serve(config: uvicorn.Config) -> None:

@@ -121,6 +121,7 @@ def test_a_crashed_https_listener_is_logged_once(
     monkeypatch.setattr(uvicorn.server.Server, "shutdown", _base_shutdown)
     listener = _CrashedListener()
     server = ShutdownSignalingServer(uvicorn.Config(_dummy_app), https_listener=listener)  # type: ignore[arg-type]
+    server.servers = []
     server.should_exit = crashed_after_exit
 
     async def _crash() -> None:
@@ -137,3 +138,56 @@ def test_a_crashed_https_listener_is_logged_once(
     assert listener.waited is crashed_after_exit
     failures = [record for record in caplog.records if record.exc_info is not None]
     assert [str(record.exc_info[1]) for record in failures] == ["listener socket closed"]
+
+
+class _DrainingListener:
+    """Stands in for an HTTPS listener whose open requests take a moment to drain."""
+
+    def __init__(self, plain_listener: _PlainListener) -> None:
+        self._plain_listener = plain_listener
+        self.plain_closed_during_drain: bool | None = None
+
+    def request_stop(self) -> None:
+        pass
+
+    async def wait_stopped(self, task: asyncio.Task[None]) -> None:
+        self.plain_closed_during_drain = self._plain_listener.closed
+        await asyncio.sleep(0.2)
+        await task
+
+
+class _PlainListener:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_https_drain_closes_the_plain_port_and_shares_the_graceful_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While HTTPS drains, the plain port takes no new connections, and uvicorn's
+    own drain gets only what is left of the one graceful window."""
+    uvicorn_windows: list[float | None] = []
+
+    async def _base_shutdown(self: uvicorn.server.Server, sockets: object = None) -> None:
+        uvicorn_windows.append(self.config.timeout_graceful_shutdown)
+
+    monkeypatch.setattr(uvicorn.server.Server, "shutdown", _base_shutdown)
+    plain_listener = _PlainListener()
+    listener = _DrainingListener(plain_listener)
+    server = ShutdownSignalingServer(
+        uvicorn.Config(_dummy_app, timeout_graceful_shutdown=5),
+        https_listener=listener,  # type: ignore[arg-type]
+    )
+    server.servers = [plain_listener]  # type: ignore[list-item]
+
+    async def _run() -> None:
+        server._https_task = asyncio.create_task(asyncio.sleep(0))
+        await server.shutdown()
+
+    asyncio.run(_run())
+
+    assert listener.plain_closed_during_drain is True
+    assert uvicorn_windows == [4]
