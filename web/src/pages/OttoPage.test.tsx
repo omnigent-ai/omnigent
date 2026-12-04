@@ -1,0 +1,298 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import type { ConversationItem } from "@/lib/conversationItems";
+import {
+  type NeedsYouItem,
+  type OttoStatus,
+  getOttoStatus,
+  listNeedsYou,
+  listOttoItems,
+  sendToOtto,
+  snoozeNeedsYou,
+} from "@/otto/ottoApi";
+import { renderWithOtto } from "@/otto/testUtils";
+import { OttoPage } from "./OttoPage";
+import type * as OttoApiModule from "@/otto/ottoApi";
+
+vi.mock("@/otto/ottoApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof OttoApiModule>()),
+  getOttoStatus: vi.fn(),
+  listNeedsYou: vi.fn(),
+  listOttoItems: vi.fn(),
+  sendToOtto: vi.fn(),
+  snoozeNeedsYou: vi.fn(),
+}));
+vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn(() => false) }));
+
+function status(overrides: Partial<OttoStatus> = {}): OttoStatus {
+  return {
+    sessionId: "otto-1",
+    state: "ready",
+    offlineReason: null,
+    needsYouCount: 0,
+    unread: false,
+    firstRun: false,
+    ...overrides,
+  };
+}
+
+function needsYou(id: string, overrides: Partial<NeedsYouItem> = {}): NeedsYouItem {
+  return {
+    id,
+    kind: "decision",
+    title: `Choose ${id}`,
+    where: "web-app · T-14",
+    waitingSinceMs: Date.now() - 60 * 60 * 1000,
+    why: "The Platform Engineer is blocked until you pick.",
+    href: `/tickets/${id}`,
+    ...overrides,
+  };
+}
+
+const text = (role: "user" | "assistant", value: string, extra = {}) =>
+  ({
+    id: `${role}-${value}`,
+    type: "message",
+    response_id: "r",
+    status: "completed",
+    role,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text: value }],
+    ...extra,
+  }) as ConversationItem;
+
+const tool = (name: string, args: unknown) =>
+  ({
+    id: `${name}-${JSON.stringify(args)}`,
+    type: "function_call",
+    response_id: "r",
+    status: "completed",
+    name,
+    arguments: JSON.stringify(args),
+    call_id: `call-${name}`,
+  }) as ConversationItem;
+
+beforeEach(() => {
+  vi.mocked(getOttoStatus).mockResolvedValue(status());
+  vi.mocked(listNeedsYou).mockResolvedValue([]);
+  vi.mocked(listOttoItems).mockResolvedValue([]);
+  vi.mocked(sendToOtto).mockResolvedValue();
+  vi.mocked(snoozeNeedsYou).mockResolvedValue();
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(useIsMobileViewport).mockReturnValue(false);
+});
+
+describe("Otto's first run", () => {
+  it("greets the person with chips and only the message box, no setup form", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ firstRun: true, needsYouCount: 2 }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    const greeting = await screen.findByTestId("otto-greeting");
+    expect(greeting).toHaveTextContent("Hi, I'm Otto.");
+    expect(greeting).toHaveTextContent("2 things do right now, in Needs you.");
+    expect(screen.getAllByRole("textbox")).toEqual([screen.getByLabelText("Message Otto")]);
+
+    fireEvent.click(within(greeting).getByRole("button", { name: "What I can and can't do" }));
+    expect(greeting).toHaveTextContent("I never approve or sign off for you");
+
+    fireEvent.click(within(greeting).getByRole("button", { name: "Start a project" }));
+    expect(screen.getByLabelText("Message Otto")).toHaveValue("Start a project for ");
+
+    fireEvent.click(within(greeting).getByRole("button", { name: "What needs me?" }));
+    await waitFor(() =>
+      expect(sendToOtto).toHaveBeenCalledWith("What needs me?", expect.anything()),
+    );
+  });
+
+  it("says it's getting ready while its session starts", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ firstRun: true, state: "starting" }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    expect(await screen.findByText("Getting ready…")).toBeInTheDocument();
+    expect(screen.getByLabelText("Message Otto")).toBeEnabled();
+  });
+});
+
+describe("Otto's chat", () => {
+  it("shows only what Otto tells the person from a background turn, with receipts and one status line", async () => {
+    vi.mocked(listOttoItems).mockResolvedValue([
+      text("user", "Ask the Lead to start the build."),
+      tool("assistant_project_read", { project: "web-app" }),
+      tool("assistant_send", { to: "web-app Lead", text: "Please start." }),
+      text("assistant", "Done. I've asked the web-app Lead."),
+      text("user", "You have new mail.", { is_meta: true }),
+      tool("assistant_mail", {}),
+      text("assistant", "Raw note: the Lead wants a confirmation."),
+      tool("tell_person", {
+        text: "The Lead replied: the build is queued.",
+        refs: [{ direction: "from", label: "web-app Lead" }],
+      }),
+    ]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    expect(await screen.findByText("The Lead replied: the build is queued.")).toBeInTheDocument();
+    expect(screen.getByText("Ask the Lead to start the build.")).toBeInTheDocument();
+    expect(screen.queryByText(/Raw note/)).toBeNull();
+    expect(screen.queryByText("You have new mail.")).toBeNull();
+    expect(screen.getAllByTestId("otto-receipt").map((node) => node.textContent)).toEqual([
+      "↳ Sent to web-app Lead",
+      "↳ From web-app Lead",
+    ]);
+
+    const statusLine = screen.getByRole("button", { name: /Read web-app and 1 more/ });
+    expect(statusLine).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(statusLine);
+    expect(screen.getByText("Messaged web-app Lead")).toBeInTheDocument();
+  });
+
+  it("renders an ask-first card with in-app links", async () => {
+    vi.mocked(listOttoItems).mockResolvedValue([
+      text("user", "Start a project for the docs."),
+      tool("assistant_propose", {
+        kind: "ask_first",
+        title: "Create project",
+        fields: [{ label: "Name", value: "docs-refresh" }],
+        actions: [{ label: "Review and create", href: "/c/otto-1" }],
+      }),
+    ]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const card = await screen.findByRole("region", { name: "Create project" });
+    expect(card).toHaveTextContent("Nothing happens until you confirm.");
+    expect(card).toHaveTextContent("docs-refresh");
+    expect(within(card).getByRole("link", { name: "Review and create" })).toHaveAttribute(
+      "href",
+      "/c/otto-1",
+    );
+  });
+
+  it("keeps a chip's text in the box when sending fails", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ firstRun: true }));
+    vi.mocked(sendToOtto).mockRejectedValue(new Error("offline"));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    fireEvent.click(await screen.findByRole("button", { name: "What needs me?" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your message wasn't sent.");
+    expect(screen.getByLabelText("Message Otto")).toHaveValue("What needs me?");
+  });
+
+  it("sends with Enter and clears the box", async () => {
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const box = await screen.findByLabelText("Message Otto");
+    fireEvent.change(box, { target: { value: "Remind me Friday" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() =>
+      expect(sendToOtto).toHaveBeenCalledWith("Remind me Friday", expect.anything()),
+    );
+    await waitFor(() => expect(box).toHaveValue(""));
+  });
+});
+
+describe("announcements", () => {
+  it("reads out a new message from Otto, but not the old ones when the page opens", async () => {
+    vi.mocked(listOttoItems)
+      .mockResolvedValueOnce([text("user", "Hi"), text("assistant", "Hello.")])
+      .mockResolvedValue([
+        text("user", "Hi"),
+        text("assistant", "Hello."),
+        text("user", "What needs me?"),
+        text("assistant", "Two things."),
+      ]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    await screen.findByText("Hello.");
+    expect(screen.getByTestId("otto-announcer")).toBeEmptyDOMElement();
+
+    const box = screen.getByLabelText("Message Otto");
+    fireEvent.change(box, { target: { value: "What needs me?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() =>
+      expect(screen.getByTestId("otto-announcer")).toHaveTextContent("Two things."),
+    );
+  });
+});
+
+describe("Needs you", () => {
+  it("lists what needs the person with links straight to each item", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ needsYouCount: 1 }));
+    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    const panel = await screen.findByRole("complementary", { name: "Needs you" });
+    const item = await within(panel).findByRole("listitem", { name: "Choose T-14" });
+    expect(item).toHaveTextContent("web-app · T-14 · 1h");
+    expect(item).toHaveTextContent("The Platform Engineer is blocked until you pick.");
+    expect(within(item).getByRole("link", { name: "Answer" })).toHaveAttribute(
+      "href",
+      "/tickets/T-14",
+    );
+  });
+
+  it("snoozes an item for an hour", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const item = await screen.findByRole("listitem", { name: "Choose T-14" });
+    await user.click(within(item).getByRole("button", { name: "Not now" }));
+    await user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
+    await waitFor(() => expect(snoozeNeedsYou).toHaveBeenCalledWith("T-14", expect.any(Date)));
+  });
+
+  it("shows seven items and offers the rest", async () => {
+    vi.mocked(listNeedsYou).mockResolvedValue(
+      Array.from({ length: 10 }, (_, index) => needsYou(`T-${index}`)),
+    );
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const more = await screen.findByRole("button", { name: "+3 more" });
+    expect(screen.getAllByTestId("needs-you-item")).toHaveLength(7);
+    fireEvent.click(more);
+    expect(screen.getAllByTestId("needs-you-item")).toHaveLength(10);
+  });
+
+  it("says when nothing needs the person", async () => {
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    expect(await screen.findByText("Nothing needs you right now.")).toBeInTheDocument();
+  });
+
+  it("opens as a bottom sheet from a pill on a phone", async () => {
+    vi.mocked(useIsMobileViewport).mockReturnValue(true);
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ needsYouCount: 1 }));
+    vi.mocked(listNeedsYou).mockResolvedValue([needsYou("T-14")]);
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    expect(screen.queryByRole("complementary", { name: "Needs you" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "1 needs you" }));
+    const sheet = await screen.findByRole("dialog", { name: "Needs you" });
+    expect(await within(sheet).findByRole("listitem", { name: "Choose T-14" })).toBeInTheDocument();
+  });
+});
+
+describe("Otto's states", () => {
+  it("shows an offline banner and keeps the box usable", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ state: "offline" }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const banner = await screen.findByTestId("otto-offline");
+    expect(banner).toHaveTextContent("Otto can't reach its computer.");
+    expect(within(banner).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Message Otto")).toBeEnabled();
+  });
+
+  it("offers a retry when Otto can't load", async () => {
+    vi.mocked(getOttoStatus).mockRejectedValueOnce(new Error("500"));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Otto couldn't load.");
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("otto-page")).toBeInTheDocument();
+  });
+
+  it("offers a retry when Needs you can't load", async () => {
+    vi.mocked(listNeedsYou).mockRejectedValueOnce(new Error("500"));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const panel = await screen.findByRole("complementary", { name: "Needs you" });
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Couldn't load what needs you.",
+    );
+  });
+});

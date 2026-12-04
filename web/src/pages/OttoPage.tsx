@@ -1,0 +1,187 @@
+// /otto: the person's chat with Otto beside Needs you, the short list of what they
+// have to act on. On a phone, Needs you opens as a bottom sheet from a pill above the
+// composer.
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronUpIcon } from "lucide-react";
+
+import { OttoIcon } from "@/components/icons/OttoIcon";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { cn } from "@/lib/utils";
+import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
+import { OttoChatEntries, OttoComposer, OttoGreeting } from "@/otto/OttoChatView";
+import { useOttoItems, useOttoStatus, useSendToOtto } from "@/otto/ottoQueries";
+import { toOttoChatEntries } from "@/otto/ottoChat";
+
+export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
+
+function needsYouPillLabel(count: number): string {
+  return count === 0 ? "Nothing needs you" : count === 1 ? "1 needs you" : `${count} need you`;
+}
+
+function OfflineBanner({ reason, onRetry }: { reason: string | null; onRetry: () => void }) {
+  return (
+    <div
+      role="status"
+      className="mx-4 flex flex-wrap items-center gap-2 rounded-xl bg-status-yellow/12 px-3 py-2 text-sm md:mx-6"
+      data-testid="otto-offline"
+    >
+      <span className="font-medium">{OTTO_OFFLINE_TITLE}</span>
+      <span className="text-muted-foreground">
+        {reason ?? "Needs you still works, and I'll read your messages when I'm back."}
+      </span>
+      <Button size="xs" variant="outline" className="ml-auto" onClick={onRetry}>
+        Retry
+      </Button>
+    </div>
+  );
+}
+
+/** Text for the polite live region: Otto's newest message, only when it arrives after the
+ * conversation first loaded, so opening the page doesn't read out old messages. */
+function useNewestOttoAnnouncement(
+  entries: ReturnType<typeof toOttoChatEntries>,
+  loaded: boolean,
+): string {
+  const newest = [...entries].reverse().find((entry) => entry.kind === "otto");
+  const firstSeen = useRef<string | null | undefined>(undefined);
+  if (!loaded) return "";
+  if (firstSeen.current === undefined) firstSeen.current = newest?.id ?? null;
+  if (!newest || newest.kind !== "otto" || newest.id === firstSeen.current) return "";
+  return newest.text;
+}
+
+export function OttoPage() {
+  const status = useOttoStatus();
+  const sessionId = status.data?.sessionId ?? null;
+  const items = useOttoItems(sessionId);
+  const send = useSendToOtto(sessionId);
+  const isMobile = useIsMobileViewport();
+  const [draft, setDraft] = useState("");
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const entries = useMemo(() => toOttoChatEntries(items.data ?? []), [items.data]);
+  const announcement = useNewestOttoAnnouncement(entries, items.isSuccess);
+
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }, [entries.length]);
+
+  const sendText = (text: string) => {
+    send.mutate(text, {
+      onSuccess: () => setDraft(""),
+      // A starter chip sends without the box, so a failed send puts its text there.
+      onError: () => setDraft((current) => current || text),
+    });
+  };
+  const startDraft = (text: string) => {
+    setDraft(text);
+    inputRef.current?.focus();
+  };
+
+  if (status.isPending) {
+    return (
+      <div className="flex h-full items-center justify-center gap-2 text-ui text-muted-foreground">
+        <OttoIcon className="otto-working size-6" aria-hidden />
+        <span aria-busy="true">Loading Otto…</span>
+      </div>
+    );
+  }
+  if (status.isError) {
+    return (
+      <div role="alert" className="flex h-full flex-col items-center justify-center gap-2 text-ui">
+        <OttoIcon className="size-8" aria-hidden />
+        <span>Otto couldn't load.</span>
+        <Button size="sm" variant="outline" onClick={() => void status.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+
+  const { state, needsYouCount, firstRun, offlineReason } = status.data;
+  const working = state === "working" || state === "starting";
+  const showGreeting = firstRun && entries.length === 0;
+
+  return (
+    <div className="flex h-full min-h-0" data-testid="otto-page">
+      <section aria-label="Chat with Otto" className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center gap-2 px-4 pt-4 pb-2 md:px-6">
+          <OttoIcon className={cn("size-6", working && "otto-working")} aria-hidden />
+          <h1 className="text-2xl font-normal">Otto</h1>
+        </header>
+        {state === "offline" && (
+          <OfflineBanner reason={offlineReason} onRetry={() => void status.refetch()} />
+        )}
+        <div
+          ref={scrollRef}
+          className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3 md:px-6"
+          data-testid="otto-chat"
+        >
+          {showGreeting && (
+            <OttoGreeting
+              needsYouCount={needsYouCount}
+              starting={state === "starting"}
+              onSend={sendText}
+              onDraft={startDraft}
+            />
+          )}
+          {items.isError && (
+            <div role="alert" className="flex items-center gap-2 text-sm">
+              Couldn't load your conversation.
+              <Button size="xs" variant="outline" onClick={() => void items.refetch()}>
+                Try again
+              </Button>
+            </div>
+          )}
+          <OttoChatEntries entries={entries} />
+          {send.isError && (
+            <p role="alert" className="text-sm text-destructive">
+              Your message wasn't sent. It's still in the box below, so you can try again.
+            </p>
+          )}
+        </div>
+        <div aria-live="polite" className="sr-only" data-testid="otto-announcer">
+          {announcement}
+        </div>
+        <div className="flex flex-col gap-2 px-4 pb-4 md:px-6">
+          {isMobile && (
+            <Button
+              variant="outline"
+              className="justify-between"
+              onClick={() => setSheetOpen(true)}
+              data-testid="needs-you-pill"
+            >
+              {needsYouPillLabel(needsYouCount)}
+              <ChevronUpIcon aria-hidden className="size-4" />
+            </Button>
+          )}
+          <OttoComposer
+            value={draft}
+            onChange={setDraft}
+            onSend={sendText}
+            sending={send.isPending}
+            inputRef={inputRef}
+          />
+        </div>
+      </section>
+      {isMobile ? (
+        <Dialog open={sheetOpen} onOpenChange={setSheetOpen}>
+          <DialogContent
+            className="top-auto bottom-0 left-0 max-h-[80vh] max-w-none translate-x-0 translate-y-0 overflow-y-auto rounded-t-[30px] rounded-b-none px-2 sm:max-w-none"
+            data-testid="needs-you-sheet"
+            aria-describedby={undefined}
+          >
+            <DialogTitle className="px-3">Needs you</DialogTitle>
+            <NeedsYouList />
+          </DialogContent>
+        </Dialog>
+      ) : (
+        <NeedsYouPanel count={needsYouCount} />
+      )}
+    </div>
+  );
+}
