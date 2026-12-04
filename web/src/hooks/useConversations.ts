@@ -37,6 +37,7 @@ import {
   filtersFromConversationQueryKey,
   findCachedListRow,
   lastIdAfterFiltering,
+  LIST_ROW_QUERY_ROOTS,
   insertNewRowsIntoPages,
   markRecentlyCreated,
   mergeItemsIntoPages,
@@ -2003,6 +2004,24 @@ function findCachedConversationRow(queryClient: QueryClient, id: string): Conver
   );
 }
 
+/** Cached list rows of `row`'s family; filing the representative files every member. */
+function cachedFamilyRows(queryClient: QueryClient, row: Conversation): Conversation[] {
+  const familyId = row.family?.id;
+  if (familyId === undefined) return [row];
+  const members = new Map([[row.id, row]]);
+  for (const root of LIST_ROW_QUERY_ROOTS) {
+    for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+    })) {
+      for (const member of data?.pages.flatMap((page) => page.data) ?? []) {
+        if (member.family?.id === familyId && !members.has(member.id))
+          members.set(member.id, member);
+      }
+    }
+  }
+  return [...members.values()];
+}
+
 function cachedSessionRow(queryClient: QueryClient, id: string): Conversation | undefined {
   const session = queryClient.getQueryData<Session>(["session", id]);
   return session ? conversationRowFromSession(session) : undefined;
@@ -2759,7 +2778,8 @@ export function useMoveToNest() {
  * over the network inside the mutation) overlays the legacy label instead,
  * which the sidebar dual-reads into the same folder. Only a name absent from
  * the cache (a brand-new project) skips the overlay and regroups on the
- * reconcile below — there is no folder to regroup into yet.
+ * reconcile below — there is no folder to regroup into yet. The server files
+ * a whole family with its representative, so every cached member is overlaid.
  *
  * `onSuccess` still invalidates: membership pagination, project counts, and
  * ordering are server-owned, and those refetches start after the PATCH commits
@@ -2869,7 +2889,8 @@ export function useMoveToProject() {
         queryClient.cancelQueries({ queryKey: ["project-sessions"] }),
       ]);
       const row = findCachedConversationRow(queryClient, id);
-      if (!row || row.family) return undefined;
+      if (!row) return undefined;
+      const members = cachedFamilyRows(queryClient, row);
       // Wholesale snapshots for rollback: the overlay also drops the row from
       // other folders' pages, which a field-level revert couldn't restore.
       const previous = {
@@ -2879,36 +2900,43 @@ export function useMoveToProject() {
         projectSessions: queryClient.getQueriesData<ConversationsInfiniteData>({
           queryKey: ["project-sessions"],
         }),
-        backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]),
+        backfills: new Map(
+          members.map((member) => [
+            member.id,
+            queryClient.getQueryData<Conversation | null>(["conversation-backfill", member.id]),
+          ]),
+        ),
       };
-      const baseLabels = Object.fromEntries(
-        Object.entries(row.labels).filter(([labelKey]) => labelKey !== PROJECT_LABEL_KEY),
-      );
       // A label-only folder has no first-class id to overlay yet, so its
       // membership is written through the legacy label — the sidebar
       // dual-reads it into the same folder the eventual PATCH files into.
-      const labels =
-        target !== null && target.id === null
-          ? { ...baseLabels, [PROJECT_LABEL_KEY]: project }
-          : baseLabels;
-      overlayMembership(row, target?.id ?? null, labels, project === "" ? null : project);
+      const projectLabel = target !== null && target.id === null ? project : undefined;
       const move: MoveTombstone = {
         project: project === "" ? null : project,
         projectId: target?.id ?? null,
-        projectLabel: labels[PROJECT_LABEL_KEY],
+        projectLabel,
       };
-      markSessionMoving(id, move);
+      for (const member of members) {
+        const labels = Object.fromEntries(
+          Object.entries(member.labels).filter(([labelKey]) => labelKey !== PROJECT_LABEL_KEY),
+        );
+        if (projectLabel !== undefined) labels[PROJECT_LABEL_KEY] = projectLabel;
+        overlayMembership(member, move.projectId, labels, move.project);
+        markSessionMoving(member.id, move);
+      }
       return { ...previous, move };
     },
-    onError: (_err, { id }, previous) => {
+    onError: (_err, _variables, previous) => {
       if (previous === undefined) return;
-      unmarkSessionMoving(id, previous.move);
+      for (const memberId of previous.backfills.keys())
+        unmarkSessionMoving(memberId, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
         if (data !== undefined) queryClient.setQueryData(key, data);
       }
-      restoreOpenSessionRow(queryClient, id, previous.backfill);
+      for (const [memberId, backfill] of previous.backfills)
+        restoreOpenSessionRow(queryClient, memberId, backfill);
     },
-    onSuccess: (updated, { id, project }, previous) => {
+    onSuccess: (updated, { project }, previous) => {
       markConversationSeen(updated.id, updated.updated_at);
       // Filing can promote a label-only folder to first-class inside the
       // mutation. Seed the confirmed id into the cached projects list before
@@ -2933,7 +2961,9 @@ export function useMoveToProject() {
         // Moving into/out of a project changes both folders' paginated lists.
         queryClient.invalidateQueries({ queryKey: ["project-sessions"] }),
       ]).finally(() => {
-        if (previous !== undefined) unmarkSessionMoving(id, previous.move);
+        if (previous === undefined) return;
+        for (const memberId of previous.backfills.keys())
+          unmarkSessionMoving(memberId, previous.move);
       });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       // Moving an archived session relabels which project owns it, shifting the

@@ -9,17 +9,27 @@ skips the overlay, so until the on-demand project creation + PATCH round
 trip lands the row is unpinned with no project — and visibly regroups into
 the flat "Sessions" (My sessions) section before settling in the folder.
 
-Both tests detect the transit with an in-page MutationObserver +
+A row dragged from Sessions into a project must likewise never render in
+both sections while the post-drop list refetches land at different times.
+
+The tests detect transits with an in-page MutationObserver +
 requestAnimationFrame tracer recording which sidebar section holds the
 row's link at every DOM change / rendered frame.
 """
 
 from __future__ import annotations
 
+import contextlib
+import re
 import uuid
+from collections.abc import Callable
 
 import httpx
-from playwright.sync_api import Locator, Page, expect
+import pytest
+from playwright.sync_api import Error, Locator, Page, Route, expect
+
+from tests.e2e_ui.sessions._sidebar_helpers import patch_session
+from tests.e2e_ui.sessions.test_sidebar_projects import _create_project
 
 # Records, for the given session link, the set of sidebar sections containing
 # it on every DOM mutation and every rendered frame. Consecutive identical
@@ -119,11 +129,11 @@ def _reveal_project_folder(page: Page, project_name: str) -> Locator:
     return folder_header
 
 
-def _drag_pinned_row_onto_folder(
-    page: Page, session_id: str, link_in_pinned: Locator, folder_header: Locator
+def _drag_row_onto_folder(
+    page: Page, session_id: str, row_link: Locator, folder_header: Locator
 ) -> None:
-    """Drag the pinned row onto the folder and wait for the filing PATCH."""
-    source_box = link_in_pinned.bounding_box()
+    """Drag the row onto the folder and wait for the filing PATCH."""
+    source_box = row_link.bounding_box()
     target_box = folder_header.bounding_box()
     assert source_box and target_box
     x = source_box["x"] + source_box["width"] / 2
@@ -198,7 +208,7 @@ def test_pinned_session_drag_to_label_only_project_never_passes_through_sessions
             _SECTION_TRACE_SCRIPT,
             {"href": f"/c/{session_a}", "projectName": project_name},
         )
-        _drag_pinned_row_onto_folder(page, session_a, link_in_pinned, folder_header)
+        _drag_row_onto_folder(page, session_a, link_in_pinned, folder_header)
         _assert_settled_without_sessions_transit(page, session_a, project_name)
     finally:
         # Filing promotes the label-only folder to a first-class project row;
@@ -244,7 +254,84 @@ def test_pinned_session_drag_to_first_class_project_never_passes_through_session
             _SECTION_TRACE_SCRIPT,
             {"href": f"/c/{session_id}", "projectName": project_name},
         )
-        _drag_pinned_row_onto_folder(page, session_id, link_in_pinned, folder_header)
+        _drag_row_onto_folder(page, session_id, link_in_pinned, folder_header)
         _assert_settled_without_sessions_transit(page, session_id, project_name)
     finally:
         httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
+
+
+_SESSION_LIST_READS = re.compile(r"/v1/sessions\?")
+
+
+def _hold_flat_list_reads(page: Page) -> tuple[list[Route], Callable[[Route], None]]:
+    """Hold flat-list ``GET /v1/sessions`` reads; project-folder reads pass through."""
+    held: list[Route] = []
+
+    def _hold(route: Route) -> None:
+        if route.request.method == "GET" and "project=" not in route.request.url:
+            held.append(route)
+            return
+        route.continue_()
+
+    page.route(_SESSION_LIST_READS, _hold)
+    return held, _hold
+
+
+def _release_flat_list_reads(
+    page: Page, held: list[Route], handler: Callable[[Route], None]
+) -> None:
+    page.unroute(_SESSION_LIST_READS, handler)
+    for route in held:
+        # The SPA may have aborted this read while it was held.
+        with contextlib.suppress(Error):
+            route.continue_()
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone", "nested_family"])
+def test_session_drag_to_new_project_never_shows_in_both_sections(
+    page: Page,
+    seeded_session_pair: tuple[str, str, str],
+    nested: bool,
+) -> None:
+    """A row dropped on a newly created project leaves Sessions as it enters the folder.
+
+    Holding the flat-list refetch for a few seconds stands in for a slow server
+    whose larger list response lands after the folder's own page.
+    """
+    base_url, session_id, nested_id = seeded_session_pair
+    patch_session(base_url, session_id, title=f"e2e-drag-move-{uuid.uuid4().hex[:8]}")
+    if nested:
+        patch_session(base_url, nested_id, nest_source_id=session_id)
+    project_name = f"Proj-{uuid.uuid4().hex[:6]}"
+    href = f"/c/{session_id}"
+
+    try:
+        page.goto(f"{base_url}{href}")
+        link_in_sessions = _section(page, "Sessions").locator(f'a[href="{href}"]')
+        expect(link_in_sessions).to_be_visible()
+        _create_project(page, project_name)
+        folder_header = _reveal_project_folder(page, project_name)
+        page.evaluate(_SECTION_TRACE_SCRIPT, {"href": href, "projectName": project_name})
+
+        held, handler = _hold_flat_list_reads(page)
+        _drag_row_onto_folder(page, session_id, link_in_sessions, folder_header)
+        page.wait_for_timeout(3000)
+        _release_flat_list_reads(page, held, handler)
+
+        expect(_section(page, project_name).locator(f'a[href="{href}"]')).to_be_visible()
+        expect(link_in_sessions).to_have_count(0)
+        page.wait_for_timeout(1500)
+        result = page.evaluate(_STOP_TRACE_SCRIPT)
+        both = [
+            entry
+            for entry in result["trace"]
+            if {"Project", "Sessions"} <= set(entry["state"].split("+"))
+        ]
+        assert not both, (
+            "dropped session rendered in both Sessions and the project; "
+            f"section trace: {result['trace']}"
+        )
+    finally:
+        for project in httpx.get(f"{base_url}/v1/projects", timeout=10.0).json()["data"]:
+            if project["name"] == project_name:
+                httpx.delete(f"{base_url}/v1/projects/{project['id']}", timeout=10.0)
