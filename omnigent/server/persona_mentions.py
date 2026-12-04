@@ -180,6 +180,18 @@ class PersonaMentionTargets:
     open: Callable[[Any, Project, Mention], Awaitable[str | None]]
     # The owner and shared members' sign-in IDs; empty where nothing is shared.
     people: Callable[[Project], Awaitable[list[str]]] | None = None
+    # The project and its personas from the project's kept team copy, read together.
+    team: Callable[[str, str | None], Awaitable[tuple[Project, list[Mention]]]] | None = None
+
+
+async def project_team(
+    targets: PersonaMentionTargets, project_id: str, user_id: str | None
+) -> tuple[Project, list[Mention]]:
+    """The project as *user_id* sees it, and its personas."""
+    if targets.team is not None:
+        return await targets.team(project_id, user_id)
+    project = await targets.project(project_id, user_id)
+    return project, await targets.personas(project)
 
 
 def mention_stable_id(event_id: str, persona_id: str) -> str:

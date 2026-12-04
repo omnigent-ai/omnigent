@@ -13,6 +13,7 @@ from omnigent.runner.identity import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature
 from omnigent.server.schemas import SessionStartupInput
+from omnigent.server.session_reads import SessionReader
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
@@ -38,7 +39,7 @@ def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionS
 def require_owned_session(
     identifier: str,
     user_id: str,
-    conversations: ConversationStore,
+    conversations: SessionReader,
     permissions: PermissionStore,
     *,
     private: bool = False,
@@ -81,7 +82,7 @@ def require_owned_session(
 def require_private_bound_source(
     request: Request,
     user_id: str,
-    conversations: ConversationStore,
+    conversations: SessionReader,
     permissions: PermissionStore,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
@@ -91,7 +92,7 @@ def require_private_bound_source(
 def require_bound_source(
     request: Request,
     user_id: str,
-    conversations: ConversationStore,
+    conversations: SessionReader,
     permissions: PermissionStore,
     *,
     private: bool,
@@ -160,7 +161,7 @@ def require_archive_outside_source_lineage(
 def require_named_source_private(
     request: Request,
     user_id: str | None,
-    conversations: ConversationStore,
+    conversations: SessionReader,
     permissions: PermissionStore | None,
 ) -> None:
     """

@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
@@ -74,6 +75,7 @@ from omnigent.server.persona_mentions import (
     find_mentions,
     outside_code,
     person_aliases,
+    project_team,
     split_mentions,
 )
 from omnigent.server.project_kpis import (
@@ -111,6 +113,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     request_from_agent,
 )
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.session_reads import SessionReader, request_session_reads
 from omnigent.server.single_flight import AsyncSharedBuilds
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_responder import assignee_name
@@ -694,6 +697,13 @@ def create_project_tickets_router(
         ],
     )
 
+    def _require_private_source(
+        request: Request, user_id: str | None, reads: SessionReader
+    ) -> None:
+        """The private-source check, its session and grant reads on one connection."""
+        with shared_read_scope():
+            require_named_source_private(request, user_id, reads, permissions)
+
     async def actor(
         request: Request, project_id: str, coordination: str | None = None
     ) -> TicketActor:
@@ -712,9 +722,9 @@ def create_project_tickets_router(
                 conversations=conversations,
                 projects=projects,
             )
-        await asyncio.to_thread(
-            require_named_source_private, request, user_id, conversations, permissions
-        )
+        # The request's guards share one read of the calling session.
+        reads = request_session_reads(request, conversations)
+        await asyncio.to_thread(_require_private_source, request, user_id, reads)
         try:
             source_id = uuid_to_bytes(raw_source).hex()
             project = uuid_to_bytes(project_id).hex()
@@ -722,7 +732,7 @@ def create_project_tickets_router(
             raise OmnigentError(
                 "Invalid calling session or project", code=ErrorCode.FORBIDDEN
             ) from exc
-        source = await asyncio.to_thread(conversations.get_conversation, source_id)
+        source = await asyncio.to_thread(reads.get_conversation, source_id)
         if source is None or source.project_id != project or source.archived:
             raise OmnigentError(
                 "Ticket tools are scoped to their calling session's project",
@@ -915,11 +925,12 @@ def create_project_tickets_router(
         )
         if targets is None or who.session_id is None:
             return False
-        project = await targets.project(project_id, who.user_id)
-        approvers = approving_reviewer_ids(project.config, await targets.personas(project))
+        project, personas = await project_team(targets, project_id, who.user_id)
+        approvers = approving_reviewer_ids(project.config, personas)
         if not approvers:
             return False
-        conversation = await asyncio.to_thread(conversations.get_conversation, who.session_id)
+        reads = request_session_reads(request, conversations)
+        conversation = await asyncio.to_thread(reads.get_conversation, who.session_id)
         return is_approver_session(conversation, approvers)
 
     async def review_context(
@@ -931,12 +942,13 @@ def create_project_tickets_router(
         )
         if targets is None:
             return None
-        project = await targets.project(project_id, who.user_id)
-        reviewer = find_reviewer(await targets.personas(project))
+        project, personas = await project_team(targets, project_id, who.user_id)
+        reviewer = find_reviewer(personas)
         if reviewer is None:
             return None
+        reads = request_session_reads(request, conversations)
         conversation = (
-            await asyncio.to_thread(conversations.get_conversation, who.session_id)
+            await asyncio.to_thread(reads.get_conversation, who.session_id)
             if who.session_id is not None
             else None
         )

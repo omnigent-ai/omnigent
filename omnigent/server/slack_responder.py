@@ -16,6 +16,7 @@ from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.session_reads import SessionReader, request_session_reads
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
@@ -236,7 +237,7 @@ def _names_a_session(source: str) -> bool:
 
 
 def calling_responder_lineage(
-    request: Request, conversations: ConversationStore
+    request: Request, conversations: SessionReader
 ) -> SlackResponder | None:
     """The responder the calling agent runs under, itself or as a sub-agent or side chat.
 
@@ -267,9 +268,7 @@ def calling_responder_lineage(
     return None
 
 
-def refuse_slack_responder(
-    request: Request, conversations: ConversationStore, action: str
-) -> None:
+def refuse_slack_responder(request: Request, conversations: SessionReader, action: str) -> None:
     """Raise 403 when the caller runs under a Slack thread's responder.
 
     :param action: What was attempted, for the message, e.g. ``"Commenting"``.
@@ -375,7 +374,8 @@ def responder_write_guard(
         if conversations is None:
             return
         if request.method not in ("GET", "HEAD", "OPTIONS"):
-            await asyncio.to_thread(refuse_slack_responder, request, conversations, action)
+            reads = request_session_reads(request, conversations)
+            await asyncio.to_thread(refuse_slack_responder, request, reads, action)
             return
         if projects is None:
             return

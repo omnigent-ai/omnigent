@@ -2337,14 +2337,25 @@ def create_projects_router(
         announce_projects_changed(user_id)
         return {"id": project_id, "object": "project.deleted", "deleted": True}
 
-    async def mention_personas(project: Project) -> list[Mention]:
-        identities = await asyncio.to_thread(
-            project_store.list_identities, project.id, user_id=project.user_id
-        )
+    def _personas(project: Project, identities: list[ProjectIdentity]) -> list[Mention]:
         personas = [Mention(identity.id, identity.name) for identity in identities]
         if lead_present(project, identities):
             personas.insert(0, Mention(LEAD_IDENTITY_ID, LEAD_NAME))
         return personas
+
+    async def mention_personas(project: Project) -> list[Mention]:
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        return _personas(project, identities)
+
+    async def mention_team(project_id: str, user_id: str | None) -> tuple[Project, list[Mention]]:
+        """The project and its personas from the kept team copy, as :func:`_owned_project`."""
+        team = await asyncio.to_thread(project_store.get_team, project_id, user_id=user_id)
+        if team is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        project, identities = team
+        return project, _personas(project, identities)
 
     async def open_mention_session(
         request: Request, project: Project, mention: Mention
@@ -2373,6 +2384,7 @@ def create_projects_router(
                 personas=mention_personas,
                 open=open_mention_session,
                 people=mention_people,
+                team=mention_team,
             )
         )
 

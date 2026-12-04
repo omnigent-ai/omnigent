@@ -1118,6 +1118,52 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
     assert (await project_client.get(f"{base}/{ticket['id']}")).json()["stage_id"] == "resolved"
 
 
+async def test_an_agent_comment_reads_its_calling_session_once_and_roles_from_the_kept_team(
+    multi_user_client, db_uri, monkeypatch
+):
+    """The comment's guards share one read of the calling session; roles come from the team."""
+    client = multi_user_client
+    project = (
+        await client.post("/v1/projects", json={"name": "Reads"}, headers=_as_user(ALICE))
+    ).json()
+    SqlAlchemyProjectStore(db_uri).create_identity(
+        project["id"], uuid4().hex, user_id=ALICE, name="Reviewer"
+    )
+    path = f"/v1/projects/{project['id']}/tickets"
+    source = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project["id"])
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, source.id, LEVEL_OWNER)
+    headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, source.id),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+    }
+    ticket = (await client.post(path, json={"title": "Reads"}, headers=headers)).json()
+    comments = f"{path}/{ticket['id']}/comments"
+    warm = await client.post(comments, json={"text": "Warm the team copy"}, headers=headers)
+    assert warm.status_code == 201, warm.text
+    session_reads: list[str] = []
+    role_reads: list[str] = []
+    read_session = SqlAlchemyConversationStore.get_conversation
+    list_roles = SqlAlchemyProjectStore.list_identities
+
+    def counted_session(store, conversation_id):
+        session_reads.append(conversation_id)
+        return read_session(store, conversation_id)
+
+    def counted_roles(store, project_id, **kwargs):
+        role_reads.append(project_id)
+        return list_roles(store, project_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_session)
+    monkeypatch.setattr(SqlAlchemyProjectStore, "list_identities", counted_roles)
+
+    response = await client.post(comments, json={"text": "Agent note"}, headers=headers)
+
+    assert response.status_code == 201, response.text
+    assert session_reads.count(source.id) == 1
+    assert role_reads == []
+
+
 async def test_agent_source_is_project_scoped_owned_bound_and_private(multi_user_client, db_uri):
     client = multi_user_client
     project = (
