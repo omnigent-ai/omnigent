@@ -1734,14 +1734,80 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
     ticket = board.ticket(project)
     payload = {"text": "Waiting for a compact reservation"}
     worker = board.worker
-    # One event per digest page makes advancement past the refused event observable.
+    page_limit = 2
     pending_page = board.factory.tickets.pending_notifications
 
-    def one_event(states, **options):
-        return pending_page(states, **{**options, "limit": 1})
+    def small_page(states, **options):
+        return pending_page(states, **{**options, "limit": page_limit})
 
-    monkeypatch.setattr(board.factory.tickets, "pending_notifications", one_event)
+    monkeypatch.setattr(board.factory.tickets, "pending_notifications", small_page)
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 3)
+    clock = [int(time.time())]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(worker, "_clock", lambda: clock[0])
+    # Both members share a group and page; the healthy event is on the next page.
+    grouped = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="created",
+            actor=EventActor(user_id=OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for title in ("First batch member", "Second batch member", "Healthy later page")
+    ]
+    assert all(event is not None for event in grouped)
+    first, second, healthy = grouped
+    assert first is not None and second is not None and healthy is not None
+    failed_ids = (first.id, second.id)
+    batch_attempts = []
+    fail_batch = True
+    reserve_batch = board.factory.tickets.reserve_notification_batch
+
+    def refuse_batch(events, **options):
+        if any(event.id in failed_ids for event in events):
+            batch_attempts.append(tuple(event.id for event in events))
+            if fail_batch:
+                raise ticket_store.TicketStoreError("batch cannot be reserved")
+        return reserve_batch(events, **options)
+
+    monkeypatch.setattr(board.factory.tickets, "reserve_notification_batch", refuse_batch)
+    await worker.run_pass()
+    assert worker._lane_cursors[1] is not None
+    await worker.run_pass()
+    assert worker._lane_cursors[1] is None
+    assert batch_attempts == [failed_ids]
+    assert board.sent.to() == [lead]
+    assert "Healthy later page" in board.sent.turns[0].text
+    assert "Could not reserve digest notifications (2 events)" in caplog.text
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state
+        == NOTIFICATION_DIGEST_PENDING
+        for event in (first, second)
+    )
+    clock[0] += notifications.RETRY_SECONDS - 1
+    await worker.run_pass()
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids] and board.sent.to() == [lead]
+    fail_batch = False
+    clock[0] += 1
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids, failed_ids]
+    assert board.sent.to() == [lead, lead]
+    assert all(
+        title in board.sent.turns[-1].text
+        for title in ("First batch member", "Second batch member")
+    )
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state == NOTIFICATION_QUEUED
+        for event in (first, second, healthy)
+    )
+    await worker.run_pass()
+    assert batch_attempts == [failed_ids, failed_ids] and board.sent.to() == [lead, lead]
+    board.sent.turns.clear()
+    # One event per page also exercises compact fallback and its original expiry.
+    page_limit = 1
     # Refused compact metadata is paced and cannot extend the original deadline.
     pending = board.factory.tickets.append_event(
         project.id,
@@ -1752,16 +1818,13 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
         notification_state=NOTIFICATION_DIGEST_PENDING,
     )
     assert pending is not None
-    clock = [pending.created_at]
-    monkeypatch.setattr(worker, "_clock", lambda: clock[0])
+    clock[0] = pending.created_at
     attempts = 0
 
     def refuse(*_args, **_kwargs):
         nonlocal attempts
         attempts += 1
         raise ticket_store.TicketStoreError("recipient cannot be reserved")
-
-    reserve_batch = board.factory.tickets.reserve_notification_batch
 
     def overflow(events, **options):
         if any(event.id == pending.id for event in events):
