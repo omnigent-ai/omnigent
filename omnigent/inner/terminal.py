@@ -1262,6 +1262,8 @@ class TerminalInstance:
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _exec_launcher_path: Path | None = field(default=None, init=False, repr=False)
     _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
+    # Wall time of the last launch's tmux subprocess, for launch stage timings.
+    tmux_exec_ms: int | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -2021,6 +2023,7 @@ class TerminalInstance:
         try:
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
+            tmux_started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -2028,6 +2031,7 @@ class TerminalInstance:
                 env=env,
             )
             stdout, stderr = await proc.communicate()
+            self.tmux_exec_ms = round((time.monotonic() - tmux_started_at) * 1000)
             if proc.returncode != 0:
                 # tmux can report launch failures on either stream.
                 reason = "; ".join(
