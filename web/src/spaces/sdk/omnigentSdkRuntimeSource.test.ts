@@ -203,6 +203,149 @@ function lastRequestId(hostPort: FakePort): string {
   return last.id;
 }
 
+interface ChangeAnswer {
+  cursor: string;
+  changed: string[];
+  resync: boolean;
+  more: boolean;
+}
+const RESYNC_ANSWER: ChangeAnswer = {
+  cursor: "c1.app-1.0.0.0",
+  changed: [],
+  resync: true,
+  more: false,
+};
+
+function methodOf(message: unknown): unknown {
+  return typeof message === "object" && message !== null && "method" in message
+    ? message.method
+    : undefined;
+}
+
+function requestsWithMethod(hostPort: FakePort, method: string): Record<string, unknown>[] {
+  return (hostPort.peer?.posted ?? []).filter(
+    (message): message is Record<string, unknown> => methodOf(message) === method,
+  );
+}
+
+/** The refusals a host or server gives for a change check it does not support. */
+function refusalOf(refusal: "unsupported" | "invalid-argument" | "unavailable") {
+  if (refusal === "unsupported") {
+    return { code: "UNSUPPORTED", message: "No change feed." };
+  }
+  if (refusal === "unavailable") {
+    return { code: "UNAVAILABLE", message: "Temporarily unavailable." };
+  }
+  return { code: "INVALID_ARGUMENT", message: "Unknown method." };
+}
+
+/** Answers the change check a watch's first read waits for; "unsupported" plays a host without the feed. */
+async function answerChangeCheck(
+  hostPort: FakePort,
+  answer: ChangeAnswer | "unsupported" | "invalid-argument" | "unavailable" = RESYNC_ANSWER,
+) {
+  if (
+    lastFrameMessage(hostPort) === undefined ||
+    methodOf(lastFrameMessage(hostPort)) !== "data.v1.changes"
+  ) {
+    throw new Error("The frame has not sent a change check");
+  }
+  const id = lastRequestId(hostPort);
+  respond(
+    hostPort,
+    typeof answer === "string"
+      ? { id, ok: false, error: refusalOf(answer) }
+      : { id, ok: true, result: answer },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+/** Lets the feed run `count` periodic checks, `stepMs` apart, answering each with no change. */
+async function answerPeriodicChecks(
+  hostPort: FakePort,
+  count: number,
+  stepMs = 3_000,
+): Promise<void> {
+  if (count === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(stepMs);
+  await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
+  return answerPeriodicChecks(hostPort, count - 1, stepMs);
+}
+
+/** Answers the newest request of a method; a request already answered is left alone. */
+function answerLatest(
+  hostPort: FakePort,
+  method: string,
+  outcome: { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } },
+): void {
+  const latest = requestsWithMethod(hostPort, method).at(-1);
+  if (latest) {
+    respond(hostPort, { id: latest.id, ...outcome });
+  }
+}
+
+/** Advances in 1 s ticks: the feed answers no change, and every list read fails as UNAVAILABLE. */
+async function failReadsWhileFeedIsHealthy(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  answerLatest(hostPort, "data.v1.changes", {
+    ok: true,
+    result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+  });
+  answerLatest(hostPort, "data.v1.list", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  return failReadsWhileFeedIsHealthy(hostPort, ticks - 1);
+}
+
+/** Advances in 1 s ticks: every change check fails, and every list read answers with an empty page. */
+async function succeedReadsWhileChecksFail(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  answerLatest(hostPort, "data.v1.changes", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  answerLatest(hostPort, "data.v1.list", { ok: true, result: { items: [], nextCursor: null } });
+  await vi.advanceTimersByTimeAsync(0);
+  return succeedReadsWhileChecksFail(hostPort, ticks - 1);
+}
+
+/** Advances in 1 s ticks: every list read fails, and each tick brings a change or a resync. */
+async function failReadsWhileChangesArrive(hostPort: FakePort, ticks: number): Promise<void> {
+  if (ticks === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(1_000);
+  const notice =
+    ticks % 2 === 0
+      ? { ...RESYNC_ANSWER, resync: false, changed: ["cards"] }
+      : { ...RESYNC_ANSWER, resync: true, changed: [] };
+  answerLatest(hostPort, "data.v1.changes", { ok: true, result: notice });
+  answerLatest(hostPort, "data.v1.list", {
+    ok: false,
+    error: { code: "UNAVAILABLE", message: "down" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  return failReadsWhileChangesArrive(hostPort, ticks - 1);
+}
+
+/** Answers every list read the frame has sent so far with an empty page. */
+async function answerListReads(hostPort: FakePort) {
+  for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+    respond(hostPort, { id: request.id, ok: true, result: { items: [], nextCursor: null } });
+  }
+  await vi.advanceTimersByTimeAsync(0);
+}
+
 // The injected SDK source is evaluated and fed host messages; each case asserts what it computes.
 describe("omnigent SDK runtime", () => {
   it("removes WebRTC, which the frame's CSP does not cover, before the space's script runs", () => {
@@ -449,6 +592,58 @@ describe("omnigent SDK runtime", () => {
       });
     });
 
+    it("says a change whose outcome is unknown may have been applied, and keeps its key for a retry", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: {
+          code: "UNAVAILABLE",
+          message: "Omnigent could not reach the server.",
+          mayHaveApplied: true,
+        },
+      });
+
+      await expect(result).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+        retryable: false,
+        operationId: "add-1",
+        message:
+          "Omnigent could not reach the server. The change may still have been applied; retry with the same idempotency key.",
+      });
+
+      // Retrying with the failed call's key sends that key, and the original result comes back.
+      const retry = client.data
+        .collection("cards")
+        .create({ title: "x" }, { idempotencyKey: "add-1" });
+      expect(lastFrameMessage(hostPort)).toMatchObject({ params: { operationId: "add-1" } });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { id: "c1", value: { title: "x" }, version: "v1" },
+      });
+      await expect(retry).resolves.toMatchObject({ id: "c1" });
+    });
+
+    it("does not add that note to a refused change", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+
+      const result = client.data.collection("cards").create({ title: "x" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: { code: "PERMISSION_DENIED", message: "Read-only now." },
+      });
+
+      await expect(result).rejects.toMatchObject({ message: "Read-only now." });
+    });
+
     it("cancels and rejects CANCELLED when the caller aborts", async () => {
       const runtime = loadRuntime();
       const { hostPort, client } = await connected(runtime);
@@ -648,6 +843,7 @@ describe("omnigent SDK runtime", () => {
       client.data
         .collection("cards")
         .watch((snapshot) => snapshots.push(snapshot), { intervalMs: 10 });
+      await answerChangeCheck(hostPort, "unsupported");
       respond(hostPort, {
         id: lastRequestId(hostPort),
         ok: true,
@@ -666,6 +862,7 @@ describe("omnigent SDK runtime", () => {
       const watch = client.data
         .collection("cards")
         .watch((snapshot) => snapshots.push(snapshot), { intervalMs: 1_000 });
+      await answerChangeCheck(hostPort, "unsupported");
       const failPoll = async (advanceMs: number) => {
         await vi.advanceTimersByTimeAsync(advanceMs);
         respond(hostPort, {
@@ -693,6 +890,7 @@ describe("omnigent SDK runtime", () => {
 
     it("marks watch reads so the host can tell them from one-shot reads", async () => {
       client.data.collection("cards").watch(() => undefined);
+      await answerChangeCheck(hostPort);
       expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.list", watch: true });
       void client.data
         .collection("cards")
@@ -722,6 +920,7 @@ describe("omnigent SDK runtime", () => {
 
       it("shows it as a cached live snapshot, then replaces it with the fresh read", async () => {
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
         respond(hostPort, {
           id: lastRequestId(hostPort),
           ok: true,
@@ -744,6 +943,7 @@ describe("omnigent SDK runtime", () => {
 
       it("does not show the cached items as valid when the fresh read fails", async () => {
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
         respond(hostPort, {
           id: lastRequestId(hostPort),
           ok: false,
@@ -791,6 +991,7 @@ describe("omnigent SDK runtime", () => {
 
       it("gives the seed to one watch only, so a recreated watch starts loading", async () => {
         const first = startCards();
+        await answerChangeCheck(hostPort, "unsupported");
         await answerPoll({ ok: true, result: { items: [{ id: "c2" }], nextCursor: null } });
         first.dispose();
         snapshots.length = 0;
@@ -838,6 +1039,319 @@ describe("omnigent SDK runtime", () => {
         expect(snapshots.map((snapshot) => snapshot.items.length)).toEqual([0, 0, 1]);
         expect(snapshots.map((snapshot) => snapshot.cached)).toEqual([undefined, undefined, true]);
         expect(snapshots.slice(0, 2).every((snapshot) => !("cached" in snapshot))).toBe(true);
+      });
+    });
+
+    describe("change feed", () => {
+      it("holds the first read until the change check, sent with no cursor, has answered", async () => {
+        client.data.collection("cards").watch(() => undefined);
+
+        expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.changes", params: {} });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(0);
+        await answerChangeCheck(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+      });
+
+      it("re-reads only the collections a change check names", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const reads = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+
+        const lists = requestsWithMethod(hostPort, "data.v1.list");
+        expect(lists).toHaveLength(reads + 1);
+        expect(lists[lists.length - 1]).toMatchObject({ params: { collection: "cards" } });
+      });
+
+      it("sends the cursor of the last answer with the next check", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, cursor: "c1.app-1.4.0" });
+
+        await vi.advanceTimersByTimeAsync(3_000);
+
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "data.v1.changes",
+          params: { since: "c1.app-1.4.0" },
+        });
+      });
+
+      it("re-reads every watch on a resync", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, RESYNC_ANSWER);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
+      });
+
+      it("checks again at once while the answer says more follows", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, more: true });
+
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
+      });
+
+      it("reads each watch at the safety interval while the feed is live", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+
+        // Answer every periodic check with no change, so the feed stays live through the interval.
+        await answerPeriodicChecks(hostPort, 19);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("re-reads within the safety interval even with a long watch interval in a hidden tab", async () => {
+        const hiddenClient = await connected(
+          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
+        );
+        hiddenClient.client.data
+          .collection("cards")
+          .watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hiddenClient.hostPort);
+        await answerListReads(hiddenClient.hostPort);
+
+        // Hidden checks run every 15 s; answer each with no change, so the feed stays live.
+        await answerPeriodicChecks(hiddenClient.hostPort, 3, 15_000);
+        await vi.advanceTimersByTimeAsync(14_000);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("returns a watch to its own interval when a working feed stops answering", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // Its next read was the 60 s safety read; the feed stops answering at 3 s.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unsupported");
+        // Its interval has long passed since the last read at 0, so it reads at once.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3);
+      });
+
+      it("keeps a watch's safety read on time while change checks keep failing", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 60_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The last read was at 0, so the safety read is due at 60 s. A failing check must not move it.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unavailable");
+
+        await vi.advanceTimersByTimeAsync(57_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("restores the 60 s safety read from the last read once the feed recovers", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
+        // The feed fails from 3 s, and the 60 s read completes while it is still failing.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, "unavailable");
+        await vi.advanceTimersByTimeAsync(57_000);
+        await answerListReads(hostPort);
+        // Recovery at 75 s with no change: the read must come back to 60 s after the last read.
+        await vi.advanceTimersByTimeAsync(15_000);
+        await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
+        const reads = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        await vi.advanceTimersByTimeAsync(44_000);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads);
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
+      });
+      it("keeps a failing watch's retry backoff while changes and resyncs keep arriving", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        // Every list read fails. Each second a matching change or a resync arrives.
+        await failReadsWhileChangesArrive(hostPort, 15);
+
+        // Backed-off retries (2 s, 4 s, 8 s after each failure) make at most four reads in 15 s.
+        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(4);
+      });
+
+      it("keeps the 60 s safety read while every change check fails and every list read succeeds", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // read at 0; the safety read is due at 60 s
+
+        // Each second: every change check fails, and every list read that was sent succeeds.
+        await succeedReadsWhileChecksFail(hostPort, 130);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(3); // at 0, 60 and 120 s
+      });
+
+      it("coalesces changes that arrive during an outstanding read into one follow-up read", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        const first = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        // Two changes for cards arrive while the first read is still in flight.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.2.0",
+          changed: ["cards"],
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first);
+
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+        await answerListReads(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+      });
+
+      it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort); // last read at 0; the safety read is due at 60 s
+
+        // 60 s: the safety read fails, then retries back off (2 s, 4 s, ...), though checks stay healthy.
+        await failReadsWhileFeedIsHealthy(hostPort, 70);
+
+        // Fixed: reads at 0, 60, then backed-off retries; an unchanged check must not add reads.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(4);
+      });
+
+      it("stops a watch refused for good while a change for it is pending, even after a resync", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        // A change for cards arrives while its first read is still in flight.
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        // The read is refused for good: it must not be sent again.
+        respond(hostPort, {
+          id: requestsWithMethod(hostPort, "data.v1.list").find(
+            (request) => (request.params as { collection: string }).collection === "cards",
+          )?.id,
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+        // A later resync re-reads the watch that still runs, and not the one refused for good.
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, RESYNC_ANSWER);
+        const lists = requestsWithMethod(hostPort, "data.v1.list");
+        expect(lists).toHaveLength(3);
+        expect(
+          lists.filter(
+            (request) => (request.params as { collection: string }).collection === "cards",
+          ),
+        ).toHaveLength(1);
+      });
+
+      it("stops checking, and reads deferred watches, when the first check is refused for good", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.changes" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("reads deferred watches after a transient failure of the first check, and checks again", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(2);
+      });
+
+      it.each(["unsupported", "invalid-argument"] as const)(
+        "keeps each watch on its own interval when the host predates the feed (%s)",
+        async (refusal) => {
+          client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+          await answerChangeCheck(hostPort, refusal);
+          await answerListReads(hostPort);
+
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+
+          // Once refused, the change check is not sent again, however long the watch runs.
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+        },
+      );
+
+      it("stops checking once its last watch is disposed", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        watch.dispose();
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+      });
+
+      it("checks every 15 s, not 3 s, while the tab is hidden", async () => {
+        const hiddenClient = await connected(
+          loadRuntime({ document: { visibilityState: "hidden" } as Document }),
+        );
+        hiddenClient.client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hiddenClient.hostPort);
+
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
       });
     });
 
@@ -1617,6 +2131,364 @@ describe("omnigent SDK while the space session starts", () => {
     hostPort.postMessage({ v: 1, kind: "event", event: "other", starting: true });
     await delivered();
     expect(client.agent.starting()).toBe(false);
+  });
+});
+
+// Selections reach the host on every route a viewer makes one: a mouse release, a touch lift, a
+// keyboard change that never releases a key, or a selection handle dragged after a long press.
+describe("omnigent SDK selection reports", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // A detached document's Selection stand-in: it keeps one selected range, as a browser does.
+  function selectionOf() {
+    let range: Range | null = null;
+    return {
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+      get rangeCount() {
+        return range ? 1 : 0;
+      },
+      get isCollapsed() {
+        return range === null || range.collapsed;
+      },
+      toString: () => (range ? range.toString() : ""),
+      getRangeAt: () => {
+        if (range === null) throw new Error("The selection has no range");
+        return range;
+      },
+      removeAllRanges: () => {
+        range = null;
+      },
+      addRange: (next: Range) => {
+        range = next;
+      },
+    };
+  }
+
+  // The frame's window has getSelection, which the runtime reads through window.
+  function page(html: string) {
+    const doc = document.implementation.createHTMLDocument("space");
+    doc.body.innerHTML = html;
+    const selection = selectionOf();
+    const runtime = loadRuntime({
+      document: doc,
+      MutationObserver,
+      globals: { getSelection: () => selection },
+    });
+    return { doc, runtime, selection };
+  }
+
+  // Selects `text` as the page's own code would, without any pointer or key event.
+  function selectText(doc: Document, selection: ReturnType<typeof selectionOf>, text: string) {
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node && !(node.textContent ?? "").includes(text)) {
+      node = walker.nextNode();
+    }
+    if (!node) throw new Error(`No text node holds ${text}`);
+    const range = doc.createRange();
+    const start = (node.textContent ?? "").indexOf(text);
+    range.setStart(node, start);
+    range.setEnd(node, start + text.length);
+    Object.assign(range, { getBoundingClientRect: () => ({ ...selection.rect }) });
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function lastSelectionRect(hostPort: FakePort): unknown {
+    const reports = (hostPort.peer?.posted ?? []).filter(
+      (message) => (message as { method?: string }).method === "ui.v1.selection",
+    );
+    const last = reports.at(-1) as { params: { selection: { rect: unknown } | null } } | undefined;
+    return last?.params.selection?.rect;
+  }
+
+  function selectionReports(hostPort: FakePort): string[] {
+    return (hostPort.peer?.posted ?? [])
+      .filter((message) => (message as { method?: string }).method === "ui.v1.selection")
+      .map((message) => {
+        const selection = (message as { params: { selection: { text: string } | null } }).params
+          .selection;
+        return selection === null ? "" : selection.text;
+      });
+  }
+
+  it("reports a changing selection once, 250 ms after its last change", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    const change = (text: string) => {
+      selectText(doc, selection, text);
+      doc.dispatchEvent(new Event("selectionchange"));
+    };
+    change("Quarterly");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups");
+    await vi.advanceTimersByTimeAsync(200);
+    change("Quarterly signups climbed");
+    // Only 200 ms have passed since the last change, so nothing is reported yet.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(selectionReports(hostPort)).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(49);
+    expect(selectionReports(hostPort)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly signups climbed"]);
+  });
+
+  it.each(["pointerup", "touchend"])(
+    "reports a pending selection on %s without waiting for the pause",
+    async (release) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      doc.dispatchEvent(new Event(release, { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports a selection once for a mouse gesture, however many of its events see it", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports the final selection of a mouse gesture once, when the release comes after a changing selection", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(selectionReports(hostPort)).toEqual(["Quarterly"]);
+
+    selectText(doc, selection, "Quarterly signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["Quarterly", "Quarterly signups climbed"]);
+  });
+
+  it("does not repeat a selection while the page keeps reporting the same one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    // The page re-applies the same range three times, as a re-rendered selection would.
+    const reapply = () => {
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+    };
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    reapply();
+    await vi.advanceTimersByTimeAsync(300);
+    // The same range at new coordinates, as after a scroll, is still the same selection.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
+    reapply();
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports the same selection again after a new mouse gesture, so the host can show its actions again", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "signups climbed"]);
+  });
+
+  it("reports an empty selection once when the selection changes to nothing", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    selection.removeAllRanges();
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+  });
+
+  it("does not cancel a pending report when the page scrolls", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("does not dismiss shown actions when the page scrolls, however often", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(600);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it.each(["ArrowLeft", "ArrowDown", " "])(
+    "does not dismiss the actions when a %s key scrolls the page",
+    async (key) => {
+      const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+      const { hostPort } = await connected(runtime);
+
+      selectText(doc, selection, "signups climbed");
+      doc.dispatchEvent(new Event("selectionchange"));
+      await vi.advanceTimersByTimeAsync(400);
+      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      doc.dispatchEvent(new Event("scroll"));
+      await vi.advanceTimersByTimeAsync(400);
+
+      expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    },
+  );
+
+  it("reports the rectangle a scroll moved the selection to, once the pause ends", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selection.rect = { left: 10, top: 20, width: 80, height: 16 };
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    // The scroll moves the selection's rectangle before its pause ends.
+    selection.rect = { left: 10, top: 140, width: 80, height: 16 };
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+    expect(lastSelectionRect(hostPort)).toEqual({ x: 10, y: 140, width: 80, height: 16 });
+  });
+
+  it("keeps a pending selection when a Shift+arrow key extends it and the page scrolls to reveal it", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }),
+    );
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new Event("scroll"));
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("reports a pending selection on a Shift release, and not again when nothing is pending", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+
+    doc.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", shiftKey: false, bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed"]);
+  });
+
+  it("dismisses the actions on Escape, and cancels a report still waiting for its pause", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("keeps Escape's dismissal through a pointer or mouse release that ends the gesture", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    doc.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(100);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    doc.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(selectionReports(hostPort)).toEqual([""]);
+  });
+
+  it("does not reopen actions Escape dismissed when the page reapplies the same range, but reports a different one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(400);
+    // A new Range object over the same boundary points, as a re-rendering page creates.
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "", "Quarterly"]);
   });
 });
 

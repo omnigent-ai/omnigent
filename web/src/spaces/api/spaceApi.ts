@@ -38,6 +38,16 @@ export interface Space {
   share_mode?: SpaceShareMode;
   /** The ID its template link carries (`/space/template/<id>`). Older servers omit it. */
   template_id?: string;
+  /**
+   * Set while the space is the viewer's unbuilt draft: never published, and no space session of
+   * theirs took it. `description` is the build it was made for ("" for a blank space). Older
+   * servers omit it, and then no space is a draft.
+   */
+  draft?: SpaceDraft | null;
+}
+
+export interface SpaceDraft {
+  description: string;
 }
 
 export type SpaceShareMode = "space" | "template";
@@ -255,6 +265,11 @@ function parseSpace(value: unknown): Space {
       ? { share_mode: value.share_mode }
       : {}),
     ...(typeof value.template_id === "string" ? { template_id: value.template_id } : {}),
+    ...(value.draft === null
+      ? { draft: null }
+      : isRecord(value.draft) && typeof value.draft.description === "string"
+        ? { draft: { description: value.draft.description } }
+        : {}),
   };
 }
 
@@ -480,11 +495,15 @@ export async function getSpace(appId: string, signal?: AbortSignal): Promise<Spa
   return parseSpace(await spaceRequest(appPath(appId), { signal }));
 }
 
-export async function createSpace(name: string): Promise<Space> {
+/**
+ * Makes a private space. With a `description`, it is the build the viewer means to start: it
+ * stays an unbuilt draft, listed as one, until a session takes it.
+ */
+export async function createSpace(name: string, description?: string): Promise<Space> {
   return parseSpace(
     await spaceRequest(SPACES_PATH, {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(description === undefined ? { name } : { name, description }),
     }),
   );
 }

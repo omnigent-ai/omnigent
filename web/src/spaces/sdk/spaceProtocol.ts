@@ -48,6 +48,7 @@ export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
 export const SPACE_DATA_METHODS = [
   "data.v1.get",
   "data.v1.list",
+  "data.v1.changes",
   "data.v1.create",
   "data.v1.replace",
   "data.v1.delete",
@@ -111,6 +112,7 @@ export type SpaceMethod =
 export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null> = {
   "data.v1.get": "data.read",
   "data.v1.list": "data.read",
+  "data.v1.changes": "data.read",
   "data.v1.create": "data.write",
   "data.v1.replace": "data.write",
   "data.v1.delete": "data.write",
@@ -193,6 +195,8 @@ export interface SpaceWireError {
   message: string;
   /** The server's request ID, for support; not part of the message a space shows. */
   requestId?: string;
+  /** Set on a failed change whose response was lost or failed on the server: it may have been applied. */
+  mayHaveApplied?: boolean;
 }
 
 /** Context the host sends once per port. Contains no credentials, URLs, or routing parameters. */

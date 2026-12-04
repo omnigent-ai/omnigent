@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   HILL_CLIMBER_CLIMBS_COLLECTION,
   HILL_CLIMBER_CLIMB_SCHEMA,
+  HILL_CLIMBER_GUIDE,
   HILL_CLIMBER_HTML,
   HILL_CLIMBER_REVISION,
   HILL_CLIMBER_TASK_SCHEMA,
@@ -119,6 +120,8 @@ function startClimber({
   ) => Promise<{ actionId: string }>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  /** Reads of the target that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const deletions: { collection: string; id: string }[] = [];
   const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
@@ -148,7 +151,13 @@ function startClimber({
         replaceHook
           ? replaceHook(name, id, value, checkedReplace, options)
           : checkedReplace(id, value, options),
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: (id: string) => {
+        if (name === "climbs" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
+      },
       delete: async (id: string, options?: WriteOptions) => {
         deleteOptions.push(options);
         await checkVersion(id, options);
@@ -275,6 +284,9 @@ function startClimber({
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     load,
     writes,
     requests,
@@ -2050,6 +2062,220 @@ describe("hill climber template", () => {
   });
 });
 
+describe("hill climber failed actions", () => {
+  const EVALUATING = { title: PLANNED.title, stage: "evaluating", source: "suggested" };
+  const FAILED_EVALUATION = {
+    id: "a-eval",
+    action: "evaluate_climb",
+    status: "failed",
+    summary: "The benchmark script was not found.",
+    params: { climb_id: "c1" },
+    requestedAt: "2026-12-02T10:00:00Z",
+  };
+
+  it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(document.body.textContent).toContain("Ended: failed");
+    // The page confirms the stop with a fresh read of the target before it offers recovery.
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    expect(document.body.textContent).not.toContain("The agent is evaluating");
+    // Another editor may be evaluating the same target: the page does not offer deletion here.
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.deletions).toEqual([]);
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering retry when the action finishes before the target updates", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("climbs").replace("c1", PLANNED);
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...FAILED_EVALUATION, status: "done", summary: "Plan drafted." }],
+    } as never);
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("hides recovery when a newer evaluation starts, and offers it again only once that one is confirmed", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    const newer = {
+      id: "a-eval-2",
+      action: "evaluate_climb",
+      params: { climb_id: "c1" },
+      requestedAt: "2026-12-02T10:05:00Z",
+    };
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "running" }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeUndefined());
+    expect(document.body.textContent).toContain("Checking the metric");
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "done", summary: "No verdict." }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
+  });
+
+  it("keeps recovery unavailable until the confirming read succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.failReads(1);
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(button("Evaluate again")).toBeUndefined();
+    // The page retries the read on its own, and offers recovery once it succeeds.
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Evaluate again asks for a fresh evaluation of the same target", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    typeInto("#ctx-eval", "Use the staging bench");
+    button("Evaluate again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_climb");
+    expect(page.requests[0].params).toMatchObject({
+      climb_id: "c1",
+      context: "Use the staging bench",
+    });
+  });
+
+  it("waits for the evaluation's status before offering retry or discard", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    // Progress has not loaded yet: the evaluation may still be running elsewhere.
+    await waitFor(() => expect(document.body.textContent).toContain("The agent is evaluating"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...FAILED_EVALUATION, status: "running" }],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Checking the metric"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a failed revision on the plan after a reload, and the plan stays ready for Go", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: PLANNED } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-rev",
+          action: "revise_plan",
+          status: "failed",
+          summary: "The revised plan could not be saved.",
+          params: { climb_id: "c1", feedback: "Shorter" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The revised plan could not be saved."),
+    );
+    expect(button("Go: start climbing")?.disabled).toBe(false);
+  });
+
+  it("shows a failed pause in the climbing view", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Pausing failed: the loop did not stop."),
+    );
+    expect(button("Pause")?.disabled).toBe(false);
+  });
+
+  it("drops a failed pause once a later request succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:01:00Z",
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Pausing failed"));
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:01:00Z",
+        },
+        {
+          id: "a-ctl-2",
+          action: "control_climb",
+          status: "done",
+          summary: "Paused.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:02:00Z",
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).not.toContain("Pausing failed"));
+  });
+
+  it("tells the agent what to leave behind when an evaluation, revision or start fails", () => {
+    const guide = HILL_CLIMBER_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_climb`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_climb`: if the loop was not started, leave stage `planned`/);
+  });
+});
+
 describe("hill climber revision", () => {
   it("uses only schema keywords the server accepts", () => {
     const schemas = [
@@ -2167,7 +2393,9 @@ describe("hill climber revision", () => {
     expect(action("start_climb")).toMatch(/owner_space_id[^.]*this space/i);
     expect(action("control_climb")).toMatch(/owner_space_id[^.]*differs[^.]*adopt/i);
     expect(guide).toMatch(/owner_space_id[^.]*differs[^.]*copied/i);
-    expect(guide).toMatch(/clear `stall_timer_id` without calling sys_timer_cancel/i);
+    expect(guide).toMatch(
+      /omit `stall_timer_id` from the record without calling sys_timer_cancel/i,
+    );
     expect(guide).toMatch(/never message the source's loop/i);
     expect(guide).toMatch(
       /repair copied tasks with `if_version`[^.]*clear their source `session_id`/i,

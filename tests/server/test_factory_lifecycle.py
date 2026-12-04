@@ -675,8 +675,13 @@ async def test_ticket_cleanup_and_delete_work_without_decrypting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("race_stage", ["before_files", "after_files"])
 async def test_project_delete_rechecks_tickets_before_removing_other_data(
-    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    race_stage: str,
 ) -> None:
     app, client = client_for("factory")
     project_id = await _create_project(client)
@@ -684,18 +689,41 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
     before = _factory_rows(db_uri, project_id)
     count = app.state.factory.tickets.count_project_tickets
+    prepare = app.state.factory.prepare_project_deletion
+    inserted = False
+
+    def insert_ticket(target: str) -> None:
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            app.state.factory.tickets.create_ticket(
+                target,
+                title="Concurrent ticket",
+                description="",
+                stage_id="open",
+                actor=EventActor(),
+            )
 
     def insert_after_count(target: str, *, limit: int = 5_000) -> int:
         remaining = count(target, limit=limit)
-        app.state.factory.tickets.create_ticket(
-            target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
-        )
+        insert_ticket(target)
         return remaining
 
+    def insert_after_prepare(project: Project) -> bool:
+        ready = prepare(project)
+        assert ready
+        insert_ticket(project.id)
+        return ready
+
     with monkeypatch.context() as patch:
-        patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        if race_stage == "before_files":
+            patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        else:
+            patch.setattr(app.state.factory, "prepare_project_deletion", insert_after_prepare)
         refused = await client.delete(f"/v1/projects/{project_id}")
     assert refused.status_code == 409
+    if race_stage == "after_files":
+        assert "tickets first" in refused.text
     after = _factory_rows(db_uri, project_id)
     assert after["project_tickets"] == 1
     assert after["project_identities"] == before["project_identities"]

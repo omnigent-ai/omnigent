@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import PagedList, StoredFile
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
 
 
 class FileStore(ABC):
@@ -32,6 +35,15 @@ class FileStore(ABC):
             e.g. ``"sqlite:///files.db"``.
         """
         self.storage_location = storage_location
+
+    @property
+    def transaction_engine(self) -> Engine | None:
+        """Engine for coordinated writes to core file rows, or None if unsupported.
+
+        Wrappers may forward this capability when direct SQL transactions preserve
+        their guarantees. Callers must still require the project's same engine.
+        """
+        return None
 
     @abstractmethod
     def create(

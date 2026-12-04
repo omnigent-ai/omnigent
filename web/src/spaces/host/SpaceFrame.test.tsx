@@ -1165,7 +1165,8 @@ describe("SpaceFrame", () => {
       await waitFor(
         () =>
           expect(
-            queryClient.getQueryState(["inbox-elicitations", "parent", 1, 1_700_000_900])?.status,
+            queryClient.getQueryState(["inbox-elicitations", "parent", 1, null, 1_700_000_900])
+              ?.status,
           ).toBe("error"),
         { timeout: 3_000 },
       );
@@ -1433,6 +1434,10 @@ describe("SpaceFrame", () => {
     it("opens the session's composer by the selection while the space fills the screen", async () => {
       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
       const { select } = selectInFrame("conv_story");
+      // The actions render outside the frame, so a screen reader hears them from this live region.
+      expect(screen.getByRole("status").textContent).toBe(
+        "Text selected. Actions: Reply, Ask in side chat.",
+      );
 
       fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
 
