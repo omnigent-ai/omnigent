@@ -190,6 +190,17 @@ StartupDispatch = Callable[
 _services: weakref.WeakSet[ManagedStartupInputs] = weakref.WeakSet()
 
 
+def has_active_receipt_watch(session_id: str, item_id: str) -> bool:
+    """Whether a saved input still has a producer-owned receipt deadline on this replica."""
+    key = (current_workspace_id(), session_id, item_id)
+    return any(
+        (watch := service._receipt_watches.get(key)) is not None
+        and not watch.done()
+        and not watch.cancelling()
+        for service in _services
+    )
+
+
 def wake_startup_worker(host_id: str) -> None:
     """Prompt a running host worker to look for the next saved input now."""
     key = (current_workspace_id(), host_id)

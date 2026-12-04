@@ -441,6 +441,7 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
+    has_active_receipt_watch,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -3508,6 +3509,9 @@ def _drains_pending_inputs(item: NewConversationItem) -> bool:
     )
 
 
+_NATIVE_RECEIPT_EXPORTED_ID_LIMIT = 8
+
+
 async def _persist_external_conversation_item(
     session_id: str,
     conv: Conversation,
@@ -3679,6 +3683,7 @@ async def _persist_external_conversation_item_unlocked(
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
+    retained_input_ids: list[str] = []
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
@@ -3688,19 +3693,26 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        reports_skipped_input = not agent_message_candidate and (
+            item.stable_id is not None or _is_kiro_native_session(conv)
+        )
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            has_receipt_deadline=(lambda input_id: has_active_receipt_watch(session_id, input_id))
+            if reports_skipped_input
+            else None,
         )
         drained = matched.matched
         match_method = matched.match_method
+        retained_input_ids = matched.retained_input_ids
         if agent_message_candidate:
             # Ambiguous markup can be direct terminal input. Only its exact
             # pending match is evidence of a web submission; preserve others.
             held_older = [*matched.skipped, *matched.uncertain]
-        elif item.stable_id is not None or _is_kiro_native_session(conv):
+        elif reports_skipped_input:
             skipped_pending = [
                 pending_inputs.classify_missing_native_record(entry) for entry in matched.skipped
             ]
@@ -3831,6 +3843,21 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play.
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
+    if retained_input_ids:
+        _logger.info(
+            "Retained earlier native input entries with active receipt watches",
+            extra=debug_event(
+                "native_input_receipt_wait_preserved",
+                session_id=session_id,
+                retained_input_count=len(retained_input_ids),
+                retained_input_ids=json.dumps(
+                    retained_input_ids[:_NATIVE_RECEIPT_EXPORTED_ID_LIMIT], separators=(",", ":")
+                ),
+                retained_input_ids_truncated=(
+                    len(retained_input_ids) > _NATIVE_RECEIPT_EXPORTED_ID_LIMIT
+                ),
+            ),
+        )
     # Typed in the terminal: no queued message, not even by position, matched it.
     if (
         on_direct_input is not None
