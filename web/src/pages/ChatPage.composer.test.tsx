@@ -11382,12 +11382,20 @@ function renderComposerWith(props: ReturnType<typeof composerProps>, info: Serve
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(ui(props, info));
+  let currentProps = props;
+  let currentInfo = info;
+  const view = render(ui(currentProps, currentInfo));
   return {
     ...view,
     ref,
-    rerender: (nextProps: ReturnType<typeof composerProps>) => view.rerender(ui(nextProps, info)),
-    switchTo: (next: ServerInfo) => view.rerender(ui(props, next)),
+    rerender: (nextProps: ReturnType<typeof composerProps>) => {
+      currentProps = nextProps;
+      view.rerender(ui(currentProps, currentInfo));
+    },
+    switchTo: (next: ServerInfo) => {
+      currentInfo = next;
+      view.rerender(ui(currentProps, currentInfo));
+    },
   };
 }
 
@@ -12035,15 +12043,21 @@ describe("Composer with the CodeMirror release flag on", () => {
       expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
       expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
     });
-    it("offers no list for an unsaved chat and falls back to the settings modal", async () => {
-      setComposerState({ conversationId: null });
-      const { editor } = await modelComposer();
-      type(editor, "/model ");
-      expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
-      fireEvent.keyDown(editor, { key: "Enter" });
-      expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
-      expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
-    });
+    it.each([
+      { name: "an unsaved chat", conversationId: null },
+      { name: "a temp-id session", conversationId: "temp:temp1" },
+    ])(
+      "offers no list for $name and falls back to the settings modal",
+      async ({ conversationId }) => {
+        setComposerState({ conversationId });
+        const { editor } = await modelComposer();
+        type(editor, "/model ");
+        expect(screen.queryByTestId("slash-argument-menu")).toBeNull();
+        fireEvent.keyDown(editor, { key: "Enter" });
+        expect(useChatStore.getState().setModel).not.toHaveBeenCalled();
+        expect(await screen.findByTestId("composer-agent-config-menu")).toBeInTheDocument();
+      },
+    );
     it.each([
       { readOnlyReason: "Read-only access" },
       { sendDisabledReason: "Starting the session…" },

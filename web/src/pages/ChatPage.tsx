@@ -4291,7 +4291,7 @@ function ComposerImpl(
   // the CodeMirror editor must be the rendered engine and the draft a plain,
   // sendable composer state; focus gates only the opening, below.
   const canOfferModelChoices =
-    conversationId !== null &&
+    composerSessionId !== null &&
     showModels &&
     tailTextareaNode !== null &&
     !isComposerTextarea(tailTextareaNode) &&

@@ -127,6 +127,50 @@ it("skips the runner confirmation for a launch preview's pick", async () => {
   expect(setModel).toHaveBeenCalledWith("m", { expectConfirmation: false });
 });
 
+it("propagates a refused model write and runs no follow-ups", async () => {
+  const setModel = vi.fn().mockRejectedValue(new Error("Model refused"));
+  const setEffort = vi.fn().mockResolvedValue(undefined);
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: "one", setModel, setEffort, setCostControlMode });
+  await expect(
+    changeSessionModel("fusion-a-sidekick-b", {
+      modelPickerKind: "devin",
+      selectedEffort: "high",
+      codexModelOptions: [],
+      costRoutingEligible: true,
+      routingOn: true,
+    }),
+  ).rejects.toThrow("Model refused");
+  expect(setEffort).not.toHaveBeenCalled();
+  expect(setCostControlMode).not.toHaveBeenCalled();
+});
+
+it("skips the follow-ups on an unpinned source when the conversation changed", async () => {
+  let settleModel!: () => void;
+  const setModel = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        settleModel = resolve;
+      }),
+  );
+  const setEffort = vi.fn().mockResolvedValue(undefined);
+  const setCostControlMode = vi.fn().mockResolvedValue(undefined);
+  useChatStore.setState({ conversationId: null, setModel, setEffort, setCostControlMode });
+  const pending = changeSessionModel("fusion-a-sidekick-b", {
+    modelPickerKind: "devin",
+    selectedEffort: "high",
+    codexModelOptions: [],
+    costRoutingEligible: true,
+    routingOn: true,
+  });
+  await vi.waitFor(() => expect(setModel).toHaveBeenCalled());
+  useChatStore.setState({ conversationId: "moved-to" });
+  settleModel();
+  await expect(pending).resolves.toBeUndefined();
+  expect(setEffort).not.toHaveBeenCalled();
+  expect(setCostControlMode).not.toHaveBeenCalled();
+});
+
 it("reports the effort refusal when the session changes before routing off", async () => {
   const setModel = vi.fn().mockResolvedValue(undefined);
   let rejectEffort!: (error: Error) => void;

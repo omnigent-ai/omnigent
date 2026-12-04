@@ -166,6 +166,7 @@ it("applies a ⌘K choice whose key survived a catalog reorder and growth", asyn
     openSessionPicker("composer:active", [
       { id: "one#2", displayName: "One 2" },
       { id: "one", displayName: "One" },
+      { id: "gemini", displayName: "Gemini" },
     ]),
   );
   await act(async () => chooseSettingValue(staleSetting, "One 2"));

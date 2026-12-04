@@ -81,7 +81,9 @@ export function useSlashArgumentStage({
   const stage =
     allowOpen && collapsed ? slashArgumentStage(text, caret, rows, status, retry) : null;
   const allowRef = useRef(allowOpen);
-  allowRef.current = allowOpen;
+  useLayoutEffect(() => {
+    allowRef.current = allowOpen;
+  }, [allowOpen]);
 
   // Esc puts the menu away for this draft only: any edit or another session brings it back.
   const [dismissed, setDismissed] = useState<{ text: string; draftKey: string | null } | null>(

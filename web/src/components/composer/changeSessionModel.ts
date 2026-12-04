@@ -15,9 +15,10 @@ export class ModelFollowUpError extends Error {
 }
 
 /**
- * Applies the model and its follow-ups (effort reset, routing off). Resolves
- * without them when the session changes first; a refused follow-up throws
- * ModelFollowUpError — the model remains applied either way.
+ * Applies the model and its follow-ups (effort reset, routing off) to the
+ * source session; a refused follow-up throws ModelFollowUpError and the model
+ * stays applied. An unpinned null source skips them if the active conversation
+ * changed.
  */
 export async function changeSessionModel(
   modelId: string | null,
@@ -43,42 +44,45 @@ export async function changeSessionModel(
 ): Promise<void> {
   const sourceSessionId = sessionId ?? useChatStore.getState().conversationId;
   const store = useChatStore.getState();
-  // The follow-ups pin the source session even if the user moves on mid-flight.
+  // The follow-ups pin the source session, so they run even if the user moves
+  // on mid-flight; only an unpinned null source must not hit a moved-to
+  // conversation, so that one keeps the active-conversation guard.
   const target: [] | [string] = sourceSessionId === null ? [] : [sourceSessionId];
   await store.setModel(modelId, {
     expectConfirmation:
       (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
     ...(sessionId === undefined ? {} : { sessionId }),
   });
-  // The follow-ups pin their target session, so they run even if the user has
-  // moved on: the source is left with a matching effort and routing.
   let effortFailure: unknown;
-  try {
-    if (
-      selectedEffort !== null &&
-      (isFusionModelUid(modelId) ||
-        (nextEffort === undefined &&
-          modelPickerKind === "codex" &&
-          effortAfterModelChange(
-            selectedEffort,
-            codexEffortLevelsForModel(codexModelOptions, modelId),
-          ) === null))
-    )
-      await store.setEffort(null, ...target);
-  } catch (cause) {
-    // Routing still turns off; the report says both failed when it does too.
-    effortFailure = cause;
-  }
-  if (costRoutingEligible && routingOn) {
+  const sessionMoved = sourceSessionId === null && useChatStore.getState().conversationId !== null;
+  if (!sessionMoved) {
     try {
-      await store.setCostControlMode("off", ...target);
+      if (
+        selectedEffort !== null &&
+        (isFusionModelUid(modelId) ||
+          (nextEffort === undefined &&
+            modelPickerKind === "codex" &&
+            effortAfterModelChange(
+              selectedEffort,
+              codexEffortLevelsForModel(codexModelOptions, modelId),
+            ) === null))
+      )
+        await store.setEffort(null, ...target);
     } catch (cause) {
-      throw new ModelFollowUpError(
-        effortFailure === undefined
-          ? "The model applied, but turning routing off failed."
-          : "The model applied, but clearing the effort and turning routing off failed.",
-        cause,
-      );
+      // Routing still turns off; the report says both failed when it does too.
+      effortFailure = cause;
+    }
+    if (costRoutingEligible && routingOn) {
+      try {
+        await store.setCostControlMode("off", ...target);
+      } catch (cause) {
+        throw new ModelFollowUpError(
+          effortFailure === undefined
+            ? "The model applied, but turning routing off failed."
+            : "The model applied, but clearing the effort and turning routing off failed.",
+          cause,
+        );
+      }
     }
   }
   if (effortFailure !== undefined)
