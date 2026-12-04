@@ -1893,6 +1893,28 @@ describe("omnigent SDK selection reports", () => {
     expect(selectionReports(hostPort)).toEqual([""]);
   });
 
+  it("does not reopen dismissed actions when the page reapplies the same range, but reports a different one", async () => {
+    const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
+    const { hostPort } = await connected(runtime);
+
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    doc.dispatchEvent(new Event("wheel", { bubbles: true }));
+    doc.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(400);
+    // A new Range object over the same boundary points, as a re-rendering page creates.
+    selectText(doc, selection, "signups climbed");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", ""]);
+
+    selectText(doc, selection, "Quarterly");
+    doc.dispatchEvent(new Event("selectionchange"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(selectionReports(hostPort)).toEqual(["signups climbed", "", "Quarterly"]);
+  });
+
   it("keeps a pending selection through a scroll the viewer did not cause, and reports it where it moved", async () => {
     const { doc, runtime, selection } = page("<p>Quarterly signups climbed sharply</p>");
     const { hostPort } = await connected(runtime);
@@ -1961,7 +1983,7 @@ describe("omnigent SDK selection reports", () => {
     doc.dispatchEvent(new Event("scroll"));
     await vi.advanceTimersByTimeAsync(400);
 
-    expect(selectionReports(hostPort).filter((text) => text !== "")).toEqual([]);
+    expect(selectionReports(hostPort)).toEqual([""]);
   });
 
   it.each(["ArrowLeft", "ArrowRight"])(

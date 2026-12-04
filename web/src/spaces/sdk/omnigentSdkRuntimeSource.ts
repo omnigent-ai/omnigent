@@ -212,6 +212,20 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var VIEWER_SCROLL_WINDOW_MS = 500;
   var VIEWER_SCROLL_KEYS = ['PageUp', 'PageDown', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
   var viewerScrolledAt = -Infinity;
+  // Boundary points of the range a scroll dismissed. The page reapplying that same range is not a change.
+  var dismissedRange = null;
+  function boundsOf(range) {
+    return { startContainer: range.startContainer, startOffset: range.startOffset, endContainer: range.endContainer, endOffset: range.endOffset };
+  }
+  function sameBounds(first, second) {
+    return first !== null && second !== null && first.startContainer === second.startContainer && first.startOffset === second.startOffset && first.endContainer === second.endContainer && first.endOffset === second.endOffset;
+  }
+  // Remembers the selection a scroll dismissed, so the actions stay dismissed until it really changes.
+  function dismissSelection() {
+    var selected = window.getSelection ? window.getSelection() : null;
+    dismissedRange = selected && !selected.isCollapsed && selected.rangeCount > 0 ? boundsOf(selected.getRangeAt(0)) : null;
+    sendSelection(null);
+  }
   function selectionScope(node) {
     var element = node && node.nodeType === 1 ? node : node && node.parentElement;
     return element && element.closest ? element.closest('[data-omnigent-ref]') : null;
@@ -291,6 +305,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // repeat it, and "nothing selected" is not repeated either.
     function beginPointerGesture() {
       reportedThisGesture = false;
+      dismissedRange = null;
     }
     function forgetSelection() {
       if (!reportedThisGesture && lastSelection !== 'null') lastSelection = null;
@@ -330,10 +345,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     document.addEventListener('selectionchange', function () {
       var selected = window.getSelection ? window.getSelection() : null;
       if (!selected || selected.isCollapsed) {
+        dismissedRange = null;
         scheduleSelectionReport(100);
-      } else {
-        scheduleSelectionReport(SELECTION_PAUSE_MS);
+        return;
       }
+      var current = selected.rangeCount > 0 ? boundsOf(selected.getRangeAt(0)) : null;
+      if (sameBounds(current, dismissedRange)) return;
+      dismissedRange = null;
+      scheduleSelectionReport(SELECTION_PAUSE_MS);
     });
     document.addEventListener(
       'scroll',
@@ -342,10 +361,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // The viewer scrolled: dismiss the actions, and drop a report still waiting for its pause.
           clearTimeout(selectionTimer);
           selectionTimer = null;
-          sendSelection(null);
+          dismissSelection();
         } else if (selectionTimer === null) {
           // Nothing is waiting: a scroll dismisses, and later scrolls never bring a dismissed selection back.
-          sendSelection(null);
+          dismissSelection();
         }
         // Otherwise a selection change is waiting for its pause and reports at its new position.
       },
