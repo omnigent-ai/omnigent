@@ -526,6 +526,15 @@ def test_configured_container_manifests_have_consumer_coverage(scope_module):
             )
 
 
+def test_bug_burndown_fixture_runs_web_contract_on_pr_and_push(scope_module):
+    path = "tests/spaces/bug_burndown_guard_rules.json"
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    for event in ("pull_request", "push"):
+        assert path in workflow[True][event]["paths"]
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["web"] == "true"
+
+
 def test_cross_ecosystem_bundle_retains_each_consumer(scope_module):
     changes = {
         path: values

@@ -81,6 +81,7 @@ from omnigent.server.scheduled.schedule import (
     fits_reminder,
     is_queued_trigger_key,
     is_trigger_automation,
+    manual_session_id,
     next_scheduled_time,
     occurrence_host_id,
     original_trigger_key,
@@ -1196,7 +1197,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "release_task_session", write)
 
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+    ) -> bool:
         """Hide the task, then remove history in bounded transactions, preserving live claims."""
 
         def write(session: Session) -> bool:
@@ -1218,6 +1224,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             removed = row is not None and row.state != encode_scheduled_task_state("deleted")
             if removed:
                 assert row is not None
+                if guard is not None:
+                    guard(_to_entity(row))
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
@@ -2256,6 +2264,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
             if row is None or row.state == encode_scheduled_task_state("deleted"):
                 return None
+            authorized_session = manual_session_id(trigger_key)
+            if authorized_session is not None and (
+                row.session_id != authorized_session
+                or row.session_mode != encode_scheduled_task_session_mode("continue")
+            ):
+                raise OmnigentError(
+                    "The automation target changed; retry the request", code=ErrorCode.CONFLICT
+                )
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,
                 id=run_id,
@@ -2333,6 +2349,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             attempt = retry_attempt(row.trigger_key)
             queued = is_queued_trigger_key(row.trigger_key)
             snapshot = _to_entity(task)
+            authorized_session = manual_session_id(row.trigger_key)
+            if authorized_session is not None and (
+                snapshot.session_id != authorized_session or snapshot.session_mode != "continue"
+            ):
+                _skip_run(row, now, "authorized_session_changed")
+                return None
             if queued and snapshot != queued_task:
                 # The scheduler decided on an older task; its next poll decides again.
                 return None

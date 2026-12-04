@@ -254,6 +254,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   attachment that could not be restored (a warning asks the user to attach it
   again, including missing files and failed server lookups; failed downloads
   name the affected files).
+- `slash-loop`: opt-in `/loop <interval> <prompt>` runs now and repeats; `/loop stop` cancels the session's shared job. Any editor can replace or stop it. Creation disabled: native input passes through, and a valid `/loop stop` still works. See [commands and tradeoffs](../docs/AUTOMATIONS.md).
 - `session-mcp-status`: selecting `/mcp` in a started session replaces the slash
   suggestions with the MCP servers enabled for that session and links to harness
   Settings with the session’s host preselected. Host-native entries are limited
@@ -453,16 +454,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   along the bottom on a phone) with the quote added, and each later Reply moves
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
-  the session's; its host, permission and harness controls stay in the Open
-  session menu. Escape, a click elsewhere or going back into the space closes
-  it, a `Draft · N quotes` badge on the Open session button (in the space's header on a phone) reopens it, its exit
-  button leaves full screen with the same draft, and sending closes it. A parked
-  attachment failure shows "Couldn't send a message · Leave full screen to
-  retry" in it, and a "Couldn't send" badge on the Open session button while it
-  is closed. Reply on a space's own page opens the space full screen beside its
-  space session with that composer open; beside New session (no space session
-  yet), Reply keeps full screen and adds the quote to the message the **Create
-  session** menu shows.
+  the session's. Its host, permission and harness controls show in the Open
+  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
+  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  attachments scroll within the room the popover has, so Send stays in view.
+  Escape, a click elsewhere or going back into the space closes it, a `Draft ·
+  N quotes` badge on the Open session button (in the space's header on a
+  phone) reopens it, its exit button leaves full screen with the same draft,
+  and sending closes it. A parked attachment failure shows "Couldn't send a
+  message · Leave full screen to retry" in it, and a "Couldn't send" badge while
+  it is closed. Reply on a space's own page opens the space full screen beside
+  its space session with that composer open, once the space is linked there;
+  beside New session (no space session yet), Reply keeps full screen and adds
+  the quote to the message the **Create session** menu shows, after any text
+  the viewer already has there.
 
 ## How to get to it (user POV)
 
@@ -541,6 +546,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
   `/clear` and press Enter; either opens a new, empty chat on the same machine.
+- In a Claude Code native, claude-sdk, Codex native or codex session on a
+  server with saved timers (`OMNIGENT_FEATURES=automations_v2,session_timers,session_loops`),
+  type `/lo` and click **/loop**, complete `/loop 2m Say tick`, and press
+  Enter: "Loop armed: every 2m" shows under the composer and `Say tick` is sent
+  as a user bubble with a "Loop" label beside it; two minutes later the same
+  labelled bubble appears again and the agent replies to it. Type `/loop stop`
+  and press Enter to end it.
+- Share the session with another editor. In that editor's composer, run
+  `/loop 5m Check CI` to replace the shared job. Run `/loop stop` from
+  either editor's composer to stop it.
 - In a claude-sdk or Claude Code native session with a few prompts sent,
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new

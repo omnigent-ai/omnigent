@@ -6,7 +6,7 @@ import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import type * as RevealInFileManagerModule from "../RevealInFileManager";
 import { isCommandListed, usePaletteCommandsStore } from "@/store/paletteCommands";
 import { FileActionHost, fileLink } from "./FileActionHost";
-import { requestFileAction, useFileActionStore } from "./fileActionStore";
+import { requestFileAction, useFileActionHostMounted, useFileActionStore } from "./fileActionStore";
 import { publishFocusedFile, useFocusedFileStore } from "./focusedFile";
 import { usePreferredEditor } from "./preferredEditor";
 import { FileViewerContext } from "../FileViewerContext";
@@ -67,6 +67,22 @@ afterEach(() => {
 });
 
 describe("FileActionHost", () => {
+  it("says it's mounted while it runs requests, in Strict Mode too", () => {
+    const mounted = renderHook(() => useFileActionHostMounted());
+    expect(mounted.result.current).toBe(true);
+    cleanup();
+    const without = renderHook(() => useFileActionHostMounted());
+    expect(without.result.current).toBe(false);
+    const strict = render(
+      <StrictMode>
+        <FileActionHost />
+      </StrictMode>,
+    );
+    expect(useFileActionStore.getState().hosts).toBe(1);
+    strict.unmount();
+    expect(useFileActionStore.getState().hosts).toBe(0);
+  });
+
   it("copies the full path, and says when only the workspace path was known", async () => {
     act(() => requestFileAction(target("src/main.ts"), "copy-path"));
     expect(copyText).toHaveBeenLastCalledWith("/repo/src/main.ts");

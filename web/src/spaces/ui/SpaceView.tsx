@@ -1,7 +1,7 @@
 // A space with its controls and comments, as a session's side panel and New session show it.
 // Its actions, quotes and addressed comments go to `sessionId` when it is shown beside a
 // session, and otherwise to the viewer's space session.
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -60,6 +60,7 @@ function PublishedSpace({
   onReloadSpace,
   onContentLoaded,
   onAddComment,
+  commentsStacked,
 }: {
   space: Space;
   revision: string;
@@ -67,9 +68,14 @@ function PublishedSpace({
   onReloadSpace: () => void;
   onContentLoaded?: (content: SpaceContent) => void;
   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
+  commentsStacked?: boolean;
 }) {
+  // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
+  // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
+  const [usedContent, setUsedContent] = useState<SpaceContent>();
+  const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
-    queryKey: spaceContentKey(space, revision),
+    queryKey: spaceContentKey(space, usedContent?.revision_id ?? revision),
     queryFn: ({ signal }) => getSpaceContent(space.id, signal),
     staleTime: Infinity,
     gcTime: SPACE_CONTENT_GC_TIME_MS,
@@ -77,29 +83,41 @@ function PublishedSpace({
   });
   const [revisionChanged, setRevisionChanged] = useState(false);
   const shownRevision = content.isPlaceholderData ? undefined : content.data?.revision_id;
-  // The new version arrived: its notice is done.
+  // The new version arrived: its notice is done. A used page shows its latched content, so a
+  // newer query result is not the version on screen and leaves the notice in place.
   useEffect(() => {
-    if (shownRevision !== undefined) setRevisionChanged(false);
-  }, [shownRevision]);
+    if (!pageUsed && shownRevision !== undefined) setRevisionChanged(false);
+  }, [pageUsed, shownRevision]);
   // The page learned that a newer revision is published: load it now rather than at the next
-  // poll, so the page does not sit on errors about a revision that is gone.
+  // poll, so the page does not sit on errors about a revision that is gone. A used page waits.
   const onRevisionChanged = useCallback(() => {
     setRevisionChanged(true);
-    onReloadSpace();
-  }, [onReloadSpace]);
+    if (!pageUsed) onReloadSpace();
+  }, [onReloadSpace, pageUsed]);
+  const pageFrameRef = useRef<HTMLDivElement>(null);
+  // What the frame shows: the content the viewer has used, or else the query's, which is the
+  // previous version while a new one loads.
+  const shownContent = usedContent ?? content.data;
+  const markPageUsed = useCallback(() => {
+    if (usedContent || !content.data) return;
+    setUsedContent(content.data);
+  }, [content.data, usedContent]);
+  // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
+  // element; focus events don't cross into this document, so that is how the page is seen used.
+  useEffect(() => {
+    const onWindowBlur = () =>
+      setTimeout(() => {
+        if (pageFrameRef.current?.contains(document.activeElement)) markPageUsed();
+      }, 0);
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [markPageUsed]);
   useEffect(() => {
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
 
-  if (content.isPending) {
-    return (
-      <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
-        <Loader2Icon className="size-4 animate-spin" />
-        Loading space…
-      </div>
-    );
-  }
-  if (content.isError) {
+  // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
+  if (content.isError && usedContent === undefined) {
     return (
       <SpaceErrorNotice
         className="m-3"
@@ -109,7 +127,15 @@ function PublishedSpace({
       />
     );
   }
-  if (content.data.sdk_version !== SPACE_SDK_VERSION) {
+  if (shownContent === undefined) {
+    return (
+      <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
+        <Loader2Icon className="size-4 animate-spin" />
+        Loading space…
+      </div>
+    );
+  }
+  if (shownContent.sdk_version !== SPACE_SDK_VERSION) {
     return (
       <SpaceErrorNotice
         className="m-3"
@@ -129,7 +155,7 @@ function PublishedSpace({
           Updating to the new version…
         </div>
       )}
-      {revisionChanged && (
+      {revisionChanged && !pageUsed && (
         <div
           role="status"
           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"
@@ -149,15 +175,41 @@ function PublishedSpace({
           </Button>
         </div>
       )}
-      <SpaceFrame
-        // A change to the viewer's access starts the page again, with what it may do now.
-        key={`${content.data.revision_id}:${permissionsKey(space)}`}
-        app={space}
-        content={content.data}
-        onRevisionChanged={onRevisionChanged}
-        sessionId={sessionId}
-        onAddComment={onAddComment}
-      />
+      {usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id) && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"
+        >
+          <InfoIcon className="size-4 shrink-0 text-muted-foreground" />
+          <span className="flex-1">
+            New version available. Reloading clears what you typed here.
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            componentId="spaces.reload_new_version"
+            onClick={() => {
+              setUsedContent(undefined);
+              setRevisionChanged(false);
+              onReloadSpace();
+            }}
+          >
+            Reload
+          </Button>
+        </div>
+      )}
+      <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
+        <SpaceFrame
+          // A change to the viewer's access starts the page again, with what it may do now.
+          key={`${shownContent.revision_id}:${permissionsKey(space)}`}
+          app={space}
+          content={shownContent}
+          onRevisionChanged={onRevisionChanged}
+          sessionId={sessionId}
+          onAddComment={onAddComment}
+          commentsStacked={commentsStacked}
+        />
+      </div>
     </div>
   );
 }
@@ -202,9 +254,15 @@ export function SpaceView({
     [navigate, sessionId, space],
   );
   const comments = useSpaceComments(space, space.permissions.publish ? address : undefined);
+  const commentsButtonRef = useRef<HTMLButtonElement>(null);
+  // The panel's close control is only shown on small screens, where the toggle is the way back.
+  const closeComments = useCallback(() => {
+    comments.setOpen(false);
+    commentsButtonRef.current?.focus();
+  }, [comments]);
   const controls = (
     <div className="flex min-w-0 flex-1 items-center gap-1">
-      {renderToolbar(<SpaceCommentsButton comments={comments} />)}
+      {renderToolbar(<SpaceCommentsButton comments={comments} buttonRef={commentsButtonRef} />)}
     </div>
   );
   const reload = useCallback(() => {
@@ -232,18 +290,21 @@ export function SpaceView({
           </span>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 flex-col">
+      {/* Below md the panel stacks under the space; from md it sits beside it. */}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {space.published_revision ? (
             <PublishedSpace
-              // A new revision of this space keeps its state; another space starts afresh.
-              key={space.id}
+              // A new revision of this space keeps its state; another space, or the viewer's
+              // changed access, starts afresh.
+              key={`${space.id}:${permissionsKey(space)}`}
               space={space}
               revision={space.published_revision}
               sessionId={sessionId}
               onReloadSpace={reload}
               onContentLoaded={onContentLoaded}
               onAddComment={comments.canComment ? comments.startComment : undefined}
+              commentsStacked={comments.open}
             />
           ) : (
             <SpaceBuildingState
@@ -255,7 +316,14 @@ export function SpaceView({
             />
           )}
         </div>
-        {comments.open && <CommentsPanel {...comments.panel} />}
+        {comments.open && (
+          <CommentsPanel
+            {...comments.panel}
+            onClose={closeComments}
+            // Short screens keep part of the space: the panel takes at most 40% of the height.
+            className="max-md:h-[min(16rem,40dvh)]"
+          />
+        )}
       </div>
     </div>
   );

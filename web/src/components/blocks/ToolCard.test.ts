@@ -471,6 +471,86 @@ describe("ToolCard rendering", () => {
     expect(screen.getByText(/Waiting for output/)).toBeInTheDocument();
   });
 
+  it.each(["Agent", "Task"])("distinguishes a pending %s request from a started agent", (name) => {
+    const props = {
+      name,
+      arguments: { description: "Review the module", prompt: "Review the module" },
+      output: null,
+      state: "input-available" as const,
+      duration: 24,
+    };
+    const { container, rerender } = renderCard(props);
+    const trigger = screen.getByRole("button", { name: /Request pending/ });
+    expect(trigger.querySelector(".animate-spin")).toBeNull();
+    expect(screen.queryByText(/Awaiting automatic review/)).not.toBeInTheDocument();
+    expect(screen.getByText("24s")).toHaveAttribute(
+      "title",
+      "Time spent on the request, including approval",
+    );
+    fireEvent.click(trigger);
+    expect(
+      screen.getByText(/Check the Agents sidebar for agents that have started/),
+    ).toBeInTheDocument();
+
+    const denial =
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: The requested action needs approval.";
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolCard, {
+          ...props,
+          output: denial,
+          state: "output-available",
+        }),
+      ),
+    );
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent(denial);
+  });
+
+  it.each([
+    "Permission for this action has been denied. Reason: Approval is required.",
+    JSON.stringify({
+      result: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+    JSON.stringify([
+      {
+        type: "text",
+        text: "Permission for this action has been denied. Reason: Approval is required.",
+      },
+    ]),
+    JSON.stringify({
+      error: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+  ])("shows a persisted denied launch as blocked: %s", (output) => {
+    renderCard({
+      name: "Agent",
+      arguments: { description: "Review the module" },
+      output,
+      state: "output-available",
+    });
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["output-available", "Review finished."],
+    ["output-available", "Error: The sub-agent could not read a file."],
+    [
+      "output-available",
+      "The review found: Permission for this action has been denied. Reason: Missing approval.",
+    ],
+    ["cancelled", null],
+    ["no-output", null],
+    ["output-error", null],
+  ] as const)("does not infer a launch denial from %s / %s", (state, output) => {
+    renderCard({ name: "Agent", arguments: {}, output, state });
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(screen.queryByText("Launch blocked")).not.toBeInTheDocument();
+  });
+
   it.each([
     ["cancelled", "Tool was cancelled before output arrived."],
     ["no-output", "No output was recorded for this tool call."],

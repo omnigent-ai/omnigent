@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerInfo } from "@/lib/capabilities";
@@ -64,6 +64,14 @@ beforeEach(() => {
     loaded.add("QuickPickShortcutHost");
     return { QuickPickShortcutHost: () => <div data-testid="quick-pick-shortcut-host" /> };
   });
+  vi.doMock("./pullRequestLinks/PullRequestLinkOverlays", () => {
+    loaded.add("PullRequestLinkOverlays");
+    return {
+      PullRequestLinkOverlays: ({ sessionId }: { sessionId?: string }) => (
+        <div data-testid="pull-request-link-overlays" data-session={sessionId ?? ""} />
+      ),
+    };
+  });
 });
 
 async function renderOverlays(
@@ -86,9 +94,12 @@ async function renderOverlays(
     updateOverlayHeight: 0,
   };
   const { AppShellOverlays } = await import("./AppShellOverlays");
+  const { CapabilitiesProvider } = await import("@/lib/CapabilitiesContext");
   return render(
     <QueryClientProvider client={new QueryClient()}>
-      <AppShellOverlays {...props} />
+      <CapabilitiesProvider info={serverInfo}>
+        <AppShellOverlays {...props} />
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
 }
@@ -156,4 +167,29 @@ describe("AppShellOverlays palette flag", () => {
       ]);
     },
   );
+});
+
+describe("AppShellOverlays pull request link picker", () => {
+  it("mounts the picker and its ⌘K command with Pull Requests v2", async () => {
+    const { findByTestId } = await renderOverlays({
+      workspace_sidebar_v2: true,
+      pull_requests_v2: true,
+    });
+    // The session in view reaches the picker, which ⌘K links a PR to.
+    expect((await findByTestId("pull-request-link-overlays")).dataset.session).toBe("c1");
+    expect([...loaded]).toEqual(["PullRequestLinkOverlays"]);
+  });
+
+  it.each([
+    ["off", { workspace_sidebar_v2: true, pull_requests_v2: false }],
+    ["on without the tabs sidebar", { workspace_sidebar_v2: false, pull_requests_v2: true }],
+  ] as const)("doesn't load it with Pull Requests v2 %s", async (_state, features) => {
+    const { queryByTestId } = await renderOverlays(features);
+    // Let any lazy import start and settle, so a load the gate missed would show here.
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    expect(queryByTestId("pull-request-link-overlays")).toBeNull();
+    expect([...loaded]).toEqual([]);
+  });
 });

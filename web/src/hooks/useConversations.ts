@@ -80,6 +80,8 @@ import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/se
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   ProjectMembersNotMovedError,
@@ -3092,7 +3094,8 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3116,13 +3119,21 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3167,12 +3178,24 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (id !== null) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        await apiDeleteProject(id);
+      }
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result) => {
+    onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets && variables.id !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });

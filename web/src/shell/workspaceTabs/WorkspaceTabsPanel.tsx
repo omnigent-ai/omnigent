@@ -71,6 +71,7 @@ import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useTerminals";
+import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
@@ -83,6 +84,7 @@ import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
 import { requestTextSearch, useTextSearchAvailable } from "@/store/fileFinder";
 import { isCommandAvailable } from "@/store/paletteCommands";
+import { PaletteCommandScope } from "@/store/PaletteCommandScope";
 import { usePullRequestListCount } from "@/store/pullRequestListCounts";
 
 import { commandRegionProps } from "../commandContext";
@@ -1390,11 +1392,13 @@ function WorkspaceTabsPanelImpl({
     );
     if (appPaneHosts.size === 0) return;
     const onFocusIn = (event: FocusEvent) => {
-      const target = event.target instanceof Node ? event.target : null;
+      const target = event.target instanceof Element ? event.target : null;
       let owner: TabId | null = null;
       for (const [tabId, host] of appPaneHosts) {
         if (target && host.contains(target)) owner = tabId;
       }
+      // ⌘K or a menu opening over the page lists the owner's commands, so it keeps them.
+      if (owner === null && target && isInFocusOwningLayer(target)) return;
       setFocusedPaneTabId(owner);
     };
     document.addEventListener("focusin", onFocusIn);
@@ -1458,31 +1462,36 @@ function WorkspaceTabsPanelImpl({
         if ((place.kind === "pulls" || place.kind === "pull") && !showGithubTab) {
           return <Unavailable text="This session has no pull requests to show." />;
         }
+        // Each view registers its ⌘K rows in a scope of its own, so two of a kind, a pane's
+        // and the sidebar's, neither replace nor withdraw each other's; only the owner offers them.
+        const ownsKeyboard = commandsActive && tab.id === keyboardTabId;
         const view = (
-          <WorkspacePlaceView
-            conversationId={conversationId}
-            place={place}
-            filesTab={tab.role === "files"}
-            active={active}
-            keyboardTarget={commandsActive && tab.id === keyboardTabId}
-            onNavigate={(next, navigateOptions) =>
-              void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
-            }
-            onOpen={(link, openOptions) => {
-              void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
-              onReveal?.();
-            }}
-            files={{
-              sort: filesPanelSort,
-              onSortChange,
-              showHidden: filesPanelShowHidden,
-              onShowHiddenChange,
-              permissionLevel,
-            }}
-            position={session.fileRequest(tab.id)?.position}
-            landing={store.landing(tab.id)}
-            registerLeaveGuard={leaveGuardRegistrar(tab.id)}
-          />
+          <PaletteCommandScope enabled={ownsKeyboard}>
+            <WorkspacePlaceView
+              conversationId={conversationId}
+              place={place}
+              filesTab={tab.role === "files"}
+              active={active}
+              keyboardTarget={ownsKeyboard}
+              onNavigate={(next, navigateOptions) =>
+                void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
+              }
+              onOpen={(link, openOptions) => {
+                void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
+                onReveal?.();
+              }}
+              files={{
+                sort: filesPanelSort,
+                onSortChange,
+                showHidden: filesPanelShowHidden,
+                onShowHiddenChange,
+                permissionLevel,
+              }}
+              position={session.fileRequest(tab.id)?.position}
+              landing={store.landing(tab.id)}
+              registerLeaveGuard={leaveGuardRegistrar(tab.id)}
+            />
+          </PaletteCommandScope>
         );
         return place.kind === "pulls" || place.kind === "pull" ? (
           <RenderErrorBoundary name="pull requests" resetKey={conversationId}>

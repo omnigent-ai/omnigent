@@ -2296,6 +2296,31 @@ def test_run_now_request_follows_a_target_change_before_its_claim(
     assert (claimed.status, claimed.host_id) == ("starting", moved.host_id)
 
 
+@pytest.mark.parametrize("phase", ["request", "claim", "retry"])
+def test_manual_requests_stay_bound_to_the_authorized_session(store, phase) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.server.scheduled.schedule import manual_trigger_key, retry_trigger_key
+
+    task = store.update(
+        _due_task(store).id, session_mode="continue", session_id=_uid("authorized")
+    )
+    now = task.created_at + 10
+    key = manual_trigger_key(task.session_id)
+    if phase == "retry":
+        key = retry_trigger_key(key)
+    if phase == "request":
+        store.update(task.id, session_id=_uid("changed"))
+        with pytest.raises(OmnigentError, match="target changed"):
+            store.request_manual_run(task, now=now, trigger_key=key, host_id=task.host_id)
+        assert store.list_pending_runs() == []
+        return
+    pending = store.request_manual_run(task, now=now, trigger_key=key, host_id=task.host_id)
+    store.update(task.id, session_id=_uid("changed"))
+    assert store.claim_pending_run(pending, now=now + 1, lease_seconds=120) is None
+    assert store.get_run(pending.id).status == "skipped"
+    assert store.get_run(pending.id).error_code == "authorized_session_changed"
+
+
 def _failed_claim(
     store: SqlAlchemyScheduledTaskStore, task, *, retryable: bool = True, after: int = 30
 ):

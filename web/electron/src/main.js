@@ -46,6 +46,11 @@ const { pathToFileURL } = require("node:url");
 const { omnigentBuild } = require("../package.json");
 const { execFile } = require("node:child_process");
 const { registerLocalhostCors } = require("./localhost_cors");
+const {
+  createCustomRequestHeadersHook,
+  savedCustomRequestHeaders,
+} = require("./custom_request_headers");
+const { createCustomRequestHeadersWindow } = require("./custom_request_headers_window");
 const { isLoopbackPreviewUrl } = require("./browserUrlPolicy");
 const {
   registerBrowserPermissions,
@@ -82,6 +87,7 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
+const { routeFindShortcut, composerFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
@@ -196,6 +202,9 @@ const SETUP_PAGE = path.join(__dirname, "..", "setup", "index.html");
 
 /** Shell-owned About page opened from the application menu. */
 const ABOUT_PAGE = path.join(__dirname, "..", "about", "index.html");
+
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const CUSTOM_REQUEST_HEADERS_PAGE = path.join(__dirname, "..", "custom-headers", "index.html");
 
 /** The setup page's file:// URL, for verifying IPC sender frames. */
 const SETUP_PAGE_URL = pathToFileURL(SETUP_PAGE);
@@ -375,6 +384,14 @@ function developerModeEnabled() {
     platform: process.platform,
     getUserDefault,
   });
+}
+
+/**
+ * @param {number} count Active custom request headers.
+ * @returns {string}
+ */
+function customRequestHeadersMenuLabel(count) {
+  return count > 0 ? `Custom Request Headers (${count} active)…` : "Custom Request Headers…";
 }
 
 /** Read the current managed server list from macOS without persisting it. */
@@ -1042,14 +1059,54 @@ function popupResponseHeadersHook(details) {
 }
 
 /**
+ * The saved custom request headers (null until first read): the request hook
+ * asks on every request. Saving from the editor clears it.
+ *
+ * @type {{ name: string, value: string }[] | null}
+ */
+let cachedCustomRequestHeaders = null;
+
+/**
+ * The custom request headers in effect: the saved list while the Debug menu
+ * is enabled, else none (a build without the menu could not clear them).
+ *
+ * @returns {{ name: string, value: string }[]}
+ */
+function activeCustomRequestHeaders() {
+  cachedCustomRequestHeaders ??= savedCustomRequestHeaders(loadSettings().custom_request_headers);
+  if (cachedCustomRequestHeaders.length === 0) return cachedCustomRequestHeaders;
+  // Asked every time, not cached: the Debug menu can be turned off while running.
+  return developerModeEnabled() ? cachedCustomRequestHeaders : [];
+}
+
+/**
+ * First-look request hook (composed into localhost_cors's single
+ * onBeforeSendHeaders registration): add the developer's custom request
+ * headers to requests bound for a server some window is connected to.
+ */
+const customRequestHeadersHook = createCustomRequestHeadersHook({
+  getHeaders: activeCustomRequestHeaders,
+  isServerOrigin: isPinnedServerUrl,
+});
+
+/**
  * Allow pages on trusted origins to call localhost services (auth helpers,
  * local runners) by injecting CORS/preflight headers on localhost responses
  * — see localhost_cors.js for the mechanism and isLocalhostTrustedOrigin
- * for the trust scope. The OAuth-popup COOP strip composes in here because
- * Electron allows one onHeadersReceived listener per session.
+ * for the trust scope. The OAuth-popup COOP strip and the custom request
+ * headers compose in here because Electron allows one listener per webRequest
+ * event per session.
  */
 function registerLocalhostAccess() {
-  registerLocalhostCors(session.defaultSession, isLocalhostTrustedOrigin, popupResponseHeadersHook);
+  registerLocalhostCors(
+    session.defaultSession,
+    isLocalhostTrustedOrigin,
+    popupResponseHeadersHook,
+    // The hook widens the request listener from localhost to every request, so
+    // only a build with the Debug menu pays for it. Developer mode is read at
+    // launch, like the menu itself.
+    developerModeEnabled() ? customRequestHeadersHook : undefined,
+  );
 }
 
 // Per-window timestamp of the last expired-session reload, so a host whose SSO
@@ -1974,6 +2031,7 @@ let appQuitting = false;
 /** The floating panels' controller, built on first use. */
 function floatingComposer() {
   floatingComposerController ??= createFloatingComposerController({
+    getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     createPanel: (serverUrl) => {
       const panel = createWindow(undefined, {
         role: "panel",
@@ -2008,6 +2066,7 @@ function floatingComposer() {
     present: (panel, show) =>
       fadeInFloatingComposer(panel, show, {
         reduceMotion: systemPreferences.getAnimationSettings?.().prefersReducedMotion === true,
+        focused: () => BrowserWindow.getFocusedWindow() === panel,
       }),
   });
   return floatingComposerController;
@@ -2140,6 +2199,26 @@ const aboutWindow = createAboutWindow({
   onClosed: (parent) => updateOverlay.unsuppress(parent),
   aboutPage: ABOUT_PAGE,
   preloadPath: path.join(__dirname, "about_preload.js"),
+});
+
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const customRequestHeadersWindow = createCustomRequestHeadersWindow({
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  getHeaders: () => savedCustomRequestHeaders(loadSettings().custom_request_headers),
+  saveHeaders: (headers) => {
+    // Strict: an unreadable settings file fails the save instead of being overwritten.
+    const settings = loadSettings({ strict: true });
+    if (headers.length > 0) settings.custom_request_headers = headers;
+    else delete settings.custom_request_headers;
+    saveSettings(settings);
+    cachedCustomRequestHeaders = null;
+    buildMenu();
+  },
+  isEnabled: developerModeEnabled,
+  editorPage: CUSTOM_REQUEST_HEADERS_PAGE,
+  preloadPath: path.join(__dirname, "custom_request_headers_preload.js"),
 });
 
 const connectionLoading = createConnectionLoading({ BrowserWindow });
@@ -4354,7 +4433,15 @@ function buildMenu() {
         id: "find",
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
-        click: () => {
+        click: async () => {
+          // The composer's own search wins while its editor has focus, in the main window or a panel.
+          const focused = BrowserWindow.getFocusedWindow();
+          const composerClaimed = focused
+            ? await focused.webContents
+                .executeJavaScript(composerFindScript(isMac))
+                .catch(() => false)
+            : false;
+          if (routeFindShortcut(composerClaimed) === "composer") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },
@@ -4515,6 +4602,11 @@ function buildMenu() {
             click: () => void changeCachedOAuthToken("refresh"),
           },
         ],
+      },
+      {
+        id: "custom_request_headers",
+        label: customRequestHeadersMenuLabel(activeCustomRequestHeaders().length),
+        click: () => customRequestHeadersWindow.open(activeWindow()),
       },
     ];
 
@@ -6074,6 +6166,7 @@ function registerIpc() {
   // The module owns the handlers and their trusted-sender + consent gates.
   updater.registerIpc();
   aboutWindow.registerIpc();
+  customRequestHeadersWindow.registerIpc();
   browserPermissionPrompt.registerIpc();
   updateOverlay.registerIpc();
   returnBanner.registerIpc();

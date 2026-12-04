@@ -91,6 +91,15 @@ describe("parseToolOutput", () => {
 
 describe("toolErrorMessage", () => {
   it.each([
+    "Permission for this action was denied by the Claude Code auto mode classifier. Reason: The action needs approval.",
+    "Permission for this action has been denied. Reason: The action needs approval.",
+    "Permission for this tool use was denied. It requires approval, and this session has no approval surface",
+    "Claude requested permissions to use Agent, but you haven't granted it yet.",
+  ])("recognizes a native permission denial without an error prefix: %s", (output) => {
+    expect(toolErrorMessage(parseToolOutput(output))).toBe(output);
+    expect(toolErrorMessage(parseToolOutput(`The agent reported: ${output}`))).toBeNull();
+  });
+  it.each([
     ['{"error": "malformed arguments JSON"}', "malformed arguments JSON"],
     ['{"error": {"code": 404, "message": "Not found"}}', "Not found"],
     ["Error: 422 Validation Failed", "Error: 422 Validation Failed"],
