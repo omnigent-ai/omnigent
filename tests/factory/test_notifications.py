@@ -821,7 +821,9 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
         ticket = tickets.create_ticket(board.factory, caller, title="Over there")
         tickets.comment_on_ticket(board.factory, caller, ticket["id"], text="There.")
     # Usage recording also reads encrypted project data in the background.
-    board.factory._stores["usage_delivery"].close()
+    usage_delivery = board.factory._stores["usage_delivery"]
+    usage_delivery.close()
+    assert not usage_delivery._thread.is_alive()
     board.flag_reads.clear()
     decoded_workspaces.clear()
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
@@ -921,6 +923,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     ticket = board.ticket(project, responder)
     other = _Board(db_uri)
     delivered = asyncio.Event()
+    scanned = asyncio.Event()
     allow_recovery = asyncio.Event()
 
     async def remote(session: Any, text: str, **options: Any) -> bool | None:
@@ -938,15 +941,17 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     original_pass = receiver.run_pass
 
     async def scan() -> bool:
-        await allow_recovery.wait()
-        return await original_pass()
+        if scanned.is_set():
+            await allow_recovery.wait()
+        result = await original_pass()
+        scanned.set()
+        return result
 
     monkeypatch.setattr(receiver, "run_pass", scan)
     try:
         if recovery == "idle":
-            # Complete the empty scan before starting the idle receiver.
-            await original_pass()
             receiver.start(turn_end_enabled=lambda: True)
+            await scanned.wait()
         board.comment(project, ticket, "Please continue")
         assert await writer.run_pass()
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
