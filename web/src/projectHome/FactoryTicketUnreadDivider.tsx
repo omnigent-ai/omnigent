@@ -10,18 +10,30 @@ function cachedTicketReadState(
   ticketId: string,
 ): TicketReadState | undefined {
   const laneKey = [...factoryKeys.board(projectId), "lane"];
-  const lanes = client
-    .getQueryCache()
-    .findAll({ queryKey: laneKey })
-    .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt);
-  for (const lane of lanes) {
+  let seenPosition: number | null = null;
+  let lastPosition = -1;
+  let found = false;
+  for (const lane of client.getQueryCache().findAll({ queryKey: laneKey })) {
     const data = lane.state.data as InfiniteData<LanePage> | undefined;
     for (const page of data?.pages ?? []) {
-      const readState = page.readState?.find((row) => row.ticket_id === ticketId);
-      if (readState !== undefined) return readState;
+      for (const readState of page.readState ?? []) {
+        if (readState.ticket_id !== ticketId) continue;
+        found = true;
+        lastPosition = Math.max(lastPosition, readState.last_position);
+        if (readState.seen_position !== null) {
+          seenPosition = Math.max(seenPosition ?? -1, readState.seen_position);
+        }
+      }
     }
   }
-  return undefined;
+  return found
+    ? {
+        ticket_id: ticketId,
+        seen_position: seenPosition,
+        last_position: lastPosition,
+        unread: seenPosition === null || lastPosition > seenPosition,
+      }
+    : undefined;
 }
 
 /** The exact next event after a usable pre-open marker, or no displayable boundary. */

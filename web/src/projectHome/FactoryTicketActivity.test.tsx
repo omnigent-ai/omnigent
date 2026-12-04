@@ -200,8 +200,13 @@ function readState(
   };
 }
 
-function cacheReadState(client: QueryClient, state: TicketReadState, projectId = "project") {
-  client.setQueryData([...factoryKeys.board(projectId), "lane", "open"], {
+function cacheReadState(
+  client: QueryClient,
+  state: TicketReadState,
+  projectId = "project",
+  laneId = "open",
+) {
+  client.setQueryData([...factoryKeys.board(projectId), "lane", laneId], {
     pages: [{ tickets: [], readState: [state], unread: [], next_cursor: null }],
     pageParams: [null],
   });
@@ -842,6 +847,58 @@ describe("Factory activity paging", () => {
     rerenderActivity({ paused: false });
     await screen.findByText("Comment 3");
     expectDividerBefore(2);
+  });
+
+  it("uses the most advanced marker after an unrelated acknowledgement ties lane timestamps", async () => {
+    fetchEvents.mockResolvedValueOnce({
+      data: [entry(5), entry(4), entry(3), entry(2)],
+      next_cursor: null,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    cacheReadState(client, readState(1, 5), "project", "inactive");
+    cacheReadState(client, readState(4, 5), "project", "current");
+    const laneKey = [...factoryKeys.board("project"), "lane"];
+    client.setQueriesData<InfiniteData<LanePage>>(
+      { queryKey: laneKey },
+      (data) =>
+        data && {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            readState: [...(page.readState ?? []), readState(0, 1, "other-ticket")],
+          })),
+        },
+    );
+
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      client.setQueriesData<InfiniteData<LanePage>>(
+        { queryKey: laneKey },
+        (data) =>
+          data && {
+            ...data,
+            pages: data.pages.map((page) => ({
+              ...page,
+              readState: page.readState?.map((state) =>
+                state.ticket_id === "other-ticket" ? readState(1, 1, "other-ticket") : state,
+              ),
+            })),
+          },
+      );
+    } finally {
+      now.mockRestore();
+    }
+    const updatedAt = client
+      .getQueryCache()
+      .findAll({ queryKey: laneKey })
+      .map((query) => query.state.dataUpdatedAt);
+    expect(new Set(updatedAt)).toEqual(new Set([1_000]));
+
+    open({ queryClient: client });
+    await screen.findByText("Comment 5");
+    expectDividerBefore(5);
   });
 
   it("updates the cached marker so reopening does not restore the divider", async () => {
