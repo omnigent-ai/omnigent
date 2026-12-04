@@ -674,7 +674,8 @@ def test_members_share_one_summary_scan_until_a_ticket_write(board, monkeypatch)
 def test_a_since_count_past_the_scanned_tickets_still_counts_them_all(board, monkeypatch):
     """When the scan stops short, an older 'since' is counted by the database instead."""
     tickets, _, project = board
-    for created_at in (100, 200, 300):
+    # The scan reads one row past its limit of 2, so the ticket at 50 is never in it.
+    for created_at in (50, 100, 200, 300):
         monkeypatch.setattr(project_ticket_store, "now_epoch", lambda value=created_at: value)
         tickets.create(project.id, CreateTicket(title=str(created_at)), TicketActor("alice"))
     monkeypatch.setattr(project_ticket_store, "TICKET_SUMMARY_SCAN_MAX", 2)
@@ -683,9 +684,9 @@ def test_a_since_count_past_the_scanned_tickets_still_counts_them_all(board, mon
             since: tickets.summary(
                 project.id, user_id="alice", created_after=since, include_responses=responses
             )["created_after_count"]
-            for since in (0, 100, 150, 200, 250, 300)
+            for since in (0, 50, 100, 150, 200, 250, 300)
         }
-        assert counts == {0: 3, 100: 2, 150: 2, 200: 1, 250: 1, 300: 0}
+        assert counts == {0: 4, 50: 3, 100: 2, 150: 2, 200: 1, 250: 1, 300: 0}
 
 
 def test_activity_sessions_are_scoped_bounded_indexed_reads(board, db_uri, monkeypatch):
