@@ -214,7 +214,10 @@ def test_native_codex_self_compaction_waits_for_turn_and_retains_context(
                 requests = get_mock_requests(mock_url)
                 for call_id, duplicate in (("compact-first", False), ("compact-duplicate", True)):
                     output = captured_tool_result(requests, call_id)
-                    result = json.loads(output.split("\nOutput:\n", 1)[-1])
+                    content = json.loads(output.split("\nOutput:\n", 1)[-1])
+                    result = (
+                        json.loads(content[0]["text"]) if isinstance(content, list) else content
+                    )
                     assert result["session_id"] == session_id
                     assert result["status"] == "queued"
                     assert result["already_queued"] is duplicate
