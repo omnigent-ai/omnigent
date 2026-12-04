@@ -3287,7 +3287,12 @@ def create_app(
     app.state.scheduled_task_store = scheduled_task_store
     app.state.proactive_provisioner = ProactiveProvisioner()
     app.state.assistant_sessions = (
-        ProfileAssistantSessions(conversation_store, permission_store, assistant_profile_store)
+        ProfileAssistantSessions(
+            conversation_store,
+            permission_store,
+            assistant_profile_store,
+            auth_provider=auth_provider,
+        )
         if assistant_profile_store is not None
         else NoAssistantSessions()
     )
@@ -5244,6 +5249,7 @@ def create_app(
                 ticket_store=ticket_store,
                 auth_provider=auth_provider,
                 liveness_lookup=_bulk_session_liveness,
+                offered=lambda: app.state.feature_flags.enabled(Feature.ASSISTANT),
             ),
             prefix="/v1",
             tags=["assistant"],

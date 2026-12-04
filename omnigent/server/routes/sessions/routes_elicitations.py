@@ -23,6 +23,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.assistant_access import refuse_non_owner_of_assistant
 from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
@@ -126,6 +127,15 @@ def register_elicitations_routes(
         access = await _require_access_and_level(
             user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
         )
+        # Otto's approval prompts are answered by its owner alone.
+        await asyncio.to_thread(
+            refuse_non_owner_of_assistant,
+            request.app,
+            session_id,
+            user_id,
+            auth_provider,
+            action="Answering Otto's approvals",
+        )
         conv = access.conversation
         if conv is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -177,6 +187,14 @@ def register_elicitations_routes(
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+        )
+        await asyncio.to_thread(
+            refuse_non_owner_of_assistant,
+            request.app,
+            session_id,
+            user_id,
+            auth_provider,
+            action="Reading Otto's approvals",
         )
         if access.conversation is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)

@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents, create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -52,11 +53,13 @@ def build_app(
     *,
     managed: bool = True,
     header_sign_in: bool = True,
+    assistant_on: bool = True,
 ) -> FastAPI:
     """An app with Otto's profile store, built-in agents seeded and session creation faked.
 
     :param managed: Whether the deployment can launch managed sandboxes.
     :param header_sign_in: Whether requests name their person in ``X-Forwarded-Email``.
+    :param assistant_on: Whether the ``assistant`` feature is on.
     """
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     agents = SqlAlchemyAgentStore(db_uri)
@@ -80,6 +83,9 @@ def build_app(
         ),
         # Without sign-in, create_app takes no permission store.
         permission_store=SqlAlchemyPermissionStore(db_uri) if header_sign_in else None,
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "assistant"} if assistant_on else {}
+        ),
     )
     # The lifespan seeds built-in agents; these tests skip it.
     _ensure_default_agents(agents, artifacts, cache)

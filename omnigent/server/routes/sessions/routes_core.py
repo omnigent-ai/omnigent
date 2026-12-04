@@ -109,6 +109,7 @@ from omnigent.server.agent_session_scope import (
     require_session_scope,
     scope_session_create,
 )
+from omnigent.server.assistant_access import refuse_non_owner_of_assistant
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -3336,6 +3337,15 @@ def register_core_routes(
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
 
         access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
+        # Otto's session is read by its owner alone.
+        await asyncio.to_thread(
+            refuse_non_owner_of_assistant,
+            request.app,
+            session_id,
+            user_id,
+            auth_provider,
+            action="Reading Otto's session",
+        )
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,

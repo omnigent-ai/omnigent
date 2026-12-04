@@ -114,6 +114,7 @@ from omnigent.server.agent_session_scope import (
     require_session_scope,
     visible_sessions,
 )
+from omnigent.server.assistant_access import refuse_non_owner_of_assistant
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -1207,6 +1208,16 @@ def register_events_routes(
             permission_store,
             conversation_store,
         )
+        # A person writing to Otto's session, including an approval, must own it.
+        if isinstance(request, Request) and _reporting_runner_id(request) is None:
+            await asyncio.to_thread(
+                refuse_non_owner_of_assistant,
+                request.app,
+                session_id,
+                user_id,
+                auth_provider,
+                action="Writing to Otto's session",
+            )
         conv = access.conversation or conv
         if conv is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)

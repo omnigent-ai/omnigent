@@ -10,13 +10,14 @@ import asyncio
 from collections.abc import Callable
 from typing import Any, Literal
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, StrictStr
 
 from omnigent.entities.conversation import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.assistant_provisioning import AssistantStart, ensure_assistant_session
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.assistant_sessions import assistant_owner_id
+from omnigent.server.auth import AuthProvider
 from omnigent.server.needs_you import NEEDS_YOU_LIMIT_DEFAULT, read_needs_you
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -144,6 +145,7 @@ def create_assistant_router(
     ticket_store: ProjectTicketStore | None,
     auth_provider: AuthProvider | None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]],
+    offered: Callable[[], bool],
 ) -> APIRouter:
     """Build the Otto routes (mounted under ``/v1``).
 
@@ -153,8 +155,15 @@ def create_assistant_router(
     :param ticket_store: Tickets the needs-you read covers; ``None`` counts nothing.
     :param auth_provider: Auth provider; ``None`` when auth is off.
     :param liveness_lookup: Resolves runner and host reachability for sessions.
+    :param offered: Whether the deployment offers Otto to this request; while it doesn't,
+        every route answers 404 and nothing is provisioned.
     """
-    router = APIRouter()
+
+    def require_offered() -> None:
+        if not offered():
+            raise HTTPException(status_code=404, detail="not found")
+
+    router = APIRouter(dependencies=[Depends(require_offered)])
 
     def _caller(request: Request) -> str | None:
         """The caller's identity, or ``None`` on a local server. Refuses agent-origin calls."""
@@ -222,7 +231,7 @@ def create_assistant_router(
     @router.get("/assistant", response_model=AssistantStatus)
     async def read_assistant(request: Request) -> AssistantStatus:
         user_id = _caller(request)
-        owner = user_id or RESERVED_USER_LOCAL
+        owner = assistant_owner_id(auth_provider, user_id)
         start: AssistantStart = await ensure_assistant_session(
             request, owner, user_id=user_id, profiles=profiles, conversations=conversations
         )
@@ -236,7 +245,7 @@ def create_assistant_router(
 
     @router.post("/assistant/seen", status_code=204)
     async def mark_assistant_seen(request: Request, body: AssistantSeen) -> Response:
-        owner = _caller(request) or RESERVED_USER_LOCAL
+        owner = assistant_owner_id(auth_provider, _caller(request))
         position = await asyncio.to_thread(_seen_position, owner, body.item_id)
         if position is None:
             raise OmnigentError("That item isn't in Otto's session", code=ErrorCode.NOT_FOUND)

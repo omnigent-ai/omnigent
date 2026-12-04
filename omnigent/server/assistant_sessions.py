@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.entities.conversation import Conversation
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, canonical_grantee_id
 from omnigent.server.permissions import session_owner_id
 from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.conversation_store import ASSISTANT_LABEL_KEY, ConversationStore
@@ -23,6 +23,17 @@ from omnigent.stores.permission_store import PermissionStore
 ASSISTANT_AGENT_NAME = "assistant"
 ASSISTANT_AGENT_ID = builtin_agent_id(ASSISTANT_AGENT_NAME)
 ASSISTANT_AGENT_IDS: frozenset[str] = frozenset({ASSISTANT_AGENT_ID})
+
+
+def assistant_owner_id(auth_provider: AuthProvider | None, user_id: str | None) -> str:
+    """The owner Otto is keyed by: the caller's canonical identity, or the local owner.
+
+    Every key and label for a person goes through here, so one person has one Otto
+    however their identity is written.
+    """
+    if user_id is None:
+        return RESERVED_USER_LOCAL
+    return canonical_grantee_id(auth_provider, user_id)
 
 
 class AssistantSessions(Protocol):
@@ -61,6 +72,7 @@ class ProfileAssistantSessions:
         conversations: ConversationStore,
         permissions: PermissionStore | None,
         profiles: AssistantProfileStore,
+        auth_provider: AuthProvider | None = None,
     ) -> None:
         """Initialize the resolver.
 
@@ -68,10 +80,12 @@ class ProfileAssistantSessions:
         :param permissions: Permission store. Without one, no session has an owner, so
             none is an assistant.
         :param profiles: The per-person bindings.
+        :param auth_provider: Canonicalizes the session's owner the way the label is.
         """
         self._conversations = conversations
         self._permissions = permissions
         self._profiles = profiles
+        self._auth_provider = auth_provider
 
     def session_for(self, owner_user_id: str) -> str | None:
         """The owner's current bound Otto session, or ``None`` while none is bound."""
@@ -112,7 +126,9 @@ class ProfileAssistantSessions:
         session_owner = session_owner_id(self._conversations, self._permissions, conversation)
         if session_owner is None and owner == RESERVED_USER_LOCAL:
             return True
-        return session_owner == owner
+        return session_owner is not None and (
+            assistant_owner_id(self._auth_provider, session_owner) == owner
+        )
 
 
 def set_assistant_label(conversations: ConversationStore, session_id: str, owner: str) -> None:

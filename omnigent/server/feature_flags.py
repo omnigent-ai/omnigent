@@ -76,6 +76,7 @@ class Feature(StrEnum):
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
+    ASSISTANT = "assistant"
 
 
 class FeatureIntent(StrEnum):
@@ -481,6 +482,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.ASSISTANT,
+        description="Otto, the person's assistant: one hidden session per person",
+        owner="server",
+        review_by_release="0.29.0",
+        # Off until the assistant is ready to show; the page and its routes are 404 while off.
+        default_enabled=False,
     ),
 )
 
