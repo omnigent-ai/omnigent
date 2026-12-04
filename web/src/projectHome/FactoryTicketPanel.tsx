@@ -42,8 +42,6 @@ import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 
-export { eventSummary } from "./FactoryTicketActivity";
-
 const NO_RELATED: string[] = [];
 
 interface TicketPanelLayoutProps {
@@ -379,6 +377,8 @@ export function FactoryTicketPanel({
             lastPosition={ticket.last_position}
             canEdit={canEdit}
             paused={activityPaused}
+            viewerId={viewerId}
+            fileSessionId={leadSessionId}
           />
         </>
       )}
@@ -463,12 +463,16 @@ function TicketActivity({
   lastPosition,
   canEdit,
   paused,
+  viewerId,
+  fileSessionId,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition: number;
   canEdit: boolean;
   paused: boolean;
+  viewerId: string | null;
+  fileSessionId: string | null;
 }) {
   const [text, setText] = useState("");
   const comment = useTicketWrite(
@@ -488,6 +492,8 @@ function TicketActivity({
           projectId={projectId}
           ticketId={ticketId}
           lastPosition={lastPosition}
+          viewerId={viewerId}
+          fileSessionId={fileSessionId}
         />
       )}
       {canEdit && (
