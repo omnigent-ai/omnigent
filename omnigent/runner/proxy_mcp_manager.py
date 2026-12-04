@@ -177,7 +177,7 @@ class ProxyMcpManager:
             server generation can reattach to after a tunnel replacement.
         :param reattach_client_factory: Open an isolated server connection for
             reattachment without disturbing requests on the shared client.
-        :param compaction_admission_guard: Check the originating turn after policy
+        :param compaction_admission_guard: Check the originating request after policy
             evaluation, before a deferred self-compaction request is admitted.
         """
         self._session_id = session_id

@@ -106,7 +106,7 @@ class McpExecutionRegistry:
         )
 
     def current_operation_can_execute(self, session_id: str) -> bool:
-        """Recheck a retained call's originating turn at its mutation boundary."""
+        """Recheck a retained call's admission guard at its mutation boundary."""
         operation = _executing_operation.get()
         if operation is None:
             return True

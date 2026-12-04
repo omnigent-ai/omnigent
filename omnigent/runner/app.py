@@ -5160,8 +5160,10 @@ def create_runner_app(
         if _session_harness_name(conv_id) == "claude-sdk":
             _compaction_stopped_turns.add(conv_id)
         _interrupted_sessions.add(conv_id)
-        await _cancel_session_compaction(conv_id)
+        _invalidate_compaction_origin(conv_id)
         await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+        if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+            await _session_compaction.cancel(conv_id)
         # Floor: force-cancel the runner Task when we own one. In stream mode
         # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
         # and direct interrupt/stop callers rely on the forwarded interrupt
@@ -9503,9 +9505,12 @@ def create_runner_app(
     )
     app.state.session_compaction = _session_compaction
 
-    async def _cancel_session_compaction(session_id: str) -> None:
+    def _invalidate_compaction_origin(session_id: str) -> None:
         # Keep cancellation generations across teardown so late operations stay stale.
         _compaction_cancel_epochs[session_id] = _compaction_cancel_epochs.get(session_id, 0) + 1
+
+    async def _cancel_session_compaction(session_id: str) -> None:
+        _invalidate_compaction_origin(session_id)
         await _session_compaction.cancel(session_id)
 
     def _compaction_origin_guard(
