@@ -2689,6 +2689,59 @@ def test_seed_isolated_agy_home_exposes_user_skill_dirs(
     assert (iso_shared / "later").is_dir()
 
 
+@pytest.mark.parametrize("symlink_source", [False, True])
+def test_seed_isolated_agy_home_exposes_config_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink_source: bool
+) -> None:
+    fake_home = tmp_path / "real-home"
+    config = fake_home / ".gemini" / "config"
+    source = config / "skills"
+    target = tmp_path / "skill-store" if symlink_source else source
+    target.mkdir(parents=True)
+    if symlink_source:
+        config.mkdir(parents=True)
+        source.symlink_to(target, target_is_directory=True)
+    (config / "unrelated.json").write_text("{}", encoding="utf-8")
+    skill = target / "config-skill" / "SKILL.md"
+    skill.parent.mkdir()
+    skill.write_text("# config", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    bridge_dir = tmp_path / "bridge"
+
+    seed_isolated_agy_home(bridge_dir)
+    seed_isolated_agy_home(bridge_dir)
+
+    isolated_config = agy_gemini_dir(bridge_dir) / "config"
+    isolated_skills = isolated_config / "skills"
+    assert isolated_skills.is_symlink()
+    assert isolated_skills.readlink() == target.resolve()
+    assert (isolated_skills / skill.parent.name / skill.name).read_text(
+        encoding="utf-8"
+    ) == "# config"
+    assert not isolated_config.is_symlink()
+    assert not (isolated_config / "unrelated.json").exists()
+    assert sorted(path.name for path in config.iterdir()) == ["skills", "unrelated.json"]
+    assert sorted(path.name for path in target.iterdir()) == ["config-skill"]
+
+
+def test_seed_isolated_agy_home_preserves_existing_config_skills_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "real-home"
+    (fake_home / ".gemini" / "config" / "skills").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    bridge_dir = tmp_path / "bridge"
+    isolated_skills = agy_gemini_dir(bridge_dir) / "config" / "skills"
+    isolated_skills.mkdir(parents=True)
+    existing = isolated_skills / "existing"
+    existing.mkdir()
+
+    seed_isolated_agy_home(bridge_dir)
+
+    assert not isolated_skills.is_symlink()
+    assert existing.is_dir()
+
+
 def test_seed_isolated_agy_home_skill_dir_seed_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2723,6 +2776,7 @@ def test_seed_isolated_agy_home_tolerates_absent_skill_dirs(
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert not (iso_gemini / "skills").exists()
     assert not (iso_gemini / "antigravity-cli" / "skills").exists()
+    assert not (iso_gemini / "config" / "skills").exists()
     # agy owns ``antigravity-cli`` itself; seeding must not have clobbered it.
     assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
 
