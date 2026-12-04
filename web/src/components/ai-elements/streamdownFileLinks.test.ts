@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  appRoutePath,
   markWorkspaceFileLinks,
   rewriteFileUriLinks,
   shortFileCitationLabel,
@@ -152,6 +153,9 @@ describe("markWorkspaceFileLinks", () => {
   it.each([
     ["https://example.com/docs.md", "external URL"],
     ["/c/conv_123", "chat route in a clear or rewind notice"],
+    ["/tickets/T-1054", "ticket route an agent links"],
+    ["/projects/0123456789abcdef0123456789abcdef", "project route by id"],
+    ["/projects/0123456789abcdef0123456789abcdef/orchestrator", "a project's Lead chat"],
     ["http://localhost:3000/x.md", "plain http URL"],
     ["//cdn.example.com/x.md", "protocol-relative URL"],
     ["mailto:someone@example.com", "mailto"],
@@ -195,6 +199,49 @@ describe("markWorkspaceFileLinks", () => {
     markWorkspaceFileLinks()({ type: "root", children: [img, bare] });
     expect(img.properties).toEqual({ src: "x.png" });
     expect(bare.properties).toEqual({});
+  });
+});
+
+describe("appRoutePath", () => {
+  const PROJECT = "0123456789abcdef0123456789abcdef";
+
+  it.each([
+    ["/tickets/T-1054", "/tickets/T-1054"],
+    [`/tickets/${PROJECT}`, `/tickets/${PROJECT}`],
+    [`/projects/${PROJECT}`, `/projects/${PROJECT}`],
+    [`/projects/${PROJECT}?ticket=${PROJECT}`, `/projects/${PROJECT}?ticket=${PROJECT}`],
+    [`/projects/${PROJECT}/orchestrator`, `/projects/${PROJECT}/orchestrator`],
+    ["/projects/Self%20Factory?tab=board", "/projects/Self%20Factory?tab=board"],
+    ["/c/conv_123", "/c/conv_123"],
+    ["/c/conv_123#item_9", "/c/conv_123#item_9"],
+  ])("routes %s in the app", (href, route) => {
+    expect(appRoutePath(href)).toBe(route);
+  });
+
+  it.each([
+    "/projects/app",
+    "/projects/app/notes.md",
+    "/tickets/T-1054/notes.md",
+    "/tickets/1054",
+    "/home/u/ws/notes.md",
+    "notes.md",
+    "https://example.com/tickets/T-1",
+    `/v1/projects/${PROJECT}/files/${PROJECT}/content`,
+  ])("leaves %s to the other link renderers", (href) => {
+    expect(appRoutePath(href)).toBeNull();
+  });
+
+  it("drops the deployment base path from the route", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    try {
+      expect(appRoutePath("/proxy/6767/tickets/T-7")).toBe("/tickets/T-7");
+    } finally {
+      delete window.__OMNIGENT_BASE_PATH__;
+    }
+  });
+
+  it("still hands a real folder under /projects to the FileViewer", () => {
+    expectHandedOver(markHref("/projects/app/notes.md"), "/projects/app/notes.md");
   });
 });
 

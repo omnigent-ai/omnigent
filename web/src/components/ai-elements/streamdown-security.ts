@@ -142,6 +142,27 @@ export function sameServerSessionPath(
   return linkHost === page.host.toLowerCase() ? `/c/${link.sessionId}` : null;
 }
 
+// App pages a chat may link to by path: a ticket, a project or its Lead chat, a session.
+const APP_TICKET_PATH = /^\/tickets\/(?:T-\d+|[0-9a-f]{32})\/?$/;
+const APP_PROJECT_PATH = /^\/projects\/([^/?#]+)(?:\/orchestrator)?\/?$/;
+const APP_SESSION_PATH = /^\/c\/[A-Za-z0-9_-]+\/?$/;
+const PROJECT_ID = /^[0-9a-f]{32}$/;
+
+/**
+ * The in-app route an explicit link names, such as `/tickets/T-12` or
+ * `/projects/<id>?ticket=<id>`, without the deployment base path; null otherwise.
+ * A project link needs a project id or a query, so a folder like `/projects/app` stays a file.
+ */
+export function appRoutePath(href: string): string | null {
+  const path = stripBasePath(href);
+  const cut = path.search(/[?#]/);
+  const pathname = cut < 0 ? path : path.slice(0, cut);
+  if (APP_TICKET_PATH.test(pathname) || APP_SESSION_PATH.test(pathname)) return path;
+  const project = APP_PROJECT_PATH.exec(pathname);
+  if (project && (PROJECT_ID.test(project[1]) || path[cut] === "?")) return path;
+  return null;
+}
+
 /** Whether `href` is exactly an Omnigent session deep link. */
 export function isOmnigentSessionLink(href: string): boolean {
   return parseOmnigentSessionLink(href) !== null;
@@ -275,8 +296,8 @@ export function markWorkspaceFileLinks() {
       const href = node.properties?.href;
       if (typeof href !== "string" || !href) return;
       if (NON_FILE_HREF.test(href) || href.includes("?")) return;
-      // Continuation notices link to another chat, not a workspace file.
-      if (/^\/c\/[A-Za-z0-9_-]+\/?$/.test(href)) return;
+      // Links to the app's own pages (a ticket, a project, another chat) aren't files.
+      if (appRoutePath(href)) return;
       // Project files and ticket attachments are served by the API, not the workspace.
       if (PROJECT_CONTENT_PATH.test(stripBasePath(href))) return;
       const cited = splitWorkspaceFileCitation(href);

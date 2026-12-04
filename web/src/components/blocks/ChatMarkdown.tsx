@@ -28,6 +28,7 @@ import remarkBreaks from "remark-breaks";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { MessageResponse } from "@/components/ai-elements/message";
 import {
+  appRoutePath,
   sameServerSessionPath,
   shortFileCitationLabel,
   splitWorkspaceFileCitation,
@@ -311,8 +312,8 @@ function currentServerSessionPath(href: unknown): string | null {
   return sameServerSessionPath(href, window.location);
 }
 
-/** A session link to this server, routed in the app like a session mention pill. */
-function ServerSessionLink({
+/** A link to one of this app's pages (a ticket, a project, a chat), routed in the app. */
+function AppRouteLink({
   path,
   className,
   children,
@@ -386,12 +387,13 @@ function WorkspaceFileLink({
         </ProjectContentLink>
       );
     }
-    const sessionPath = currentServerSessionPath(href);
-    if (sessionPath) {
+    const appPath =
+      (typeof href === "string" ? appRoutePath(href) : null) ?? currentServerSessionPath(href);
+    if (appPath) {
       return (
-        <ServerSessionLink path={sessionPath} className={className} title={title} {...props}>
+        <AppRouteLink path={appPath} className={className} title={title} {...props}>
           {children}
-        </ServerSessionLink>
+        </AppRouteLink>
       );
     }
     // Rebase an app-internal link (e.g. an agent's `/clear` "the new chat"
