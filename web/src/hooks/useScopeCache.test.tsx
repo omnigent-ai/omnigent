@@ -1,11 +1,28 @@
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setOmnigentHostConfig } from "@/lib/host";
+import {
+  readSavedSessionList,
+  resetSavedSessionListsForTests,
+  saveSessionList,
+} from "@/lib/savedSessionList";
+import {
+  clearRecentlyCreated,
+  insertCreatedRowIntoCaches,
+  overlayArchivedIntoCaches,
+  overlayTitleIntoCaches,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { ApiError } from "@/lib/sessionsApi";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
 import {
+  clearSessionTombstones,
   fetchConversationsPage,
+  useRenameConversation,
+  useStopAndDeleteConversation,
+  useTogglePinnedConversation,
   type Conversation,
   type ConversationsPage,
 } from "./useConversations";
@@ -41,6 +58,7 @@ const rows = (start: number, count: number, shared = false): Conversation[] =>
   }));
 let client: QueryClient;
 beforeEach(() => {
+  localStorage.clear();
   identity.viewerId = "alice";
   identity.resolution = Promise.resolve("alice");
   client = new QueryClient({
@@ -59,7 +77,12 @@ afterEach(() => {
   cleanup();
   client.clear();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   focusManager.setFocused(undefined);
+  setOmnigentHostConfig({});
+  resetSavedSessionListsForTests();
+  clearSessionTombstones();
+  clearRecentlyCreated();
 });
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -459,4 +482,213 @@ it("applies the refresh cap only after the initial configured page", async () =>
   });
   expect(fetchPage.mock.calls[1][0].limit).toBe(20);
   expect(result.current.data?.windowSize).toBe(50);
+});
+
+describe("the saved session list", () => {
+  const savedRow: Conversation = { ...rows(900, 1)[0], title: "Saved" };
+  // Save through another client, as a previous page load would have.
+  const seedSavedList = (saved: Conversation[]) => {
+    const previous = new QueryClient();
+    previous.setQueryData(key, {
+      pages: [sessionRowsPage(saved)],
+      pageParams: [undefined],
+      windowSize: saved.length,
+    } satisfies ScopeCacheData);
+    saveSessionList(previous, key, "alice")();
+  };
+  const pageHidden = () => window.dispatchEvent(new Event("pagehide"));
+  const saved = () => readSavedSessionList("alice") ?? [];
+  const titles = (list: Conversation[] | undefined) => list?.map((row) => row.title);
+  const shown = (data: ScopeCacheData | undefined) => titles(data?.pages.flatMap((p) => p.data));
+
+  it("isn't shown during a normal load", async () => {
+    seedSavedList([savedRow]);
+    let finish!: (page: ConversationsPage) => void;
+    fetchPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isSavedData).toBe(false);
+    await act(async () => finish(sessionRowsPage(rows(1, 2))));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(shown(result.current.data)).toEqual(["Session 1", "Session 2"]);
+    expect(result.current.isSavedData).toBe(false);
+  });
+
+  it("stands in as soon as an attempt fails, while the retry runs", async () => {
+    seedSavedList([savedRow]);
+    fetchPage
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(result.current.isSavedData).toBe(true));
+    expect(shown(result.current.data)).toEqual(["Saved"]);
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isError).toBe(false);
+  });
+
+  it("keeps the failed query's state, and gives way when a retry succeeds", async () => {
+    seedSavedList([savedRow]);
+    fetchPage.mockRejectedValue(new ApiError("Unavailable", 503, null));
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(shown(result.current.data)).toEqual(["Saved"]);
+    expect(result.current.isSavedData).toBe(true);
+    expect(result.current.hasNextPage).toBe(false);
+    // The query itself never holds the saved rows.
+    expect(client.getQueryState(key)).toMatchObject({ status: "error", data: undefined });
+    pageHidden();
+    expect(titles(saved())).toEqual(["Saved"]);
+
+    let finish!: (page: ConversationsPage) => void;
+    fetchPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    act(() => void result.current.refetch());
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(result.current.isSavedData).toBe(true);
+    await act(async () => finish(sessionRowsPage(rows(1, 1))));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(shown(result.current.data)).toEqual(["Session 1"]);
+    expect(result.current.isSavedData).toBe(false);
+    pageHidden();
+    expect(titles(saved())).toEqual(["Session 1"]);
+  });
+
+  it("saves each successful fetch, and only the viewer's own list", async () => {
+    const { result } = renderHook(
+      () => ({ mine: useScopeCache("mine", false), shared: useScopeCache("shared", false) }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.shared.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+    pageHidden();
+    expect(saved().map((row) => row.id)).toEqual(rows(1, 30).map((row) => row.id));
+    expect(localStorage.length).toBe(1);
+  });
+
+  it.each<[string, () => void, (list: Conversation[]) => void]>([
+    [
+      "a created session",
+      () => insertCreatedRowIntoCaches(client, { ...rows(1, 1)[0], id: "new", title: "New" }),
+      (list) => expect(list.slice(0, 2).map((row) => row.id)).toEqual(["new", "s1"]),
+    ],
+    [
+      "a rename",
+      () => overlayTitleIntoCaches(client, "s1", "Renamed"),
+      (list) => expect(list[0].title).toBe("Renamed"),
+    ],
+    [
+      "an archive",
+      () => overlayArchivedIntoCaches(client, "s1", true),
+      (list) => expect(list.map((row) => row.id)).not.toContain("s1"),
+    ],
+  ])("saves %s", async (_change, change, check) => {
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    act(change);
+    pageHidden();
+    check(saved());
+  });
+
+  it("follows an optimistic rename and its rollback", async () => {
+    let respond!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      ),
+    );
+    const { result } = renderHook(
+      () => ({ list: useScopeCache("mine", false), rename: useRenameConversation() }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    act(() => result.current.rename.mutate({ id: "s1", title: "Renamed" }));
+    await waitFor(() => expect(respond).toBeDefined());
+    pageHidden();
+    expect(saved()[0].title).toBe("Renamed");
+    await act(async () => respond(new Response("{}", { status: 500 })));
+    await waitFor(() => expect(result.current.rename.isError).toBe(true));
+    pageHidden();
+    expect(saved()[0].title).toBe("Session 1");
+  });
+
+  it("follows a delete", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 204 })),
+    );
+    const { result } = renderHook(
+      () => ({ list: useScopeCache("mine", false), remove: useStopAndDeleteConversation() }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    await act(async () => {
+      await result.current.remove.mutateAsync({ id: "s1" });
+    });
+    pageHidden();
+    expect(saved().map((row) => row.id)).not.toContain("s1");
+    expect(saved()).toHaveLength(29);
+  });
+
+  it("follows a pin", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({ id: "s2", object: "conversation", labels: { [PINNED_LABEL_KEY]: "7" } }),
+      ),
+    );
+    const { result } = renderHook(
+      () => ({ list: useScopeCache("mine", false), pin: useTogglePinnedConversation() }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.list.isSuccess).toBe(true));
+    await act(async () => {
+      await result.current.pin.mutateAsync({ id: "s2", pinned: true, pinnedAt: 7 });
+    });
+    pageHidden();
+    expect(saved().find((row) => row.id === "s2")?.labels[PINNED_LABEL_KEY]).toBe("7");
+  });
+
+  it("waits for the viewer before saving", async () => {
+    identity.viewerId = null;
+    let resolve!: (id: string) => void;
+    identity.resolution = new Promise((finish) => {
+      resolve = finish;
+    });
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    pageHidden();
+    expect(localStorage.length).toBe(0);
+    await act(async () => {
+      identity.viewerId = "alice";
+      resolve("alice");
+      await identity.resolution;
+    });
+    pageHidden();
+    expect(saved()).toHaveLength(30);
+  });
+
+  it("neither shows nor keeps a saved list when the host turns saving off", async () => {
+    seedSavedList([savedRow]);
+    setOmnigentHostConfig({ persistSessionList: false });
+    fetchPage.mockRejectedValue(new ApiError("Unavailable", 503, null));
+    const { result } = renderHook(() => useScopeCache("mine", false), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isSavedData).toBe(false);
+    expect(localStorage.length).toBe(0);
+  });
 });

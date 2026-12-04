@@ -59,6 +59,8 @@ import {
 } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
 
+const NO_ROWS: Conversation[] = [];
+
 export type SidebarListQuery = Pick<
   ReturnType<typeof useConversations>,
   "data" | "error" | "isError" | "isLoading" | "isFetching" | "isFetchingNextPage" | "hasNextPage"
@@ -160,6 +162,9 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     });
   }, []);
   const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
+  // Saved rows only fill the session list. Notifications, read state, the inbox
+  // and live updates wait for fetched rows.
+  const fetchedMineRows = mine.isSavedData ? NO_ROWS : rawMineRows;
   const rawSharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
     [shared.data, sharedActive],
@@ -186,10 +191,10 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         ...(sharedActive
           ? [...folders.values()].flat()
           : filterSessionScope([...folders.values()].flat(), "mine", viewerId)),
-        ...rawMineRows,
+        ...fetchedMineRows,
         ...rawSharedRows,
       ]).filter((row) => !row.archived),
-    [rawMineRows, rawSharedRows, pinnedRows, folders, sharedActive, viewerId],
+    [fetchedMineRows, rawSharedRows, pinnedRows, folders, sharedActive, viewerId],
   );
   useEffect(() => {
     observeSessionPendingCounts(rawLoadedRows);
@@ -331,10 +336,10 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const mixed: SidebarListQuery = splitShared ? { ...all, data: mixedData } : all;
   const loadedData = useMemo(
     () =>
-      mine.data !== undefined || (sharedActive && shared.data !== undefined)
+      (mine.data !== undefined && !mine.isSavedData) || (sharedActive && shared.data !== undefined)
         ? { pages: [sessionRowsPage(loadedRows)], pageParams: [undefined] }
         : undefined,
-    [mine.data, shared.data, sharedActive, loadedRows],
+    [mine.data, mine.isSavedData, shared.data, sharedActive, loadedRows],
   );
   const mineView = { ...mine, data: mineData };
   const sharedView = { ...shared, data: sharedData };

@@ -2,6 +2,7 @@ import { type InfiniteData, QueryClient, QueryClientProvider } from "@tanstack/r
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { saveSessionList } from "@/lib/savedSessionList";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
@@ -21,7 +22,8 @@ import {
 } from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
 
-vi.mock("./useViewerId", () => ({ useViewerId: () => null }));
+const viewer = vi.hoisted(() => ({ id: null as string | null }));
+vi.mock("./useViewerId", () => ({ useViewerId: () => viewer.id }));
 vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
 const fetchMock = vi.fn();
 const row = (id: string, permission_level = 4): Conversation => ({
@@ -50,6 +52,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  viewer.id = null;
+  localStorage.clear();
   resetLocalElicitationResolutionsForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -304,4 +308,35 @@ it("re-renders a by-id reader only when its own row changes", async () => {
   expect(result.current).toBe(before.row);
   setStatus("open", "running");
   await waitFor(() => expect(result.current?.status).toBe("running"));
+});
+
+it("shows saved rows in the session list only, while the viewer's list fails", async () => {
+  viewer.id = "alice";
+  const previous = new QueryClient();
+  previous.setQueryData<ScopeCacheData>(MINE_QUERY_KEY, {
+    pages: [sessionRowsPage([row("saved")])],
+    pageParams: [undefined],
+    windowSize: 1,
+  });
+  saveSessionList(previous, MINE_QUERY_KEY, "alice")();
+  fetchMock.mockImplementation((url: string) => {
+    const { pathname, searchParams } = new URL(url, "http://localhost");
+    const list = pathname === "/v1/sessions" && searchParams.get("pinned") !== "true";
+    if (list && searchParams.get("visibility") === "mine") {
+      return Promise.resolve(new Response("{}", { status: 503 }));
+    }
+    const rows = list && searchParams.get("visibility") === "shared" ? [row("shared", 1)] : [];
+    return Promise.resolve({ ok: true, json: async () => sessionRowsPage(rows) });
+  });
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSavedData).toBe(true));
+  await waitFor(() => expect(result.current.watchedIds).toEqual(["shared"]));
+  const ids = (data: { pages: ConversationsPage[] } | undefined) =>
+    data?.pages.flatMap((page) => page.data.map((item) => item.id)).sort();
+  expect(ids(result.current.mine.data)).toEqual(["saved"]);
+  expect(ids(result.current.all.data)).toEqual(["saved", "shared"]);
+  // Live-state readers (inbox, notifications, read state, the updates stream) see fetched rows only.
+  expect(result.current.loadedRows.map((item) => item.id)).toEqual(["shared"]);
+  expect(ids(result.current.loadedData)).toEqual(["shared"]);
+  expect(result.current.inboxCount).toBe(1);
 });

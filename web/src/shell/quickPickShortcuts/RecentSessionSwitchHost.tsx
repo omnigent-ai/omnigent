@@ -23,8 +23,10 @@ export function RecentSessionSwitchHost() {
   const readLiveSessionIds = useCallback(() => liveSessionIdsInCache(queryClient), [queryClient]);
   // Until the first page arrives, or fails, an empty cache doesn't mean there are no sessions.
   const mine = useContext(SidebarDataContext)?.mine;
-  const known = mine === undefined || mine.data !== undefined || mine.isError;
-  const failed = mine !== undefined && mine.data === undefined && mine.isError;
+  // Saved rows shown while the list fails don't count as loaded.
+  const fetched = mine?.isSavedData ? undefined : mine?.data;
+  const known = mine === undefined || fetched !== undefined || mine.isError;
+  const failed = mine !== undefined && fetched === undefined && mine.isError;
   useRegisterLiveSessions(readLiveSessionIds, known, failed);
   // The sidebar's open session: a sub-agent's visit counts as its root session's.
   useRecordRecentSessionVisits(
