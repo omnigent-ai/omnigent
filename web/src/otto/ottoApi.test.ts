@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/sessionsApi";
 import {
   OTTO_CHAT_WINDOW,
   getOttoStatus,
+  isInAppPath,
   listNeedsYou,
   listOttoItems,
   needsYouFromWire,
@@ -72,6 +73,26 @@ describe("Otto wire shapes", () => {
       expect.objectContaining({ id: "d", href: null }),
       expect.objectContaining({ id: "e", href: null }),
     ]);
+  });
+});
+
+describe("in-app paths", () => {
+  it("allows only paths inside the app, by the server's rule", () => {
+    expect(isInAppPath("/tickets/T-1?tab=a#b")).toBe(true);
+    expect(isInAppPath("/")).toBe(true);
+    for (const href of [
+      "https://example.com/",
+      "//example.com/",
+      "/\\example.com/",
+      "/a\\b",
+      "/\t/example.com/",
+      "/a\nb",
+      "/a\u007fb",
+      "tickets/T-1",
+      "",
+    ]) {
+      expect(isInAppPath(href), href).toBe(false);
+    }
   });
 });
 

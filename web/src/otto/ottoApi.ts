@@ -91,9 +91,14 @@ const NEEDS_YOU_KINDS: readonly NeedsYouKind[] = [
   "unreachable",
 ];
 
-/** A path inside this app. `//host` and `/\\host` are other sites to the router and browser. */
+/** A path inside this app, by the server's rule: no `//host`, no backslash, no control
+ * characters. Browsers drop tabs and newlines in a URL, so `/\t/host` would open `//host`. */
 export function isInAppPath(href: string): boolean {
-  return /^\/(?![/\\])/.test(href);
+  if (!href.startsWith("/") || href.startsWith("//") || href.includes("\\")) return false;
+  return ![...href].some((char) => {
+    const code = char.charCodeAt(0);
+    return code < 0x20 || code === 0x7f;
+  });
 }
 
 export function ottoStatusFromWire(wire: OttoStatusWire): OttoStatus {
