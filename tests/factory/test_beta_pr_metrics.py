@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
 import sqlalchemy as sa
@@ -24,7 +23,6 @@ from omnigent.db.beta_factory_models import (
 )
 from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Project
 from omnigent.factory import tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import kinds, pr_metrics
@@ -54,16 +52,13 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
-    PullRequestReport,
     SessionPullRequestStore,
 )
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import FakeClock
+from tests.factory._beta_helpers import COUNTS, URL, FakeClock, _docs, _project, _session
 
-URL = "https://example.com/team/repo/pull/7"
 SHA = "a" * 40
-COUNTS = {"sha": SHA, "added": 3, "removed": 1, "raw_added": 5, "raw_removed": 2, "files": 2}
 
 
 @pytest.fixture
@@ -81,44 +76,6 @@ def runtime(
     factory._stores["beta"] = store
     yield factory
     factory.close()
-
-
-def _project(runtime: FactoryRuntime, project: str) -> Project:
-    result = runtime.project(project)
-    assert result is not None
-    return result
-
-
-def _session(
-    runtime: FactoryRuntime,
-    project: str,
-    url: str = URL,
-    *,
-    relationship: str = "created",
-    state: str = "MERGED",
-    workspace: str | None = None,
-    parent_conversation_id: str | None = None,
-) -> str:
-    conversations = runtime.conversation_store
-    assert conversations is not None
-    session = conversations.create_conversation(
-        conversation_id=uuid.uuid4().hex,
-        workspace=workspace,
-        parent_conversation_id=parent_conversation_id,
-    )
-    conversations.set_conversation_project(session.id, project)
-    prs = SessionPullRequestStore(conversations.storage_location)
-    host = urlsplit(url).hostname
-    assert host is not None
-    report = PullRequestReport(url, "github", host, "team/repo", 7, relationship, 1, 2)
-    prs.apply_report(
-        session.id,
-        [report],
-        fetched=FetchedState(url, 7, state, False),
-        requested_at=10,
-        complete=True,
-    )
-    return session.id
 
 
 def _ticket(
@@ -177,6 +134,24 @@ def test_urls_are_canonicalized_without_changing_repository_case(
     mixed_case = "https://example.com/Team/Repo/pull/7"
     assert canonical_pr_url("HTTPS://EXAMPLE.COM/Team/Repo/pull/7" + suffix) == mixed_case
     assert pr_key(mixed_case + suffix) == pr_key(mixed_case) != pr_key(URL)
+    assert canonical_pr_url("https://github.com:443/O/R/pull/7" + suffix) == (
+        "https://github.com/o/r/pull/7"
+    )
+    assert pr_key("https://github.com:443/O/R/pull/7" + suffix) == pr_key(
+        "https://github.com/o/r/pull/7"
+    )
+    assert canonical_pr_url("http://example.com:80/Team/Repo/pull/7" + suffix) == (
+        "http://example.com/Team/Repo/pull/7"
+    )
+    assert canonical_pr_url("https://example.com:8443/Team/Repo/pull/7" + suffix) == (
+        "https://example.com:8443/Team/Repo/pull/7"
+    )
+    assert canonical_pr_url("https://[::1]:443/Team/Repo/pull/7" + suffix) == (
+        "https://[::1]/Team/Repo/pull/7"
+    )
+    assert canonical_pr_url("https://[::1]:8443/Team/Repo/pull/7" + suffix) == (
+        "https://[::1]:8443/Team/Repo/pull/7"
+    )
 
 
 @pytest.mark.parametrize(
@@ -188,6 +163,18 @@ def test_urls_are_canonicalized_without_changing_repository_case(
             "https://github.com/Team/Repo/pull/7",
             "https://github.com/team/repo/pull/7",
             id="github.com",
+        ),
+        pytest.param(
+            "https://github.com:443/Team/Repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+            id="github-default-port-session",
+        ),
+        pytest.param(
+            "https://github.com/team/repo/pull/7",
+            "https://github.com:443/Team/Repo/pull/7",
+            "https://github.com/team/repo/pull/7",
+            id="github-default-port-ticket",
         ),
         pytest.param(
             "https://gitlab.com/Team/Repo/-/merge_requests/7",
@@ -276,8 +263,13 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
     assert items[pr_key(URL)]["ticket_ids"] == [expected]
 
 
+@pytest.mark.parametrize("gate_phase", ["inventory", "deletion"])
 def test_refresh_replaces_stale_rows_and_keeps_a_marker(
-    runtime: FactoryRuntime, project: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    gate_phase: str,
 ) -> None:
     entity = _project(runtime, project)
     ticket = _ticket(runtime, project)
@@ -329,13 +321,46 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     tickets.update_ticket(
         runtime, FactoryCaller(None, entity, LEVEL_MANAGE), stale, stage_id="open"
     )
-    _ticket(runtime, project, URL + "9")
+    replacement = _ticket(runtime, project, URL + "9")
     assert runtime.beta.list_docs(project, "merged_prs").unreadable == 1
     assert refresh(runtime, entity)["complete"] is True
     assert {doc.payload["url"] for doc in runtime.beta.list_docs(project, "merged_prs").items} == {
         URL,
         URL + "9",
     }
+
+    # Use settings and a fresh project read to reproduce another request updating the gate.
+    store = runtime.beta
+    monkeypatch.setattr(store, "_gate", runtime.beta_open)
+    tickets.update_ticket(
+        runtime, FactoryCaller(None, entity, LEVEL_MANAGE), replacement, stage_id="open"
+    )
+    method = "list_docs" if gate_phase == "inventory" else "delete_doc_by_raw_key"
+    original = getattr(store, method)
+    interrupted = []
+
+    def flip_gate(*args: Any, **kwargs: Any) -> Any:
+        interrupted.append(True)
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+        assert _project(runtime, project) is not None
+        assert runtime.beta_open(project) is False
+        try:
+            return original(*args, **kwargs)
+        finally:
+            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+            assert _project(runtime, project) is not None
+            assert runtime.beta_open(project) is True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, method, flip_gate)
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            refresh(runtime, entity)
+    assert interrupted == [True]
+    marker = store.get_doc(project, "merged_prs_refresh", "refresh")
+    assert marker is not None and marker.payload["complete"] is False
+    assert len(store.list_docs(project, "merged_prs").items) == 2
+    assert refresh(runtime, entity)["count"] == 1
+    assert [doc.payload["url"] for doc in store.list_docs(project, "merged_prs").items] == [URL]
 
 
 def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
@@ -705,9 +730,12 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
 
 
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime, project: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    get_docs = runtime.beta.get_docs
+    original = kinds.DOC_KINDS["line_stats"]
+    assert original.cap == 5_000
+    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=2))
+    get_docs, put_doc = runtime.beta.get_docs, runtime.beta.put_doc
     read_keys: list[list[str]] = []
 
     def read_batch(project_id: str, kind: str, keys: list[str]) -> Any:
@@ -715,12 +743,31 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         return get_docs(project_id, kind, keys)
 
     second = {**COUNTS, "sha": "d" * 40}
+    batch = {"stats": [COUNTS, {**COUNTS, "added": 4}, second]}
+    attempted: list[str] = []
+
+    def refuse_second(*args: Any, **kwargs: Any) -> bool:
+        attempted.append(args[2])
+        assert kwargs["insert_only"] is True
+        assert kwargs["lease"].name == f"pr-metrics:{project}"
+        if args[2] == second["sha"]:
+            raise BetaRateLimitError("second record refused", retry_after_seconds=5)
+        return put_doc(*args, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(runtime.beta, "get_docs", read_batch)
+        patch.setattr(runtime.beta, "put_doc", refuse_second)
         with recorded_statements(engines=[runtime.beta._engine]) as statements:
-            assert (
-                record(runtime, project, {"stats": [COUNTS, {**COUNTS, "added": 4}, second]}) == 2
-            )
+            with pytest.raises(BetaRateLimitError, match="second record refused"):
+                record(runtime, project, batch)
+    assert attempted == [SHA, second["sha"]]
+    assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
+    assert runtime.beta.get_doc(project, "line_stats", second["sha"]) is None
+    assert record(runtime, project, batch) == 1
+    assert runtime.beta.get_doc(project, "line_stats", second["sha"]).payload == {
+        "v": 1,
+        **{key: value for key, value in second.items() if key != "sha"},
+    }
     assert read_keys == [[SHA, second["sha"]]]
     reads = [
         sql for sql in statements if "FROM beta_factory_docs" in sql and "doc_key IN (" in sql
@@ -739,6 +786,13 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         )
     assert runtime.beta.get_doc(project, "line_stats", "b" * 40) is None
     assert runtime.beta.list_docs(project, "line_stats").items == before
+    counters = _docs(db_uri, project, kinds.COUNTER_KIND_CODE)
+    assert len(counters) == 2
+    assert all(payload == {"v": 1, "n": 2} for payload, _expires in counters.values())
+    with pytest.raises(BetaCapError, match="line_stats"):
+        record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
+    assert runtime.beta.list_docs(project, "line_stats").items == before
+    assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE) == counters
 
 
 @pytest.mark.parametrize(
@@ -803,17 +857,6 @@ def test_refresh_status_reader_rejects_invalid_payloads(change: dict[str, Any]) 
         expires_day=None,
     )
     assert pr_metrics._refresh_status(doc) is None
-
-
-def test_the_five_thousand_cap_is_enforced_by_the_store(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    original = kinds.DOC_KINDS["line_stats"]
-    assert original.cap == 5_000
-    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=1))
-    assert record(runtime, project, {"stats": [COUNTS]}) == 1
-    with pytest.raises(BetaCapError, match="line_stats"):
-        record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
 
 
 def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(

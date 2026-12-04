@@ -143,20 +143,24 @@ def canonical_pr_url(url: str) -> str:
         if not authority.hostname:
             raise ValueError("A PR URL needs a hostname")
         # Accessing port validates both its numeric form and range.
-        _ = authority.port
+        port = authority.port
+        host = authority.hostname
+        normalized_authority = f"[{host}]" if ":" in host else host
+        if port is not None and port != (443 if authority.scheme == "https" else 80):
+            normalized_authority += f":{port}"
     except ValueError as exc:
         raise BetaStoreError("A PR URL must have a valid hostname and port") from exc
     path = match[3]
     pr = _PR_PATH.match(path)
     if pr is not None and re.fullmatch(r"[0-9]+", pr[1]) is None:
         raise BetaStoreError("A PR number must occupy a whole path segment")
-    canonical = f"{match[1].lower()}://{match[2].lower()}{(pr[0] if pr else path).rstrip('/')}"
+    canonical = f"{authority.scheme}://{normalized_authority}{(pr[0] if pr else path).rstrip('/')}"
     instances = EnvInstances()
     parsed = resolve_pr_url(canonical, instances)
     # The resolver also accepts GitHub-style paths on unrecognized hosts.
     if parsed is not None:
         descriptor = provider(parsed.provider)
-        if descriptor is not None and descriptor.matches_host(match[2].lower(), instances):
+        if descriptor is not None and descriptor.matches_host(normalized_authority, instances):
             return parsed.url
     return canonical
 
@@ -359,7 +363,9 @@ def _stored(runtime: "FactoryRuntime", project_id: str) -> tuple[dict[str, Doc],
     raw_keys: set[bytes] = set()
     cursor = None
     for _ in range(DOC_KINDS["merged_prs"].cap // PAGE_MAX + 1):
-        page = runtime.beta.list_docs(project_id, "merged_prs", after=cursor, limit=PAGE_MAX)
+        page = runtime.beta.list_docs(
+            project_id, "merged_prs", after=cursor, limit=PAGE_MAX, require_enabled=True
+        )
         docs.update((doc.key, doc) for doc in page.items)
         raw_keys.update(page.raw_keys)
         cursor = page.next_cursor

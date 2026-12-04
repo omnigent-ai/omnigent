@@ -1035,6 +1035,7 @@ class SqlAlchemyBetaFactoryStore:
         last_prefix: str = "",
         after: str | None = None,
         limit: int = 50,
+        require_enabled: bool = False,
     ) -> Page[Doc]:
         """A kind's documents in key order, optionally only keys starting with *prefix*.
 
@@ -1042,12 +1043,15 @@ class SqlAlchemyBetaFactoryStore:
         one that starts with *first_prefix* through the last one that starts with
         *last_prefix*. Leave either out to leave that end of the range open. However
         many prefixes the range spans, each page is one read of a primary-key range.
+        With *require_enabled*, a closed gate raises instead of returning an empty page.
         """
         project, limit = _project(project_id), _limit(limit)
         spec = _doc_kind(kind, project)
         if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
+            if require_enabled:
+                raise BetaStoreError("Factory is off for this project")
             return Page([])
         key = SqlBetaFactoryDoc.doc_key
         stmt = (
@@ -1124,6 +1128,8 @@ class SqlAlchemyBetaFactoryStore:
         self, project: str, spec: DocKind, raw_key: bytes, *, lease: WorkerLease | None = None
     ) -> bool:
         if not self._gate(project):
+            if lease is not None:
+                raise BetaStoreError("Factory is off for this project")
             return False
         workspace = current_workspace_id()
         pk = _doc_pk(workspace, project, spec.code, raw_key)

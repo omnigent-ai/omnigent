@@ -1052,7 +1052,7 @@ async def test_memory_writes_need_the_roles_current_session(make: Any, db_uri: s
 async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
     make: Any, db_uri: str
 ) -> None:
-    from tests.factory.test_beta_pr_metrics import COUNTS
+    from tests.factory._beta_helpers import COUNTS
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     base = f"/v1/projects/{project}/factory/beta"
@@ -1120,7 +1120,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     from omnigent.factory.beta.pr_metrics import _readable_sessions
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
-    from tests.factory.test_beta_pr_metrics import URL, _session
+    from tests.factory._beta_helpers import URL, _session
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     runtime = app.state.factory
@@ -1266,7 +1266,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
 @pytest.mark.asyncio
 async def test_pr_metrics_reads_filter_damaged_payloads(make: Any) -> None:
     from omnigent.factory.beta.pr_metrics import pr_key
-    from tests.factory.test_beta_pr_metrics import URL, _session
+    from tests.factory._beta_helpers import URL, _session
 
     app, client, project, _ = await make("factory", opted_in=True)
     base = f"/v1/projects/{project}/factory/beta"
@@ -1294,7 +1294,7 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
     from types import SimpleNamespace
 
     from omnigent.factory.beta import pr_metrics
-    from tests.factory.test_beta_pr_metrics import URL, _project, _session
+    from tests.factory._beta_helpers import URL, _project, _session
 
     app, client, project, _ = await make("factory", opted_in=True)
     runtime, marker_read, resume = app.state.factory, threading.Event(), threading.Event()
@@ -1359,7 +1359,7 @@ async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
 
 @pytest.mark.asyncio
 async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -> None:
-    from tests.factory.test_beta_pr_metrics import COUNTS
+    from tests.factory._beta_helpers import COUNTS
 
     app, client, project, _ = await make("factory", opted_in=True)
     url = f"/v1/projects/{project}/factory/beta/line-stats"
