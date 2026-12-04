@@ -568,7 +568,10 @@ the header menu), and each place is a separate entry point.
   Viewers and Managers can read definitions without edit controls. Refused saves
   show the server's explanation and keep the draft. After a competing edit,
   **Discard draft and reload** starts from the current definitions; a failed
-  reload keeps the draft. Unreadable saved definitions are preserved.
+  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
+  definitions are preserved. To clear all definitions, use **Remove KPI** for
+  every row, then **Save KPIs**; the editor warns that saving will clear the
+  current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

@@ -1060,10 +1060,22 @@ describe("Factory project KPI definitions", () => {
     fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
       target: { value: "2" },
     });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "KPI 1 direction" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("option", { name: "At most" }));
     fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
-    await screen.findByText("Target: At least 2");
+    await screen.findByText("Target: At most 2");
     fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
     expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(2);
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByRole("heading", { name: unmeasured.name });
+    expect(screen.queryByText("Target: At most 2")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(null);
     for (let count = 1; count < 6; count++)
       fireEvent.click(screen.getByRole("button", { name: "Add a KPI" }));
     expect(screen.getAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(6);
@@ -1078,8 +1090,9 @@ describe("Factory project KPI definitions", () => {
     await screen.findByText("No KPI definitions yet.");
     expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
       { base_revision: 0, kpis: [unmeasured] },
-      { base_revision: 1, kpis: [{ ...unmeasured, target: 2, direction: "at_least" }] },
-      { base_revision: 2, kpis: [] },
+      { base_revision: 1, kpis: [{ ...unmeasured, target: 2, direction: "at_most" }] },
+      { base_revision: 2, kpis: [unmeasured] },
+      { base_revision: 3, kpis: [] },
     ]);
   });
 
