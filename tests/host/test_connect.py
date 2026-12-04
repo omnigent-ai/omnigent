@@ -2019,10 +2019,6 @@ class _BlockingTunnel:
         await self.disconnect.wait()
         raise ConnectionError("test disconnect")
 
-    async def close(self, code: int = 1000, reason: str = "") -> None:
-        self.close_code = code
-        self.disconnect.set()
-
 
 async def _cancel(task: asyncio.Task[None]) -> None:
     """Cancel *task* and await its unwinding, swallowing the cancellation."""
@@ -3812,10 +3808,10 @@ async def test_discovery_finished_during_hello_is_published_without_waiting_a_ti
     assert readiness.configured_harnesses == {"codex-native": True}
 
 
-async def test_gateway_backing_without_readiness_re_registers_the_host(
+async def test_gateway_backing_without_readiness_keeps_the_tunnel_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gateway backing that the readiness frame cannot carry reaches the server via a new hello."""
+    """Gateway-only discovery never interrupts the tunnel; the next hello carries it."""
     host = _make_host_process()
     release = asyncio.Event()
 
@@ -3826,13 +3822,19 @@ async def test_gateway_backing_without_readiness_re_registers_the_host(
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
     first = _BlockingTunnel()
-    with pytest.raises(ConnectionError, match="test disconnect"):
-        serve = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
+    serve = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
+    try:
         await asyncio.wait_for(first.first_send.wait(), timeout=1.0)
         release.set()
-        await asyncio.wait_for(serve, timeout=1.0)
-    assert first.close_code == 1012
-    assert len(first.sent) == 1
+        assert host._capability_init_task is not None
+        await host._capability_init_task
+        # Absence check: give the readiness loop a window in which it must not close.
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- absence
+        assert not serve.done()
+        assert not first.disconnect.is_set()
+        assert len(first.sent) == 1
+    finally:
+        await _cancel(serve)
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):

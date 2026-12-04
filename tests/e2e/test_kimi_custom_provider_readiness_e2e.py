@@ -163,7 +163,11 @@ def _online_host_id(client: httpx.Client, timeout: float = 60.0) -> str:
     while time.monotonic() < deadline:
         resp = client.get("/v1/hosts")
         if resp.status_code == 200:
-            online = [h for h in resp.json().get("hosts", []) if h.get("status") == "online"]
+            online = [
+                h
+                for h in resp.json().get("hosts", [])
+                if h.get("status") == "online" and h.get("configured_harnesses") is not None
+            ]
             if online:
                 return str(online[0]["host_id"])
         time.sleep(1.0)

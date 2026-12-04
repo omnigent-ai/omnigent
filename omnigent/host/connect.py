@@ -6102,12 +6102,8 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            if configured is None and gateway is not None and gateway != published_gateway:
-                # The readiness frame cannot carry gateway backing without readiness;
-                # re-register so the next hello does.
-                _logger.info("Re-registering host to publish gateway inference backing")
-                await ws.close(code=1012, reason="re-register host capabilities")
-                return
+            # Gateway backing without readiness waits: the readiness frame needs
+            # readiness, which the next refresh or the next hello supplies.
             if configured is not None and (
                 configured != published_configured or gateway != published_gateway
             ):
