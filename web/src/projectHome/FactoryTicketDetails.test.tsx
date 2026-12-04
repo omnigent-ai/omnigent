@@ -375,38 +375,57 @@ describe("Factory ticket details", () => {
     },
   );
 
-  it("does not let a detached save clear newer edits or another account's draft", async () => {
-    let finish!: (reply: Reply) => void;
-    const recorded = serve({}, (method, path) =>
-      method === "PATCH" && path === TICKET
-        ? new Promise<Reply>((resolve) => {
-            finish = resolve;
-          })
-        : undefined,
-    );
-    const client = await renderPanel(true);
-    fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
-      target: { value: "Sent title" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
-    cleanup();
-    render(<NewerDraft title="Newer title" />);
-    fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
-    cleanup();
-    mocks.viewer = "other@example.test";
-    await renderPanel(true, client);
-    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
-    await act(async () => {
-      finish([200, ticket()]);
-    });
-    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
-    cleanup();
-    mocks.viewer = "ann.lee@example.com";
-    await renderPanel(true, client);
-    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Newer title");
-  });
+  it.each(["Sent description", ""])(
+    "clears a detached save's unchanged %j sibling and preserves newer drafts",
+    async (description) => {
+      let finish!: (reply: Reply) => void;
+      let firstSave = true;
+      const shown = { title: "Fix the login redirect", description: "It loops after **sign-in**." };
+      const recorded = serve(shown, (method, path) => {
+        if (method !== "PATCH" || path !== TICKET || !firstSave) return;
+        firstSave = false;
+        return new Promise<Reply>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: "Edit title" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Sent title" },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+        target: { value: description },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+      cleanup();
+      render(<NewerDraft title="Newer title" />);
+      fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      cleanup();
+      mocks.viewer = "other@example.test";
+      await renderPanel(true, client);
+      expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+      await act(async () => {
+        Object.assign(shown, { title: "Sent title", description });
+        finish([200, ticket(shown)]);
+      });
+      expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+      cleanup();
+      shown.description = "A newer description from the server";
+      mocks.viewer = "ann.lee@example.com";
+      await renderPanel(true, client, {}, "Sent title");
+      expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Newer title");
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(2));
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([
+        { title: "Sent title", description },
+        { title: "Newer title" },
+      ]);
+    },
+  );
 
   it("does not revive a dirty local copy when another form discards the shared draft", async () => {
     serve({});

@@ -543,7 +543,11 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     {
       mutationKey,
       onDone: ({ sent, sender, scope: submittedScope }) => {
-        clearSentFactoryDrafts(projectId, ticketId, sent, sender);
+        for (const field of ["title", "description"] as const) {
+          const value = sent[field];
+          if (value !== undefined)
+            clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
+        }
         setLocalEdit((current) => (current?.scope === submittedScope ? null : current));
       },
     },
