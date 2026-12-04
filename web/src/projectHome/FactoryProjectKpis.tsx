@@ -27,6 +27,7 @@ import {
   type FactoryKpis,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { randomUUID } from "@/lib/randomUUID";
 import type { TeamAccess } from "./FactoryTeamDialog";
 
 const MAX_KPIS = 6;
@@ -40,7 +41,7 @@ function draft(kpi?: FactoryKpi): Draft {
     direction: "at_least",
     not_measured_reason: null,
     ...kpi,
-    key: crypto.randomUUID(),
+    key: randomUUID(),
     target: kpi?.target?.toString() ?? "",
   };
 }
