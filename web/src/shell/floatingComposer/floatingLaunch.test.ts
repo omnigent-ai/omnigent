@@ -440,6 +440,7 @@ describe("acceptLaunchOffer", () => {
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
     expect(showHandedOffPrompt).not.toHaveBeenCalled();
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(
       "[floatingComposer] couldn't take a launch's message:",
       expect.any(Error),
@@ -477,6 +478,7 @@ describe("acceptLaunchOffer", () => {
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
     expect(showHandedOffPrompt).not.toHaveBeenCalled();
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 
   it("leaves the message to the panel when taking it fails, and never throws", async () => {
@@ -493,6 +495,7 @@ describe("acceptLaunchOffer", () => {
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
     expect(showHandedOffPrompt).not.toHaveBeenCalled();
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 
   it.each([["takeLaunchOffer"], ["confirmLaunchOffer"]] as const)(

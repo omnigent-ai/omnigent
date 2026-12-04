@@ -2476,10 +2476,10 @@ export function returnPendingInitialPrompt(
 /**
  * Show a first message handed to this page (a floating-panel launch) on its session at once, as
  * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session: the store switches to it ahead of the route.
+ * Only while the page's URL names the session.
  */
 export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Current before the route commits, as New Chat's chat is, so its first paint is this session.
+  // Switch before the route commits so the page's first paint is this session.
   void useChatStore.getState().switchTo(conversationId);
   pendingSeq += 1;
   const pendingTempId = `pend_${pendingSeq}`;
