@@ -380,15 +380,18 @@ export function startCustomOrder(
 }
 
 /**
- * Every slot a Custom move can save, top to bottom, as custom-order ids: new
- * sessions, then saved rows, then history. `indexOf` takes a row id.
+ * Move `fromId` into `toId`'s slot, or return null for a no-op. Unloaded saved
+ * rows keep their slots. Positions are saved through the deepest row the move
+ * touches, so the history below it keeps following the base order.
  */
-function customOrderSequence(
+export function moveCustomOrder(
   order: SidebarCustomOrder,
   rows: Conversation[],
+  fromId: string,
+  toId: string,
   activeOverride: ActiveChatOverride | null,
   frozenKeys: Map<string, number> | null,
-) {
+): SidebarCustomOrder | null {
   const orderIds = new Map(rows.map((row) => [row.id, customOrderId(row)]));
   const savedIds = [...new Set(order.ids.map((id) => orderIds.get(id) ?? id))];
   const custom = customSortOrder({ ...order, ids: savedIds });
@@ -413,40 +416,17 @@ function customOrderSequence(
     ...savedIds,
     ...unsaved.filter((row) => row.created_at <= order.since).map(customOrderId),
   ];
-  const indexOf = (rowId: string) => sequence.indexOf(orderIds.get(rowId) ?? rowId);
-  return { sequence, indexOf, newCount: newIds.length, savedCount: savedIds.length };
-}
-
-/**
- * Move `fromId` into `toId`'s slot, or return null for a no-op. Unloaded saved
- * rows keep their slots. Positions are saved through the deepest row the move
- * touches, so the history below it keeps following the base order.
- */
-export function moveCustomOrder(
-  order: SidebarCustomOrder,
-  rows: Conversation[],
-  fromId: string,
-  toId: string,
-  activeOverride: ActiveChatOverride | null,
-  frozenKeys: Map<string, number> | null,
-): SidebarCustomOrder | null {
-  const { sequence, indexOf, newCount, savedCount } = customOrderSequence(
-    order,
-    rows,
-    activeOverride,
-    frozenKeys,
-  );
-  const from = indexOf(fromId);
-  const to = indexOf(toId);
+  const from = sequence.indexOf(orderIds.get(fromId) ?? fromId);
+  const to = sequence.indexOf(orderIds.get(toId) ?? toId);
   if (from < 0 || to < 0 || from === to) return null;
-  const savedEnd = Math.max(newCount + savedCount, from + 1, to + 1);
+  const savedEnd = Math.max(newIds.length + savedIds.length, from + 1, to + 1);
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
 }
 
 /**
- * Save each fork directly below its source when one list and group hold both,
- * saving positions as a move would. Other forks keep the new-session slot.
- * Null when no saved position changes.
+ * Save each fork directly below its source, as dragging it down onto the
+ * source would, when one list and group hold both. Best effort: other forks
+ * keep their slot. Null when no fork moves.
  */
 export function placeForksBelowSources(
   order: SidebarCustomOrder,
@@ -459,26 +439,17 @@ export function placeForksBelowSources(
 ): SidebarCustomOrder | null {
   let placed = order;
   for (const [forkId, sourceId] of forkSources) {
+    const fork = rows.find((row) => row.id === forkId);
+    const source = rows.find((row) => row.id === sourceId);
+    if (!fork || !source || placed.ids.includes(forkId)) continue;
+    // An unsaved fork newer than the cutoff and its source sorts above the
+    // source, so the move lands it right below.
+    if (fork.created_at <= Math.max(order.since, source.created_at)) continue;
     const sameList = lists.some(
       (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
     );
     if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
-    const { sequence, indexOf, newCount, savedCount } = customOrderSequence(
-      placed,
-      rows,
-      activeOverride,
-      frozenKeys,
-    );
-    const from = indexOf(forkId);
-    const source = indexOf(sourceId);
-    if (from < 0 || source < 0 || from === source) continue;
-    const savedSlot = from >= newCount && from < newCount + savedCount;
-    if (from === source + 1 && savedSlot) continue;
-    // A fork made in the cutoff second sorts with history: it can start below
-    // its source, or right below it with no saved slot yet.
-    const to = from < source ? source : source + 1;
-    const savedEnd = Math.max(newCount + savedCount, from + 1, to + 1);
-    placed = { ...placed, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
+    placed = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys) ?? placed;
   }
   return placed === order ? null : placed;
 }

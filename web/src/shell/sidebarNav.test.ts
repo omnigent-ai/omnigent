@@ -1111,30 +1111,20 @@ describe("Custom order", () => {
       ),
     ).toBeNull();
     expect(place({ unlisted: "s1" })).toBeNull();
-
-    // A fork made in the cutoff second sorts with history, below its source; it still moves up.
-    const cutoffRows = [row("fork", 100), row("s1", 1), row("s2", 2), row("h1", 50)];
-    const cutoffList = sortConversations(
-      cutoffRows,
-      null,
-      null,
-      "updated_at",
-      customSortOrder(order),
-    );
-    expect(ids(cutoffList)).toEqual(["s1", "s2", "fork", "h1"]);
-    const placeCutoff = (sourceId: string) =>
+    // Best effort: a fork created in Custom's cutoff second, or in its source's
+    // second, keeps its slot.
+    const keepsSlot = (fork: Conversation, source: Conversation) =>
       placeForksBelowSources(
         order,
-        cutoffRows,
-        [cutoffList],
+        [fork, source],
+        [[fork, source]],
         null,
-        new Map([["fork", sourceId]]),
+        new Map([[fork.id, source.id]]),
         null,
         null,
-      )?.ids;
-    expect(placeCutoff("s1")).toEqual(["s1", "fork", "s2"]);
-    // Already right below the last saved row, but unsaved there: its slot is saved as is.
-    expect(placeCutoff("s2")).toEqual(["s1", "s2", "fork"]);
+      );
+    expect(keepsSlot(row("fork", 100), row("s1", 1))).toBeNull();
+    expect(keepsSlot(row("fork", 300), row("n1", 300))).toBeNull();
 
     // A nested source puts the fork below its whole nest.
     const family = { id: "origin", representative_id: "n1", pinned: false };
