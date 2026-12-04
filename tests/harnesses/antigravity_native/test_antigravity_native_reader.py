@@ -4279,6 +4279,7 @@ async def _watch_until_cancelled(
                 interval_s=0.0,
                 skip_cascade_ids=frozenset(),
                 on_rotation=_fail_rotation,
+                open_turn=lambda: None,
             )
     return script
 
@@ -4896,12 +4897,12 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
     calls: list[int] = []
 
     async def _on_quiescent() -> None:
-        calls.append(1)
+        calls.append(seen["n"])
 
     idle = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
     busy = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
-    # idle, busy (resets), idle, idle -> exactly one signal, on the 4th tick.
-    script = [idle, busy, idle, idle]
+    # The next user turn starts and is interrupted between polls (no busy sample).
+    script = [idle, busy, idle, idle, idle, idle, idle]
     seen = {"n": 0}
 
     def _fetch(port: int) -> dict[str, object]:
@@ -4925,10 +4926,11 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
             interval_s=0.0,
             skip_cascade_ids=frozenset(),
             on_rotation=_fail_rotation,
+            open_turn=lambda: (_BOUND_CASCADE, 1 if seen["n"] <= 4 else 2, None),
             on_quiescent=_on_quiescent,
         )
 
-    assert calls == [1], "expected exactly one quiescence signal, after two idle ticks"
+    assert calls == [4, 7]
 
 
 # ---------------------------------------------------------------------------

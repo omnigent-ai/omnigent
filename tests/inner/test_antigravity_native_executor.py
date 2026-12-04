@@ -470,7 +470,7 @@ def test_interrupt_session_cancels_only_an_owned_running_turn(
         calls.append((port, cascade))
         return True
 
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     assert asyncio.run(_executor(tmp_path).interrupt_session("main")) is expected
     assert calls == ([(_PORT, _CONVERSATION_ID)] if expected else [])
 
@@ -492,9 +492,9 @@ def test_interrupt_session_rpc_failure_returns_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    A failed ``cancel_cascade_steps`` makes ``interrupt_session`` return False.
+    A failed ``cancel_cascade_invocation`` makes ``interrupt_session`` return False.
 
-    ``cancel_cascade_steps`` fails open (returns False) on any RPC/transport
+    ``cancel_cascade_invocation`` fails open (returns False) on any RPC/transport
     error, and the executor must honestly relay that the interrupt did not land
     rather than claiming success.
     """
@@ -512,7 +512,7 @@ def test_interrupt_session_rpc_failure_returns_false(
             "trajectorySummaries": {_CONVERSATION_ID: {"status": "CASCADE_RUN_STATUS_RUNNING"}}
         },
     )
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", lambda _port, _cid: False)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", lambda _port, _cid: False)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
 
@@ -534,7 +534,7 @@ def test_interrupt_session_no_port_returns_false(
         return True
 
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: None)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
@@ -561,7 +561,7 @@ def test_interrupt_session_placeholder_returns_false(
         return True
 
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
@@ -582,7 +582,7 @@ def test_interrupt_session_missing_state_returns_false(
         called["cancel"] = True
         return True
 
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "cancel_cascade_invocation", _cancel)
     result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
     assert result is False
     assert called["cancel"] is False
