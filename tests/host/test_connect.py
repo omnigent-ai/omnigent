@@ -4761,8 +4761,20 @@ async def test_run_cleans_up_model_catalog_prewarm_after_startup_failure(
     prewarm_task = asyncio.create_task(_prewarm())
     await asyncio.wait_for(prewarm_started.wait(), timeout=1.0)
     host._model_options_prewarm_task = prewarm_task
+    stopped: list[str] = []
+
+    async def _pending(name: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # The warm-up must be gone before teardown snapshots the prewarm.
+            stopped.append(f"{name} (prewarm cancelled: {prewarm_cancelled.is_set()})")
+
+    monkeypatch.setattr(host, "_warm_up_after_first_dial", lambda: _pending("warm-up"))
 
     async def _fail_startup() -> None:
+        host._workspace_socket_task = asyncio.create_task(_pending("workspace socket"))
+        await asyncio.sleep(0)
         raise HostConnectError("test startup failure")
 
     monkeypatch.setattr(host, "_connect_and_serve", _fail_startup)
@@ -4773,6 +4785,12 @@ async def test_run_cleans_up_model_catalog_prewarm_after_startup_failure(
     assert prewarm_cancelled.is_set()
     assert prewarm_task.cancelled()
     assert host._model_options_prewarm_task is None
+    assert stopped == [
+        "warm-up (prewarm cancelled: False)",
+        "workspace socket (prewarm cancelled: True)",
+    ]
+    assert host._deferred_warmup_task is None
+    assert host._workspace_socket_task is None
 
 
 async def test_run_cancels_inflight_capability_discovery_on_shutdown(
@@ -8863,6 +8881,53 @@ async def test_refused_connections_fall_back_to_backoff_after_the_restart_window
     assert len(waits) == 3
     assert all(wait_s >= 0.01 for _level, wait_s in waits)
     assert all(level == logging.WARNING for level, _wait_s in waits)
+
+
+async def test_refused_retries_cross_the_window_and_restart_after_a_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Prompt retries last for the window, then back off, and an accepted connect rearms them."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.001)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_PROMPT_WINDOW_LOOPBACK_S", 25.0)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    clock_offset_s = 0.0
+
+    class _SteppedClock:
+        """The real ``time`` module with a monotonic clock the test advances."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return time.monotonic() + clock_offset_s
+
+    monkeypatch.setattr("omnigent.host.connect.time", _SteppedClock())
+    refused = _refused_exc()
+    spy = _ConnectSpy(
+        [refused, refused, refused, refused, None, refused, asyncio.CancelledError()]
+    )
+
+    def _connect_ten_seconds_later(url: str, **kwargs: object) -> object:
+        nonlocal clock_offset_s
+        clock_offset_s += 10.0
+        return spy(url, **kwargs)
+
+    _patch_connect(monkeypatch, spy)
+    monkeypatch.setattr("websockets.asyncio.client.connect", _connect_ten_seconds_later)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await _host("http://127.0.0.1:5566").run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    # Refusals at 0s, 10s and 20s into the outage are inside the 25s window.
+    assert all(wait_s <= 0.002 for wait_s in waits[:3])
+    # The refusal at 30s is past it and backs off.
+    assert waits[3] >= 0.01
+    # The refusal after the accepted connect starts a new window.
+    assert waits[-1] <= 0.002
 
 
 async def test_other_connection_failures_keep_the_backoff_ladder(
