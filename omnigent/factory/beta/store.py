@@ -913,13 +913,7 @@ class SqlAlchemyBetaFactoryStore:
             return None
         workspace, now = current_workspace_id(), int(self._clock())
         for name, item in ((kind, spec), ("kpi_head", head_spec)):
-            if not self._limits.take(
-                ("doc", workspace, project, item.code), item.writes_per_second, item.burst, 1
-            ):
-                raise BetaRateLimitError(
-                    f"too many {name} writes for this project or scope",
-                    retry_after_seconds=_retry_after(item.writes_per_second),
-                )
+            self._take_write(workspace, project, name, item)
 
         def write(session: Session) -> dict[str, Any]:
             row = session.execute(

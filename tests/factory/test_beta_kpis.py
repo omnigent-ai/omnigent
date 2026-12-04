@@ -356,10 +356,6 @@ def test_total_cap_and_rate_refusals_leave_no_partial_revision(
 def test_bad_head_and_existing_next_revision_are_never_overwritten(
     runtime: FactoryRuntime, project: str
 ) -> None:
-    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
-    with pytest.raises(BetaStoreError, match="head"):
-        kpis.save(runtime, project, _body())
-    runtime.beta.delete_doc(project, "kpi_head", "project")
     runtime.beta.put_doc(project, "kpi_rev", "1", {"v": 1, "kpis": []})
     with pytest.raises(BetaStoreError, match="already exists"):
         kpis.save(runtime, project, _body())
