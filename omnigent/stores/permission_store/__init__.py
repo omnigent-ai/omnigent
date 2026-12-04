@@ -72,6 +72,19 @@ class FoundAccount(NamedTuple):
     in_use: bool
 
 
+class SessionAccess(NamedTuple):
+    """What decides a caller's level on a batch of sessions, read together.
+
+    :param grants: Per session, the caller's own grant and the public one, if any.
+    :param is_admin: Whether the caller holds the admin flag.
+    :param project_levels: Levels the caller holds through project membership.
+    """
+
+    grants: dict[str, list[SessionPermission]]
+    is_admin: bool
+    project_levels: dict[str, int]
+
+
 class PermissionStore(ABC):
     """Abstract base for session permission persistence.
 
@@ -477,6 +490,26 @@ class PermissionStore(ABC):
         :returns: Level per session that the caller reaches through a project.
         """
         return {}
+
+    def session_access(self, user_id: str, conversation_ids: Sequence[str]) -> SessionAccess:
+        """The caller's and the public's grants, the admin flag and project levels together.
+
+        Stores that can read these in one transaction override this.
+
+        :param user_id: The caller, e.g. ``"alice@example.com"``.
+        :param conversation_ids: Sessions to resolve.
+        :returns: The inputs for each session's level.
+        """
+        from omnigent.server.auth import RESERVED_USER_PUBLIC
+
+        ids = list(conversation_ids)
+        own = self.list_for_sessions(ids, user_id=user_id)
+        public = self.list_for_sessions(ids, user_id=RESERVED_USER_PUBLIC)
+        return SessionAccess(
+            grants={sid: own.get(sid, []) + public.get(sid, []) for sid in ids},
+            is_admin=self.is_admin(user_id),
+            project_levels=self.project_levels(user_id, ids),
+        )
 
     def invalidate_access_cache(self) -> None:  # noqa: B027 — optional hook
         """Drop any cached access decisions; called when a project share changes."""

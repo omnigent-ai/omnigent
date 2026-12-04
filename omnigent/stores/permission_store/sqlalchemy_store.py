@@ -65,6 +65,7 @@ from omnigent.stores.permission_store import (
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
     FoundAccount,
     PermissionStore,
+    SessionAccess,
     require_grantee_id_fits,
 )
 from omnigent.stores.project_store.access import project_session_owners
@@ -1179,6 +1180,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return {}
         with self._session("select_project_session_levels") as session:
             return self._project_levels(session, user_id, conversation_ids)
+
+    def session_access(self, user_id: str, conversation_ids: Sequence[str]) -> SessionAccess:
+        """Grants, admin flag and project levels in one transaction. See base class."""
+        ids = list(conversation_ids)
+        workspace_id = current_workspace_id()
+        with self._session("read_session_access") as session:
+            user = session.get(SqlUser, (workspace_id, user_id))
+            grants: dict[str, list[SessionPermission]] = {sid: [] for sid in ids}
+            if ids:
+                for row in session.execute(
+                    select(SqlSessionPermission).where(
+                        SqlSessionPermission.workspace_id == workspace_id,
+                        SqlSessionPermission.conversation_id.in_(ids),
+                        SqlSessionPermission.user_id.in_([user_id, RESERVED_USER_PUBLIC]),
+                    )
+                ).scalars():
+                    grants[row.conversation_id].append(_to_entity(row))
+            return SessionAccess(
+                grants=grants,
+                is_admin=user is not None and user.deleted_at is None and user.is_admin,
+                project_levels=self._project_levels(session, user_id, ids),
+            )
 
     def invalidate_access_cache(self) -> None:
         """Drop cached access decisions after a project share changes."""

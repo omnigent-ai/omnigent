@@ -583,6 +583,15 @@ _stated_audiences_lock = threading.Lock()
 # Payloads are read in chunks this size when unread counts meet comments not seen yet.
 _AUDIENCE_READ_CHUNK = 500
 
+# One viewer's unread counts for one ticket, kept while the ticket's next event position,
+# the viewer's marker and the project's router are unchanged: events are only appended
+# and asks are events, so nothing else can change them. Keyed by viewer, never shared.
+_UNSEEN_COUNTS_MAX = 50_000
+_unseen_counts: OrderedDict[
+    tuple[int, str, str, str | None], tuple[tuple[int, int | None, str | None], dict[str, Any]]
+] = OrderedDict()
+_unseen_counts_lock = threading.Lock()
+
 
 def _stated_audience(payload: dict[str, Any]) -> str | None:
     audience = payload.get("audience")
@@ -3439,19 +3448,43 @@ class ProjectTicketStore:
             }
             if not ids:
                 return result
-            for ticket_id, seen_position in session.execute(
-                select(read.ticket_id, read.seen_position).where(
-                    read.workspace_id == project.workspace_id,
-                    read.project_id == project.id,
-                    read.ticket_id.in_(ids),
-                    read.user_id == viewer,
+            ticket = SqlProjectTicket
+            orchestrator_session_id = _orchestrator_session_id(session, project)
+            stamps: dict[str, tuple[int, int | None, str | None]] = {}
+            for ticket_id, next_position, seen_position in session.execute(
+                select(ticket.id, ticket.next_event_position, read.seen_position)
+                .outerjoin(
+                    read,
+                    and_(
+                        read.workspace_id == ticket.workspace_id,
+                        read.project_id == ticket.project_id,
+                        read.ticket_id == ticket.id,
+                        read.user_id == viewer,
+                    ),
+                )
+                .where(
+                    ticket.workspace_id == project.workspace_id,
+                    ticket.project_id == project.id,
+                    ticket.id.in_(ids),
                 )
             ):
                 result[ticket_id]["viewer_seen_position"] = seen_position
+                stamps[ticket_id] = (next_position, seen_position, orchestrator_session_id)
+            recount, grown = self._kept_unseen_counts(project, user_id, stamps, result)
+            if not recount and not grown:
+                return result
+            # A ticket that only gained events since its kept counts reads just those.
+            scope = or_(
+                event.ticket_id.in_(recount),
+                *(
+                    and_(event.ticket_id == ticket_id, event.position >= start)
+                    for ticket_id, start in grown.items()
+                ),
+            )
             unseen = and_(
                 event.workspace_id == project.workspace_id,
                 event.project_id == project.id,
-                event.ticket_id.in_(ids),
+                scope,
                 event.position > func.coalesce(read.seen_position, -1),
                 by_others,
             )
@@ -3470,7 +3503,6 @@ class ProjectTicketStore:
 
             # Only human-facing comments count; stage, label and other edits are routine.
             # Who a comment is for lives in its payload, so agent notes are filtered here.
-            orchestrator_session_id = _orchestrator_session_id(session, project)
             comments = session.execute(
                 select(
                     event.id,
@@ -3508,7 +3540,56 @@ class ProjectTicketStore:
                     )
                 if human:
                     count_new(row.ticket_id, row.position)
+            self._keep_unseen_counts(project, user_id, stamps, [*recount, *grown], result)
             return result
+
+    @staticmethod
+    def _kept_unseen_counts(
+        project: SqlProject,
+        user_id: str | None,
+        stamps: dict[str, tuple[int, int | None, str | None]],
+        result: dict[str, dict[str, Any]],
+    ) -> tuple[builtins.list[str], dict[str, int]]:
+        """
+        Fill kept counts into *result* and say what still has to be read.
+
+        :returns: The tickets to recount in full, and the tickets that only gained events
+            since their kept counts, each with the first position to read.
+        """
+        recount: builtins.list[str] = []
+        grown: dict[str, int] = {}
+        with _unseen_counts_lock:
+            for ticket_id, stamp in stamps.items():
+                key = (project.workspace_id, project.id, ticket_id, user_id)
+                kept = _unseen_counts.get(key)
+                if kept is None or kept[0][1:] != stamp[1:] or kept[0][0] > stamp[0]:
+                    recount.append(ticket_id)
+                    continue
+                _unseen_counts.move_to_end(key)
+                result[ticket_id].update(kept[1])
+                if kept[0][0] < stamp[0]:
+                    grown[ticket_id] = kept[0][0]
+        return recount, grown
+
+    @staticmethod
+    def _keep_unseen_counts(
+        project: SqlProject,
+        user_id: str | None,
+        stamps: dict[str, tuple[int, int | None, str | None]],
+        changed: builtins.list[str],
+        result: dict[str, dict[str, Any]],
+    ) -> None:
+        with _unseen_counts_lock:
+            for ticket_id in changed:
+                counts = {
+                    "new_comment_count": result[ticket_id]["new_comment_count"],
+                    "first_new_position": result[ticket_id]["first_new_position"],
+                }
+                key = (project.workspace_id, project.id, ticket_id, user_id)
+                _unseen_counts[key] = (stamps[ticket_id], counts)
+                _unseen_counts.move_to_end(key)
+            while len(_unseen_counts) > _UNSEEN_COUNTS_MAX:
+                _unseen_counts.popitem(last=False)
 
     def mark_seen(
         self, project_id: str, ticket_id: str, body: MarkTicketSeen, *, user_id: str | None

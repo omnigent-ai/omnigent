@@ -1899,6 +1899,78 @@ def test_unseen_activity_reads_each_comments_payload_once(board, monkeypatch):
     assert len(decoded) == 246
 
 
+def test_unseen_counts_reread_only_what_changed_and_match_a_fresh_count(board, monkeypatch):
+    """Each viewer's kept counts are reused until their ticket or marker moves, exactly."""
+    from omnigent.stores import project_ticket_store as store_module
+
+    tickets, projects, project = board
+    projects.add_share(project.id, "bob", user_id="alice")
+    person = TicketActor("bob")
+    worker = TicketActor("alice", uuid4().hex, uuid4().hex)
+    busy = tickets.create(project.id, CreateTicket(title="Busy"), person)
+    quiet = tickets.create(project.id, CreateTicket(title="Quiet"), person)
+    for n in range(30):
+        tickets.comment(project.id, busy["id"], CommentOnTicket(text=f"person {n}"), person)
+        tickets.comment(project.id, busy["id"], CommentOnTicket(text=f"note {n}"), worker)
+    tickets.comment(project.id, quiet["id"], CommentOnTicket(text="hello"), person)
+    ids = [busy["id"], quiet["id"]]
+    read_rows: list[int] = []
+    real = ProjectTicketStore._stated_audiences
+    monkeypatch.setattr(
+        ProjectTicketStore,
+        "_stated_audiences",
+        staticmethod(
+            lambda session, project, event_ids: (
+                read_rows.append(len(event_ids)) or real(session, project, event_ids)
+            )
+        ),
+    )
+
+    def counts(user_id):
+        kept = tickets.unseen_activity(project.id, ids, user_id=user_id)
+        store_module._unseen_counts.clear()
+        assert tickets.unseen_activity(project.id, ids, user_id=user_id) == kept
+        return {ticket_id: kept[ticket_id]["new_comment_count"] for ticket_id in ids}
+
+    # Warm each viewer's kept counts, then nothing changed: no comment is read again.
+    tickets.unseen_activity(project.id, ids, user_id="alice")
+    tickets.unseen_activity(project.id, ids, user_id="bob")
+    read_rows.clear()
+    assert (
+        tickets.unseen_activity(project.id, ids, user_id="alice")[busy["id"]]["new_comment_count"]
+        == 30
+    )
+    assert read_rows == []
+    # A new comment: only it is read, for the viewer who hadn't seen it.
+    tickets.comment(project.id, busy["id"], CommentOnTicket(text="one more"), person)
+    assert (
+        tickets.unseen_activity(project.id, ids, user_id="alice")[busy["id"]]["new_comment_count"]
+        == 31
+    )
+    assert read_rows == [1]
+    # An agent note while its session's ask is open counts too, read on its own.
+    tickets.update(
+        project.id,
+        busy["id"],
+        UpdateTicket(labels=[{"key": "needs-human", "value": "Pick one"}]),
+        worker,
+    )
+    tickets.comment(
+        project.id, busy["id"], CommentOnTicket(text="waiting", audience="agents"), worker
+    )
+    read_rows.clear()
+    assert counts("alice") == {busy["id"]: 32, quiet["id"]: 1}
+    assert read_rows[0] == 1
+    # Bob wrote the people's comments: he sees only the worker's notes for him.
+    assert counts("bob") == {busy["id"]: 1, quiet["id"]: 0}
+    # Moving Alice's marker recounts that ticket from the marker on.
+    tickets.mark_seen(
+        project.id, busy["id"], MarkTicketSeen(seen_position=10_000), user_id="alice"
+    )
+    assert counts("alice") == {busy["id"]: 0, quiet["id"]: 1}
+    assert counts("bob") == {busy["id"]: 1, quiet["id"]: 0}
+
+
 def test_only_a_comments_own_audience_is_kept_not_the_author_fallback():
     """Comments without an audience of their own are judged by author on every read."""
     from omnigent.stores import project_ticket_store as store_module

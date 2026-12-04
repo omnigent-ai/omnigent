@@ -2038,3 +2038,34 @@ def test_a_store_with_its_own_access_rule_keeps_its_per_session_check(
     assert store.accessible_sessions(_OWNER, list(cases.values()), LEVEL_READ) == {
         cases[name] for name in _READABLE[_OWNER]
     }
+
+
+def test_session_access_reads_what_the_separate_calls_read(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """One transaction gives each actor the grants, admin flag and project levels as before."""
+    from omnigent.stores.permission_store import PermissionStore
+
+    cases = _access_cases(db_uri, store)
+    admin = "zz-admin@example.com"
+    store.ensure_user(admin)
+    store.set_admin(admin, True)
+    ids = list(cases.values())
+    for user in (_OWNER, _MEMBER, _OUTSIDER, admin):
+        together = store.session_access(user, ids)
+        apart = PermissionStore.session_access(store, user, ids)
+
+        def grants(access):
+            return {
+                sid: sorted((grant.user_id, grant.level) for grant in access.grants[sid])
+                for sid in ids
+            }
+
+        assert grants(together) == grants(apart)
+        assert together.is_admin == apart.is_admin == (user == admin)
+        assert together.project_levels == apart.project_levels
+    assert store.session_access(_MEMBER, [])._asdict() == {
+        "grants": {},
+        "is_admin": False,
+        "project_levels": {},
+    }

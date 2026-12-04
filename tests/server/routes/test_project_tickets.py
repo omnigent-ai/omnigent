@@ -1284,7 +1284,7 @@ async def test_ticket_running_projection_batches_links_and_respects_access(
         ticket_routes, "_session_status_cache", {project["main_session_id"]: "running"}
     )
     original = SqlAlchemyConversationStore.get_session_activity
-    original_grants = SqlAlchemyPermissionStore.list_for_sessions
+    original_access = SqlAlchemyPermissionStore.session_access
     batches = []
     grant_batches = []
 
@@ -1292,20 +1292,20 @@ async def test_ticket_running_projection_batches_links_and_respects_access(
         batches.append(session_ids)
         return original(store, session_ids)
 
-    def capture_grants(store, session_ids, *, user_id=None):
-        assert user_id in (ALICE, RESERVED_USER_PUBLIC)
-        grant_batches.append((session_ids, user_id))
-        return original_grants(store, session_ids, user_id=user_id)
+    def capture_access(store, user_id, session_ids):
+        grant_batches.append((list(session_ids), user_id))
+        return original_access(store, user_id, session_ids)
 
     monkeypatch.setattr(SqlAlchemyConversationStore, "get_session_activity", capture)
-    monkeypatch.setattr(SqlAlchemyPermissionStore, "list_for_sessions", capture_grants)
+    monkeypatch.setattr(SqlAlchemyPermissionStore, "session_access", capture_access)
     page = (await client.get(base, headers=headers)).json()["data"]
     assert {row["id"]: row["has_running_agents"] for row in page} == {
         active["id"]: True,
         quiet["id"]: False,
     }
     assert batches == [[worker.id]]
-    assert grant_batches == [([worker.id], ALICE), ([worker.id], RESERVED_USER_PUBLIC)]
+    # The viewer's grants, the public ones, the admin flag and project levels: one read.
+    assert grant_batches == [([worker.id], ALICE)]
     active_row = next(row for row in page if row["id"] == active["id"])
     identity = {"agent_name": "project-agent", "harness": "codex", "persona": None}
     assert active_row["agents"] == [identity] and active_row["agents_has_more"] is False

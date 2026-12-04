@@ -64,7 +64,6 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
-    RESERVED_USER_PUBLIC,
     AuthProvider,
 )
 from omnigent.server.persona_mentions import (
@@ -1062,19 +1061,13 @@ def create_project_tickets_router(
             return dict.fromkeys(session_ids, LEVEL_OWNER)
         if who.user_id is None:
             return {}
-        grants = await asyncio.to_thread(
-            permissions.list_for_sessions, session_ids, user_id=who.user_id
-        )
-        public_grants = await asyncio.to_thread(
-            permissions.list_for_sessions, session_ids, user_id=RESERVED_USER_PUBLIC
-        )
-        is_admin = await asyncio.to_thread(permissions.is_admin, who.user_id)
+        access = await asyncio.to_thread(permissions.session_access, who.user_id, session_ids)
         # Members of a shared project see every session filed in it.
-        via_project = await asyncio.to_thread(permissions.project_levels, who.user_id, session_ids)
+        via_project = access.project_levels
         levels: dict[str, int] = {}
         for sid in session_ids:
             granted = _permission_level_from_grants(
-                who.user_id, grants.get(sid, []) + public_grants.get(sid, []), is_admin
+                who.user_id, access.grants.get(sid, []), access.is_admin
             )
             level = max(via_project.get(sid, 0), granted or 0)
             if sid in via_project or granted is not None:
