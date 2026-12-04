@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
@@ -12,7 +12,6 @@ import { kanbanColumns, type KanbanCard } from "./projectKanban";
 
 vi.mock("@/lib/lastAssistantText", async (importOriginal) => ({
   ...(await importOriginal<typeof LastAssistantText>()),
-  fetchLastAssistantMessage: vi.fn(async () => null),
   fetchPreviousAssistantMessage: vi.fn(async () => null),
 }));
 
@@ -36,18 +35,31 @@ const columnOf = (c: Conversation) =>
 const cardOf = (...members: Conversation[]): KanbanCard =>
   [...kanbanColumns(members, columnOf).values()].flat()[0];
 
+function cardBody(card: KanbanCard, hideAwaitingTag: boolean, queryClient: QueryClient) {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <KanbanCardBody card={card} hideAwaitingTag={hideAwaitingTag} />
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
+}
+
 function renderCardBody(
   card: KanbanCard,
   hideAwaitingTag = false,
   queryClient = new QueryClient(),
 ) {
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
-        <KanbanCardBody card={card} hideAwaitingTag={hideAwaitingTag} />
-      </TooltipProvider>
-    </QueryClientProvider>,
-  );
+  const view = render(cardBody(card, hideAwaitingTag, queryClient));
+  return {
+    rerender: (nextCard: KanbanCard) =>
+      view.rerender(cardBody(nextCard, hideAwaitingTag, queryClient)),
+  };
+}
+
+/** The preview query's cache entry, to await its settlement instead of sleeping. */
+function previewQueryState(queryClient: QueryClient, updatedAt: number, running: boolean) {
+  return queryClient.getQueryState(["kanban-last-response", "head", updatedAt, running]);
 }
 
 function renderCard(...members: Conversation[]) {
@@ -190,8 +202,6 @@ describe("KanbanCardBody", () => {
     vi.mocked(fetchPreviousAssistantMessage)
       .mockResolvedValueOnce("First reply. Second sentence.")
       .mockResolvedValueOnce(undefined);
-    // Earlier tests in this file share the mock, so count this test's calls.
-    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
     const queryClient = new QueryClient();
     const view = renderCardBody(
       cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
@@ -201,18 +211,8 @@ describe("KanbanCardBody", () => {
     expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent("First reply.");
     // Mid-turn activity bumps updated_at and the refetch finds no newer reply;
     // the card must keep the response it was already showing.
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <KanbanCardBody
-            card={cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 }))}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
-    await waitFor(() =>
-      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 2),
-    );
+    view.rerender(cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 })));
+    await waitFor(() => expect(previewQueryState(queryClient, 200, true)?.status).toBe("success"));
     expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("First reply.");
   });
 
@@ -220,7 +220,6 @@ describe("KanbanCardBody", () => {
     vi.mocked(fetchPreviousAssistantMessage)
       .mockResolvedValueOnce("Turn still going. Answer A.")
       .mockResolvedValueOnce("Turn finished with answer B.");
-    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
     const queryClient = new QueryClient();
     const view = renderCardBody(
       cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
@@ -232,18 +231,8 @@ describe("KanbanCardBody", () => {
     );
     // Completion can leave updated_at on the same whole second, so the
     // running→idle transition alone must refresh the preview.
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <KanbanCardBody
-            card={cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 100 }))}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
-    await waitFor(() =>
-      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 2),
-    );
+    view.rerender(cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 100 })));
+    await waitFor(() => expect(previewQueryState(queryClient, 100, false)?.status).toBe("success"));
     expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent(
       "Turn finished with answer B.",
     );
@@ -267,7 +256,6 @@ describe("KanbanCardBody", () => {
           }),
       )
       .mockResolvedValueOnce(undefined);
-    const callsBefore = vi.mocked(fetchPreviousAssistantMessage).mock.calls.length;
     const queryClient = new QueryClient();
     const view = renderCardBody(
       cardOf(session("head", "Ship the fix", { status: "running", updated_at: 100 })),
@@ -275,40 +263,19 @@ describe("KanbanCardBody", () => {
       queryClient,
     );
     // The newer key's fetch wins the race and its reply is shown.
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <KanbanCardBody
-            card={cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 }))}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
+    view.rerender(cardOf(session("head", "Ship the fix", { status: "running", updated_at: 200 })));
     resolveNewer("Newer reply B.");
     expect(await screen.findByTestId("kanban-card-response")).toHaveTextContent("Newer reply B.");
-    // The older key's fetch lands late, after the card moved on; let its
-    // continuation settle before the next key starts.
+    // The older key's fetch lands late, after the card moved on; wait until its
+    // result is in the cache before starting the next key.
     resolveOlder("Older reply A.");
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0);
-    });
+    await waitFor(() => expect(previewQueryState(queryClient, 100, true)?.status).toBe("success"));
     // A later refetch comes back empty; the shown reply must not regress to A.
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <KanbanCardBody
-            card={cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 300 }))}
-          />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
-    await waitFor(() =>
-      expect(fetchPreviousAssistantMessage).toHaveBeenCalledTimes(callsBefore + 3),
-    );
-    // Let the third fetch's result reach the DOM before judging the outcome.
-    await new Promise((resolve) => {
-      setTimeout(resolve, 20);
-    });
+    view.rerender(cardOf(session("head", "Ship the fix", { status: "idle", updated_at: 300 })));
+    await waitFor(() => expect(previewQueryState(queryClient, 300, false)?.status).toBe("success"));
+    // Flush the query's scheduled notification so the DOM reflects the settled
+    // result before judging the outcome.
+    await act(async () => {});
     expect(screen.getByTestId("kanban-card-response")).toHaveTextContent("Newer reply B.");
     expect(screen.getByTestId("kanban-card-response")).not.toHaveTextContent("Older reply A.");
   });
