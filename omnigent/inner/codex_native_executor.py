@@ -758,9 +758,9 @@ async def _steer_codex_turn(
 ) -> NativeTurnAcceptance | None:
     """Steer one bridge-recorded active Codex turn."""
     assert state.active_turn_id is not None
-    await _validate_codex_message_model(
-        client, await asyncio.to_thread(read_codex_config_model, bridge_dir)
-    )
+    unmirrored = await asyncio.to_thread(read_unmirrored_codex_settings, bridge_dir)
+    model = unmirrored.get("model") or await asyncio.to_thread(read_codex_config_model, bridge_dir)
+    await _validate_codex_message_model(client, model)
     response = await _native_delivery_request(
         client,
         "turn/steer",

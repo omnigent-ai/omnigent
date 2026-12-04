@@ -5524,3 +5524,70 @@ def test_confirmed_account_model_refusal_preserves_the_single_message(
         "config/read",
         "account/read",
     ]
+
+
+@pytest.mark.parametrize("replace_config", [False, True], ids=["applied-model", "new-config"])
+def test_steer_uses_applied_model_after_failed_config_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_config: bool
+) -> None:
+    from omnigent.harnesses.codex_native.bridge import (
+        codex_config_revision,
+        read_unmirrored_codex_settings,
+        write_codex_config_model,
+        write_unmirrored_codex_settings,
+    )
+
+    gateway_model = "system.ai.synthetic-gateway-model"
+    applied_model = "synthetic-supported-account-model"
+
+    class AccountClient(_FakeCodexNativeClient):
+        requests = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "config/read":
+                type(self).requests.append((method, params))
+                return {"result": {"config": {"model_provider": "openai", "model": gateway_model}}}
+            if method == "account/read":
+                type(self).requests.append((method, params))
+                assert params == {"refreshToken": False}
+                return {"result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}}
+            return await super().request(method, params)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", AccountClient
+    )
+    _seed_bridge(tmp_path, active_turn_id="turn_existing")
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    config = home / "config.toml"
+    original = f'model = "{gateway_model}"\n'
+    config.write_text(original)
+    revision = codex_config_revision(tmp_path)
+    assert revision is not None
+    write_unmirrored_codex_settings(tmp_path, {"model": applied_model}, revision=revision)
+    assert read_unmirrored_codex_settings(tmp_path) == {"model": applied_model}
+    if replace_config:
+        assert write_codex_config_model(tmp_path, gateway_model)
+        assert read_unmirrored_codex_settings(tmp_path) == {}
+
+    events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "continue this turn")
+
+    if replace_config:
+        [failure] = events
+        assert isinstance(failure, ExecutorError)
+        assert failure.code == "harness_not_configured"
+        assert failure.undelivered is True
+        assert [method for method, _params in AccountClient.requests] == [
+            "config/read",
+            "account/read",
+        ]
+    else:
+        assert not any(isinstance(event, ExecutorError) for event in events), events
+        [complete] = events
+        assert isinstance(complete, TurnComplete)
+        assert complete.native_acceptance == NativeTurnAcceptance(
+            session_id="conv_123", thread_id="thread_123", response_id="codex_turn_steered"
+        )
+        assert [method for method, _params in AccountClient.requests] == ["turn/steer"]
+        assert read_unmirrored_codex_settings(tmp_path) == {"model": applied_model}
+    assert config.read_text() == original
