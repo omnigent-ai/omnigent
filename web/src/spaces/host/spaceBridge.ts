@@ -609,10 +609,32 @@ function isRevisionChange(error: SpaceApiError): boolean {
   );
 }
 
-/** Maps a failed call to the code and message the frame sees. */
-export function toWireError(error: unknown): SpaceWireError {
+/** A delivery that failed after the message may have reached its session (`notSent` is false). */
+function isDeliveryUncertain(error: unknown): boolean {
+  return error instanceof BridgeError && (error as { notSent?: unknown }).notSent === false;
+}
+
+/** The server answers 503 with reason "busy" when a change was refused before it wrote anything. */
+function isRefusedBeforeWrite(error: SpaceApiError): boolean {
+  return isRecord(error.details) && error.details.reason === "busy";
+}
+
+/**
+ * Maps a failed call to the code and message the frame sees. For a change, a failure with no
+ * answer or a server failure leaves its outcome open, so the frame is told it may have applied.
+ */
+export function toWireError(error: unknown, options: { mutating?: boolean } = {}): SpaceWireError {
+  const outcomeUnknown =
+    options.mutating === true &&
+    (error instanceof TypeError ||
+      (error instanceof SpaceApiError && error.status >= 500 && !isRefusedBeforeWrite(error)) ||
+      isDeliveryUncertain(error));
   if (error instanceof BridgeError) {
-    return { code: error.code, message: error.message };
+    return {
+      code: error.code,
+      message: error.message,
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
+    };
   }
   if (error instanceof SpaceApiError) {
     let code: SpaceWireError["code"];
@@ -636,12 +658,14 @@ export function toWireError(error: unknown): SpaceWireError {
       ...(error.requestId && REQUEST_ID.test(error.requestId)
         ? { requestId: error.requestId }
         : {}),
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
     };
   }
   if (error instanceof TypeError) {
     return {
       code: "UNAVAILABLE",
       message: "Omnigent could not reach the server.",
+      ...(outcomeUnknown ? { mayHaveApplied: true } : {}),
     };
   }
   return { code: "INTERNAL", message: "The request failed." };
@@ -762,6 +786,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
     let mutated = false;
+    // Whether the server returned a result for this call, before the bridge converted it.
+    let answered = false;
     let keptRead: Pick<SpaceCachedRead, "method" | "params"> | null = null;
     let keptToken = "";
     // A kept watch read that ends without storing leaves no page behind, whatever the cause: a
@@ -910,6 +936,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
+      answered = true;
       if (!stillCurrent()) {
         forgetKeptRead();
         return;
@@ -943,13 +970,18 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       if (!stillCurrent()) {
         return;
       }
-      const wireError =
+      const mutating = SPACE_MUTATING_METHODS.has(message.method);
+      const failure =
         controller.signal.aborted && !(error instanceof BridgeError)
           ? {
               code: "DEADLINE_EXCEEDED" as const,
               message: "The call did not finish in time.",
+              ...(mutating ? { mayHaveApplied: true } : {}),
             }
-          : toWireError(error);
+          : toWireError(error, { mutating });
+      // The server answered the change, so it was applied even when its result cannot be read.
+      const wireError: SpaceWireError =
+        mutating && answered ? { ...failure, mayHaveApplied: true } : failure;
       fail(message.id, wireError);
       if (wireError.code === "REVISION_CHANGED" && !revisionChanged) {
         revisionChanged = true;

@@ -193,6 +193,8 @@ export interface SpaceWireError {
   message: string;
   /** The server's request ID, for support; not part of the message a space shows. */
   requestId?: string;
+  /** Set on a failed change whose response was lost or failed on the server: it may have been applied. */
+  mayHaveApplied?: boolean;
 }
 
 /** Context the host sends once per port. Contains no credentials, URLs, or routing parameters. */
