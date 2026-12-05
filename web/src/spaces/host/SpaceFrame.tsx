@@ -104,7 +104,6 @@ import {
   isFrameErrorReportFor,
   type FrameErrorReporter,
 } from "./spaceFrameErrors";
-import { completeOpenSpace } from "./spaceTelemetry";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -942,7 +941,6 @@ export function SpaceFrame({
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
-        completeOpenSpace(latest.app.id);
       }
       frameWindow.postMessage(
         { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: mount.frameId, nonce: mount.nonce },

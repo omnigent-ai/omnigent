@@ -11,7 +11,6 @@ import { CommentsPanel } from "@/shell/CommentsPanel";
 import { type Space, type SpaceContent, getSpaceContent } from "@/spaces/api/spaceApi";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
-import { noteOpenSpaceCache } from "@/spaces/host/spaceTelemetry";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
@@ -75,14 +74,6 @@ function PublishedSpace({
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
   const [usedContent, setUsedContent] = useState<SpaceContent>();
   const pageUsed = usedContent !== undefined;
-  const queryClient = useQueryClient();
-  // Whether the content was already loaded when this page mounted: a cache hit for an open.
-  const [cachedAtMount] = useState(
-    () => queryClient.getQueryData(spaceContentKey(space, revision)) !== undefined,
-  );
-  useEffect(() => {
-    noteOpenSpaceCache(space.id, cachedAtMount ? "hit" : "miss");
-  }, [cachedAtMount, space.id]);
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
     queryKey: spaceContentKey(space, usedContent?.revision_id ?? revision),
     queryFn: ({ signal }) => getSpaceContent(space.id, signal),

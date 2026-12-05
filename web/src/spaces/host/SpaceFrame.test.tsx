@@ -29,9 +29,7 @@ import {
 } from "../sdk/spaceProtocol";
 import * as spaceApi from "../api/spaceApi";
 import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
-import { beginOpenSpace, forgetSpaceTelemetry } from "./spaceTelemetry";
 import {
-  type OmnigentAnalyticsEvent,
   setEmbedRoot,
   setEmbedScopeRoot,
   setOmnigentHostConfig,
@@ -1584,7 +1582,6 @@ describe("frame error reports and open timing", () => {
   });
 
   afterEach(() => {
-    forgetSpaceTelemetry();
     setOmnigentHostConfig({});
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -1736,23 +1733,5 @@ describe("frame error reports and open timing", () => {
     report(frame, { category: "script_error", detail: "TypeError" });
 
     expect(reported()).not.toHaveBeenCalled();
-  });
-
-  it("completes the open of the space when its frame connects, labelled by entry and cache", () => {
-    const events: OmnigentAnalyticsEvent[] = [];
-    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-    const { frame, frameWindow } = renderWithCapabilities();
-
-    beginOpenSpace("app-1", "list");
-    greet(frameWindow(), { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
-
-    expect(events.at(-1)).toMatchObject({
-      type: "interaction_phase",
-      interactionKind: "open_space",
-      phase: "complete",
-      status: "success",
-      // No cached content was loaded at this mount.
-      name: "list.miss",
-    });
   });
 });

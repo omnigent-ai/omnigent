@@ -16,7 +16,7 @@ import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
-import { appPathFromUrl, inAppSpaceOpen } from "./spaceNavigation";
+import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
 import { invalidateSpaces } from "./spaceQueries";
 import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
 
@@ -87,7 +87,7 @@ function SpaceStartContent({
       return;
     }
     if (template.revision) {
-      navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("new") });
+      navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
       onLeave?.();
     } else {
       // A blank space is built in a new session, which then shows it beside itself.
@@ -112,7 +112,7 @@ function SpaceStartContent({
           if (dismissed.current) return;
           // A space made from a shared template is complete and published, and its owner can
           // change it from its own space session.
-          navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("template") });
+          navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
           onLeave?.();
         }}
       />

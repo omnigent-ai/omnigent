@@ -33,7 +33,6 @@ import { scrollTabIntoView } from "@/shell/WorkspaceTabsScroller";
 import { type Space, type SpaceContent, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
-import { beginOpenSpace } from "@/spaces/host/spaceTelemetry";
 import {
   mayHaveBeenDelivered,
   openSpaceSession,
@@ -756,10 +755,6 @@ export function useSpaceRailTabState(
       clearSpaceRailRequest();
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
-      // Selecting a different space tab is a fresh open of that space. Selecting the tab already
-      // shown is not an open.
-      const spaceId = spaceIdFromRailKey(key);
-      if (spaceId !== null && key !== selected) beginOpenSpace(spaceId, "session_panel");
     },
     close: (key) => {
       clearSpaceRailRequest();
