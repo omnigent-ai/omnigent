@@ -14,20 +14,16 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlalchemy import select
 
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.db.db_models import (
     DEFAULT_WORKSPACE_ID,
-    SqlConversationMetadata,
     current_workspace_id,
     workspace_scope,
 )
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, seal
-from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import ResolvedAccess
 from omnigent.errors import OmnigentError
-from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
     PAGE_MAX,
@@ -39,8 +35,6 @@ from omnigent.factory.beta.store import (
     Doc,
     WorkerLease,
 )
-from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.stages import DONE, project_stages
 from omnigent.git_providers import EnvInstances, provider, resolve_pr_url
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -50,18 +44,13 @@ from omnigent.server.auth import (
     effective_admin,
 )
 from omnigent.server.permissions import resolved_allows
-from omnigent.server.session_pull_requests import open_store
-from omnigent.stores.session_pull_request_store import (
-    _RELATIONSHIP_RANK,
-    UnreadablePullRequestsError,
-)
+from omnigent.stores.session_pull_request_store import _RELATIONSHIP_RANK
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.factory.runtime import FactoryRuntime
-    from omnigent.factory.ticket_store import TicketEvent
-    from omnigent.stores.session_pull_request_store import SessionPullRequests, StoredPullRequest
+    from omnigent.stores.session_pull_request_store import StoredPullRequest
 
 #: Source limits per refresh. Reaching one refuses the rebuild instead of publishing
 #: a count that silently leaves out sources.
@@ -339,208 +328,9 @@ def pr_key(url: str) -> str:
     return hashlib.sha256(canonical_pr_url(url).encode()).hexdigest()[:32]
 
 
-def _ticket_events(
-    runtime: "FactoryRuntime", project_id: str, ticket_id: str, remaining: int
-) -> list["TicketEvent"]:
-    events: list[TicketEvent] = []
-    cursor = None
-    for _ in range(EVENT_MAX // PAGE_MAX + 1):
-        page = runtime.tickets.list_events(
-            project_id, ticket_id, after=cursor, limit=min(PAGE_MAX, remaining - len(events) + 1)
-        )
-        events.extend(page.items)
-        if len(events) > remaining:
-            raise BetaCapError("PR source events per refresh", EVENT_MAX)
-        cursor = page.next_cursor
-        if cursor is None:
-            return events
-    raise BetaCapError("PR source events per refresh", EVENT_MAX)
-
-
 def _session_claim(session_id: str, pr: "StoredPullRequest") -> tuple[int, float, str]:
     """Choose the global representative by relationship, first-seen time and session ID."""
     return -_RELATIONSHIP_RANK.get(pr.relationship, 0), pr.first_seen_at, session_id
-
-
-def _session_items(
-    linked_sessions: dict[str, "SessionPullRequests"], source_url: Callable[[str], str | None]
-) -> dict[str, dict[str, Any]]:
-    """Merge session sources by relationship, first-seen time, then session ID."""
-    items: dict[str, dict[str, Any]] = {}
-    claims: dict[str, tuple[int, float, str]] = {}
-    for session_id, linked in linked_sessions.items():
-        for pr in linked.entries:
-            if pr.state != "MERGED":
-                continue
-            url = source_url(pr.url)
-            if url is None:
-                continue
-            claim = _session_claim(session_id, pr)
-            if url not in claims or claim < claims[url]:
-                claims[url] = claim
-                items[url] = {
-                    "v": 1,
-                    "url": url,
-                    "merged_at": None,
-                    "session_id": session_id,
-                    "ticket_ids": [],
-                    "ticket_count": 0,
-                }
-    return items
-
-
-def derive(
-    runtime: "FactoryRuntime", project: "Project", *, diagnostics: dict[str, int] | None = None
-) -> dict[str, dict[str, Any]]:
-    """Read bounded project sources and return one encrypted payload per canonical URL.
-
-    Sessions count when MERGED; missing merge dates stay unknown unless a completed
-    ticket supplies one. Only tickets in a done end stage count, dated by their latest
-    recorded move into that stage. Keep the earliest 20 ticket IDs by move time, with
-    ticket-ID ties, and the full ticket count.
-
-    Choose the strongest source globally, then filter for the reader. A session-only
-    PR is omitted when its representative is unreadable, even if a weaker readable
-    claim exists. A ticket-backed PR remains visible with a null session ID. Reads
-    do not select from a union of readable claims. Filtering changes items and session
-    links, not refresh.count: that is the project-wide canonical PR total, including
-    session-only rows withheld from this reader.
-    """
-    prs = open_store(runtime.conversation_store)
-    if prs is None:
-        raise BetaStoreError("Session PR storage is unavailable")
-    session_db = make_named_managed_session_maker(
-        get_or_create_engine(prs.storage_location),
-        query_name_prefix="omnigent.factory.beta.pr_metrics",
-    )
-    session_ids: list[str] = []
-    after = None
-    while len(session_ids) < SOURCE_MAX + 1:
-        limit = min(SESSION_PAGE_MAX, SOURCE_MAX + 1 - len(session_ids))
-        query = (
-            select(SqlConversationMetadata.id)
-            .where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.project_id == project.id,
-            )
-            .order_by(SqlConversationMetadata.id)
-            .limit(limit)
-        )
-        if after is not None:
-            query = query.where(SqlConversationMetadata.id > after)
-        with session_db("read_project_session_ids") as session:
-            session_page = list(session.scalars(query))
-        session_ids.extend(session_page)
-        if len(session_page) < limit:
-            break
-        after = session_page[-1]
-    if len(session_ids) > SOURCE_MAX:
-        raise BetaCapError("PR source sessions per refresh", SOURCE_MAX)
-    skipped_invalid_urls = 0
-    # Reserve serialized space for every bounded attribution field, including the
-    # longest signed timestamp, so later ticket attribution cannot overflow a row.
-    metadata_size = len(
-        json.dumps(
-            {
-                "v": 1,
-                "url": "",
-                "merged_at": -(2**63),
-                "session_id": "0" * 32,
-                "ticket_ids": ["0" * 32] * TICKET_SAMPLE_MAX,
-                "ticket_count": SOURCE_MAX,
-            },
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
-    )
-
-    def source_url(value: object) -> str | None:
-        nonlocal skipped_invalid_urls
-        if isinstance(value, str):
-            try:
-                normalized = canonical_pr_url(value)
-                # The empty URL's quotes are already counted in metadata_size.
-                url_size = len(json.dumps(normalized, ensure_ascii=False).encode("utf-8")) - 2
-                if metadata_size + url_size <= MERGED_PR_PAYLOAD_MAX_BYTES:
-                    return normalized
-            except (BetaStoreError, UnicodeError):
-                pass
-        skipped_invalid_urls += 1
-        return None
-
-    try:
-        linked_sessions = {}
-        for start in range(0, len(session_ids), SESSION_PAGE_MAX):
-            linked_sessions.update(
-                prs.read_many(session_ids[start : start + SESSION_PAGE_MAX], strict=True)
-            )
-    except UnreadablePullRequestsError as exc:
-        raise BetaStoreError("Session PR sources cannot be read") from exc
-    items = _session_items(linked_sessions, source_url)
-
-    done = {
-        stage.id
-        for stage in project_stages(factory_settings(project.config)).end_stages
-        if stage.outcome == DONE
-    }
-    cursor, read_events = None, 0
-    for batch in range(SOURCE_MAX // PAGE_MAX + 1):
-        page = runtime.tickets.list_tickets(project.id, after=cursor, limit=PAGE_MAX)
-        if batch * PAGE_MAX + len(page.items) > SOURCE_MAX:
-            raise BetaCapError("PR source tickets per refresh", SOURCE_MAX)
-        for ticket in page.items:
-            if ticket.stage_id not in done:
-                continue
-            events = _ticket_events(runtime, project.id, ticket.id, EVENT_MAX - read_events)
-            read_events += len(events)
-            moved_at = None
-            urls = set()
-            for event in events:
-                changes = event.payload.get("changes")
-                if (
-                    event.kind == "updated"
-                    and isinstance(changes, dict)
-                    and changes.get("stage_id") == ticket.stage_id
-                ):
-                    moved_at = event.created_at
-                if event.kind == "output" and event.payload.get("type") == "pull_request":
-                    url = source_url(event.payload.get("url"))
-                    if url is not None:
-                        urls.add(url)
-            if moved_at is None:
-                continue
-            for url in sorted(urls):
-                item = items.setdefault(
-                    url,
-                    {
-                        "v": 1,
-                        "url": url,
-                        "merged_at": None,
-                        "session_id": None,
-                        "ticket_ids": [],
-                        "ticket_count": 0,
-                    },
-                )
-                if item["merged_at"] is None or moved_at < item["merged_at"]:
-                    item["merged_at"] = moved_at
-                item["ticket_count"] += 1
-                sample = item["ticket_ids"]
-                sample.append((moved_at, ticket.id))
-                sample.sort()
-                del sample[TICKET_SAMPLE_MAX:]
-        cursor = page.next_cursor
-        if cursor is None:
-            break
-    else:
-        raise BetaCapError("PR source tickets per refresh", SOURCE_MAX)
-    if len(items) > min(2_000, DOC_KINDS["merged_prs"].cap):
-        raise BetaCapError("merged_prs", min(2_000, DOC_KINDS["merged_prs"].cap))
-    if diagnostics is not None:
-        diagnostics["skipped_invalid_urls"] = skipped_invalid_urls
-    return {
-        pr_key(url): {**item, "ticket_ids": [ticket for _, ticket in item["ticket_ids"]]}
-        for url, item in items.items()
-    }
 
 
 def _check_payload(payload: dict[str, Any]) -> None:
@@ -759,6 +549,103 @@ def _readable_sessions(request: Request, user_id: str | None, session_ids: set[s
     }
 
 
+def merged_pr_page(
+    store: Any,
+    project: str,
+    user_id: str | None,
+    readable_sessions: Callable[[set[str]], set[str]],
+    *,
+    after: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read one physical page, applying current access before advancing its cursor."""
+    marker = store.get_doc(project, "merged_prs_refresh", "refresh")
+    status = _refresh_status(marker)
+    generation = status.get("generation") if status is not None else None
+    if status is None or status.get("complete") is not True or generation is None:
+        if after is not None:
+            raise BetaStoreError("Restart merged PR pagination from page 1")
+        raise BetaRevisionConflictError(
+            "This hasn't been calculated yet; an Editor can refresh it"
+        )
+    position = None
+    day, slot, nonce, retry = 0, 0, "", False
+    now = int(time.time())
+    if after is not None:
+        day, slot, nonce = _parse_cursor(after)
+        if generation is None or status is None or status["complete"] is not True:
+            raise BetaStoreError("Restart merged PR pagination from page 1")
+        doc = store.get_doc(project, "merged_prs_cursor", _cursor_key(user_id, slot, day))
+        position = _cursor_state(doc.payload if doc else None, project, generation, limit, now)
+        if nonce not in (position.nonce, position.prev_nonce):
+            raise BetaStoreError("Restart merged PR pagination from page 1")
+        retry = nonce == position.prev_nonce
+    physical_after = (position.prev_after if retry else position.after) if position else None
+    page = store.list_docs(
+        project,
+        "merged_prs",
+        prefix=generation + ":",
+        after=physical_after,
+        limit=limit,
+        require_enabled=True,
+    )
+    items = [item for doc in page.items if (item := _merged_pr(doc)) is not None]
+    unreadable = page.unreadable + len(page.items) - len(items)
+    readable = readable_sessions({item["session_id"] for item in items if item["session_id"]})
+    visible = []
+    for item in items:
+        if item["session_id"] is None or item["session_id"] in readable:
+            visible.append(item)
+        elif item["ticket_count"]:
+            visible.append({**item, "session_id": None})
+    if retry and position is not None and page.next_cursor != position.after:
+        raise BetaStoreError("Restart merged PR pagination from page 1")
+    next_cursor = None
+    if page.next_cursor is not None:
+        if not generation or status is None or not status["complete"]:
+            raise BetaStoreError("Refresh merged PRs before paging")
+        if position is None:
+            next_cursor = _start_cursor(
+                store,
+                project,
+                user_id,
+                generation,
+                limit,
+                page.next_cursor,
+                now,
+            )
+        elif retry:
+            next_cursor = f"m2.{day:05d}.{slot}.{position.nonce}"
+        else:
+            next_cursor = _advance_cursor(
+                store,
+                project,
+                user_id,
+                day,
+                slot,
+                nonce,
+                generation,
+                limit,
+                page.next_cursor,
+                now,
+            )
+    latest = store.get_doc(project, "merged_prs_refresh", "refresh")
+    latest_status = _refresh_status(latest)
+    if (
+        latest_status is None
+        or latest_status.get("generation") != generation
+        or latest_status["complete"] is not True
+    ):
+        raise BetaStoreError("Restart merged PR pagination from page 1")
+    status = latest_status
+    return {
+        "items": visible,
+        "next_cursor": next_cursor,
+        "refresh": status,
+        "unreadable": unreadable,
+    }
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Mount JSON reads for viewers and rebuilds and reports for editors."""
     path = "/v1/projects/{project_id}/factory/beta"
@@ -787,105 +674,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         or the cursor write rate limit. Replays always re-check current access.
         """
 
-        def read() -> dict[str, Any]:
-            store = request.app.state.factory.beta
-            marker = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            status = _refresh_status(marker)
-            generation = status.get("generation") if status is not None else None
-            if status is None or status.get("complete") is not True or generation is None:
-                if after is not None:
-                    raise BetaStoreError("Restart merged PR pagination from page 1")
-                raise BetaRevisionConflictError(
-                    "This hasn't been calculated yet; an Editor can refresh it"
-                )
-            position = None
-            day, slot, nonce, retry = 0, 0, "", False
-            now = int(time.time())
-            if after is not None:
-                day, slot, nonce = _parse_cursor(after)
-                if generation is None or status is None or status["complete"] is not True:
-                    raise BetaStoreError("Restart merged PR pagination from page 1")
-                doc = store.get_doc(
-                    caller.project.id, "merged_prs_cursor", _cursor_key(caller.user_id, slot, day)
-                )
-                position = _cursor_state(
-                    doc.payload if doc else None, caller.project.id, generation, limit, now
-                )
-                if nonce not in (position.nonce, position.prev_nonce):
-                    raise BetaStoreError("Restart merged PR pagination from page 1")
-                retry = nonce == position.prev_nonce
-            physical_after = (
-                (position.prev_after if retry else position.after) if position else None
-            )
-            page = store.list_docs(
-                caller.project.id,
-                "merged_prs",
-                prefix=generation + ":",
-                after=physical_after,
-                limit=limit,
-                require_enabled=True,
-            )
-            items = [item for doc in page.items if (item := _merged_pr(doc)) is not None]
-            unreadable = page.unreadable + len(page.items) - len(items)
-            readable = _readable_sessions(
-                request,
-                caller.user_id,
-                {item["session_id"] for item in items if item["session_id"]},
-            )
-            visible = []
-            for item in items:
-                if item["session_id"] is None or item["session_id"] in readable:
-                    visible.append(item)
-                elif item["ticket_count"]:
-                    visible.append({**item, "session_id": None})
-            if retry and position is not None and page.next_cursor != position.after:
-                raise BetaStoreError("Restart merged PR pagination from page 1")
-            next_cursor = None
-            if page.next_cursor is not None:
-                if not generation or status is None or not status["complete"]:
-                    raise BetaStoreError("Refresh merged PRs before paging")
-                if position is None:
-                    next_cursor = _start_cursor(
-                        store,
-                        caller.project.id,
-                        caller.user_id,
-                        generation,
-                        limit,
-                        page.next_cursor,
-                        now,
-                    )
-                elif retry:
-                    next_cursor = f"m2.{day:05d}.{slot}.{position.nonce}"
-                else:
-                    next_cursor = _advance_cursor(
-                        store,
-                        caller.project.id,
-                        caller.user_id,
-                        day,
-                        slot,
-                        nonce,
-                        generation,
-                        limit,
-                        page.next_cursor,
-                        now,
-                    )
-            latest = store.get_doc(caller.project.id, "merged_prs_refresh", "refresh")
-            latest_status = _refresh_status(latest)
-            if (
-                latest_status is None
-                or latest_status.get("generation") != generation
-                or latest_status["complete"] is not True
-            ):
-                raise BetaStoreError("Restart merged PR pagination from page 1")
-            status = latest_status
-            return {
-                "items": visible,
-                "next_cursor": next_cursor,
-                "refresh": status,
-                "unreadable": unreadable,
-            }
-
-        result = await asyncio.to_thread(read)
+        result = await asyncio.to_thread(
+            merged_pr_page,
+            request.app.state.factory.beta,
+            caller.project.id,
+            caller.user_id,
+            lambda ids: _readable_sessions(request, caller.user_id, ids),
+            after=after,
+            limit=limit,
+        )
         try:
             await gate.project()(request, caller.project.id)
         except OmnigentError as exc:

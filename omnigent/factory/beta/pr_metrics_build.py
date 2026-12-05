@@ -593,6 +593,13 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
         has_served = served is not None and served["complete"] is True
         try:
             state = BuildState.model_validate(saved)
+            if has_served and head.get("generation") not in (
+                state.served_at_start,
+                state.generation,
+            ):
+                raise ValueError("The saved build was superseded")
+            if not has_served and state.served_at_start is not None:
+                raise ValueError("The served generation was lost")
             if (
                 has_served
                 and state.phase in {"reset_prs", "reset_staging"}
@@ -625,10 +632,7 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
                 cleanup=cleanup[:3],
             )
             with workspace_scope(DEFAULT_WORKSPACE_ID):
-                if store.acquire_lease(name, holder, 60, state=state.model_dump()) is None:
-                    raise BetaRateLimitError(
-                        "The worker lease is no longer held", retry_after_seconds=5
-                    ) from None
+                store.checkpoint_lease(name, holder, 60, state=state.model_dump())
         builder = Builder(runtime, project, lease, state, head)
         if head.get("complete") is True and head.get("generation") == state.generation:
             # A stop between the fenced switch and lease release has already finished.
@@ -679,10 +683,7 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
                 result = builder.response()
         builder.check()
         with workspace_scope(DEFAULT_WORKSPACE_ID):
-            if store.acquire_lease(name, holder, 60, state=state.model_dump()) is None:
-                raise BetaRateLimitError(
-                    "The worker lease is no longer held", retry_after_seconds=5
-                )
+            store.checkpoint_lease(name, holder, 60, state=state.model_dump())
         return result
     except BetaCapError:
         # Cap refusals keep the served generation, but retain every abandoned id for cleanup.

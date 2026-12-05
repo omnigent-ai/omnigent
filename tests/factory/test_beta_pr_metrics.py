@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import string
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -29,7 +31,6 @@ from omnigent.factory.beta import kinds, pr_metrics
 from omnigent.factory.beta.pr_metrics import (
     RecordLineStats,
     canonical_pr_url,
-    derive,
     pr_key,
     record,
 )
@@ -63,6 +64,7 @@ from tests.factory._beta_helpers import (
     _project,
     _session,
     opt_in_runtime,
+    record_doc_reads,
     recorded_build_budget,
     snapshot_key,
     snapshot_page,
@@ -97,6 +99,14 @@ def _ticket(
     if done:
         tickets.update_ticket(runtime, caller, ticket, stage_id="done")
     return ticket
+
+
+def refreshed_items(runtime: FactoryRuntime, project: str) -> dict[str, Any]:
+    """Inspect the served rows produced by the actual bounded builder."""
+    refresh(runtime, _project(runtime, project))
+    page = snapshot_page(runtime.beta, project)
+    assert page.next_cursor is None
+    return {row.key.rsplit(":", 1)[-1]: row.payload["item"] for row in page.items}
 
 
 @pytest.mark.parametrize(
@@ -249,7 +259,7 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
     entity = _project(runtime, project)
-    items = derive(runtime, entity)
+    items = refreshed_items(runtime, project)
     assert set(items) == {pr_key(canonical)}
     item = items[pr_key(canonical)]
     assert item["url"] == canonical
@@ -281,7 +291,9 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     assert runtime.beta.get_doc(project, "merged_prs", old_key) is None
 
 
-def test_equal_rank_session_claims_use_time_then_id_in_either_order() -> None:
+def test_equal_rank_session_claims_use_time_then_id_in_either_order(
+    runtime: FactoryRuntime, project: str
+) -> None:
     source = StoredPullRequest(
         URL, "github", "example.com", "team/repo", 7, "created", 10, 30, state="MERGED"
     )
@@ -291,9 +303,14 @@ def test_equal_rank_session_claims_use_time_then_id_in_either_order() -> None:
         ("2" * 32, SessionPullRequests([source], synced=True)),
     ]
     for ordered in (claims, list(reversed(claims))):
-        items = pr_metrics._session_items(dict(ordered), canonical_pr_url)
-        assert set(items) == {URL}
-        assert items[URL]["session_id"] == "2" * 32
+        assert (
+            min(ordered, key=lambda pair: pr_metrics._session_claim(pair[0], pair[1].entries[0]))[
+                0
+            ]
+            == "2" * 32
+        )
+    sessions = [_session(runtime, project) for _ in range(3)]
+    assert refreshed_items(runtime, project)[pr_key(URL)]["session_id"] == min(sessions)
 
 
 def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_not_count(
@@ -303,9 +320,7 @@ def test_undated_session_prs_stay_undated_and_other_projects_and_workspaces_do_n
     _session(runtime, uuid.uuid4().hex, URL + "8")
     with workspace_scope(7):
         _session(runtime, project, URL + "9")
-    assert [
-        item["merged_at"] for item in derive(runtime, _project(runtime, project)).values()
-    ] == [None]
+    assert [item["merged_at"] for item in refreshed_items(runtime, project).values()] == [None]
 
 
 def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
@@ -330,7 +345,7 @@ def test_only_a_done_ticket_with_a_recorded_move_and_pr_output_counts(
         actor=EventActor(),
         payload={"type": "link", "url": URL + "9"},
     )
-    items = derive(runtime, _project(runtime, project))
+    items = refreshed_items(runtime, project)
     assert set(items) == {pr_key(URL)}
     assert items[pr_key(URL)]["ticket_ids"] == [expected]
 
@@ -471,7 +486,20 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
     assert cleanup["generation"] == head["generation"]
     assert _docs(db_uri, project, kinds.DOC_KINDS["merged_prs"].code) == physical
 
-    # A lost head must not strand 2,000 unknown rows and block later full snapshots.
+
+def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta import pr_metrics_build
+
+    entity = _project(runtime, project)
+    _ticket(runtime, project)
+    _ticket(runtime, project, URL + "9")
+    assert refresh(runtime, entity)["count"] == 2
     monkeypatch.setitem(
         kinds.DOC_KINDS, "merged_prs", replace(kinds.DOC_KINDS["merged_prs"], cap=4_000)
     )
@@ -629,12 +657,25 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         actor=EventActor(),
         payload={"type": "pull_request", "url": "not a URL"},
     )
+    extra_urls = (
+        {URL + str(index) for index in range(100, 117)}
+        if gate_phase in {"after_row", "after_delete"}
+        else set()
+    )
+    for url in sorted(extra_urls):
+        runtime.tickets.append_event(
+            project,
+            retained_ticket,
+            kind="output",
+            actor=EventActor(),
+            payload={"type": "pull_request", "url": url},
+        )
     method = {
         "inventory": "list_docs",
         "deletion": "delete_doc_by_raw_key",
         "after_row": "put_doc",
         "after_delete": "delete_doc_by_raw_key",
-        "checkpoint": "acquire_lease",
+        "checkpoint": "checkpoint_lease",
         "damaged_state": "put_doc",
     }[gate_phase]
     original = getattr(store, method)
@@ -694,13 +735,17 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     assert marker.payload["generation"] == marker_before.payload["generation"]
     assert len(snapshot_page(store, project).items) == 2
     completed = refresh(runtime, entity)
-    assert completed["count"] == 1 and completed["skipped_invalid_urls"] == 1
+    assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
     if gate_phase == "damaged_state":
         abandoned = marker.payload["building_generation"]
         assert all(
             not key.startswith((abandoned + ":").encode()) for key in _docs(db_uri, project, 103)
         )
-    assert [doc.payload["item"]["url"] for doc in snapshot_page(store, project).items] == [URL]
+    rows = snapshot_page(store, project).items
+    assert {doc.payload["item"]["url"] for doc in rows} == {URL, *extra_urls}
+    assert all(doc.payload["item"]["ticket_ids"] == [retained_ticket] for doc in rows)
+    assert all(doc.payload["item"]["ticket_count"] == 1 for doc in rows)
+    assert store.list_docs(project, "merged_prs_staging").raw_keys == ()
 
 
 def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
@@ -888,7 +933,7 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     monkeypatch.setattr(pr_metrics, "PAGE_MAX", 1)
     first = _ticket(runtime, project)
     second = _ticket(runtime, project)
-    assert set(derive(runtime, _project(runtime, project))[pr_key(URL)]["ticket_ids"]) == {
+    assert set(refreshed_items(runtime, project)[pr_key(URL)]["ticket_ids"]) == {
         first,
         second,
     }
@@ -1036,8 +1081,7 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
     assert pages == list(range(1_100))
-    sources.reverse()
-    assert derive(runtime, _project(runtime, project)) == {pr_key(URL): payload}
+    assert refreshed_items(runtime, project) == {pr_key(URL): payload}
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
@@ -1120,7 +1164,11 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
 
 
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
-    runtime: FactoryRuntime, project: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
 ) -> None:
     original = kinds.DOC_KINDS["line_stats"]
     assert original.cap == 5_000
@@ -1191,6 +1239,31 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]})
     assert runtime.beta.list_docs(project, "line_stats").items == before
     assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE) == counters
+
+    monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", original)
+    accepted = {"stats": [{**COUNTS, "sha": f"{index:040x}"} for index in range(100, 150)]}
+    attempted.clear()
+
+    def refuse_within_full_batch(*args: Any, **kwargs: Any) -> bool:
+        clock.now += 1
+        attempted.append(args[2])
+        if len(attempted) == 26:
+            raise BetaRateLimitError("full batch interrupted", retry_after_seconds=1)
+        return put_doc(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "put_doc", refuse_within_full_batch)
+        with pytest.raises(BetaRateLimitError, match="full batch interrupted"):
+            record(runtime, project, accepted)
+        # Replay the same accepted 50-record request, including its committed prefix.
+        assert record(runtime, project, accepted) == 25
+        assert record(runtime, project, accepted) == 0
+    assert len(attempted) == 51
+    stored = runtime.beta.get_docs(
+        project, "line_stats", [row["sha"] for row in accepted["stats"]]
+    )
+    assert len(stored) == 50
+    assert all(row.payload["added"] == COUNTS["added"] for row in stored.values())
 
 
 @pytest.mark.parametrize(
@@ -1280,8 +1353,6 @@ def test_merged_pr_reader_rejects_invalid_payloads(
     "change",
     [
         {"skip": 2_001},
-        {"skip": -1},
-        {"skip": True},
         {"after": "bad"},
         {"after": ("a" * 32 + ":" + "d" * 32).encode().hex()},
         {"v": 2},
@@ -1316,7 +1387,13 @@ def test_merged_pr_cursor_rejects_invalid_shapes(change: dict[str, Any]) -> None
 
 @pytest.mark.parametrize(
     "token",
-    ["", "m2.4." + "a" * 32, "m2.0." + "A" * 32, "m2.0." + "a" * 31, "m2.0." + "a" * 32 + "\n"],
+    [
+        "",
+        "m2.4." + "a" * 32,
+        "m2.20000.0." + "A" * 32,
+        "m2.20000.0." + "a" * 31,
+        "m2.20000.0." + "a" * 32 + "\n",
+    ],
 )
 def test_merged_pr_token_rejects_invalid_shapes(token: str) -> None:
     with pytest.raises(BetaStoreError):
@@ -1446,7 +1523,9 @@ def test_refresh_deadline_refuses_and_releases_its_lease(
     runtime.beta.release_lease(name, "after-deadline", completed=True)
 
 
-@pytest.mark.parametrize("takeover", ["record", "pending", "delete", "row", "complete"])
+@pytest.mark.parametrize(
+    "takeover", ["record", "pending", "delete", "row", "complete", "checkpoint"]
+)
 def test_expired_writers_are_fenced_at_each_mutation(
     runtime: FactoryRuntime,
     project: str,
@@ -1505,9 +1584,12 @@ def test_expired_writers_are_fenced_at_each_mutation(
     baseline = refresh(runtime, entity)  # Leave a replaced generation for cleanup fencing.
     original_read = SessionPullRequestStore.read_many
     original_put, original_delete = runtime.beta.put_doc, runtime.beta.delete_doc_by_raw_key
+    original_checkpoint = runtime.beta.checkpoint_lease
+    original_acquire = runtime.beta.acquire_lease
     interrupted, winner_running = False, False
     winner_url, late_url = URL + "9", URL + "8"
     winner_marker: dict[str, Any] = {}
+    stale_state: dict[str, Any] = {}
 
     def read_many(self: Any, ids: list[str], *, strict: bool = False) -> Any:
         sources = original_read(self, ids, strict=strict)
@@ -1551,9 +1633,29 @@ def test_expired_writers_are_fenced_at_each_mutation(
             interrupt()
         return original_delete(*args, **kwargs)
 
+    def checkpoint(*args: Any, **kwargs: Any) -> Any:
+        nonlocal winner_running, winner_marker
+        state = kwargs.get("state", {})
+        if not interrupted and state.get("phase") == "tickets":
+            stale_state.update(state)
+            interrupt()
+            winner_running = True
+            prior_generation = winner_marker["generation"]
+            winner_marker = refresh(runtime, entity)
+            winner_running = False
+            assert winner_marker["generation"] != prior_generation
+        return original_checkpoint(*args, **kwargs)
+
+    def acquire_lease(*args: Any, **kwargs: Any) -> Any:
+        assert "state" not in kwargs, "Refresh checkpoints must not re-acquire a lease"
+        return original_acquire(*args, **kwargs)
+
     monkeypatch.setattr(SessionPullRequestStore, "read_many", read_many)
     monkeypatch.setattr(runtime.beta, "put_doc", put_doc)
     monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", delete_doc)
+    monkeypatch.setattr(runtime.beta, "acquire_lease", acquire_lease)
+    if takeover == "checkpoint":
+        monkeypatch.setattr(runtime.beta, "checkpoint_lease", checkpoint)
     with pytest.raises(BetaRateLimitError, match="lease"):
         refresh(runtime, entity)
     assert interrupted and winner_marker["complete"] is True
@@ -1572,6 +1674,16 @@ def test_expired_writers_are_fenced_at_each_mutation(
         )
     ]
     assert runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload == winner_marker
+    if takeover == "checkpoint":
+        name = pr_metrics._writer_name(project)
+        assert (
+            stale_state
+            and original_acquire(name, "recovery", 60, state=stale_state) == stale_state
+        )
+        runtime.beta.release_lease(name, "recovery")
+        recovered = refresh(runtime, entity)
+        assert recovered["complete"] is True
+        assert recovered["generation"] != winner_marker["generation"]
 
 
 def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
@@ -1613,7 +1725,9 @@ def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
     tickets.update_ticket(runtime, caller, ticket, stage_id="done")
     tickets.update_ticket(runtime, caller, ticket, stage_id="open")
     tickets.update_ticket(runtime, caller, ticket, stage_id="done")
-    events = pr_metrics._ticket_events(runtime, project, ticket, pr_metrics.EVENT_MAX)
+    events = list(
+        reversed(runtime.tickets.list_events(project, ticket, newest_first=True, limit=3).items)
+    )
     done_moves = [
         event
         for event in events
@@ -1636,9 +1750,6 @@ def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
             )
     cancelled = _ticket(runtime, project, URL + "8")
     tickets.update_ticket(runtime, caller, cancelled, stage_id="cancelled")
-    items = derive(runtime, entity)
-    assert set(items) == {pr_key(URL)}
-    assert items[pr_key(URL)]["merged_at"] == 101
     # Tickets and stage definitions are pinned to W; session PRs stay live during the build.
     import time as system_time
 
@@ -1696,9 +1807,9 @@ def test_a_refresh_reads_all_event_pages_and_excludes_cancelled_tickets(
         doc.payload["item"]["url"]: doc.payload["item"]
         for doc in snapshot_page(runtime.beta, project).items
     }
-    assert result[URL] == items[pr_key(URL)]
     assert set(result) == {URL, URL + "10"}
     assert result[URL]["ticket_ids"] == [ticket] and result[URL]["merged_at"] == 101
+    assert result[URL]["session_id"] is None and result[URL]["ticket_count"] == 1
     assert result[URL + "10"]["session_id"] == live_session
     assert result[URL + "10"]["ticket_count"] == 0
 
@@ -1888,9 +1999,30 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     sessions = {_session(runtime, project) for _ in range(501)}
     original = SessionPullRequestStore.read_many
     prs = SessionPullRequestStore(conversations.storage_location)
-    expected = pr_metrics._session_items(
-        original(prs, sorted(sessions), strict=True), lambda url: url
+    linked = original(prs, sorted(sessions), strict=True)
+    representative = min(
+        sessions, key=lambda key: pr_metrics._session_claim(key, linked[key].entries[0])
     )
+    expected = {
+        "v": 1,
+        "url": URL,
+        "merged_at": None,
+        "session_id": representative,
+        "ticket_ids": [],
+        "ticket_count": 0,
+    }
+    engines = [runtime.beta._engine, get_or_create_engine(conversations.storage_location)]
+    with recorded_build_budget(engines) as calibration:
+        assert len(original(prs, sorted(sessions)[:3], strict=True)) == 3
+        assert runtime.beta.acquire_lease("budget-calibration", "reader", 60) is not None
+    assert calibration["reads"] >= 3 and calibration["writes"] >= 1
+    runtime.beta.release_lease("budget-calibration", "reader", completed=True)
+    with pytest.raises(AssertionError, match="complete primary-key constraints"):
+        with recorded_build_budget(engines), runtime.beta._engine.connect() as connection:
+            connection.execute(sa.select(SqlBetaFactoryDoc))
+    with pytest.raises(AssertionError, match="complete primary-key constraints"):
+        with recorded_build_budget(engines), runtime.beta._engine.begin() as connection:
+            connection.execute(sa.update(SqlBetaFactoryDoc).values(updated_at=0))
     batches: list[list[str]] = []
 
     def read_many(self: Any, ids: list[str], *, strict: bool = False) -> Any:
@@ -1900,7 +2032,6 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
         return original(self, ids, strict=strict)
 
     monkeypatch.setattr(SessionPullRequestStore, "read_many", read_many)
-    engines = [runtime.beta._engine, get_or_create_engine(conversations.storage_location)]
     with recorded_build_budget(engines) as budget:
         result = pr_metrics.refresh(runtime, _project(runtime, project))
     assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
@@ -1920,7 +2051,7 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
         runtime.beta.get_doc(
             project, "merged_prs", snapshot_key(runtime.beta, project, key)
         ).payload["item"]
-        == expected[URL]
+        == expected
     )
     cached = runtime.beta.get_doc(project, "merged_prs", snapshot_key(runtime.beta, project, key))
     batches.clear()
@@ -1940,3 +2071,68 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     )
     head = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
     assert head["complete"] is True and head["building"] is True
+
+
+def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
+    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.now = 1_800_000_000
+    monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(time=clock, monotonic=time.monotonic))
+    generation, hidden_session = "a" * 32, "b" * 32
+    urls = [URL + str(number) for number in range(10_000, 12_000)]
+    for url in urls:
+        clock.now += 1
+        runtime.beta.put_doc(
+            project,
+            "merged_prs",
+            f"{generation}:{pr_key(url)}",
+            {
+                "v": 1,
+                "url": url,
+                "merged_at": None,
+                "session_id": hidden_session,
+                "ticket_ids": [],
+                "ticket_count": 0,
+            },
+        )
+    runtime.beta.put_doc(
+        project,
+        "merged_prs_refresh",
+        "refresh",
+        {"v": 1, "complete": True, "generation": generation, "refreshed_at": 0, "count": 2_000},
+    )
+    physical_reads = record_doc_reads(runtime.beta, monkeypatch)
+    keys = sorted(pr_key(url) for url in urls)
+    for alternating in (False, True):
+        expected_keys = keys[::2] if alternating else []
+        if alternating:
+            for key in expected_keys:
+                clock.now += 1
+                runtime.beta.update_doc(
+                    project,
+                    "merged_prs",
+                    f"{generation}:{key}",
+                    lambda doc: {**doc, "ticket_count": 1},
+                )
+        cursor, gathered, page_count, total_reads = None, [], 0, 0
+        while True:
+            clock.now += 1
+            physical_reads.clear()
+            page = pr_metrics.merged_pr_page(
+                runtime.beta, project, None, lambda _ids: set(), limit=1, after=cursor
+            )
+            assert sum(physical_reads) <= 2, physical_reads
+            total_reads += sum(physical_reads)
+            gathered.extend(pr_key(row["url"]) for row in page["items"])
+            assert all(row["session_id"] is None for row in page["items"])
+            cursor = page["next_cursor"]
+            if cursor:
+                assert re.fullmatch(r"m2\.[0-9]{5}\.[0-3]\.[0-9a-f]{32}", cursor)
+                assert all(key not in cursor and key.encode().hex() not in cursor for key in keys)
+            assert page["refresh"]["count"] == 2_000
+            page_count += 1
+            assert page_count <= 2_000
+            if cursor is None:
+                break
+        assert page_count == 2_000 and total_reads == 3_999
+        assert gathered == expected_keys and len(set(gathered)) == len(gathered)
