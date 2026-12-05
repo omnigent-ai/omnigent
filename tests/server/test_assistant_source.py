@@ -264,6 +264,15 @@ async def test_the_source_must_verify_through_its_runner(world: Any) -> None:
     assert assistant_source(_connection(world.app, token_only)) is None
 
 
+async def test_the_sessions_credential_stands_in_for_the_runner_token(world: Any) -> None:
+    """The session's own credential proves its runner, so a source without the token is Otto."""
+    headers = _runner_headers(world.db_uri, world.alice_otto, ALICE)
+    del headers[RUNNER_TUNNEL_TOKEN_HEADER]
+    assert assistant_source(_connection(world.app, headers)) == ALICE
+    headers[SESSION_CREDENTIAL_HEADER] = "0" * 64
+    assert assistant_source(_connection(world.app, headers)) is None
+
+
 async def test_someone_elses_otto_is_not_yours(world: Any) -> None:
     # Alice names Bob's Otto: the session is Bob's, so Alice's request doesn't verify it.
     headers = _runner_headers(world.db_uri, world.bob_otto, ALICE)
