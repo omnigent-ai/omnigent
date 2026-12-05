@@ -60,13 +60,64 @@ jobs:
             echo "Using Omnigent native provider discovery"
           fi
 
-      - name: Start Interactive Session (SSH)
+      - name: Start Web Terminal
         if: ${{ inputs.enable_ssh }}
-        uses: owenthereal/action-upterm@v1
-        with:
-          limit-access-to-actor: false
-          limit-access-to-users: ""
-          wait-timeout-minutes: 55
+        shell: bash
+        run: |
+          # Install ttyd (web terminal)
+          sudo apt-get update
+          sudo apt-get install -y ttyd
+          
+          # Start ttyd on port 7681
+          ttyd -p 7681 bash &
+          sleep 2
+          
+          # Expose via localhost.run (free, no signup)
+          echo ""
+          echo "============================================================"
+          echo "   STARTING WEB TERMINAL..."
+          echo "============================================================"
+          echo ""
+          
+          # Use localhost.run to expose the web terminal
+          ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -R 80:localhost:7681 nokey@localhost.run 2>&1 | tee /tmp/tunnel.log &
+          TUNNEL_PID=$!
+          
+          # Wait for URL to appear
+          for i in {1..30}; do
+            URL=$(grep -oE 'https://[a-z0-9]+\.lhr\.life' /tmp/tunnel.log | head -1 || true)
+            if [ -n "$URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+          
+          echo ""
+          echo "============================================================"
+          echo "   WEB TERMINAL READY!"
+          echo "============================================================"
+          echo ""
+          echo "   OPEN THIS URL IN YOUR BROWSER:"
+          echo "   $URL"
+          echo ""
+          echo "============================================================"
+          echo "   Once connected, run: omnigent setup"
+          echo "============================================================"
+          echo ""
+          
+          # Write to job summary
+          echo "## Web Terminal Ready" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Open this URL in your browser:" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "$URL" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Then run: \`omnigent setup\`" >> $GITHUB_STEP_SUMMARY
+          
+          # Keep alive for 55 minutes
+          sleep 3300
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
