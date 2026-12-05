@@ -164,7 +164,8 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(bridge.browserSetActive).toHaveBeenCalledWith("browser-tab:conv_a:two"),
     );
     cleanup();
-    expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null);
+    // The page goes once the rest of the change has settled, which may show another.
+    await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
   });
 
   const savedReport = (owner = "user-a", url = "https://example.com/report") =>
@@ -326,7 +327,7 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
     });
 
-    it("takes its own page off when it was shown last, whatever the desktop app reports late", async () => {
+    it("hands the window back to the sidebar's page when its own was shown last, whatever the desktop app reports late", async () => {
       let report: ((payload: { conversationId: string | null }) => void) | undefined;
       const bridge = installBridge({
         onBrowserHostActiveChanged: vi.fn((callback) => {
@@ -342,9 +343,27 @@ describe("BrowserPane cold-start (no view yet)", () => {
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
       // The report of the sidebar's earlier attach arrives only now.
       act(() => report?.({ conversationId: "conv_sidebar" }));
+      bridge.browserSetActive.mockClear();
 
+      // The pane goes behind a maximized pane: its page goes, and the sidebar's, still on
+      // screen, shows again instead of staying blank.
       rerender(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
+    });
+
+    it("leaves no page on screen when every page leaves at once, as when switching sessions", async () => {
+      const bridge = withPages();
+      const { rerender } = render(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      bridge.browserSetActive.mockClear();
+
+      rerender(pages(false, false));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+      // Neither page flashes back on the way out.
+      expect(bridge.browserSetActive).toHaveBeenCalledTimes(1);
     });
 
     it("takes a lone pane's page off", async () => {

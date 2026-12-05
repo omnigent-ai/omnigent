@@ -7,7 +7,10 @@ import {
   resetBrowserViewAttachmentForTests,
 } from "./browserViewAttachment";
 
-const browserSetActive = vi.fn(async () => ({ ok: true }));
+const browserSetActive = vi.fn(async (_viewId: string | null, _options?: { focus: boolean }) => ({
+  ok: true,
+}));
+const calls = () => browserSetActive.mock.calls.map((call) => call[0]);
 
 beforeEach(() => {
   Object.assign(window, { omnigentDesktop: { browserSetActive } });
@@ -20,17 +23,44 @@ afterEach(() => {
 });
 
 describe("browser view attachment", () => {
-  it("detaches a page only while it's the last one shown", async () => {
+  it("leaves the page showing when another page stops wanting the window", async () => {
     await attachBrowserView("a");
     await attachBrowserView("b");
     await detachBrowserView("a");
-    expect(browserSetActive).not.toHaveBeenCalledWith(null);
+    expect(calls()).toEqual(["a", "b"]);
+  });
 
+  it("hands the window to the newest page still wanting it when the one showing goes", async () => {
+    await attachBrowserView("a");
+    await attachBrowserView("b");
+    await attachBrowserView("c");
+    await detachBrowserView("c");
+    expect(calls()).toEqual(["a", "b", "c", "b"]);
     await detachBrowserView("b");
-    expect(browserSetActive).toHaveBeenLastCalledWith(null);
+    expect(calls()).toEqual(["a", "b", "c", "b", "a"]);
+    await detachBrowserView("a");
+    expect(calls().at(-1)).toBeNull();
     // Nothing shows now, so a second detach asks for nothing.
-    await detachBrowserView("b");
-    expect(browserSetActive).toHaveBeenCalledTimes(3);
+    await detachBrowserView("a");
+    expect(calls()).toHaveLength(6);
+  });
+
+  it("waits for every page leaving at once, then shows none", async () => {
+    await attachBrowserView("a");
+    await attachBrowserView("b");
+    browserSetActive.mockClear();
+    await Promise.all([detachBrowserView("b"), detachBrowserView("a")]);
+    expect(calls()).toEqual([null]);
+  });
+
+  it("lets a page attaching in the same change keep the window", async () => {
+    await attachBrowserView("a");
+    await attachBrowserView("b");
+    browserSetActive.mockClear();
+    const leaving = detachBrowserView("b");
+    await attachBrowserView("c");
+    await leaving;
+    expect(calls()).toEqual(["c"]);
   });
 
   it("passes focus on with the attach", async () => {
@@ -38,18 +68,17 @@ describe("browser view attachment", () => {
     expect(browserSetActive).toHaveBeenCalledWith("a", { focus: true });
   });
 
-  it("follows a detach of every page and the restore after it, as the sidebar's navigation does", async () => {
+  it("follows the sidebar's detach of every page and its restore after", async () => {
+    await attachBrowserView("pane");
     await attachBrowserView("sidebar");
     await detachBrowserViews();
     // Nothing shows, so a pane leaving the screen meanwhile asks for nothing.
     await detachBrowserView("pane");
-    expect(browserSetActive).toHaveBeenCalledTimes(2);
+    expect(calls()).toEqual(["pane", "sidebar", null]);
 
     await attachBrowserView("sidebar");
-    await detachBrowserView("pane");
-    expect(browserSetActive).toHaveBeenLastCalledWith("sidebar");
     await detachBrowserView("sidebar");
-    expect(browserSetActive).toHaveBeenLastCalledWith(null);
+    expect(calls().at(-1)).toBeNull();
   });
 
   it("asks nothing of a shell without the embedded browser", async () => {

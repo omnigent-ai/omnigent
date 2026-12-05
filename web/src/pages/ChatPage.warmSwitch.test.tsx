@@ -1533,7 +1533,9 @@ describe("warm switch panel mask", () => {
     ).not.toBeNull();
     browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    expect(browserSetActive).toHaveBeenCalledWith(null);
+    // Detached once the switch's change settles, before the next paint.
+    await waitFor(() => expect(browserSetActive).toHaveBeenCalledWith(null));
+    expect(browserSetActive).not.toHaveBeenCalledWith("browser-tab:conv_a:docs");
     expect(document.querySelector("[data-native-browser-view]")).toBeNull();
   });
 
