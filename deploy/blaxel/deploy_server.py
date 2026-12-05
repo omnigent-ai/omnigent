@@ -9,6 +9,7 @@ and ``OMNIGENT_ADMIN_PASSWORD``. Prints ``server_url=<url>`` on success.
 from __future__ import annotations
 
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -89,6 +90,10 @@ def main() -> None:
         url = str(preview.spec.url).rstrip("/")
         _wait_healthy(url)
     except Exception:
+        try:
+            print(sandbox.process.logs("omnigent-server"), file=sys.stderr)
+        except Exception as log_exc:  # noqa: BLE001
+            print(f"could not read server logs: {log_exc}", file=sys.stderr)
         SyncSandboxInstance.delete(sandbox_id)
         raise
     print(f"sandbox_id={sandbox_id}")
