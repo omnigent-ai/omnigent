@@ -463,6 +463,51 @@ def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> Mo
     return ModuleNotFoundError(message, name=exc.name)
 
 
+def instrument_request_cost(engine: Engine) -> None:
+    """
+    Count and time every SQL statement on ``engine`` against the current HTTP
+    request's :class:`~omnigent.server.performance_metrics.RequestCost`.
+
+    Statements outside a request (no cost bound) are ignored. The cost is a
+    shared mutable object, so statements run on ``asyncio.to_thread`` workers
+    (which copy the request context) land on the same request.
+
+    :param engine: The SQLAlchemy engine to instrument.
+    """
+    from omnigent.server.performance_metrics import RequestCost, current_request_cost
+
+    def _start_query(
+        _conn: Connection,
+        _cursor: object,
+        _statement: str,
+        _parameters: object,
+        context: Any,
+        _executemany: bool,
+    ) -> None:
+        cost = current_request_cost()
+        if cost is not None:
+            context._omnigent_request_cost = (cost, time.perf_counter())
+
+    def _finish_query(
+        _conn: Connection,
+        _cursor: object,
+        _statement: str,
+        _parameters: object,
+        context: Any,
+        _executemany: bool,
+    ) -> None:
+        started: tuple[RequestCost, float] | None = getattr(
+            context, "_omnigent_request_cost", None
+        )
+        if started is None:
+            return
+        cost, started_at = started
+        cost.record_db_query(time.perf_counter() - started_at)
+
+    event.listen(engine, "before_cursor_execute", _start_query)
+    event.listen(engine, "after_cursor_execute", _finish_query)
+
+
 def get_or_create_engine(db_uri: str) -> Engine:
     """
     Return a cached engine for the given URI, creating one if needed.
@@ -486,6 +531,7 @@ def get_or_create_engine(db_uri: str) -> Engine:
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
+                instrument_request_cost(engine)
                 _engine_cache[db_uri] = engine
     return _engine_cache[db_uri]
 
@@ -505,6 +551,7 @@ def create_small_pool_engine(db_uri: str, *, pool_size: int, pool_timeout: float
     from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
     instrument_sqlalchemy_engine(engine)
+    instrument_request_cost(engine)
     return engine
 
 
@@ -530,6 +577,7 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
+                instrument_request_cost(engine)
                 _engine_cache[conv_uri] = engine
     return _engine_cache[conv_uri]
 

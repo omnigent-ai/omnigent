@@ -13,15 +13,19 @@ import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, Request
 from opentelemetry.util.types import Attributes
+from sqlalchemy import text
 from starlette.types import Scope
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.process_logging import DEFAULT_LOG_DATEFMT, DEFAULT_LOG_PREFIX_FORMAT
 from omnigent.server.performance_metrics import (
+    RequestCost,
     RequestDurationAccessFormatter,
     ServerMetricsOtelPublisher,
     ServerMetricsSnapshot,
     ServerPerformanceMetrics,
     SystemLoadAverage,
+    log_slow_request,
     publish_server_metrics_periodically,
     set_request_duration_for_access_log,
     set_request_id_for_access_log,
@@ -966,3 +970,103 @@ async def test_create_app_websocket_metrics_count_accepted_connections(
 
     after = app.state.server_metrics.snapshot()
     assert after.active_websockets == before.active_websockets
+
+
+@pytest.mark.asyncio
+async def test_middleware_counts_request_db_queries_and_logs_slow_request(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    SQL run on the event loop and on ``asyncio.to_thread`` workers both count
+    toward the request, and exceeding the query budget logs one slow line.
+    """
+    engine = get_or_create_engine(db_uri)
+
+    def run_queries(count: int) -> None:
+        with engine.connect() as connection:
+            for _ in range(count):
+                connection.execute(text("SELECT 1"))
+
+    @app.get("/test/request-cost")
+    async def _request_cost_route() -> dict[str, bool]:
+        run_queries(15)
+        await asyncio.to_thread(run_queries, 15)
+        return {"ok": True}
+
+    # Ahead of the SPA catch-all, which would otherwise match first.
+    app.router.routes.insert(0, app.router.routes.pop())
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.performance_metrics"):
+        resp = await client.get("/test/request-cost")
+
+    assert resp.status_code == 200
+    slow_lines = [r.getMessage() for r in caplog.records if r.msg.startswith("slow_request")]
+    assert len(slow_lines) == 1
+    assert re.fullmatch(
+        r"slow_request route=/test/request-cost method=GET status=200 ms=\d+ "
+        rf"db_queries=30 db_ms=\d+ bytes={len(resp.content)} "
+        rf"rid={resp.headers['x-request-id']} sid=-",
+        slow_lines[0],
+    )
+
+
+@pytest.mark.parametrize(
+    ("duration_seconds", "db_queries", "logged"),
+    [(0.5, 25, False), (1.5, 0, True), (0.5, 26, True)],
+)
+def test_log_slow_request_thresholds(
+    caplog: pytest.LogCaptureFixture,
+    duration_seconds: float,
+    db_queries: int,
+    logged: bool,
+) -> None:
+    """
+    Only requests over one second or over 25 SQL statements are logged.
+    """
+    cost = RequestCost(db_queries=db_queries, db_seconds=0.25, response_bytes=12)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.performance_metrics"):
+        log_slow_request(
+            cost,
+            duration_seconds=duration_seconds,
+            route="/v1/sessions/{session_id}",
+            method="POST",
+            status_code=None,
+            request_id="rid1",
+            session_id="conv_1",
+        )
+
+    expected = (
+        [
+            f"slow_request route=/v1/sessions/{{session_id}} method=POST status=none "
+            f"ms={round(duration_seconds * 1000)} db_queries={db_queries} db_ms=250 "
+            "bytes=12 rid=rid1 sid=conv_1"
+        ]
+        if logged
+        else []
+    )
+    assert [r.getMessage() for r in caplog.records] == expected
+
+
+def test_otel_publisher_records_request_cost_histograms() -> None:
+    """
+    Per-request SQL count and time are exported as route-tagged histograms.
+    """
+    meter = _FakeMeter()
+    publisher = ServerMetricsOtelPublisher(meter=meter)
+
+    publisher.record_request_cost(
+        RequestCost(db_queries=4, db_seconds=0.02),
+        route="/v1/sessions",
+    )
+
+    route_attributes = {"http.route": "/v1/sessions"}
+    assert meter.histograms["omnigent.server.http.request.db_queries"].records == [
+        _MetricRecord(amount=4, attributes=route_attributes)
+    ]
+    assert meter.histograms["omnigent.server.http.request.db_duration"].records == [
+        _MetricRecord(amount=0.02, attributes=route_attributes)
+    ]
