@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -67,6 +67,8 @@ from .sandbox import (
 from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
 
 if TYPE_CHECKING:
+    from omnigent.sandbox.docker import DockerEnvironment
+
     from ._bwrap_shell_request import BwrapShellRequest
     from ._posix_shell_request import StandaloneShellRequest
     from .claude_model_access import ClaudeModelAccess
@@ -266,6 +268,8 @@ def build_helper_env(
         return env
 
     allowed = set(_DEFAULT_ENV_PASSTHROUGH)
+    if sandbox.docker:
+        allowed.add("OMNIGENT_DOCKER_CGROUPS")
     if sandbox.env_passthrough is not None:
         allowed.update(sandbox.env_passthrough)
     prefixes = _DEFAULT_ENV_PASSTHROUGH_PREFIXES
@@ -423,6 +427,13 @@ class OSEnvironment(ABC):
         del access
         raise NotImplementedError("This OS environment cannot isolate model credentials")
 
+    def borrow_docker_environment(
+        self, *, model_access: ClaudeModelAccess | None = None
+    ) -> contextlib.AbstractContextManager[tuple[SandboxPolicy, dict[str, str]]]:
+        """Prepare the session engine and prevent automatic restart until released."""
+        del model_access
+        raise RuntimeError("This OS environment cannot lend a Docker engine")
+
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
         return None
@@ -525,20 +536,35 @@ class _HelperProcessClient:
         # exits, and each request runs on its own short-lived thread.
         self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="os-env-helper")
         self._closed = False
+        self._docker_environment: DockerEnvironment | None = None
+        self._docker_borrowers = 0
         self._model_access: ClaudeModelAccess | None = None
         atexit.register(self.close)
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> SandboxPolicy:
         with self._lock:
-            protected = access.protect_sources(self.sandbox, self.cwd)
-            # Callbacks re-derive equal access; keep the running relay's placeholder.
-            if self._model_access != access:
-                self._stop_locked()
-                self._model_access = access
-            elif self._model_access is not None:
-                self._model_access._adopt_credential(access)
-            self.sandbox = protected
-            return protected
+            return self._isolate_model_credentials_locked(access)
+
+    def _isolate_model_credentials_locked(self, access: ClaudeModelAccess) -> SandboxPolicy:
+        protected = access.protect_sources(self.sandbox, self.cwd)
+        if protected.docker:
+            # The model relay denies ordinary egress even without explicit rules.
+            protected = replace(protected, allow_network=False)
+        # Callbacks re-derive equal access; keep the running relay's placeholder.
+        if self._model_access != access:
+            self._stop_locked()
+            self._model_access = access
+        elif self._model_access is not None:
+            self._model_access._adopt_credential(access)
+        self.sandbox = protected
+        return protected
+
+    def _require_restart_allowed_locked(self) -> None:
+        if self._docker_borrowers:
+            raise RuntimeError(
+                "The session's Docker engine cannot restart while terminals are using it. "
+                "Start a fresh session."
+            )
 
     def request(self, payload: OpRequest) -> OpResult:
         if payload.get("op") == "git":
@@ -833,7 +859,8 @@ class _HelperProcessClient:
             and not self._launch_is_stale_locked()
         ):
             return
-        if self._proc is not None:
+        # Docker teardown can fail after clearing the helper process.
+        if self._proc is not None or self._docker_environment is not None:
             self._stop_locked()
         self._start_locked()
 
@@ -852,6 +879,7 @@ class _HelperProcessClient:
         return fingerprint is None or recompute() != fingerprint
 
     def _start_locked(self) -> None:
+        self._require_restart_allowed_locked()
         try:
             self._start_unchecked_locked()
         except BaseException:
@@ -860,6 +888,12 @@ class _HelperProcessClient:
 
     def _prepare_locked(self) -> _PreparedHelper:
         sandbox = self.sandbox
+        docker_env: dict[str, str] = {}
+        if sandbox.docker:
+            from omnigent.sandbox.docker import DockerEnvironment
+
+            self._docker_environment = DockerEnvironment(sandbox, self.cwd)
+            sandbox, docker_env = self._docker_environment.prepare()
         if sandbox.active:
             # Editable installs need the framework inside the helper's mount namespace.
             sandbox = with_additional_read_roots(sandbox, [Path(__file__).resolve().parents[1]])
@@ -869,6 +903,7 @@ class _HelperProcessClient:
             self._copy_on_write_environment.prepare(sandbox)
         env = build_helper_env(os.environ, sandbox)
         self._launch_env = env.copy() if self._relaunch_when_stale else None
+        env.update(docker_env)
         project_root = str(_project_root())
         existing_pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
@@ -1109,6 +1144,9 @@ class _HelperProcessClient:
         return f"OS environment helper exited with code {returncode}"
 
     def _stop_locked(self) -> None:
+        # Explicit close retires the session even when terminals still hold borrows.
+        if not self._closed:
+            self._require_restart_allowed_locked()
         proc = self._proc
         self._proc = None
         self._launch = None
@@ -1150,20 +1188,25 @@ class _HelperProcessClient:
                     self._sandbox_handle.close()
                 self._sandbox_handle = None
             self._stop_egress_proxy_locked()
-            if self._git_ssh_broker is not None:
-                try:
-                    self._git_ssh_broker.stop()
-                except Exception:
-                    logger.exception("Git SSH broker stop failed")
-                self._git_ssh_broker = None
-            if self._tcp_egress_broker is not None:
-                try:
-                    self._tcp_egress_broker.stop()
-                except Exception:
-                    logger.exception("TCP egress broker stop failed")
-                self._tcp_egress_broker = None
-            cleanup_private_tmpdir(self._tmpdir)
-            self._tmpdir = None
+            try:
+                if self._docker_environment is not None:
+                    self._docker_environment.close()
+                    self._docker_environment = None
+            finally:
+                if self._git_ssh_broker is not None:
+                    try:
+                        self._git_ssh_broker.stop()
+                    except Exception:
+                        logger.exception("Git SSH broker stop failed")
+                    self._git_ssh_broker = None
+                if self._tcp_egress_broker is not None:
+                    try:
+                        self._tcp_egress_broker.stop()
+                    except Exception:
+                        logger.exception("TCP egress broker stop failed")
+                    self._tcp_egress_broker = None
+                cleanup_private_tmpdir(self._tmpdir)
+                self._tmpdir = None
 
     # ------------------------------------------------------------------
     # Egress proxy lifecycle
@@ -1333,6 +1376,33 @@ class CallerProcessOSEnvironment(OSEnvironment):
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
 
+    @contextlib.contextmanager
+    def borrow_docker_environment(
+        self, *, model_access: ClaudeModelAccess | None = None
+    ) -> Iterator[tuple[SandboxPolicy, dict[str, str]]]:
+        """Hold the session engine stable for a terminal, without owning its cleanup."""
+        helper = self._helper
+        with helper._lock:
+            if helper._closed:
+                raise RuntimeError(
+                    "The shared Docker environment is closed. Start a fresh session."
+                )
+            if model_access is not None:
+                self.sandbox = helper._isolate_model_credentials_locked(model_access)
+            helper._ensure_started_locked()
+            service = helper._docker_environment
+            if service is None:
+                raise RuntimeError(
+                    "The shared Docker engine is unavailable. Start a fresh session."
+                )
+            sandbox, env = service.prepare()
+            helper._docker_borrowers += 1
+        try:
+            yield sandbox, env
+        finally:
+            with helper._lock:
+                helper._docker_borrowers -= 1
+
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
         return self._copy_on_write_environment
@@ -1439,6 +1509,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
 
         if (
             self._disposable_shell
+            and not self.sandbox.docker
             and supports_standalone_shell(self.sandbox)
             and not self.spec.fork
             and not self._start_in_scratch

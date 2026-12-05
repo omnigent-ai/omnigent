@@ -391,6 +391,25 @@ class BwrapSandboxBackend(SandboxBackend):
             copy_on_write_roots=copy_on_write_roots or None,
             backend_type=self.type_name,
             active=True,
+            docker=sandbox_spec.docker,
+            docker_cgroups=os.environ.get("OMNIGENT_DOCKER_CGROUPS")
+            if sandbox_spec.docker
+            else None,
+            deny_unix_socket_paths=(
+                [
+                    Path("/run/docker.sock"),
+                    Path("/var/run/docker.sock"),
+                    Path(f"/run/user/{os.getuid()}/docker.sock"),
+                    Path.home() / ".docker/run/docker.sock",
+                    *(
+                        [Path(os.environ["DOCKER_HOST"][7:])]
+                        if os.environ.get("DOCKER_HOST", "").startswith("unix://")
+                        else []
+                    ),
+                ]
+                if sandbox_spec.docker
+                else None
+            ),
             read_roots=read_roots,
             write_roots=write_roots,
             write_files=write_files,
@@ -599,6 +618,14 @@ class BwrapSandboxBackend(SandboxBackend):
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
 
+        from omnigent.sandbox.docker_paths import ensure_docker_control_root
+
+        control_root = ensure_docker_control_root()
+        # Pin writable ancestors so renames cannot move a reserved mask off its path.
+        for parent in reversed(control_root.parents):
+            if any(parent != root and parent.is_relative_to(root) for root in policy.write_roots):
+                bwrap_args += ["--bind", str(parent), str(parent)]
+
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any
         # symlink (at any depth) whose target escapes the sandbox mount set
@@ -653,7 +680,26 @@ class BwrapSandboxBackend(SandboxBackend):
         # mask only exists inside the helper's mount namespace. Emitted
         # AFTER the write-root binds so it is the last mount and wins
         # (same deny-wins ordering as the dotfile mask above).
+        # Controls remain hidden even when a session grants their ancestors.
+        bwrap_args += ["--tmpfs", str(control_root)]
+        if policy.docker_client_dir is not None:
+            client = Path(policy.docker_client_dir)
+            if (
+                not client.is_relative_to(control_root)
+                or client.name != "client"
+                or len(client.relative_to(control_root).parts) != 2
+            ):
+                raise ValueError("Invalid Docker sandbox client directory")
+            bwrap_args += [
+                "--ro-bind",
+                str(client),
+                str(client),
+                "--bind",
+                str(client / "config"),
+                str(client / "config"),
+            ]
         bwrap_args.extend(_socket_mask_args(policy))
+        bwrap_args += ["--remount-ro", str(control_root)]
 
         # Set $TMPDIR (and friends) to the first write_root that lives
         # under the system temp dir — the parent's

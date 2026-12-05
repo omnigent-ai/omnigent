@@ -832,6 +832,15 @@ package. With an editable installation, this includes that package's source
 directory even when it is outside the executable's installation roots. Existing
 private scratch and vendor runtime-state write grants also remain.
 
+### Docker in Linux sandboxes
+
+Set `os_env.sandbox.docker: true` with `type: linux_bwrap` to enable an
+experimental private rootless Docker engine. Ordinary `docker build`,
+`docker run`, and `docker exec` receive the effective workload restrictions.
+The runner needs rootless-container tools and delegated cgroups. See
+[Docker sandbox setup and limits](DOCKER_SANDBOX.md) for prerequisites,
+supported policy combinations, lifecycle, and verification commands.
+
 ### Secretless credential proxy
 
 The credential-proxy machinery lets sandboxed framework tools authenticate to

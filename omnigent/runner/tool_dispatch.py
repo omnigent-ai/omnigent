@@ -9404,17 +9404,33 @@ async def _execute_os_env_tool(
                 raise ValueError(
                     "Claude SDK callbacks require a model credential isolation policy"
                 )
-        needs_shared_environment = effective_spec.sandbox is not None and any(
-            p.copy_on_write for p in effective_spec.sandbox.write_path_specs
+        needs_docker = effective_spec.sandbox is not None and effective_spec.sandbox.docker
+        resolve_docker_owner = needs_docker or (
+            resource_registry is not None
+            and conversation_id is not None
+            and resource_registry.uses_docker(conversation_id) is True
+        )
+        needs_shared_environment = resolve_docker_owner or (
+            effective_spec.sandbox is not None
+            and any(p.copy_on_write for p in effective_spec.sandbox.write_path_specs)
         )
         if needs_shared_environment:
             if resource_registry is None or conversation_id is None:
-                raise ValueError("copy_on_write tools require a session resource registry")
+                raise ValueError("Persistent sandbox tools require a session resource registry")
             from omnigent.entities import DEFAULT_ENVIRONMENT_ID
 
-            os_env = resource_registry.resolve_environment(
-                conversation_id, DEFAULT_ENVIRONMENT_ID, agent_spec
-            )
+            if resolve_docker_owner:
+                os_env = await asyncio.to_thread(
+                    resource_registry.resolve_environment,
+                    conversation_id,
+                    DEFAULT_ENVIRONMENT_ID,
+                    agent_spec,
+                    os_env_spec=effective_spec,
+                )
+            else:
+                os_env = resource_registry.resolve_environment(
+                    conversation_id, DEFAULT_ENVIRONMENT_ID, agent_spec
+                )
             owns_environment = False
         else:
             if (

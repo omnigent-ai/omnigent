@@ -63,6 +63,13 @@ def decode_sandbox(
     return decode
 
 
+def test_harness_preserves_docker_capability(
+    decode_sandbox: Callable[[OSEnvSandboxSpec], OSEnvSandboxSpec],
+) -> None:
+    sandbox = OSEnvSandboxSpec(type="linux_bwrap", docker=True, write_paths=["."])
+    assert decode_sandbox(sandbox) == sandbox
+
+
 def test_harness_credential_proxy_resolves_parent_secret(
     decode_sandbox: Callable[[OSEnvSandboxSpec], OSEnvSandboxSpec],
     tmp_path: Path,

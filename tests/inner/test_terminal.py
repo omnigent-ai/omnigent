@@ -4092,18 +4092,8 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A sandboxed terminal keeps its ``private_dir`` writable yet denies
-    the pane access to the tmux control socket inside it.
-
-    The socket must stay at ``private_dir/tmux.sock`` so the
-    orphan-reaper (which kills ``<instance-dir>/tmux.sock``) still
-    works, and ``private_dir`` must remain a write root so a forked
-    workspace is usable. The escape is closed instead by adding the
-    socket to ``deny_unix_socket_paths`` — bwrap masks it with
-    /dev/null and seatbelt emits a unix-socket deny. We assert all
-    three facts on the resolved policy at once because they are
-    co-dependent: dropping any one re-opens the escape or breaks
-    usability.
+    Pane state stays writable while the tmux socket remains denied. Linux
+    reserves the socket root before engines can acquire a broad ancestor grant.
     """
     import shutil
 
@@ -4123,10 +4113,12 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
     result = create_terminal_instance(name="bash", session_key="s1", spec=spec)
     instance = result.instance
     try:
-        assert instance.socket_path.parent == instance.private_dir, (
-            "socket must live inside private_dir so reap_orphaned_terminals "
-            "(which kills <instance-dir>/tmux.sock) can still reach it"
-        )
+        if sys.platform == "linux":
+            from omnigent.sandbox.docker_paths import docker_control_root
+
+            assert instance.socket_path.parent == docker_control_root()
+        else:
+            assert instance.socket_path.parent == instance.private_dir
         policy = instance.sandbox_policy
         assert policy is not None and policy.active, "expected an active sandbox policy"
 
