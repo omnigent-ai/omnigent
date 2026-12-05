@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.slack_forwarding import factory_target, project_router, trigger_config
+from omnigent.factory.beta.slack_forwarding import factory_target, trigger_config
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     CLAIM_KIND,
@@ -21,7 +21,11 @@ from omnigent.factory.beta.slack_link import (
 )
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.slack_trigger import ManagerHostUnavailableError, PreparedManagerSession
+from omnigent.factory.slack_trigger import (
+    ManagerHostUnavailableError,
+    ManagerPlacement,
+    PreparedManagerSession,
+)
 from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
 if TYPE_CHECKING:
@@ -147,8 +151,8 @@ def matches(
 
 
 def manager_lead_started(factory: FactoryRuntime, project: Project) -> bool:
-    router = project_router(factory, project)
-    return router is not None and factory.live_identity_session(project, router) is not None
+    source = factory.live_router_session(project)
+    return source is not None and source.host_id is not None
 
 
 def manager_state(
@@ -166,7 +170,9 @@ def manager_state(
         else None
     )
     if task is None or task.user_id != project.user_id:
-        return "needs_repair"
+        if lead_started is None:
+            lead_started = manager_lead_started(factory, project)
+        return "needs_repair" if lead_started else "lead_not_started"
     scope_matches = matches(task, project.id, binding)
     if not scope_matches:
         # Only an existing manual association may retain its older trigger format.
@@ -361,6 +367,7 @@ def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: st
             "agent_id",
             "session_mode",
             "host_id",
+            "execution_target",
             "workspace",
             "base_branch",
         )
@@ -458,7 +465,7 @@ def ensure_manager(
     binding_id: str,
     agent_id: str,
     *,
-    host_id: str | None = None,
+    placement: ManagerPlacement,
 ) -> dict[str, Any]:
     """Create or repair a manager while excluding unlink and manual association."""
     with manager_operation(factory.beta, project.id, binding_id) as payload:
@@ -471,7 +478,7 @@ def ensure_manager(
         paused: list[ScheduledTask] = []
         try:
             result = _ensure_manager(
-                factory, project, binding_id, agent_id, paused=paused, host_id=host_id
+                factory, project, binding_id, agent_id, paused=paused, placement=placement
             )
             if (
                 tasks
@@ -561,7 +568,7 @@ def _ensure_manager(
     agent_id: str,
     *,
     paused: list[ScheduledTask],
-    host_id: str | None = None,
+    placement: ManagerPlacement,
 ) -> dict[str, Any]:
     tasks = factory.slack_manager_tasks()
     if tasks is None:
@@ -577,13 +584,20 @@ def _ensure_manager(
     if task is not None:
         _require_owner(task, project.user_id)
     session_id = _usable_manager_session(factory, task) if task is not None else None
+    placement_changed = task is not None and (
+        task.host_id != placement.host_id or task.execution_target != placement.execution_target
+    )
+    if placement_changed:
+        session_id = None
     reserved = (
         task is None and task_id is not None and payload.get("created_manager_task_id") == task_id
     )
     state = "paused" if task is not None and task.state == "paused" else "active"
     if reserved and payload.get("manager_creation_state") == "paused":
         state = "paused"
-    discard_routing = task is not None and task.session_id is not None and session_id is None
+    discard_routing = placement_changed or (
+        task is not None and task.session_id is not None and session_id is None
+    )
     if (
         task
         and task.state != "deleted"
@@ -654,6 +668,8 @@ def _ensure_manager(
                 session_mode=configuration["session_mode"],
                 kind=configuration["kind"],
                 state="paused",
+                host_id=placement.host_id,
+                execution_target=placement.execution_target,
             )
             created_here = True
         except IntegrityError:
@@ -693,7 +709,8 @@ def _ensure_manager(
                 session_mode="continue",
                 agent_id=agent_id,
                 session_id=None,
-                host_id=host_id or (None if discard_routing else snapshot.host_id),
+                host_id=placement.host_id,
+                execution_target=placement.execution_target,
                 workspace=None if discard_routing else snapshot.workspace,
                 base_branch=None if discard_routing else snapshot.base_branch,
                 project_id=None,
@@ -724,7 +741,8 @@ def _ensure_manager(
             state=state,
             session_mode=configuration["session_mode"],
             session_id=session_id,
-            host_id=prepared.host_id if prepared is not None else snapshot.host_id,
+            host_id=prepared.host_id if prepared is not None else placement.host_id,
+            execution_target=placement.execution_target,
             workspace=None if discard_routing else snapshot.workspace,
             base_branch=None if discard_routing else snapshot.base_branch,
             project_id=None,

@@ -10,7 +10,8 @@ stream, can lose an entry.
 
 Only the project's owner can see, add or remove its links, or read their audit,
 because messages in a linked channel reach agents that run with the owner's
-credentials. Each link provisions a private scheduled manager; delivery is validated separately.
+credentials. Once the Lead starts, linking or repairing provisions a private scheduled
+manager; delivery is validated separately.
 """
 
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
@@ -42,6 +43,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
 
 _logger = logging.getLogger(__name__)
@@ -352,7 +354,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     async def check_manager_host(
         request: Request, caller: BetaCaller, binding: dict[str, Any] | None
-    ) -> str:
+    ) -> ManagerPlacement | None:
         factory = request.app.state.factory
         check = factory.slack_manager_check_host
         if check is None:
@@ -365,13 +367,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if task is not None and task.user_id != caller.project.user_id:
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
         host_id = task.host_id if task is not None else None
-        if task is not None and task.session_id is not None:
-            from omnigent.factory.beta.slack_manager import _usable_manager_session
-
-            if await asyncio.to_thread(_usable_manager_session, factory, task) is None:
-                # Repair discards stale placement together with an unusable continuation.
-                host_id = None
-        return await check(caller.user_id, host_id)
+        return await check(
+            caller.user_id,
+            host_id,
+            caller.project.id,
+            task.execution_target if task is not None else "connected_host",
+        )
 
     async def manager_agent(request: Request, caller: BetaCaller) -> str:
         from omnigent.server.bundles import agent_for_user
@@ -460,8 +461,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
         previous = await asyncio.to_thread(_link_for, beta(request), caller.project.id, channel_id)
-        host_id = await check_manager_host(request, caller, previous)
-        agent_id = await manager_agent(request, caller)
+        placement = await check_manager_host(request, caller, previous)
+        agent_id = await manager_agent(request, caller) if placement is not None else None
         found = await asyncio.to_thread(
             link,
             beta(request),
@@ -478,16 +479,18 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if tasks is not None and found.get("manager_task_id")
             else None
         )
-        if saved_task is None:
+        if saved_task is None and placement is not None:
+            assert agent_id is not None
             found = await request.app.state.factory.slack_manager_executor.run(
                 ensure_manager,
                 request.app.state.factory,
                 caller.project,
                 found["id"],
                 agent_id,
-                host_id=host_id,
+                placement=placement,
             )
-        await sync_manager(request, found["manager_task_id"])
+        if found.get("manager_task_id"):
+            await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(
             manager_state, request.app.state.factory, caller.project, found
         )
@@ -581,7 +584,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if previous is not None and previous.payload.get("v") == 1
             else None
         )
-        host_id = await check_manager_host(request, caller, binding)
+        placement = await check_manager_host(request, caller, binding)
+        if placement is None:
+            if binding is None:
+                raise OmnigentError(
+                    "This project has no such Slack link", code=ErrorCode.NOT_FOUND
+                )
+            binding["manager_state"] = "lead_not_started"
+            return binding
         agent_id = await manager_agent(request, caller)
         found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager,
@@ -589,7 +599,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             caller.project,
             key,
             agent_id,
-            host_id=host_id,
+            placement=placement,
         )
         await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(

@@ -1143,45 +1143,6 @@ def test_list_hosts_empty_for_unknown_owner(
     assert result == []
 
 
-def test_owner_host_candidates_are_bounded_on_the_owner_index(
-    host_store: HostStore, db_uri: str
-) -> None:
-    owner = "owner@example.test"
-    for number in range(52):
-        host_store.upsert_on_connect(f"{number:032x}", f"host-{number:02d}", owner)
-    host_store.upsert_on_connect(uuid.uuid4().hex, "another-owner", "other@example.test")
-    with workspace_scope(22):
-        host_store.upsert_on_connect(uuid.uuid4().hex, "another-workspace", owner)
-    engine = get_or_create_engine(db_uri)
-    with Session(engine) as session:
-        session.execute(update(SqlHost).where(SqlHost.host_id == f"{0:032x}").values(deleted_at=1))
-        session.commit()
-    statements: list[str] = []
-
-    def record(_conn: Any, clause: Any, *_args: Any) -> None:
-        # SQLite applies connection settings on checkout, independently of the query.
-        if str(clause).lstrip().upper().startswith("PRAGMA"):
-            return
-        statements.append(
-            str(clause.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True}))
-        )
-
-    event.listen(engine, "before_execute", record)
-    try:
-        candidates = host_store.list_owner_hosts(owner, limit=51)
-    finally:
-        event.remove(engine, "before_execute", record)
-    assert len(candidates) == 51
-    assert [host.name for host in candidates] == [f"host-{number:02d}" for number in range(51)]
-    assert candidates[0].deleted_at == 1
-    assert all(host.user_id == owner for host in candidates)
-    assert len(statements) == 1
-    sql = " ".join(statements[0].lower().split())
-    assert "hosts.workspace_id =" in sql and "hosts.user_id =" in sql
-    assert "order by hosts.name, hosts.host_id" in sql and "limit 51" in sql
-    assert "deleted_at is null" not in sql
-
-
 def test_get_host_returns_none_for_unknown(
     host_store: HostStore,
 ) -> None:

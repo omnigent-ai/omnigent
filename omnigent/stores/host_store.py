@@ -897,30 +897,6 @@ class HostStore:
             )
             return [_row_to_host(row) for row in rows]
 
-    def list_owner_hosts(self, user_id: str, *, limit: int) -> list[Host]:
-        """Read bounded candidates from the owner/name index, including tombstones.
-
-        Callers filter unusable rows after the limit so deleted or sandbox hosts
-        cannot turn a small result into an unbounded scan.
-        """
-        if limit <= 0:
-            raise ValueError("limit must be positive")
-        with self._session("list_owner_hosts") as session:
-            rows = (
-                session.execute(
-                    select(SqlHost)
-                    .where(
-                        SqlHost.workspace_id == current_workspace_id(),
-                        SqlHost.user_id == user_id,
-                    )
-                    .order_by(SqlHost.name, SqlHost.host_id)
-                    .limit(limit)
-                )
-                .scalars()
-                .all()
-            )
-            return [_row_to_host(row) for row in rows]
-
     def list_current_managed_sandbox_hosts_page(
         self,
         *,

@@ -2499,9 +2499,18 @@ def create_scheduled_tasks_router(
                 raise OmnigentError(
                     "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
                 )
-            fields["host_id"] = await check_host(
-                existing.user_id, fields.get("host_id", existing.host_id)
+            placement = await check_host(
+                existing.user_id,
+                fields.get("host_id", existing.host_id),
+                manager_target[0],
+                fields.get("execution_target", existing.execution_target),
             )
+            if placement is None:
+                raise OmnigentError(
+                    "Start the Lead, then retry this edit", code=ErrorCode.CONFLICT
+                )
+            fields["host_id"] = placement.host_id
+            fields["execution_target"] = placement.execution_target
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)

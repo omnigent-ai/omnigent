@@ -46,6 +46,14 @@ def factory_target(prompt: str) -> tuple[str, str] | None:
 
 
 @dataclass(frozen=True)
+class ManagerPlacement:
+    """A validated launch target for a manager's private continuation."""
+
+    host_id: str | None = None
+    execution_target: str = "connected_host"
+
+
+@dataclass(frozen=True)
 class PreparedManagerSession:
     """A private continuation that its caller must attach or discard."""
 

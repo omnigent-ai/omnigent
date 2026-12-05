@@ -86,6 +86,7 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -202,6 +203,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
 
@@ -1935,7 +1937,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
         # above (``task.host_id`` was None) is by construction the owner's own, so
         # only the pinned case needs this pre-RPC check.
         if task.host_id is not None:
-            await _authorize_pinned_host(deps, task, host_id)
+            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         # Canonicalize the host's home dir to an ABSOLUTE realpath rather than
         # persisting the literal ``~``. ``conv.workspace`` is contracted to be an
         # already-resolved absolute path (many consumers do plain ``Path`` math /
@@ -2263,47 +2265,69 @@ def _session_labels(
 
 
 async def check_private_manager_host(
-    deps: FireDeps, owner: str | None, host_id: str | None = None
-) -> str:
-    """Classify manager setup routing before its route writes any resource.
-
-    Use shared host liveness to distinguish another replica from an offline
-    host. Workspace validation and its RPCs still run on the owning replica.
-    """
+    deps: FireDeps,
+    owner: str | None,
+    host_id: str | None = None,
+    *,
+    project_id: str | None = None,
+    execution_target: str = "connected_host",
+) -> ManagerPlacement | None:
+    """Keep a valid pin or place a manager beside its Lead, using point reads only."""
     from omnigent.db.account_authority import account_generation
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.stores.host_store import host_is_live
 
-    if deps.host_store is not None and deps.host_registry is not None:
-        if host_id is not None:
-            pinned = await asyncio.to_thread(deps.host_store.get_host, host_id)
-            hosts = [pinned] if pinned is not None else []
-        else:
-            hosts = await asyncio.to_thread(
-                deps.host_store.list_owner_hosts, owner or RESERVED_USER_LOCAL, limit=51
-            )
-            if len(hosts) == 51:
-                raise OmnigentError(
-                    "You have many hosts; choose this manager's host in its automation settings",
-                    code=ErrorCode.CONFLICT,
-                )
-        eligible = [
-            host
-            for host in hosts
-            if (owner is None or host.user_id == owner)
-            and (owner is None or host.account_generation == account_generation(owner))
-            and host.deleted_at is None
-            and host.sandbox_provider is None
-        ]
-        for host in sorted(eligible, key=lambda candidate: candidate.updated_at, reverse=True):
-            if deps.host_registry.get(host.host_id) is not None:
-                return host.host_id
-            if _deployment_is_sharded() and host_is_live(host):
-                raise WrongReplicaError(
-                    "Your host is connected to another replica", host_id=host.host_id
-                )
+    def managed() -> ManagerPlacement:
+        if deps.sandbox_config is None or not deps.sandbox_config.managed_launch_supported:
+            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+        return ManagerPlacement(execution_target="managed_sandbox")
+
+    if execution_target == "managed_sandbox":
+        return managed()
+    from_lead = host_id is None
+    if from_lead:
+        factory = getattr(deps.app_state, "factory", None)
+        if factory is None or project_id is None:
+            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+        project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
+        if project is None or project.user_id != owner:
+            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+        lead = await asyncio.to_thread(factory.live_router_session, project)
+        if lead is None or lead.host_id is None:
+            return None
+        host_id = lead.host_id
+    assert host_id is not None
+    try:
+        host = await _authorize_pinned_host(
+            deps,
+            owner,
+            account_generation(owner) if owner is not None else None,
+            host_id,
+            allow_sandbox=from_lead,
+        )
+    except _CannotLaunchScheduledFire as error:
+        if not from_lead and error.error_code in {
+            "host_not_found",
+            "host_not_owned",
+            "host_authority_revoked",
+            "existing_sandbox_not_allowed",
+        }:
+            # An invalid old pin cannot be kept. Resolve the Lead once, with
+            # the same authorization, rather than discovering other hosts.
+            return await check_private_manager_host(deps, owner, project_id=project_id)
+        if from_lead and error.error_code == "host_not_owned":
+            raise OmnigentError(
+                "The Lead runs on a host you don't own", code=ErrorCode.CONFLICT
+            ) from error
+        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
+    if host.sandbox_provider is not None:
+        return managed()
+    if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
+        return ManagerPlacement(host_id=host_id)
+    if _deployment_is_sharded() and host_is_live(host):
+        raise WrongReplicaError("The Lead's host is connected to another replica", host_id=host_id)
     raise OmnigentError(
-        "Your host is offline; reconnect it and try again.", code=ErrorCode.CONFLICT
+        "The Lead's host is offline; reconnect it and try again", code=ErrorCode.CONFLICT
     )
 
 
@@ -2320,15 +2344,17 @@ async def prepare_private_manager_session(
 
     if factory_target(task.prompt) is None or task.session_mode != "continue":
         raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
-    if task.host_id is None:
-        task = replace(task, host_id=await check_private_manager_host(deps, task.user_id))
+    if task.execution_target == "connected_host" and task.host_id is None:
+        raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:
         task = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as error:
         if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
             raise ManagerHostUnavailableError() from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
-    problem = await _validate_fire_session_inputs(deps, task, validate_workspace=True)
+    problem = await _validate_fire_session_inputs(
+        deps, task, validate_workspace=task.execution_target == "connected_host"
+    )
     if problem is not None:
         raise OmnigentError(problem[0], code=problem[1])
     conv = await _create_session(
@@ -2873,7 +2899,14 @@ def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | No
     return None
 
 
-async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> None:
+async def _authorize_pinned_host(
+    deps: FireDeps,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
     """Verify a host belongs to the task owner (local store read, no host RPC).
 
     Shared by the preflight and by :func:`_resolve_effective_task`'s pre-stat
@@ -2893,21 +2926,23 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
             f"connected host {host_id!r} was not found",
             error_code="host_not_found",
         )
-    if task.user_id is not None and host.user_id != task.user_id:
+    if owner is not None and host.user_id != owner:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    if task.user_id is not None and host.account_generation != task.account_generation:
+    if owner is not None and host.account_generation != generation:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",
         )
-    if host.sandbox_provider is not None:
+    if host.sandbox_provider is not None and not allow_sandbox:
         raise _CannotLaunchScheduledFire(
             "automations cannot use an existing sandbox; select a new sandbox for each run",
             error_code="existing_sandbox_not_allowed",
         )
+
+    return host
 
 
 def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
@@ -2923,7 +2958,7 @@ def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
         host_id = task.host_id
         assert host_id is not None  # guarded by _validate_connected_host_inputs
         # Existence + ownership (local store read; no RPC to the host).
-        await _authorize_pinned_host(deps, task, host_id)
+        await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         if deps.host_registry.get(host_id) is None:
             raise _CannotLaunchScheduledFire(
                 f"connected host {host_id!r} is not online on this server",

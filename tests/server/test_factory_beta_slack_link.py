@@ -18,8 +18,9 @@ from fastapi import FastAPI
 
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import current_workspace_id
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.db_models import SqlHost, current_workspace_id
+from omnigent.db.enum_codecs import encode_host_status
+from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background
 from omnigent.factory.beta import kinds, slack_link
@@ -44,15 +45,30 @@ async def make(
 
     async for base in _beta_make.__wrapped__(runtime_init, db_uri, tmp_path):
 
-        async def build(*args: Any, _base: Any = base, **kwargs: Any) -> Any:
+        async def build(
+            *args: Any, _base: Any = base, lead_started: bool = True, **kwargs: Any
+        ) -> Any:
             app, client, project, session = await _base(*args, **kwargs)
             app.state.factory.start_beta_hooks()
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
-            _connect_manager_host(app, db_uri, monkeypatch)
+            host_id = _connect_manager_host(app, db_uri, monkeypatch)
             seeded = await create_test_session(client)
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
             app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
+            if lead_started and kwargs.get("opted_in"):
+                from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+                from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+                conversations = app.state.factory.conversation_store
+                conversations.set_conversation_project(conversation.id, project)
+                conversations.set_host_id(conversation.id, host_id, workspace="/home/owner")
+                conversations.set_labels(
+                    conversation.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+                )
+                assert app.state.factory.identities.set_active_session(
+                    project, LEAD_IDENTITY_UUID, conversation.id
+                )
             return app, client, project, session
 
         yield build
@@ -262,7 +278,7 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
         "linked_by": ALICE,
         "linked_at": linked["linked_at"],
         "manager_task_id": linked["manager_task_id"],
-        "manager_state": "lead_not_started",
+        "manager_state": "active",
     }
     # Linking the same channel again returns the link it has, and an id that isn't a
     # channel's is refused.
@@ -280,17 +296,15 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     rest = (await client.get(links, params={"limit": 1, "after": page["next_cursor"]})).json()
     assert len(page["data"]) == len(rest["data"]) == 1 and rest["next_cursor"] is None
     assert {link["id"] for link in page["data"] + rest["data"]} == {linked["id"], second["id"]}
-    from omnigent.factory.beta import slack_manager
-
     lead_reads: list[str] = []
-    project_router = slack_manager.project_router
+    live_router = app.state.factory.live_router_session
 
-    def router_once(factory: Any, current: Any) -> Any:
+    def router_once(current: Any) -> Any:
         lead_reads.append(current.id)
-        return project_router(factory, current)
+        return live_router(current)
 
     with monkeypatch.context() as checks:
-        checks.setattr(slack_manager, "project_router", router_once)
+        checks.setattr(app.state.factory, "live_router_session", router_once)
         assert len((await client.get(links)).json()["data"]) == 2
     assert lead_reads == [project]
     # The page asked for doesn't change which links a repeated request finds.
@@ -572,7 +586,7 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     config = trigger_config(task.prompt)
     assert config["scope"] == CHANNEL and config["linkBack"] is False
     assert "at most 10 threads" in task.prompt
-    assert binding["manager_state"] == "lead_not_started"
+    assert binding["manager_state"] == "active"
     assert (await _link(client, project)).json() == binding
     assert len(tasks.list(owner_user_id=ALICE)) == 1
     audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
@@ -729,9 +743,7 @@ async def test_manager_drift_is_visible_and_repairable(
         ] == "needs_repair"
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert repaired.status_code == 200, repaired.text
-    assert repaired.json()["manager_state"] == (
-        "paused" if drift == "paused" else "lead_not_started"
-    )
+    assert repaired.json()["manager_state"] == ("paused" if drift == "paused" else "active")
     task = tasks.get(repaired.json()["manager_task_id"])
     assert task.state == ("paused" if drift == "paused" else "active")
     assert task.session_mode == "continue"
@@ -951,6 +963,20 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
         healthy = (await client.post("/v1/projects", json={"name": "Other project"})).json()["id"]
         SqlAlchemyFactorySettingsStore(db_uri).update(
             healthy, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+        from tests.server.helpers import create_test_session
+
+        healthy_lead = (await create_test_session(client))["id"]
+        conversations = app.state.factory.conversation_store
+        conversations.set_conversation_project(healthy_lead, healthy)
+        conversations.set_host_id(
+            healthy_lead, tasks.get(task_id).host_id, workspace="/home/owner"
+        )
+        conversations.set_labels(healthy_lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        assert app.state.factory.identities.set_active_session(
+            healthy, LEAD_IDENTITY_UUID, healthy_lead
         )
         healthy_binding = (await _link(client, healthy, "C0HEALTHY")).json()
         assert SqlAlchemyProjectStore(db_uri).delete(healthy, user_id=ALICE)
@@ -1200,7 +1226,7 @@ async def test_link_retries_a_failed_initial_manager_creation(
     retried = await _link(client, project)
     assert retried.status_code == 200, retried.text
     assert attempted == [retried.json()["manager_task_id"]] * 2
-    assert retried.json()["manager_state"] == "lead_not_started"
+    assert retried.json()["manager_state"] == "active"
     assert len(tasks.list(owner_user_id=ALICE)) == 1
     assert len((await client.get(_links(project))).json()["data"]) == 1
 
@@ -1585,24 +1611,263 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
 
 
 @pytest.mark.asyncio
-async def test_manager_discovery_refuses_many_hosts_before_any_write(
-    make: Any, db_uri: str
+@pytest.mark.parametrize("row_kind", ["ordinary", "sandbox", "deleted"])
+async def test_manager_discovery_counts_only_eligible_hosts(
+    make: Any, db_uri: str, row_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
-    for number in range(50):
-        app.state.host_store.upsert_on_connect(uuid.uuid4().hex, f"host-{number:02d}", ALICE)
+    live_host = next(iter(app.state.host_registry.online))
+    for number in range(50 if row_kind == "ordinary" else 51):
+        host_id = uuid.uuid4().hex
+        name = f"a-ineligible-{number:02d}"
+        if row_kind == "sandbox":
+            app.state.host_store.register_managed_host(
+                host_id=host_id,
+                name=name,
+                user_id=ALICE,
+                token=uuid.uuid4().hex,
+                provider="modal",
+                sandbox_id=uuid.uuid4().hex,
+                token_expires_at=now_epoch() + 3600,
+            )
+        else:
+            app.state.host_store.upsert_on_connect(host_id, name, ALICE)
+            if row_kind == "deleted":
+                with get_or_create_engine(db_uri).begin() as conn:
+                    conn.execute(
+                        sa.update(SqlHost)
+                        .where(SqlHost.host_id == host_id)
+                        .values(deleted_at=now_epoch())
+                    )
+
+    def unexpected_listing(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Manager placement must use the Lead's host, never list owner hosts")
+
+    monkeypatch.setattr(app.state.host_store, "list_hosts", unexpected_listing)
+    monkeypatch.setattr(
+        app.state.host_store, "list_owner_hosts", unexpected_listing, raising=False
+    )
+    check = app.state.factory.slack_manager_check_host
+    placement_reads: list[str] = []
+
+    async def measured_check(*args: Any) -> Any:
+        with _statements([get_or_create_engine(db_uri)]) as queries:
+            result = await check(*args)
+        placement_reads.extend(queries)
+        return result
+
+    app.state.factory.slack_manager_check_host = measured_check
     with _statements([get_or_create_engine(db_uri)]) as statements:
         response = await _link(client, project)
-    assert response.status_code == 409, response.text
-    assert (
-        "You have many hosts; choose this manager's host in its automation settings"
-        in response.text
+    assert response.status_code == 200, response.text
+    task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+    assert task.host_id == live_host and task.session_id is not None
+    assert task.state == "active"
+    host_reads = [sql for sql in statements if "FROM hosts" in sql]
+    assert host_reads and all("host_id =" in sql and "ORDER BY" not in sql for sql in host_reads)
+    for table, key in (
+        ("hosts", "host_id"),
+        ("project_identities", "id"),
+        ("conversations", "id"),
+    ):
+        reads = [sql for sql in placement_reads if f"FROM {table}" in sql]
+        assert len(reads) == 1, placement_reads
+        assert f"{table}.{key} =" in reads[0] and "ORDER BY" not in reads[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    ["not-started", "offline", "remote", "sandbox", "no-sandbox", "two-hosts", "foreign"],
+)
+async def test_manager_placement_follows_the_lead(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.server.routes import _host_launch
+    from tests.server.integration.test_scheduled_tasks_routes import _sandbox_deployment
+
+    app, client, project, _ = await make(
+        "factory", opted_in=True, people=True, lead_started=outcome != "not-started"
     )
-    assert not [
-        sql
-        for sql in statements
-        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
-    ]
+    source = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
+    host_id = next(iter(app.state.host_registry.online))
+    if outcome == "two-hosts":
+        other_host = uuid.uuid4().hex
+        app.state.host_store.upsert_on_connect(other_host, "another-host", ALICE)
+        app.state.host_registry.online.add(other_host)
+    elif outcome == "foreign":
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(sa.update(SqlHost).where(SqlHost.host_id == host_id).values(user_id=BOB))
+    elif outcome in ("offline", "remote"):
+        monkeypatch.setattr(_host_launch, "_host_sharded", True)
+        app.state.host_registry.online.clear()
+        if outcome == "offline":
+            app.state.host_store.set_offline(host_id)
+    elif "sandbox" in outcome:
+        sandbox_host = uuid.uuid4().hex
+        app.state.host_store.register_managed_host(
+            host_id=sandbox_host,
+            name="lead-sandbox",
+            user_id=ALICE,
+            token=uuid.uuid4().hex,
+            provider="modal",
+            sandbox_id=uuid.uuid4().hex,
+            token_expires_at=now_epoch() + 3600,
+        )
+        # The Lead's live sandbox is attached to another replica. Preparation
+        # creates a fresh continuation, so its tunnel is never needed here.
+        monkeypatch.setattr(_host_launch, "_host_sharded", True)
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(
+                sa.update(SqlHost)
+                .where(SqlHost.host_id == sandbox_host)
+                .values(status=encode_host_status("online"), updated_at=now_epoch())
+            )
+        app.state.factory.conversation_store.set_host_id(source.active_session_id, sandbox_host)
+        app.state.sandbox_config = _sandbox_deployment() if outcome == "sandbox" else None
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        response = await _link(client, project)
+    if outcome == "not-started":
+        assert response.status_code == 200, response.text
+        assert response.json()["manager_state"] == "lead_not_started"
+        assert "manager_task_id" not in response.json()
+        assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+        from tests.server.helpers import create_test_session
+
+        started = (await create_test_session(client))["id"]
+        conversations = app.state.factory.conversation_store
+        conversations.set_conversation_project(started, project)
+        conversations.set_host_id(started, host_id, workspace="/home/owner")
+        conversations.set_labels(started, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        assert app.state.factory.identities.set_active_session(
+            project, LEAD_IDENTITY_UUID, started
+        )
+        repaired = await client.post(f"{_links(project)}/{response.json()['id']}/repair")
+        assert repaired.status_code == 200, repaired.text
+        task = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+        assert task.state == "active" and task.host_id == host_id and task.session_id is not None
+    elif outcome == "two-hosts":
+        assert response.status_code == 200, response.text
+        task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+        assert task.host_id == host_id
+    elif outcome == "sandbox":
+        assert response.status_code == 200, response.text
+        task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+        assert task.execution_target == "managed_sandbox" and task.host_id is None
+        assert task.state == "active" and task.session_id is not None
+        from omnigent.server.auth import LEVEL_OWNER
+
+        grants, cursor = app.state.permission_store.list_direct_for_session(task.session_id)
+        assert cursor is None
+        assert [(grant.user_id, grant.level) for grant in grants] == [(ALICE, LEVEL_OWNER)]
+        _mount_automations(app)
+        for method, path in (
+            ("GET", f"/v1/scheduled-tasks/{task.id}"),
+            ("POST", f"/v1/scheduled-tasks/{task.id}/run"),
+            ("GET", f"/v1/sessions/{task.session_id}"),
+        ):
+            denied = await client.request(method, path, headers=BOB_HEADERS)
+            assert denied.status_code in (403, 404), denied.text
+    else:
+        assert response.status_code == (400 if outcome == "remote" else 409), response.text
+        if outcome == "remote":
+            assert response.json()["error"]["code"] == "wrong_replica"
+            assert response.json()["error"]["slice_key"] == host_id
+        else:
+            assert (
+                "Lead's host is offline"
+                if outcome == "offline"
+                else "The Lead runs on a host you don't own"
+                if outcome == "foreign"
+                else "can't place"
+            ) in response.text
+        assert not [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["repair", "reset"])
+@pytest.mark.parametrize("pin_state", ["valid", "deleted", "foreign", "sandbox", "revoked"])
+async def test_manager_keeps_a_valid_pin_when_the_lead_moves(
+    make: Any, operation: str, pin_state: str, db_uri: str
+) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.server.auth import LEVEL_READ
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    previous = tasks.get(binding["manager_task_id"])
+    other_host = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(other_host, "another-host", ALICE)
+    app.state.host_registry.online.add(other_host)
+    lead = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
+    app.state.factory.conversation_store.set_host_id(lead.active_session_id, other_host)
+    if pin_state != "valid":
+        changes = {
+            "deleted": {"deleted_at": now_epoch()},
+            "foreign": {"user_id": BOB},
+            "sandbox": {"sandbox_provider": "modal", "sandbox_id": uuid.uuid4().hex},
+            "revoked": {"account_generation": uuid.uuid4().hex},
+        }[pin_state]
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(
+                sa.update(SqlHost).where(SqlHost.host_id == previous.host_id).values(**changes)
+            )
+    if operation == "repair":
+        app.state.permission_store.grant(BOB, previous.session_id, LEVEL_READ)
+        tasks.update(previous.id, state="paused")
+        response = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    else:
+        response = await client.patch(
+            f"/v1/scheduled-tasks/{previous.id}", json={"session_id": None}
+        )
+    assert response.status_code == 200, response.text
+    saved = tasks.get(previous.id)
+    assert saved.host_id == (previous.host_id if pin_state == "valid" else other_host)
+    assert saved.session_id != previous.session_id
+    assert saved.state == ("paused" if operation == "repair" else "active")
+    assert _usable_manager_session(app.state.factory, saved) == saved.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", ["archived", "expired"])
+async def test_manager_placement_does_not_settle_pending_lead(
+    make: Any, db_uri: str, condition: str
+) -> None:
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_PENDING_LABEL_KEY
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    identity = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
+    conversations = app.state.factory.conversation_store
+    conversations.set_labels(identity.active_session_id, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+    if condition == "archived":
+        conversations.update_conversation(identity.active_session_id, archived=True)
+    else:
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(
+                sa.update(SqlConversation)
+                .where(SqlConversation.id == identity.active_session_id)
+                .values(created_at=0)
+            )
+    before = conversations.get_conversation(identity.active_session_id)
+    assert before.archived or before.created_at == 0
+    response = await _link(client, project)
+    assert response.status_code == 200, response.text
+    assert response.json()["manager_state"] == "lead_not_started"
+    assert "manager_task_id" not in response.json()
+    after = conversations.get_conversation(identity.active_session_id)
+    assert after.archived == before.archived
+    assert after.labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] == "1"
 
 
 @pytest.mark.asyncio
@@ -1639,7 +1904,7 @@ async def test_link_without_host_waits_for_repair_and_explicit_resume(
         assert response.json()["error"]["slice_key"] == host_id
     else:
         assert response.status_code == 409, response.text
-        assert "Your host is offline" in response.text
+        assert "The Lead's host is offline" in response.text
     registry.online.add(host_id)
     _register_host(app, host_id, ALICE)
     linked = await _link(client, project)
@@ -1702,7 +1967,7 @@ async def test_reset_without_host_preserves_the_private_continuation(
         assert response.json()["error"]["slice_key"] == previous.host_id
     else:
         assert response.status_code == 409, response.text
-        assert "Your host is offline" in response.text
+        assert "The Lead's host is offline" in response.text
     assert tasks.get(previous.id) == previous
     host_reads = [
         sql

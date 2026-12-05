@@ -3090,7 +3090,7 @@ def create_app(
         app.state.factory.slack_manager_permissions = permission_store
 
         from omnigent.entities import ScheduledTask
-        from omnigent.factory.slack_trigger import PreparedManagerSession
+        from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 
         def manager_session_deps() -> Any:
             from omnigent.server.scheduled.fire import FireDeps
@@ -3108,12 +3108,21 @@ def create_app(
                 file_store=file_store,
                 app_state=app.state,
                 project_store=project_store,
+                sandbox_config=app.state.sandbox_config,
             )
 
-        async def check_manager_host(owner: str | None, host_id: str | None) -> str:
+        async def check_manager_host(
+            owner: str | None, host_id: str | None, project_id: str, execution_target: str
+        ) -> ManagerPlacement | None:
             from omnigent.server.scheduled.fire import check_private_manager_host
 
-            return await check_private_manager_host(manager_session_deps(), owner, host_id)
+            return await check_private_manager_host(
+                manager_session_deps(),
+                owner,
+                host_id,
+                project_id=project_id,
+                execution_target=execution_target,
+            )
 
         app.state.factory.slack_manager_check_host = check_manager_host
 

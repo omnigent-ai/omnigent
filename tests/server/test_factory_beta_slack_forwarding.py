@@ -41,14 +41,16 @@ from tests.server.test_factory_beta import make as make
 
 @pytest_asyncio.fixture
 async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from omnigent.factory.slack_trigger import ManagerPlacement
     from tests.server.test_factory_beta_slack_link import _connect_manager_host
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
-    _connect_manager_host(app, db_uri, monkeypatch)
+    host_id = _connect_manager_host(app, db_uri, monkeypatch)
     source = (await create_test_session(client))["id"]
     router = (await create_test_session(client))["id"]
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_conversation_project(router, project)
+    conversations.set_host_id(router, host_id, workspace="/home/owner")
     conversations.set_labels(router, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, router)
     binding = slack_link.link(
@@ -95,6 +97,7 @@ async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> An
         route=route,
         headers=headers,
         db_uri=db_uri,
+        placement=ManagerPlacement(host_id=host_id),
     )
 
 
@@ -735,7 +738,12 @@ async def test_server_created_manager_associates_on_first_forward(
     project = env.app.state.factory.project(env.project)
     agent_id = env.conversations.get_conversation(env.source).agent_id
     linked = await asyncio.to_thread(
-        ensure_manager, env.app.state.factory, project, binding["id"], agent_id
+        ensure_manager,
+        env.app.state.factory,
+        project,
+        binding["id"],
+        agent_id,
+        placement=env.placement,
     )
     new_source = (await create_test_session(env.client))["id"]
     task_id = linked["manager_task_id"]
@@ -796,6 +804,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
             env.app.state.factory.project(env.project),
             env.binding,
             env.tasks.get(task_id).agent_id,
+            placement=env.placement,
         )
         task_id = automatic["manager_task_id"]
         env.app.state.permission_store.ensure_user(BOB)
@@ -836,6 +845,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
                 env.app.state.factory.project(env.project),
                 env.binding,
                 original.agent_id,
+                placement=env.placement,
             )
     if replacement == "created-before-error":
         assert len(created_before_error) == 1
@@ -867,6 +877,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         env.app.state.factory.project(env.project),
         env.binding,
         original.agent_id,
+        placement=env.placement,
     )
     assert result["manager_task_id"] != original.id
     if replacement == "paused_shared_automatic":
@@ -920,7 +931,12 @@ async def test_manual_association_stops_displaced_automatic_manager(
     project = env.app.state.factory.project(env.project)
     agent_id = env.tasks.get(env.task_id).agent_id
     automatic = await asyncio.to_thread(
-        ensure_manager, env.app.state.factory, project, env.binding, agent_id
+        ensure_manager,
+        env.app.state.factory,
+        project,
+        env.binding,
+        agent_id,
+        placement=env.placement,
     )
     automatic_id = automatic["manager_task_id"]
     old_session = (await create_test_session(env.client))["id"]
