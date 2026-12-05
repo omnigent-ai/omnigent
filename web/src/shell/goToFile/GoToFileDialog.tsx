@@ -62,7 +62,7 @@ const MODE_COPY: Record<GoToFileMode, { title: string; label: string; placeholde
     placeholder: "Go to a file in this session…",
   },
   text: {
-    title: "Search Text in Workspace",
+    title: "Search text in workspace",
     label: "Search text in files",
     placeholder: "Search text in this session's files…",
   },
