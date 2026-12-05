@@ -6968,10 +6968,12 @@ def _recorded_codex_launch_inputs(
     app_server = SimpleNamespace(
         listen_url="ws://127.0.0.1:9876",
         config_overrides=[],
+        config_profile=None,
         codex_cli_version=codex_cli_version,
         codex_path="/opt/codex/bin/codex",
         codex_home=tmp_path / "codex-home",
         env={},
+        trust_project=False,
     )
     launch_config = _CodexNativeLaunchConfig(
         workspace=workspace,
@@ -7015,6 +7017,340 @@ async def _launch_recorded_codex_tui(
         agent_spec=None,
     )
     return captured["spec"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,inherit",
+    [
+        ("relative", True),
+        ("absolute", True),
+        ("attached", True),
+        ("configured-args", True),
+        ("forwarded-wrapper", False),
+        ("same-native-command", True),
+        ("same-native-relative-command", True),
+        ("native-prefix-cwd", True),
+        ("native-prefix-marker", False),
+        ("native-prefix-trust", False),
+        ("native-prefix-profile", False),
+        ("opaque-mixed-marker", False),
+        ("opaque-mixed-profile", False),
+        ("interactive", False),
+        ("untrusted-target", False),
+        ("untrusted-intermediate", False),
+        ("symlink-escape", False),
+        ("outside", False),
+        ("missing", False),
+        ("additional-directory", False),
+        ("nested-git", False),
+        ("nested-project", False),
+        ("custom-project-marker", False),
+        ("custom-marker-outside", True),
+        ("already-trusted", True),
+        ("workspace-untrusted", False),
+        ("marker-override", False),
+        ("trust-override", False),
+        ("backend-marker-override", False),
+        ("backend-trust-override", False),
+        ("selected-profile", False),
+        ("default-profile", False),
+        ("materialized-profile", False),
+        ("effective-untrusted", False),
+        ("effective-marker", False),
+        ("missing-version", False),
+        ("read-error", False),
+        ("write-error", False),
+        ("concurrent-write", False),
+        ("bare-value", True),
+        ("quoted-marker-override", False),
+        ("quoted-trust-override", False),
+        ("foreign-user-file", False),
+        ("user-layer-profile", False),
+        ("read-timeout", False),
+        ("write-timeout", False),
+        ("cancel-read", False),
+        ("applied-write-lost-reply", True),
+        ("opaque-wrapper", False),
+    ],
+)
+async def test_codex_headless_launch_inherits_only_authorized_descendant_trust(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    selection: str,
+    inherit: bool,
+) -> None:
+    """Native cwd options retain workspace trust without granting another project trust."""
+    import hashlib
+    import tomllib
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    import tomlkit
+
+    from omnigent.harnesses.codex_native.launch_args import (
+        canonical_codex_launch_args,
+        without_codex_config_profile,
+    )
+    from omnigent.runner.native.orchestration import _launch_codex_native_tui
+
+    caplog.set_level(logging.INFO)
+    workspace = tmp_path / "workspace"
+    intermediate = workspace / "nested"
+    target = intermediate / "selected"
+    target.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    terminal_args = ["-C", "nested/selected"]
+    native_executable = tmp_path / "codex"
+    native_executable.write_text("#!/bin/sh\nexit 0\n")
+    native_executable.chmod(0o700)
+    opaque_executable = tmp_path / "opaque-wrapper"
+    opaque_executable.write_text("#!/bin/sh\nexit 0\n")
+    opaque_executable.chmod(0o700)
+    harness: dict[str, Any] = {}
+    projects = {
+        str(workspace.resolve()): {"trust_level": "trusted", "note": "keep workspace"},
+        str(tmp_path.resolve()): {"trust_level": "untrusted"},
+        str(outside.resolve()): {"trust_level": "untrusted", "note": "keep sibling"},
+    }
+    extra_config = ""
+    if selection == "absolute":
+        terminal_args = ["--cd", str(target)]
+    elif selection == "attached":
+        terminal_args = ["--cd=nested/selected"]
+    elif selection == "configured-args":
+        harness = {"args": terminal_args}
+        terminal_args = []
+    elif selection == "forwarded-wrapper":
+        harness = {"command": str(opaque_executable), "args": ["codex", "--"]}
+    elif selection == "same-native-command":
+        harness = {
+            "command": str(native_executable),
+            "args": ["-c", "model_reasoning_effort=high"],
+        }
+    elif selection == "same-native-relative-command":
+        harness = {"command": "../codex", "args": ["-c", "model_reasoning_effort=high"]}
+    elif selection == "native-prefix-cwd":
+        harness = {"command": str(native_executable), "args": terminal_args}
+        terminal_args = []
+    elif selection in {"native-prefix-marker", "opaque-mixed-marker"}:
+        executable = (
+            native_executable if selection == "native-prefix-marker" else opaque_executable
+        )
+        harness = {
+            "command": str(executable),
+            "args": ["-c", 'project_root_markers=["POLICY_ROOT"]'],
+        }
+    elif selection == "native-prefix-trust":
+        harness = {
+            "command": str(native_executable),
+            "args": ["-c", f'projects.{json.dumps(str(target))}.trust_level="untrusted"'],
+        }
+    elif selection in {"native-prefix-profile", "opaque-mixed-profile"}:
+        executable = (
+            native_executable if selection == "native-prefix-profile" else opaque_executable
+        )
+        harness = {"command": str(executable), "args": ["--profile", "sample"]}
+    elif selection == "opaque-wrapper":
+        harness = {"command": "fixture-wrapper", "args": terminal_args}
+        terminal_args = []
+    elif selection == "untrusted-target":
+        projects[str(target.resolve())] = {"trust_level": "untrusted"}
+    elif selection == "untrusted-intermediate":
+        projects[str(intermediate.resolve())] = {"trust_level": "untrusted"}
+    elif selection == "symlink-escape":
+        (workspace / "escape").symlink_to(outside, target_is_directory=True)
+        terminal_args = ["-C", "escape"]
+        target = outside
+    elif selection == "outside":
+        terminal_args = ["-C", str(outside)]
+        target = outside
+    elif selection == "missing":
+        target = workspace / "missing"
+        terminal_args = ["-C", "missing"]
+    elif selection == "additional-directory":
+        terminal_args = ["--add-dir", str(target)]
+    elif selection == "nested-git":
+        (intermediate / ".git").write_text("gitdir: /nonexistent-fixture\n")
+    elif selection == "nested-project":
+        (intermediate / ".codex").mkdir()
+        (intermediate / ".codex/config.toml").write_text("# Separate project\n")
+    elif selection == "custom-project-marker":
+        (intermediate / "PROJECT_ROOT").touch()
+        extra_config = 'project_root_markers = ["PROJECT_ROOT"]\n'
+    elif selection == "custom-marker-outside":
+        (outside / "PROJECT_ROOT").touch()
+        extra_config = 'project_root_markers = ["PROJECT_ROOT"]\n'
+    elif selection == "already-trusted":
+        projects[str(target.resolve())] = {"trust_level": "trusted", "note": "keep selection"}
+    elif selection == "workspace-untrusted":
+        projects[str(workspace.resolve())]["trust_level"] = "untrusted"
+    elif selection in {"marker-override", "backend-marker-override"}:
+        terminal_args += ["-c", 'project_root_markers=["OVERRIDE_ROOT"]']
+    elif selection in {"trust-override", "backend-trust-override"}:
+        terminal_args += ["-c", f'projects.{json.dumps(str(target))}.trust_level="untrusted"']
+    elif selection == "selected-profile":
+        terminal_args += ["--profile", "sample"]
+    elif selection == "bare-value":
+        terminal_args += ["-c", "model_reasoning_effort=high"]
+    elif selection == "quoted-marker-override":
+        terminal_args += ["-c", '"project_root_markers"=["OVERRIDE_ROOT"]']
+    elif selection == "quoted-trust-override":
+        terminal_args += ["-c", f'"projects".{json.dumps(str(target))}.trust_level="untrusted"']
+    elif selection == "default-profile":
+        extra_config = 'profile = "sample"\n[profiles.sample]\n'
+    elif selection == "effective-marker":
+        (intermediate / "EFFECTIVE_ROOT").touch()
+    (config_home / "config.yaml").write_text(json.dumps({"harness": {"codex-native": harness}}))
+    app_server, launch_config = _recorded_codex_launch_inputs(
+        tmp_path,
+        workspace=workspace,
+        codex_cli_version=(0, 172, 0),
+        terminal_launch_args=terminal_args,
+    )
+    app_server.trust_project = selection != "interactive"
+    app_server.codex_path = str(native_executable)
+    app_server.codex_home.mkdir()
+    config_path = app_server.codex_home / "config.toml"
+    original_config = extra_config + "\n".join(
+        f"[projects.{json.dumps(path)}]\n"
+        + "\n".join(f"{key} = {json.dumps(value)}" for key, value in values.items())
+        for path, values in projects.items()
+    )
+    config_path.write_text(original_config)
+    if selection == "materialized-profile":
+        (app_server.codex_home / ".omnigent-config-profile.toml").write_text("")
+    if selection.startswith("backend-"):
+        app_server.config_overrides = [terminal_args[-1]]
+        launch_config = replace(launch_config, terminal_launch_args=terminal_args[:-2])
+        terminal_args = terminal_args[:-2]
+    expected_config = original_config
+
+    async def native_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal expected_config
+        if method == "config/read":
+            if selection == "read-error":
+                raise OSError("fixture native configuration read failed")
+            if selection == "read-timeout":
+                raise TimeoutError("fixture native configuration read timed out")
+            if selection == "cancel-read":
+                raise asyncio.CancelledError
+            config = tomllib.loads(config_path.read_text())
+            if selection == "effective-untrusted":
+                config["projects"][str(intermediate)] = {"trust_level": "untrusted"}
+            if selection == "effective-marker":
+                config["project_root_markers"] = ["EFFECTIVE_ROOT"]
+            version = hashlib.sha256(config_path.read_bytes()).hexdigest()
+            return {
+                "result": {
+                    "config": config,
+                    "layers": [
+                        {
+                            "name": {
+                                "type": "user",
+                                "file": str(outside / "config.toml")
+                                if selection == "foreign-user-file"
+                                else str(config_path),
+                                "profile": "sample" if selection == "user-layer-profile" else None,
+                            },
+                            "version": None if selection == "missing-version" else version,
+                        }
+                    ],
+                }
+            }
+        assert method == "config/batchWrite"
+        assert params["filePath"] == str(config_path)
+        assert params["reloadUserConfig"] is True
+        if selection == "write-error":
+            raise PermissionError("fixture native configuration write failed")
+        if selection == "write-timeout":
+            raise TimeoutError("fixture native configuration write timed out")
+        if selection == "concurrent-write":
+            expected_config = original_config + "\n# concurrent native writer\n"
+            config_path.write_text(expected_config)
+        assert params["edits"] == [
+            {
+                "keyPath": f"projects.{json.dumps(str(target.resolve()))}.trust_level",
+                "value": "trusted",
+                "mergeStrategy": "replace",
+            }
+        ]
+        if params["expectedVersion"] != hashlib.sha256(config_path.read_bytes()).hexdigest():
+            raise RuntimeError("fixture native configuration version conflict")
+        config = tomlkit.parse(config_path.read_text())
+        project = tomlkit.inline_table()
+        project["trust_level"] = "trusted"
+        config["projects"][str(target.resolve())] = project
+        config_path.write_text(tomlkit.dumps(config))
+        if selection == "applied-write-lost-reply":
+            config_path.write_text(config_path.read_text() + "\n# later native edit retained\n")
+            raise TimeoutError("fixture lost native reply after commit")
+        return {"result": {}}
+
+    native_client = SimpleNamespace(
+        connect=AsyncMock(), request=AsyncMock(side_effect=native_request), close=AsyncMock()
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        lambda *_args, **_kwargs: native_client,
+    )
+    captured: dict[str, Any] = {}
+
+    launch = _launch_codex_native_tui(
+        "conv_descendant",
+        _RecordingCodexRegistry(captured),
+        lambda *_args: None,
+        app_server=app_server,
+        launch_config=launch_config,
+        bridge_dir=tmp_path / "bridge",
+        thread_id=None,
+        agent_spec=None,
+    )
+    if selection == "cancel-read":
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+        assert "spec" not in captured
+        assert config_path.read_text() == original_config
+        native_client.close.assert_awaited_once()
+        return
+    await launch
+
+    parsed = tomllib.loads(config_path.read_text())
+    selected = parsed["projects"].get(str(target.resolve()), {})
+    assert (selected.get("trust_level") == "trusted") is inherit
+    for path, values in projects.items():
+        assert parsed["projects"][path] == values
+    assert set(parsed["projects"]) == set(projects) | (
+        {str(target.resolve())} if inherit else set()
+    )
+    assert captured["spec"].os_env.cwd == str(workspace)
+    if selection == "additional-directory":
+        assert "--add-dir" not in captured["spec"].args
+    else:
+        assert all(
+            arg in captured["spec"].args
+            for arg in without_codex_config_profile(canonical_codex_launch_args(terminal_args))
+        )
+    if not inherit or selection == "already-trusted":
+        assert config_path.read_text() == expected_config
+    if native_client.connect.await_count:
+        native_client.close.assert_awaited_once()
+    writes = [
+        call
+        for call in native_client.request.await_args_list
+        if call.args[0] == "config/batchWrite"
+    ]
+    assert len(writes) <= 1
+    if selection == "applied-write-lost-reply":
+        assert len(writes) == 1
+        assert config_path.read_text().endswith("# later native edit retained\n")
+        assert "inheritance was not confirmed" in caplog.text
+        assert "Codex selected workspace inherited" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -7282,12 +7618,17 @@ async def test_resolve_codex_terminal_cli_probes_wrapper_only_on_resume(
     probed_version: tuple[int, int, int] | None,
 ) -> None:
     """A resume probes a configured wrapper; configured args alone are Codex args."""
-    from omnigent.runner.native.orchestration import _resolve_codex_terminal_cli
+    from omnigent.runner.native.orchestration import (
+        _configured_codex_terminal_cli,
+        _resolve_codex_terminal_cli,
+    )
 
     config_home = tmp_path / "config-home"
     config_home.mkdir()
     (config_home / "config.yaml").write_text(f"harness:\n  codex-native:\n    {harness_config}\n")
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    selected = _configured_codex_terminal_cli(str(tmp_path))
+    (config_home / "config.yaml").write_text("harness: {}\n")
     probes: list[tuple[str, ...]] = []
 
     async def _probe(*argv: str) -> tuple[int, int, int] | None:
@@ -7300,6 +7641,7 @@ async def test_resolve_codex_terminal_cli_probes_wrapper_only_on_resume(
         workspace=str(tmp_path),
         app_server=SimpleNamespace(codex_cli_version=(0, 153, 4)),  # type: ignore[arg-type]
         resume=resume,
+        configured_cli=selected,
     )
 
     assert (

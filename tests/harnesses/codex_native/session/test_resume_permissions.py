@@ -50,10 +50,12 @@ def test_clear_bridge_state_removes_stale_runtime_state(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("retain_client", [False, True])
 @pytest.mark.parametrize("model_provider", [None, "omnigent_databricks"])
+@pytest.mark.parametrize("setup", [False, True])
 def test_preload_codex_thread_for_resume_manages_subscription(
     monkeypatch: pytest.MonkeyPatch,
     retain_client: bool,
     model_provider: str | None,
+    setup: bool,
 ) -> None:
     """
     Preloading uses Codex ``thread/resume`` before bridge state is exposed.
@@ -67,6 +69,12 @@ def test_preload_codex_thread_for_resume_manages_subscription(
     :returns: None.
     """
     fake_client = _FakeCodexAppServerClient()
+    setup_calls: list[object] = []
+
+    async def on_resumed(client: object) -> None:
+        assert fake_client.connected and not fake_client.closed
+        assert fake_client.requests[-1][0] == "thread/resume"
+        setup_calls.append(client)
 
     def fake_client_factory(*_args: Any, **_kwargs: Any) -> _FakeCodexAppServerClient:
         """
@@ -95,6 +103,7 @@ def test_preload_codex_thread_for_resume_manages_subscription(
             ],
             retain_client=retain_client,
             model_provider=model_provider,
+            on_resumed=on_resumed if setup else None,
         )
     )
 
@@ -114,10 +123,11 @@ def test_preload_codex_thread_for_resume_manages_subscription(
     ]
     assert fake_client.closed is not retain_client
     assert retained is (fake_client if retain_client else None)
+    assert setup_calls == ([fake_client] if setup else [])
 
 
 @pytest.mark.parametrize("retain_client", [False, True])
-@pytest.mark.parametrize("stage", ["connect", "request"])
+@pytest.mark.parametrize("stage", ["connect", "request", "on_resumed"])
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
 def test_preload_codex_thread_closes_client_on_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -131,14 +141,18 @@ def test_preload_codex_thread_closes_client_on_failure(
     async def fail(*_args: Any, **_kwargs: Any) -> None:
         raise error("preload failed")
 
-    monkeypatch.setattr(fake_client, stage, fail)
+    if stage != "on_resumed":
+        monkeypatch.setattr(fake_client, stage, fail)
     monkeypatch.setattr(
         codex_native_app_server, "client_for_transport", lambda *_args, **_kwargs: fake_client
     )
     with pytest.raises(error, match="preload failed"):
         asyncio.run(
             codex_native_app_server.preload_codex_thread_for_resume(
-                "ws://127.0.0.1:9876", "thread_test", retain_client=retain_client
+                "ws://127.0.0.1:9876",
+                "thread_test",
+                retain_client=retain_client,
+                on_resumed=fail if stage == "on_resumed" else None,
             )
         )
     assert fake_client.closed
