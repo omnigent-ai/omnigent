@@ -29,7 +29,7 @@ import {
   readSubmitWithModEnter,
 } from "@/lib/composerSendShortcutPreferences";
 import { useDesktopCommand } from "@/lib/desktopCommands";
-import { isFocusInDialogOrMenu } from "@/lib/hotkeys";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import type { DesktopCommandEvent } from "@/lib/nativeBridge";
 import {
   terminalLayoutKeys,
@@ -289,7 +289,11 @@ export function useTerminalPaneHotkeys({
       const chatHasKeyboard =
         chat !== null &&
         (focusInChatPane(chat.sessionId) ||
-          (!splitNow && LONE_CHAT_SPLIT_KEYS.has(id) && focusOnNothing()));
+          // A fullscreen view over the chat, such as a table's, leaves focus on nothing too.
+          (!splitNow &&
+            LONE_CHAT_SPLIT_KEYS.has(id) &&
+            focusOnNothing() &&
+            !isKeyOwningOverlayOpen()));
       const lent =
         chat !== null && chatHasKeyboard && CHAT_PANE_KEYS.has(id) && !composerOwns(event)
           ? chat.key

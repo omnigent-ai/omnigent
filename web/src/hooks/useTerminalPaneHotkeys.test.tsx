@@ -167,6 +167,19 @@ describe("useTerminalPaneHotkeys", () => {
     expect(actions.splitPane).toHaveBeenCalledTimes(2);
   });
 
+  it("leaves a lone chat's split chords to a fullscreen view open over it", () => {
+    const { actions } = setup({ lone: true, chatPane: { key: "a", sessionId: "session-a" } });
+    // A fullscreen table manages no focus, so focus stays on nothing behind it.
+    const fullscreen = document.createElement("div");
+    fullscreen.setAttribute("data-fullscreen-overlay", "");
+    document.body.append(fullscreen);
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(false);
+    expect(press(document.body, { ...SPLIT_RIGHT, shiftKey: true, key: "D" }).claimed).toBe(false);
+    expect(actions.splitPane).not.toHaveBeenCalled();
+    fullscreen.remove();
+    expect(press(document.body, SPLIT_RIGHT).claimed).toBe(true);
+  });
+
   it("leaves a split's chords alone with focus on nothing, and a lone pane's outside Chat", () => {
     const chatPane = { key: "a", sessionId: "session-a" };
     // Beside a split, nothing says which pane the chord is for.
