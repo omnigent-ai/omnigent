@@ -30,6 +30,7 @@ from omnigent.runner.github_resource import (
     github_info,
     github_pr_diff,
 )
+from omnigent.runner.pull_request_errors import PullRequestError
 from omnigent.runner.session_prs import PullRequestRef
 from tests.budgets import budget
 
@@ -860,7 +861,7 @@ def test_github_info_runs_gh_as_preferred_account(
     )
     monkeypatch.setattr(github_resource, "_workspace_host", lambda _root: "github.com")
     monkeypatch.setattr(
-        github_resource, "_gh_auth_token", lambda _root, login, _host="github.com": f"tok-{login}"
+        github_resource, "_login_token", lambda _root, login, _host: f"tok-{login}"
     )
     seen: dict[str, str | None] = {}
 
@@ -1636,11 +1637,18 @@ def test_account_token_for_none_without_preference(monkeypatch: pytest.MonkeyPat
     assert github_resource._account_token_for("/root") is None
 
 
-def test_set_github_preference_sets_default_and_account(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A selection runs ``gh repo set-default`` (remote) and stores the account pref
-    keyed by the workspace, not the base repo."""
+def _two_host_remotes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, *, set_default_rc: int = 0
+) -> tuple[list[tuple[str, ...]], dict[str, str | None]]:
+    """``origin`` on github.com, the base, and ``enterprise`` on ghe.example.com; gh signed in as
+    ``alice`` on github.com and ``Bob`` on ghe.example.com. Returns gh's calls and the saves."""
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "ghe.example.com")
+    for name, url in (
+        ("origin", "https://github.com/acme/omnigent.git"),
+        ("enterprise", "https://ghe.example.com/acme/omnigent.git"),
+    ):
+        subprocess.run(["git", "remote", "remove", name], cwd=repo, capture_output=True)
+        subprocess.run(["git", "remote", "add", name, url], cwd=repo, check=True)
     calls: list[tuple[str, ...]] = []
     saved: dict[str, str | None] = {}
     monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: "/ws/omnigent")
@@ -1650,8 +1658,12 @@ def test_set_github_preference_sets_default_and_account(
         lambda key, login, *a, **k: saved.update({"key": key, "login": login}),
     )
     monkeypatch.setattr(pr_resource, "pr_info", lambda _root, **_kwargs: {"stub": True})
-    monkeypatch.setattr(github_resource, "_workspace_host", lambda _root: "github.com")
-    listed = {"hosts": {"github.com": [{"login": "Bob", "active": True, "state": "success"}]}}
+    listed = {
+        "hosts": {
+            "github.com": [{"login": "alice", "active": True, "state": "success"}],
+            "ghe.example.com": [{"login": "Bob", "active": True, "state": "success"}],
+        }
+    }
 
     def fake_gh(
         argv: Sequence[str], *, cwd: str, token: str | None = None
@@ -1659,17 +1671,59 @@ def test_set_github_preference_sets_default_and_account(
         calls.append(tuple(argv))
         if list(argv) == ["auth", "status", "--json", "hosts"]:
             return (0, json.dumps(listed), "")
-        if list(argv[:4]) == ["auth", "token", "--user", "Bob"]:
-            return (0, "tok-bob\n", "")
+        if list(argv[:3]) == ["auth", "token", "--user"]:
+            return (0, f"tok-{argv[3]}\n", "")
+        if list(argv[:2]) == ["repo", "set-default"]:
+            return (set_default_rc, "", "")
         return (0, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
-    out = github_resource.set_github_preference(str(repo), account="bob", remote="fork")
+    return calls, saved
+
+
+@pytest.mark.parametrize("remote", ["enterprise", "ghe.example.com/acme/omnigent"])
+def test_set_github_preference_sets_default_and_account(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, remote: str
+) -> None:
+    """A selection runs ``gh repo set-default`` (remote) and stores the account pref keyed by
+    the workspace, checked against the host of the remote it makes the base."""
+    calls, saved = _two_host_remotes(repo, monkeypatch)
+
+    out = github_resource.set_github_preference(str(repo), account="bob", remote=remote)
+
     # After `--`, a remote can't be read as one of gh's flags.
-    assert ("repo", "set-default", "--", "fork") in calls
-    # Saved as gh spells the login.
+    assert ("repo", "set-default", "--", remote) in calls
+    # Saved as gh spells the login on the new remote's host.
+    assert ("auth", "token", "--user", "Bob", "-h", "ghe.example.com") in calls
     assert saved == {"key": "/ws/omnigent", "login": "Bob"}
     assert out == {"stub": True}
+
+
+@pytest.mark.parametrize(
+    ("account", "remote", "set_default_rc"),
+    [
+        ("alice", "enterprise", 0),
+        ("bob", "origin", 0),
+        ("bob", "acme/omnigent", 0),
+        ("bob", "enterprise", 1),
+    ],
+    ids=["only-on-the-old-host", "only-on-the-new-host", "ambiguous-host", "remote-not-set"],
+)
+def test_a_refused_account_and_remote_change_leaves_both_unchanged(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account: str,
+    remote: str,
+    set_default_rc: int,
+) -> None:
+    calls, saved = _two_host_remotes(repo, monkeypatch, set_default_rc=set_default_rc)
+
+    with pytest.raises(PullRequestError):
+        github_resource.set_github_preference(str(repo), account=account, remote=remote)
+
+    assert saved == {}
+    if set_default_rc == 0:
+        assert not [argv for argv in calls if argv[:2] == ("repo", "set-default")]
 
 
 def test_workspace_key_shared_across_worktrees(repo: Path) -> None:

@@ -383,10 +383,13 @@ def _default_pr(session_id: str | None, pr_url: str | None) -> SessionPullReques
 def _cannot_serve(info: dict[str, Any], capabilities: ProviderCapabilities) -> bool:
     """Whether a provider's workspace info shows that it cannot serve the workspace.
 
-    True when no repository resolved and the panel offers no other account to try.
+    True when no repository resolved and the panel offers no other account to try. A
+    signed-out choice can be served: it's reported only once its GitHub host resolved.
     """
     auth = info.get("auth")
     if info.get("available") is not True or not isinstance(auth, dict):
+        return False
+    if auth.get("selected_account_signed_in") is False:
         return False
     repo = info.get("repo")
     if info.get("pr") is not None or (isinstance(repo, dict) and repo.get("name_with_owner")):

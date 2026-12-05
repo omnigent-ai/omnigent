@@ -59,27 +59,22 @@ describe("pullRequestFastTrackAccount", () => {
     ).toEqual(ACCOUNT);
   });
 
-  it("has no account when the host doesn't report one or the PR isn't on GitHub", () => {
+  it("has no account when the host doesn't report one, can't sign in as it, or the PR isn't on GitHub", () => {
     for (const input of [
       { provider: "github", prHost: "github.com", selectedAccount: null },
       { provider: "github", prHost: "github.com", selectedAccount: "" },
       { provider: "github", prHost: null, selectedAccount: "octo_data" },
       { provider: "gitlab", prHost: "gitlab.com", selectedAccount: "octo_data" },
       { provider: null, prHost: "github.com", selectedAccount: "octo_data" },
-    ]) {
-      expect(pullRequestFastTrackAccount(input)).toBeNull();
-    }
-  });
-
-  it("has no account when the host can't sign in as the chosen one", () => {
-    expect(
-      pullRequestFastTrackAccount({
+      {
         provider: "github",
         prHost: "github.com",
         selectedAccount: "octo_data",
         selectedAccountSignedIn: false,
-      }),
-    ).toBeNull();
+      },
+    ]) {
+      expect(pullRequestFastTrackAccount(input)).toBeNull();
+    }
   });
 });
 

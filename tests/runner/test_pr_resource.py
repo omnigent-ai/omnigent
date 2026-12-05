@@ -553,24 +553,20 @@ def _alias_workspace_with_two_accounts(
     *,
     ssh_hostname: str = "github.com",
     ssh_answer: SshAnswer | None = None,
+    signed_out: set[str] | None = None,
 ) -> list[tuple[tuple[str, ...], str | None]]:
-    """An alias origin; gh signed in as `work` (saved for the workspace) and `personal`; ssh
-    connecting the alias to ``ssh_hostname``, or answering ``ssh_answer`` (``None`` for a
-    timeout). Returns each gh call with its token."""
+    """An alias origin; gh signed in as `work` (saved for the workspace) and `personal`,
+    except any login in ``signed_out``, which the test may change; ssh connecting the alias
+    to ``ssh_hostname``, or answering ``ssh_answer`` (``None`` for a timeout). Returns each
+    gh call with its token, and each ``ssh -G`` with ``None``."""
+    gone = signed_out if signed_out is not None else set()
     _git(repo, "remote", "add", "origin", ALIAS_ORIGIN)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(repo / ".config"))
     monkeypatch.delenv("IS_SANDBOX", raising=False)
     workspace_key = github_resource._workspace_key(str(repo))
     assert workspace_key is not None
     github_resource._config.set_github_account_preference(workspace_key, "work")
-    listed = {
-        "hosts": {
-            "github.com": [
-                {"login": "work", "active": False, "state": "success"},
-                {"login": "personal", "active": True, "state": "success"},
-            ]
-        }
-    }
+    logins = [("work", False), ("personal", True)]
     files = [{"filename": "a.txt", "status": "modified", "additions": 1, "deletions": 1}]
     calls: list[tuple[tuple[str, ...], str | None]] = []
 
@@ -579,8 +575,15 @@ def _alias_workspace_with_two_accounts(
     ) -> tuple[int, str, str]:
         calls.append((tuple(argv), token))
         if tuple(argv) == AUTH_STATUS:
-            return 0, json.dumps(listed), ""
+            accounts = [
+                {"login": login, "active": active, "state": "success"}
+                for login, active in logins
+                if login not in gone
+            ]
+            return 0, json.dumps({"hosts": {"github.com": accounts}}), ""
         if tuple(argv[:3]) == ("auth", "token", "--user"):
+            if argv[3] in gone:
+                return 1, "", f"no oauth token found for github.com account {argv[3]}"
             return 0, f"token-{argv[3]}\n", ""
         if tuple(argv[:2]) == ("pr", "view"):
             return 0, json.dumps({"number": 7}), ""
@@ -596,6 +599,7 @@ def _alias_workspace_with_two_accounts(
         # ssh's own resolution of the alias, as `ssh -G` prints it.
         if argv[:2] == ["ssh", "-G"]:
             assert argv[2:] == ["--", "github.com-work"]
+            calls.append((tuple(argv), None))
             if ssh_answer is not None:
                 return ssh_answer
             return 0, f"user git\nhostname {ssh_hostname}\nport 22\n", ""
@@ -611,7 +615,10 @@ def test_an_ssh_alias_workspace_reads_and_chooses_as_its_saved_account(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """ssh names the alias's GitHub host, so the workspace's account rule applies on it."""
-    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="github.com")
+    signed_out: set[str] = set()
+    calls = _alias_workspace_with_two_accounts(
+        repo, monkeypatch, ssh_hostname="github.com", signed_out=signed_out
+    )
 
     assert [f["path"] for f in pr_resource.pr_changed_files(str(repo))["data"]] == ["a.txt"]
     assert pr_resource.pr_diff(str(repo))["patch"] == "alias-patch"
@@ -623,6 +630,17 @@ def test_an_ssh_alias_workspace_reads_and_chooses_as_its_saved_account(
     key = github_resource._workspace_key(str(repo))
     assert key is not None
     assert github_resource._config.github_account_preference(key) == "personal"
+
+    # Once gh signs out of it, the panel names it and offers the one account left.
+    signed_out.add("personal")
+    before = len(calls)
+    github_resource._workspace_github_info(str(repo))
+    assert [argv[0] for argv, _token in calls[before:]].count("ssh") == 1
+    info = pr_resource.pr_info(str(repo))
+
+    assert (info["available"], info["provider"]) == (True, "github")
+    assert info["auth"]["selected_account_signed_in"] is False
+    assert [account["login"] for account in info["auth"]["accounts"]] == ["work"]
 
 
 def test_an_ssh_alias_to_a_host_not_set_up_for_github_never_falls_back_to_github_com(

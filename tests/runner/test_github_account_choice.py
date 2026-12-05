@@ -48,12 +48,14 @@ class FakeGh:
 
     :ivar listing: What ``gh auth status --json hosts`` answers: ``(exit code, stdout)``; by
         default the JSON of ``accounts``.
+    :ivar unanswered: Logins whose token lookup gh can't answer, as when it times out.
     """
 
     def __init__(self, accounts: list[dict[str, Any]], tokens: set[str]) -> None:
         self.accounts = accounts
         self.tokens = tokens
         self.listing: tuple[int | None, str] | None = None
+        self.unanswered: set[str] = set()
         self.calls: list[GhCall] = []
 
     def __call__(
@@ -70,6 +72,8 @@ class FakeGh:
             return 0, json.dumps({"hosts": hosts}), ""
         if argv[:3] == ["auth", "token", "--user"]:
             login = argv[3]
+            if login in self.unanswered:
+                return None, "", "timed out"
             if login in self.tokens:
                 return 0, f"token-{login}\n", ""
             return 1, "", f"no oauth token found for github.com account {login}"
@@ -237,8 +241,10 @@ def test_choosing_an_unlisted_account_for_a_pull_request_saves_nothing(
 
 
 def test_choosing_an_unlisted_account_for_the_workspace_saves_nothing_and_sets_no_remote(
-    fake: FakeGh,
+    fake: FakeGh, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(github, "_proposed_remote_host", lambda _root, _remote: "github.com")
+
     with pytest.raises(InvalidPullRequestInput):
         github._set_preference("/workspace", None, account="someone-else", remote="upstream")
 
@@ -387,6 +393,26 @@ def test_every_read_refuses_rather_than_run_as_another_account(
     assert stale.sent() == []
 
 
+def test_a_token_lookup_gh_can_t_answer_isn_t_reported_as_signed_out(
+    fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside any deadline, a lookup that times out refuses; it doesn't offer recovery."""
+    monkeypatch.setattr(github, "_git", lambda _argv, **_kwargs: (0, "feature\n", ""))
+    monkeypatch.setattr(github.shutil, "which", lambda _name: "/usr/bin/gh")
+    github._config.set_github_account_preference(REPOSITORY_KEY, "personal")
+    github._config.set_github_account_preference("/workspace", "personal")
+    fake.unanswered = {"personal"}
+
+    for report in (
+        lambda: github._reference_info("/workspace", _reference()),
+        lambda: github._workspace_github_info("/workspace"),
+    ):
+        with pytest.raises(PullRequestError, match="didn't answer in time") as refused:
+            report()
+        assert not isinstance(refused.value, SignedOutAccountError)
+    assert fake.sent() == []
+
+
 def test_a_signed_out_workspace_choice_isn_t_copied_to_a_pull_request(stale: FakeGh) -> None:
     github._config.set_github_account_preference(REPOSITORY_KEY, None)
 
@@ -481,10 +507,13 @@ def test_only_the_account_rule_reads_a_saved_login() -> None:
 
 
 def test_only_the_account_rule_and_the_created_pr_lookup_read_a_login_s_token() -> None:
-    assert _callers("_gh_auth_token") == {
+    assert _callers("_login_token") == {
         ("omnigent/runner/github_resource.py", "_chosen_account"),
         ("omnigent/runner/github_resource.py", "_checked_login_token"),
-        # Exempt: it tries every account gh lists to find PRs the user created, choosing none.
+        ("omnigent/runner/github_resource.py", "_gh_auth_token"),
+    }
+    # Exempt: it tries every account gh lists to find PRs the user created, choosing none.
+    assert _callers("_gh_auth_token") == {
         ("omnigent/runner/git_providers/github_created.py", "lookup"),
     }
 

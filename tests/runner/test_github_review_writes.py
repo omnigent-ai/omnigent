@@ -1103,11 +1103,11 @@ def _lookups_answer(monkeypatch: pytest.MonkeyPatch, *tokens: str | None) -> lis
     monkeypatch.setattr(github, "_in_sandbox", lambda: False)
     monkeypatch.setattr(github._config, "github_account_preference", lambda _repository: "octocat")
 
-    def lookup(_root: str, login: str, _host: str = "github.com") -> str | None:
+    def lookup(_root: str, login: str, _host: str) -> str | None:
         lookups.append(login)
         return tokens[min(len(lookups), len(tokens)) - 1]
 
-    monkeypatch.setattr(github, "_gh_auth_token", lookup)
+    monkeypatch.setattr(github, "_login_token", lookup)
     return lookups
 
 

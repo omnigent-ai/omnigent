@@ -476,8 +476,21 @@ def _workspace_key(root: str) -> str | None:
 
 
 def _gh_auth_token(root: str, login: str, host: str = "github.com") -> str | None:
-    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged)."""
+    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged), or ``None``."""
+    with suppress(PullRequestError):
+        return _login_token(root, login, host)
+    return None
+
+
+def _login_token(root: str, login: str, host: str) -> str | None:
+    """*login*'s token on *host* (never logged), or ``None`` when gh has none for it.
+
+    :raises PullRequestError: When gh couldn't answer, timing out or failing to start, so
+        that isn't read as the login being signed out.
+    """
     rc, out, _ = _gh(["auth", "token", "--user", login, "-h", host], cwd=root)
+    if rc is None:
+        raise PullRequestError(_ACCOUNT_LOOKUP_TIMED_OUT)
     if rc != 0:
         return None
     return out.strip() or None
@@ -541,23 +554,23 @@ class ChosenAccount:
     :ivar login: The login saved for the scope, or ``None`` for gh's active account.
     :ivar token: The saved login's token, or ``None`` with no login, in a sandbox, or when
         gh has no token for it on the host.
-    :ivar host_known: False when the scope's GitHub host couldn't be resolved, so the
-        login's token was never looked up.
+    :ivar host: The GitHub host the login's token was looked up on; ``None`` without a
+        login, in a sandbox, or when the scope's host couldn't be resolved.
     """
 
     login: str | None
     token: str | None = field(default=None, repr=False)
-    host_known: bool = True
+    host: str | None = None
 
     @property
     def signed_out(self) -> bool:
         """A login is saved, but gh can't run as it on the host."""
-        return self.login is not None and self.token is None and self.host_known
+        return self.login is not None and self.token is None and self.host is not None
 
     @property
     def host_unresolved(self) -> bool:
         """A login is saved, but which host it's for couldn't be resolved."""
-        return self.login is not None and not self.host_known
+        return self.login is not None and self.host is None
 
 
 def _repository_scope(reference: PullRequestRef) -> AccountScope:
@@ -572,7 +585,14 @@ def _workspace_scope(root: str, workspace_key: str | None = None) -> AccountScop
 
 
 def _workspace_host(root: str) -> str | None:
-    """The GitHub host of the workspace's base remote, or ``None`` when none is known.
+    """The GitHub host of the workspace's base remote, or ``None`` when none is known."""
+    from omnigent.runner import github_search
+
+    return _remote_host(root, github_search._base_remote(root))
+
+
+def _remote_host(root: str, remote: str) -> str | None:
+    """The GitHub host the git remote named ``remote`` connects to, or ``None``.
 
     A remote that names its host is read from git alone. An SSH remote through an alias in
     the user's ssh config, as ``git@github.com-work:o/r.git``, resolves as gh resolves it,
@@ -580,11 +600,10 @@ def _workspace_host(root: str) -> str | None:
     """
     from omnigent.runner import github_search
 
-    with suppress(PullRequestError):
-        found = github_search.workspace_repository(root)
-        if found:
-            return found[0]
-    rc, url, _ = _git(["remote", "get-url", github_search._base_remote(root)], cwd=root)
+    found = github_search._remote_repository(root, remote)
+    if found:
+        return found[0]
+    rc, url, _ = _git(["remote", "get-url", remote], cwd=root)
     if rc != 0:
         return None
     remote = url.strip()
@@ -632,6 +651,8 @@ def _chosen_account(root: str, scope: AccountScope) -> ChosenAccount:
     A sandbox has one identity, gh's active account, whatever is saved. Without a saved
     login it's gh's active account too. Otherwise it's the saved login, and its token
     when gh has one on the scope's host; without one the choice is signed out.
+
+    :raises PullRequestError: When gh couldn't answer the token lookup.
     """
     if _in_sandbox():
         return ChosenAccount(login=None)
@@ -640,8 +661,8 @@ def _chosen_account(root: str, scope: AccountScope) -> ChosenAccount:
         return ChosenAccount(login=None)
     host = scope.account_host()
     if not host:
-        return ChosenAccount(login=login, host_known=False)
-    return ChosenAccount(login=login, token=_gh_auth_token(root, login, host))
+        return ChosenAccount(login=login)
+    return ChosenAccount(login=login, token=_login_token(root, login, host), host=host)
 
 
 def _token_or_refuse(chosen: ChosenAccount) -> str | None:
@@ -689,7 +710,7 @@ def _checked_login_token(root: str, host: str | None, requested: str) -> tuple[s
     )
     if not isinstance(login, str):
         raise InvalidPullRequestInput(_UNLISTED_ACCOUNT)
-    token = _gh_auth_token(root, login, host)
+    token = _login_token(root, login, host)
     if token is None:
         if _gh_timed_out.get():
             raise PullRequestError(_ACCOUNT_LOOKUP_TIMED_OUT)
@@ -1460,23 +1481,22 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # Run the API-touching calls as the workspace's chosen account (local dev); resolving
     # the token is local (config read + gh's keyring), so it's always cheap.
     workspace_scope = _workspace_scope(root)
+    chosen = (
+        _chosen_account(root, workspace_scope) if workspace_scope else ChosenAccount(login=None)
+    )
     try:
-        token = _account_token_for(root)
+        token = _token_or_refuse(chosen)
     except UnresolvedWorkspaceHostError as error:
         # No host to list accounts for, so there's nothing to recover with; say why instead.
         payload.update(authenticated=False, warnings=[str(error)])
         return payload
     except SignedOutAccountError:
         # Nothing reads as another account; the payload keeps the accounts to choose from.
-        assert workspace_scope is not None
         _, accounts = _list_accounts(root)
-        host = (workspace_scope.account_host() or "").lower()
+        host = (chosen.host or "").lower()
         on_host = [a for a in accounts if str(a.get("host") or "").lower() == host]
-        signed_out = ChosenAccount(login=_saved_login(workspace_scope))
-        return _with_signed_out_account(payload, on_host, signed_out)
-    chosen_login = (
-        None if _in_sandbox() or workspace_scope is None else _saved_login(workspace_scope)
-    )
+        return _with_signed_out_account(payload, on_host, chosen)
+    chosen_login = chosen.login
 
     # Resolve the PR first. A hit tells us the repo (from the PR URL) and that
     # we're authenticated, so we skip the separate `gh repo view` and the account
@@ -1751,7 +1771,11 @@ def _pr_title_before(
         deadline ended the lookup.
     """
     with _gh_deadline_scope(deadline):
-        data = _pr_json(root, reference, "title")
+        try:
+            data = _pr_json(root, reference, "title")
+        except PullRequestError:
+            # Refused before any read; a cut-off account lookup still retries soon.
+            return None, _gh_timed_out.get()
         return _pr_title(data), data is None and _gh_timed_out.get()
 
 
@@ -1768,7 +1792,11 @@ def _pr_status_before(
     :returns: ``(status, timed_out)``, as :func:`_pr_title_before` returns.
     """
     with _gh_deadline_scope(deadline):
-        data = _pr_json(root, reference, _PR_STATUS_FIELDS)
+        try:
+            data = _pr_json(root, reference, _PR_STATUS_FIELDS)
+        except PullRequestError:
+            # Refused before any read; a cut-off account lookup still retries soon.
+            return None, _gh_timed_out.get()
         if data is None:
             return None, _gh_timed_out.get()
     state = data.get("state")
@@ -1839,12 +1867,48 @@ def _set_preference(
             _config.set_github_account_preference(_repo_argument(reference), saved)
         return
     key = _workspace_key(root) if account is not None else None
-    saved = _checked_login_token(root, _workspace_host(root), account)[0] if account else None
+    saved = None
+    if account:
+        # With a remote, the account must be one of gh's on the host that remote is on.
+        host = _proposed_remote_host(root, remote) if remote else _workspace_host(root)
+        saved = _checked_login_token(root, host, account)[0]
     if remote:
         # After `--`, a remote can't be read as one of gh's flags.
-        _gh(["repo", "set-default", "--", remote], cwd=root)
+        rc, _, _ = _gh(["repo", "set-default", "--", remote], cwd=root)
+        if rc != 0 and account is not None:
+            # The account was checked for the new remote's host, so it isn't saved alone.
+            raise PullRequestError(_REMOTE_NOT_SET)
     if account is not None and key:
         _config.set_github_account_preference(key, saved)
+
+
+_REMOTE_NOT_SET = "Couldn't set the base repository, so the account wasn't changed either."
+
+
+def _proposed_remote_host(root: str, remote: str) -> str | None:
+    """The GitHub host ``gh repo set-default`` would make the base, before it runs.
+
+    ``remote`` is a git remote's name or ``[HOST/]OWNER/REPO``, which gh accepts only for a
+    repository one of the workspace's remotes names. ``None`` when that host isn't one
+    known GitHub host.
+    """
+    from omnigent.runner import github_search
+
+    rc, names, _ = _git(["remote"], cwd=root)
+    remotes = names.split() if rc == 0 else []
+    if remote in remotes:
+        return _remote_host(root, remote)
+    parts = remote.lower().split("/")
+    wanted_host = parts[0] if len(parts) == 3 else None
+    wanted_repository = "/".join(parts[-2:]) if len(parts) in (2, 3) else None
+    hosts = {
+        host
+        for name in remotes
+        if (found := github_search._remote_repository(root, name))
+        and found[1].lower() == wanted_repository
+        and (host := found[0].lower()) == (wanted_host or host)
+    }
+    return hosts.pop() if len(hosts) == 1 else None
 
 
 def github_info(

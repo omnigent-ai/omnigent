@@ -253,7 +253,14 @@ def test_reviewer_field_failure_preserves_pr(lookup: str, error: str) -> None:
     with (
         patch.object(github_resource, "_git", return_value=(0, "reviewer-status\n", "")),
         patch.object(github_resource.shutil, "which", return_value="/usr/bin/gh"),
-        patch.object(github_resource, "_account_token_for", return_value="selected-token"),
+        patch.object(github_resource, "_workspace_key", return_value="/workspace"),
+        patch.object(
+            github_resource,
+            "_chosen_account",
+            return_value=github_resource.ChosenAccount(
+                login="work", token="selected-token", host="github.com"
+            ),
+        ),
         patch.object(github_resource, "_pr_token", return_value="selected-token"),
         patch.object(github_resource, "_list_accounts", return_value=(True, [])),
         patch.object(github_resource._config, "github_account_preference", return_value=None),

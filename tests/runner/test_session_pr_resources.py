@@ -399,6 +399,58 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
     assert github._gh_deadline.get() is None
 
 
+def test_cut_off_account_lookups_do_not_starve_a_healthy_pr_s_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four PRs whose saved account's lookup the deadline cuts off fill every worker, and
+    are marked timed out, so the healthy PR behind them refreshes on the next poll."""
+    clock = 10.0
+    wall_clock = 1000.0
+    monkeypatch.setattr(github.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(github.time, "time", lambda: wall_clock)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(github.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github, "_in_sandbox", lambda: False)
+    monkeypatch.setattr(github, "_list_accounts", lambda _: (True, []))
+    # Only the slow repository has a saved account, whose token lookup never answers in time.
+    monkeypatch.setattr(
+        github._config,
+        "github_account_preference",
+        lambda key: "work" if key == "github.com/example/slow" else None,
+    )
+    slow = [f"https://github.com/example/slow/pull/{number}" for number in range(1, 5)]
+    healthy = "https://github.com/example/healthy/pull/7"
+    registry = SessionPrRegistry("session")
+    registry.record(
+        [PullRequestRef.from_url(url) for url in [*slow, healthy, B]],
+        relationship="created",
+        source="test",
+    )
+    lookups = Barrier(4, timeout=budget(10))
+
+    def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
+        nonlocal clock
+        if argv[1:3] == ["auth", "token"]:
+            deadline = github._gh_deadline.get()
+            assert deadline is not None
+            lookups.wait()
+            clock = deadline
+            return None, "", "timed out"
+        title = "Healthy PR" if any("example/healthy" in arg for arg in argv) else "Selected PR"
+        return 0, json.dumps({"title": title, "state": "OPEN", "isDraft": False}), ""
+
+    monkeypatch.setattr(github, "_run", run)
+
+    def healthy_title() -> str | None:
+        info = github.github_info(str(tmp_path), session_id="session", pr_url=B)
+        return next(entry["title"] for entry in info["prs"] if entry["url"] == healthy)
+
+    assert healthy_title() is None
+    assert all(entry.title_lookup_timed_out for entry in registry.list() if entry.url in slow)
+    wall_clock += 1
+    assert healthy_title() == "Healthy PR"
+
+
 def test_slow_selected_metadata_does_not_get_extra_title_work(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

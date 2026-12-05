@@ -48,10 +48,9 @@ answer, how a pending review is finished or discarded, and the commit history.
   waits while a change to the repository is unconfirmed.
 - `signed-out-account`: When gh on the host isn't signed in to the account
   chosen for the pull request, nothing is read or changed as another account.
-  The page shows **@login isn’t signed in on this host** with an account
-  selector and **Check again**, and the header names the account the same way,
-  in its warning color, never as **Changes as @login**. The selector and the
-  header's menu offer gh's accounts on the host even when only one is listed;
+  In place of the pull request and its header, the page shows **@login isn’t
+  signed in on this host** with an account selector and **Check again**. The
+  selector offers gh's accounts on the host even when only one is listed;
   choosing one loads the pull request as it. The classic panel, with
   `pull_requests_v2` off, shows the same message and selector.
 
