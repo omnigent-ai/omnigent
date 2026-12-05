@@ -7,6 +7,7 @@ write the repository's configuration. This never writes the index or config.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import operator
 import os
@@ -23,8 +24,15 @@ from omnigent.host.workspace_git.runner import (
     failure,
 )
 
-# How long an untracked listing is reused; `retry_untracked` skips it.
+# How long an untracked listing is reused at least; `retry_untracked` skips it.
 _UNTRACKED_TTL_S = 5.0
+# A slow listing is reused this many times as long as it took, so its walks don't run back to back.
+_UNTRACKED_REUSE_FACTOR = 2
+# How long a search waits for untracked files before answering without them; a
+# huge checkout's walk takes over a minute, and finishes in the background meanwhile.
+_UNTRACKED_WAIT_S = 2.0
+# The background walk's own limit.
+_UNTRACKED_LISTING_S = 180.0
 _MAX_CACHED_WORKSPACES = 64
 # The tracked list's own cap: a repository with 1.6 million files lists 136 MB.
 TRACKED_LISTING_BYTES = 512 * 1024 * 1024
@@ -159,7 +167,10 @@ class WorkspaceFiles:
         self._root = root
         # The index state, its paths, and whether the listing hit the cap.
         self._tracked: tuple[tuple[int, ...], list[str], bool] | None = None
-        self._untracked: tuple[float, list[str], bool] | None = None
+        self._untracked: _UntrackedListing | None = None
+        # The walk in progress, shared by searches and finished even when they stop waiting.
+        self._untracked_refresh: asyncio.Task[None] | None = None
+        self._untracked_refresh_started = 0.0
 
     async def list_files(
         self, deadline: Deadline, *, retry_untracked: bool = False
@@ -221,23 +232,76 @@ class WorkspaceFiles:
     async def _list_untracked(
         self, repository: GitRepository, deadline: Deadline, *, retry: bool
     ) -> tuple[list[str] | None, bool]:
-        cached = self._untracked
-        if cached is not None and not retry and time.monotonic() - cached[0] < _UNTRACKED_TTL_S:
-            return cached[1], cached[2]
+        """The untracked files, from a walk that runs on without holding up the search.
+
+        :returns: The newest list, ``None`` while none could be listed, and whether it hit its cap.
+        """
+        last = self._untracked
+        if last is not None and not retry and time.monotonic() < last.reuse_until:
+            return last.paths, last.incomplete
+        refresh = self._untracked_refresh
+        if (
+            refresh is None
+            or refresh.done()
+            or refresh.get_loop() is not asyncio.get_running_loop()
+        ):
+            refresh = asyncio.create_task(self._refresh_untracked(repository))
+            self._untracked_refresh = refresh
+            self._untracked_refresh_started = time.monotonic()
+        if retry:
+            wait = deadline.remaining()
+        elif last is None or last.took < _UNTRACKED_WAIT_S:
+            # Searches typed while a walk runs wait only until it's been running the wait.
+            waited = time.monotonic() - self._untracked_refresh_started
+            wait = min(deadline.remaining(), max(0.0, _UNTRACKED_WAIT_S - waited))
+        else:
+            wait = 0.0  # a walk known to be slow: the last list answers meanwhile
+        if wait:
+            await asyncio.wait({refresh}, timeout=wait)
+        latest = self._untracked
+        return (latest.paths, latest.incomplete) if latest is not None else (None, False)
+
+    async def _refresh_untracked(self, repository: GitRepository) -> None:
+        """List untracked files; a failure keeps the last list until the next walk is due."""
+        started = time.monotonic()
+        paths: list[str] | None = None
+        overflowed = False
         try:
             output = await repository.run_unchecked(
                 ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
-                deadline=deadline,
+                deadline=Deadline(_UNTRACKED_LISTING_S),
                 stdout_bytes=LISTING_OUTPUT_BYTES,
                 allow_partial=True,
             )
         except GitError:
-            return None, False
-        if not output.success and not output.overflowed:
-            return None, False
-        paths = _paths(output.stdout)
-        self._untracked = (time.monotonic(), paths, output.overflowed)
-        return paths, output.overflowed
+            output = None
+        if output is not None and (output.success or output.overflowed):
+            paths, overflowed = _paths(output.stdout), output.overflowed
+        elif self._untracked is not None:
+            paths, overflowed = self._untracked.paths, self._untracked.incomplete
+        finished = time.monotonic()
+        took = finished - started
+        self._untracked = _UntrackedListing(
+            paths=paths,
+            incomplete=overflowed,
+            took=took,
+            reuse_until=finished + max(_UNTRACKED_TTL_S, _UNTRACKED_REUSE_FACTOR * took),
+        )
+
+
+@dataclass(frozen=True)
+class _UntrackedListing:
+    """Untracked files as last listed.
+
+    :param paths: ``None`` when no walk has listed them yet.
+    :param took: Seconds the last walk ran.
+    :param reuse_until: Monotonic time until which searches reuse it without walking again.
+    """
+
+    paths: list[str] | None
+    incomplete: bool
+    took: float
+    reuse_until: float
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:

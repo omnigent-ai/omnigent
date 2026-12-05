@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from omnigent.host.workspace_git import files as files_module
 from omnigent.host.workspace_git.files import WorkspaceFiles, workspace_files
 from omnigent.host.workspace_git.runner import Deadline, GitError
+from tests._helpers.polling import poll_until_async
 from tests.host.test_workspace_git_runner import _fake_git, _git, _repository
 
 pytestmark = pytest.mark.skipif(
@@ -103,6 +105,102 @@ async def test_tracked_files_are_listed_every_time_without_an_index(
 
     assert first is not None and again is not None
     assert again.tracked == first.tracked and again.tracked is not first.tracked
+
+
+def _slow_untracked_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float) -> Path:
+    """A fake Git whose untracked walk takes ``seconds`` and counts its runs in ``walks``."""
+    return _fake_git(
+        tmp_path,
+        monkeypatch,
+        f'case "$*" in *--others*) echo x >> "{tmp_path}/walks"; sleep {seconds}; '
+        'printf "new.txt\\0"; exit 0;; esac\nprintf "a.txt\\0"\n',
+    )
+
+
+def _walk_finished(files: WorkspaceFiles) -> bool:
+    refresh = files._untracked_refresh
+    return refresh is not None and refresh.done()
+
+
+def _walks(tmp_path: Path) -> int:
+    walks = tmp_path / "walks"
+    return len(walks.read_text().splitlines()) if walks.exists() else 0
+
+
+async def test_a_slow_untracked_walk_answers_without_it_and_finishes_in_the_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _slow_untracked_git(tmp_path, monkeypatch, 1.5)
+    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.2)
+    files = WorkspaceFiles(root)
+
+    started = time.monotonic()
+    first = await files.list_files(Deadline(10))
+    waited = time.monotonic() - started
+    typed = await files.list_files(Deadline(10))  # past the wait, so it doesn't wait again
+    waited_for_both = time.monotonic() - started
+    await poll_until_async(lambda: _walk_finished(files), timeout_s=5)
+    later = await files.list_files(Deadline(10))
+
+    assert first is not None and first.tracked == ["a.txt"] and first.untracked is None
+    assert typed is not None and typed.untracked is None
+    assert waited < 1.0 and waited_for_both - waited < 0.15
+    assert later is not None and later.untracked == ["new.txt"]
+    assert _walks(tmp_path) == 1
+
+
+async def test_searches_during_a_slow_walk_share_it_and_reuse_the_last_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _slow_untracked_git(tmp_path, monkeypatch, 0.6)
+    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.2)
+    monkeypatch.setattr(files_module, "_UNTRACKED_TTL_S", 0.0)
+    monkeypatch.setattr(files_module, "_UNTRACKED_REUSE_FACTOR", 0)
+    files = WorkspaceFiles(root)
+    await files.list_files(Deadline(10), retry_untracked=True)  # the first list, known slow
+
+    started = time.monotonic()
+    during = [await files.list_files(Deadline(10)) for _ in range(3)]
+    waited = time.monotonic() - started
+
+    assert all(listing is not None and listing.untracked == ["new.txt"] for listing in during)
+    assert waited < 0.4  # none waits for the walk the first one started
+    assert _walks(tmp_path) == 2
+
+
+async def test_a_slow_walk_is_reused_for_longer_than_a_quick_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _slow_untracked_git(tmp_path, monkeypatch, 0.5)
+    monkeypatch.setattr(files_module, "_UNTRACKED_TTL_S", 0.0)
+    files = WorkspaceFiles(root)
+
+    await files.list_files(Deadline(10))
+    # Past the TTL, within twice the walk's time.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- a reuse window
+    await files.list_files(Deadline(10))
+
+    assert _walks(tmp_path) == 1
+
+
+async def test_a_failed_untracked_walk_is_not_retried_until_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fake_git(
+        tmp_path,
+        monkeypatch,
+        f'case "$*" in *--others*) echo x >> "{tmp_path}/walks"; exit 128;; esac\n'
+        'printf "a.txt\\0"\n',
+    )
+    files = WorkspaceFiles(root)
+
+    first = await files.list_files(Deadline(10))
+    again = await files.list_files(Deadline(10))
+    retried = await files.list_files(Deadline(10), retry_untracked=True)
+
+    assert first is not None and again is not None and retried is not None
+    assert first.untracked is None and again.untracked is None and retried.untracked is None
+    assert _walks(tmp_path) == 2  # the retry walks again
 
 
 async def test_an_untracked_listing_failure_leaves_the_tracked_list(
