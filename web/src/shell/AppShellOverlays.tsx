@@ -66,6 +66,8 @@ export interface AppShellOverlaysProps {
   setCommandPaletteOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   toggleRightPanel: () => void;
+  /** Hides a transient left sidebar after the palette jumps to Inbox or Automations. */
+  dismissTransientSidebar: () => void;
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
@@ -86,6 +88,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
   setCommandPaletteOpen,
   toggleLeftSidebar,
   toggleRightPanel,
+  dismissTransientSidebar,
   goToSession,
   gridRoute,
   serverConversationId,
@@ -122,6 +125,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
           onToggleRightSidebar={toggleRightPanel}
           rightSidebarShortcutEnabled={!gridRoute}
           onGoToSession={goToSession}
+          onDismissTransientSidebar={dismissTransientSidebar}
         />
       </Suspense>
       {pullRequestsV2 && (
