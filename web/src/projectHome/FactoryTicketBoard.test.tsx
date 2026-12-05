@@ -1,0 +1,4451 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import type * as IdentityModule from "@/lib/identity";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
+import {
+  factoryKeys,
+  type FactorySettings,
+  type FactorySpend,
+  type TicketGroupLane,
+} from "@/lib/factoryApi";
+import { useProjectFolderMenu } from "@/shell/Sidebar";
+import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import {
+  ProjectHomeHeaderActions,
+  useProjectBoardSearchStore,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
+
+const viewport = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof MobileViewportModule>()),
+  useIsMobileViewport: () => viewport.phone,
+}));
+vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
+vi.mock("@/shell/NewChatDialog", () => ({
+  NewChatLandingScreen: ({ onClose }: { onClose: () => void }) => (
+    <button type="button" onClick={onClose}>
+      Close new session composer
+    </button>
+  ),
+}));
+vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
+  ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
+}));
+vi.mock("@/projectHome/ProjectSessionPanel", () => ({
+  ProjectSessionPanel: ({ sessionId, onClose }: { sessionId: string; onClose: () => void }) => (
+    <section data-testid="project-session-panel">
+      Chat with {sessionId}
+      <textarea aria-label="Message" />
+      <button type="button" onClick={onClose}>
+        Close panel
+      </button>
+    </section>
+  ),
+}));
+
+vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
+// Drafts are kept once the server has said who's signed in.
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+}));
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const TICKET_ID = "fedcba9876543210fedcba9876543210";
+const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
+// Every Factory route a project home could call; none may be called while it's off.
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/files\b/;
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+type Reply = [status: number, body: unknown];
+
+function ticket(overrides: Record<string, unknown> = {}) {
+  return {
+    id: TICKET_ID,
+    project_id: PROJECT_ID,
+    title: "Fix the login redirect",
+    description: "It loops after sign-in.",
+    stage_id: "open",
+    labels: [],
+    related_ids: [],
+    latest_update: "Looking into it",
+    requested_by: "owner@example.com",
+    comment_count: 1,
+    last_position: 1,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_100,
+    ask: null,
+    ...overrides,
+  };
+}
+
+const events = [
+  {
+    id: "event-0",
+    ticket_id: TICKET_ID,
+    position: 0,
+    kind: "created",
+    user_id: "owner@example.com",
+    session_id: null,
+    payload: { title: "Fix the login redirect" },
+    created_at: 1_700_000_000,
+  },
+  {
+    id: "event-1",
+    ticket_id: TICKET_ID,
+    position: 1,
+    kind: "comment",
+    user_id: "owner@example.com",
+    session_id: null,
+    payload: { text: "Seen on staging too.", audience: "human" },
+    created_at: 1_700_000_100,
+  },
+];
+
+/**
+ * A server for one project named Payments. `owned` lists it among the caller's own
+ * projects with *optedIn* as its opt-in; otherwise it's shared with the caller at
+ * *level*. `override` answers a request first, and `extraSettings` adds to each settings read.
+ */
+function serve({
+  owned,
+  optedIn = true,
+  level,
+  extraSettings,
+  betaAvailable,
+  override,
+}: {
+  owned: boolean;
+  optedIn?: boolean;
+  level: number;
+  extraSettings?: () => Record<string, unknown>;
+  betaAvailable?: boolean;
+  override?: (
+    method: string,
+    path: string,
+    body: unknown,
+    url: URL,
+  ) => Reply | undefined | Promise<Reply | undefined>;
+}): Recorded[] {
+  const recorded: Recorded[] = [];
+  const settings = {
+    project_id: PROJECT_ID,
+    enabled: true,
+    beta_available: betaAvailable,
+    mandate: "",
+    stages: {
+      stages: [
+        { id: "open", name: "Open", is_complete: false },
+        { id: "done", name: "Done", is_complete: true },
+      ],
+      initial_stage_id: "open",
+    },
+    permission_level: level,
+  };
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
+    const path = url.pathname;
+    const fromOverride = await override?.(method, path, body, url);
+    if (fromOverride) return fromOverride;
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const stage = url.searchParams.get("stage_id");
+    if (path === "/v1/sessions/projects") {
+      return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
+    }
+    if (path === "/v1/factory/shared-projects") {
+      return [
+        200,
+        list(
+          owned
+            ? []
+            : [
+                {
+                  id: PROJECT_ID,
+                  name: "Payments",
+                  config: {},
+                  shared: true,
+                  permission_level: level,
+                },
+              ],
+        ),
+      ];
+    }
+    if (path === project) {
+      return [200, { id: PROJECT_ID, name: "Payments", config: { factory: { enabled: optedIn } } }];
+    }
+    if (path === `${project}/factory`) {
+      return optedIn ? [200, { ...settings, ...extraSettings?.() }] : [404, {}];
+    }
+    if (path === `${project}/files` || path === `${project}/files/folders`) return [200, list([])];
+    if (path === `${project}/tickets/summary`) {
+      return [200, { stages: [{ id: "open", name: "Open", count: 1, more: false }] }];
+    }
+    if (path === `${project}/tickets` && method === "GET") {
+      return [200, list(stage === "open" ? [ticket()] : [])];
+    }
+    if (path === `${project}/read-state`) {
+      return [
+        200,
+        list(
+          stage === "open"
+            ? [{ ticket_id: TICKET_ID, last_position: 1, seen_position: null, unread: true }]
+            : [],
+        ),
+      ];
+    }
+    if (path === `${project}/tickets` && method === "POST") {
+      return [200, ticket({ id: NEW_TICKET_ID, ...(body as object), comment_count: 0 })];
+    }
+    const ticketMatch = new RegExp(`^${project}/tickets/([0-9a-f]+)(/.*)?$`).exec(path);
+    if (ticketMatch) {
+      const [, id, rest = ""] = ticketMatch;
+      if (rest === "") return [200, ticket({ id })];
+      if (rest === "/events") return [200, list(id === TICKET_ID ? events : [])];
+      if (rest === "/sessions") return [200, list([])];
+      if (rest === "/attachments") return [200, list([])];
+      if (rest === "/seen") return [200, { ticket_id: id, seen_position: 1 }];
+      if (rest === "/comments") {
+        return [200, { ticket: ticket({ id }), comment: { ...events[1], position: 2 } }];
+      }
+    }
+    return [404, { error: { code: "not_found", message: "Not found." } }];
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      recorded.push({ method, path: `${url.pathname}${url.search}`, body });
+      const [status, reply] = await answer(method, url, body);
+      return new Response(JSON.stringify(reply), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  return recorded;
+}
+
+/** Answers the project's roles with its Lead, whose session is lead-1. */
+function serveLead(_method: string, path: string): Reply | undefined {
+  if (path !== `/v1/projects/${PROJECT_ID}/identities`) return undefined;
+  const lead = {
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    instructions: "",
+    session_overrides: {},
+    active_session_id: "lead-1",
+    created_by_session_id: null,
+    router: true,
+    retired: null,
+  };
+  return [200, { object: "list", data: [lead], next_cursor: null, router_identity_id: null }];
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="location">{`${location.pathname}${location.search}`}</output>
+      <Link to="/elsewhere">Leave project</Link>
+      <Link to="/projects/Payments">Back to project</Link>
+    </>
+  );
+}
+
+function renderHome(
+  factory: boolean,
+  entry = "/projects/Payments",
+  options: {
+    client?: QueryClient;
+    factoryAvailable?: boolean;
+    push?: boolean;
+  } = {},
+) {
+  const client =
+    options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { factory },
+          ticket_activity_push: options.push === true,
+          factory_available: "factoryAvailable" in options ? options.factoryAvailable : factory,
+        }}
+      >
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[entry]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={
+                  <>
+                    <ProjectHomeHeaderActions projectName="Payments" />
+                    <ProjectHomePage />
+                  </>
+                }
+              />
+              <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+            </Routes>
+            <LocationProbe />
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+  return client;
+}
+
+function factoryRequests(recorded: Recorded[]): string[] {
+  return recorded.map((request) => request.path).filter((path) => FACTORY_ROUTE.test(path));
+}
+
+/**
+ * Leaves an unsent new ticket for this project and puts a draft in this window for another one,
+ * returning the drafts kept for a project.
+ */
+async function seedNewTicketDrafts() {
+  fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+    target: { value: "Add an audit log" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  const other = JSON.stringify(["(signed out)", "other-project", "new", "title"]);
+  sessionStorage.setItem(
+    `omnigent:review-drafts:v1:factory-tickets:${encodeURIComponent(other)}`,
+    JSON.stringify({ v: 1, key: other, value: "Elsewhere" }),
+  );
+  const draftsFor = (projectId: string) =>
+    Object.keys(sessionStorage).filter(
+      (key) => key.includes("factory-tickets") && key.includes(projectId),
+    );
+  expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+  expect(draftsFor("other-project")).toHaveLength(1);
+  return draftsFor;
+}
+
+async function openTicketCard() {
+  const lane = await screen.findByRole("region", { name: "Open" });
+  const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+  fireEvent.click(card);
+  return screen.findByTestId("factory-ticket-panel");
+}
+
+function captureSessionFrames() {
+  const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
+  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  });
+  return (frame: SessionUpdatesFrame) => {
+    for (const listener of listeners) listener(frame);
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(watchTicketActivity)
+    .mockReset()
+    .mockReturnValue(() => {});
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  useProjectBoardSearchStore.setState({ query: "" });
+  // Ticket drafts outlive a render, so each test starts without another's.
+  sessionStorage.clear();
+});
+
+describe("Expanded Factory ticket", () => {
+  it("keeps a failed description save visible when changing the stage", async () => {
+    let refuseStage = true;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, _path, body) => {
+        if (method !== "PATCH") return undefined;
+        if ("description" in (body as object)) {
+          return [409, { error: { code: "conflict", message: "Description save refused" } }];
+        }
+        return refuseStage
+          ? [409, { error: { code: "conflict", message: "Stage update refused" } }]
+          : undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    fireEvent.change(description, { target: { value: "Keep unsaved edit" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Description save refused");
+    const stage = within(panel).getByRole("combobox", { name: "Stage" });
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await within(panel).findByText(/Stage update refused/);
+    expect(within(panel).getAllByRole("alert")).toHaveLength(2);
+
+    refuseStage = false;
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await waitFor(() => expect(within(panel).queryByText(/Stage update refused/)).toBeNull());
+    expect(within(panel).getByRole("alert")).toHaveTextContent("Description save refused");
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveValue("Keep unsaved edit");
+  });
+
+  it("restores the ticket when opening the composer without losing mounted drafts", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const comment = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Keep ticket draft" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    const board = screen.getByTestId("factory-ticket-board");
+    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    const composer = screen.getByTestId("project-floating-composer");
+    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+    expect(board.parentElement?.parentElement).toContainElement(composer);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    expect(useProjectComposerStore.getState().open).toBe(false);
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
+    expect(comment).toHaveValue("Keep ticket draft");
+  });
+
+  it("preserves description and comment drafts and keeps property errors in the main column", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method) =>
+        method === "PATCH"
+          ? [409, { error: { code: "conflict", message: "Stage update refused" } }]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const title = within(panel).getByRole("textbox", { name: "Title" });
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    expect(title.closest("header")).not.toBeNull();
+    expect((title as HTMLInputElement).form).toBe(description.closest("form"));
+    fireEvent.change(title, { target: { value: "Unsaved title" } });
+    const comment = within(panel).getByRole("textbox", { name: "Comment" });
+    fireEvent.change(description, { target: { value: "Unsaved description" } });
+    fireEvent.change(comment, { target: { value: "Unsaved comment" } });
+    const board = screen.getByTestId("factory-ticket-board");
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
+    expect(within(properties).getByText("Requested by")).toBeInTheDocument();
+    expect(within(properties).queryByText("Owner")).toBeNull();
+    expect(within(properties).queryByText("Cost")).toBeNull();
+    fireEvent.keyDown(within(properties).getByRole("combobox", { name: "Stage" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    expect(
+      await within(screen.getByTestId("factory-ticket-main")).findByRole("alert"),
+    ).toHaveTextContent("Stage update refused");
+    expect(within(properties).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Restore ticket panel" }));
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveValue("Unsaved description");
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
+    expect(title).toHaveValue("Unsaved title");
+    expect(title.closest("header")).not.toBeNull();
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
+    expect(comment).toHaveValue("Unsaved comment");
+    expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
+  });
+
+  it("restores before closing on Escape, and the Board link preserves other query parameters", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
+    expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
+      "href",
+      "/projects/Payments?filter=open",
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+    fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    const reopened = await screen.findByTestId("factory-ticket-panel");
+    expect(
+      await within(reopened).findByRole("button", { name: "Expand ticket" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+  });
+
+  it.each([
+    { level: LEVEL_EDIT, canEdit: true },
+    { level: LEVEL_READ, canEdit: false },
+  ])("keeps Stage and Reopen together at level $level", async ({ level, canEdit }) => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    const recorded = serve({
+      owned: false,
+      level,
+      override: (method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}` && method === "GET"
+          ? [200, ticket({ stage_id: "done" })]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
+    const row = within(panel).getByTestId("factory-ticket-stage");
+    expect(row).not.toHaveClass("flex-wrap");
+    if (canEdit) {
+      expect(within(row).getByRole("combobox", { name: "Stage" })).toHaveClass("min-w-0");
+      fireEvent.click(within(row).getByRole("button", { name: /Reopen/ }));
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "open" },
+        }),
+      );
+    } else {
+      expect(within(row).getByText("Done")).toBeInTheDocument();
+      expect(within(row).queryByRole("button", { name: /Reopen/ })).toBeNull();
+      expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    }
+  });
+});
+
+describe("Factory project home gate", () => {
+  it.each([false, true])(
+    "waits for server capabilities before mounting a board (factory=%s)",
+    async (factory) => {
+      const recorded = serve({ owned: true, level: LEVEL_READ });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      function Home({ loading }: { loading: boolean }) {
+        return (
+          <QueryClientProvider client={client}>
+            <CapabilitiesProvider
+              info={
+                loading
+                  ? "loading"
+                  : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
+              }
+            >
+              <MemoryRouter initialEntries={["/projects/Payments"]}>
+                <Routes>
+                  <Route
+                    path="/projects/:projectName"
+                    element={
+                      <>
+                        <ProjectHomeHeaderActions projectName="Payments" />
+                        <ProjectHomePage />
+                      </>
+                    }
+                  />
+                </Routes>
+              </MemoryRouter>
+            </CapabilitiesProvider>
+          </QueryClientProvider>
+        );
+      }
+      const view = render(<Home loading />);
+      expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      expect(screen.queryByTestId("sessions-board")).toBeNull();
+      expect(recorded).toEqual([]);
+      view.rerender(<Home loading={false} />);
+      expect(
+        await screen.findByTestId(factory ? "factory-ticket-board" : "sessions-board"),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    "/projects/Payments",
+    "/projects/Payments?view=files",
+    `/projects/Payments?view=files&ticket=${TICKET_ID}`,
+  ])(
+    "keeps the sessions board and makes no Factory request while the flag is off: %s",
+    async (entry) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+      renderHome(false, entry);
+      expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
+      });
+      expect(factoryRequests(recorded)).toEqual([]);
+      expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+    },
+  );
+
+  it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
+    serve({ owned: false, level: LEVEL_READ });
+    renderHome(false, undefined, { factoryAvailable: true });
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("does not probe owned projects when the owner's personal Factory flag is off", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+    renderHome(false, undefined, { factoryAvailable: true });
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(factoryRequests(recorded)).toEqual([]);
+  });
+
+  it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
+    "keeps tickets usable when an older Factory server lacks file routes: %j",
+    async (unmatched) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          /\/files(?:\/|$)|\/attachments$/.test(path) ? [404, unmatched] : undefined,
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      expect(await within(panel).findByText("It loops after sign-in.")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
+      );
+      expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
+      expect(within(panel).getByRole("button", { name: /^Edit title: / })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      expect(
+        await screen.findByText("Files are not available on this server."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+      expect(screen.queryByLabelText("Upload project file")).toBeNull();
+      expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
+    },
+  );
+
+  it.each([false, undefined])(
+    "keeps sessions without Factory requests when runtime availability is %s",
+    async (factoryAvailable) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+      renderHome(true, undefined, { factoryAvailable });
+      expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+      expect(factoryRequests(recorded)).toEqual([]);
+    },
+  );
+
+  it("keeps the sessions board when the project hasn't turned Factory on", async () => {
+    const recorded = serve({ owned: true, optedIn: false, level: LEVEL_MANAGE });
+    renderHome(true);
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    // Only settings are probed; a server 404 keeps ticket requests disabled.
+    expect(factoryRequests(recorded)).toEqual([`/v1/projects/${PROJECT_ID}/factory`]);
+    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+  });
+
+  it("shows the ticket board for an owner's project that has Factory on", async () => {
+    serve({ owned: true, level: LEVEL_MANAGE });
+    renderHome(true);
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+    expect(screen.queryByTestId("sessions-board")).toBeNull();
+    expect(await screen.findByRole("region", { name: "Done" })).toHaveTextContent(
+      "Nothing in Done right now.",
+    );
+  });
+
+  it("offers filing with the first stage's clear empty state", async () => {
+    let openTickets: ReturnType<typeof ticket>[] = [];
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, _body, url) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [
+              200,
+              {
+                object: "list",
+                data: url.searchParams.get("stage_id") === "open" ? openTickets : [],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    const client = renderHome(true);
+
+    const open = await screen.findByRole("region", { name: "Open" });
+    expect(await within(open).findByText("Nothing new right now.")).toBeVisible();
+    expect(
+      within(await screen.findByRole("region", { name: "Done" })).queryByRole("button", {
+        name: "New ticket",
+      }),
+    ).toBeNull();
+    fireEvent.click(await within(open).findByRole("button", { name: "New ticket" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Keep this ticket draft" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "The lane can fill while this stays open." },
+    });
+    openTickets = [ticket({ title: "Filed meanwhile" })];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(await within(open).findByText("Filed meanwhile")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "New ticket" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Keep this ticket draft");
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "The lane can fill while this stays open.",
+    );
+  });
+});
+
+describe("Factory project spend", () => {
+  const spendPath = `/v1/projects/${PROJECT_ID}/factory/beta/spend`;
+  const spend: FactorySpend = {
+    unit: "micro_usd",
+    first_day: 20000,
+    last_day: 20006,
+    by_day: Array.from({ length: 7 }, (_, index) => ({
+      day: 20000 + index,
+      micros: index === 6 ? 2_345_670 : 0,
+    })),
+    total_micros: 2_345_670,
+    approximate: true,
+    approximation_reasons: ["lossy_collection", "unreadable_totals"],
+  };
+
+  it.each([false, undefined])(
+    "does not request or display spend when beta availability is %s",
+    async (betaAvailable) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
+      renderHome(true);
+      await screen.findByTestId("factory-ticket-board");
+      expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
+      expect(screen.queryByText(/spend/i)).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+    },
+  );
+
+  it("shows approximate daily USD totals to shared Viewers and removes them when beta closes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
+    });
+    const client = renderHome(false, undefined, { factoryAvailable: true });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
+    );
+    const details = await screen.findByRole("dialog", { name: "Project spend" });
+    expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
+    expect(within(details).getByRole("heading")).toHaveTextContent("Beta");
+    expect(within(details).getAllByRole("row")).toHaveLength(8);
+    expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
+    expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
+    expect(within(details).queryByText("No spend recorded in this window.")).toBeNull();
+    expect(details).toHaveTextContent("some usage may not have been collected");
+    expect(details).toHaveTextContent("Some recorded totals could not be read and are excluded.");
+    expect(
+      recorded.filter(({ path }) => path.startsWith(spendPath)).map(({ path }) => path),
+    ).toEqual([`${spendPath}?days=7`]);
+    await act(async () => {
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (data) => data && { ...data, beta_available: false },
+      );
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Project spend" })).toBeNull());
+    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(recorded.filter(({ path }) => path.startsWith(spendPath))).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "distinguishes an empty window from unreadable totals (unreadable %s)",
+    async (unreadable) => {
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === spendPath
+            ? [
+                200,
+                {
+                  ...spend,
+                  total_micros: 0,
+                  by_day: spend.by_day.map(({ day }) => ({
+                    day,
+                    micros: 0,
+                  })),
+                  approximation_reasons: unreadable
+                    ? ["lossy_collection", "unreadable_totals"]
+                    : ["lossy_collection"],
+                },
+              ]
+            : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
+      );
+      const details = await screen.findByRole("dialog", { name: "Project spend" });
+      expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
+        !unreadable,
+      );
+      expect(details.textContent?.includes("could not be read")).toBe(unreadable);
+    },
+  );
+
+  it.each([401, 403, 404, 500])(
+    "hides cached totals after a %s and offers retry only for a service error",
+    async (status) => {
+      let failed = false;
+      serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === spendPath
+            ? failed
+              ? [status, { error: { code: "unavailable", message: "Unavailable" } }]
+              : [200, spend]
+            : undefined,
+      });
+      const client = renderHome(true);
+      await screen.findByRole("button", { name: /Approximate spend/ });
+      failed = true;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.spend(PROJECT_ID, 7) });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull(),
+      );
+      expect(screen.queryByRole("button", { name: "Retry spend" }) !== null).toBe(status === 500);
+      if (status === 500) {
+        expect(screen.getByText("Spend unavailable")).toHaveAttribute("role", "status");
+      }
+    },
+  );
+
+  it("refreshes once a minute, stops after errors, resumes on retry and stops after leaving", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let failed = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) =>
+        path === spendPath
+          ? failed
+            ? [500, { error: { code: "unavailable", message: "Unavailable" } }]
+            : [200, spend]
+          : undefined,
+    });
+    renderHome(true);
+    await screen.findByRole("button", { name: /Approximate spend/ });
+    const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_000);
+    });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(reads()).toBe(2);
+    failed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await screen.findByText("Spend unavailable");
+    expect(reads()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(3);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
+    await screen.findByRole("button", { name: /Approximate spend/ });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    await screen.findByText("Elsewhere");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(5);
+  });
+});
+
+describe("Factory project insights", () => {
+  const telemetryPath = `/v1/projects/${PROJECT_ID}/telemetry`;
+  const telemetry = {
+    object: "project.telemetry",
+    project_id: PROJECT_ID,
+    first_day: 20000,
+    last_day: 20006,
+    counts: {
+      "ticket.filed": 12,
+      "session.started": 5,
+      "message.sent": 120,
+      "turn.ended": 80,
+      "role.created": 3,
+      "role.updated": 7,
+      "role.deleted": 2,
+      "board.read": 1000,
+    },
+    by_day: [],
+    approximate: true,
+    reasons: ["lossy_collection", "unreadable_events", "scan_limit"],
+  };
+
+  it("loads recorded counts only when a shared Viewer opens Insights and states the collection limits", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const button = await screen.findByRole("button", { name: "Insights · Beta" });
+    expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Project insights · last 7 days · Beta",
+    });
+    const work = await within(dialog).findByRole("region", { name: "Work started" });
+    expect(work).toHaveTextContent("Tickets filed12");
+    expect(work).toHaveTextContent("Sessions started5");
+    const conversations = within(dialog).getByRole("region", { name: "Conversations" });
+    expect(conversations).toHaveTextContent("Messages sent120");
+    expect(conversations).toHaveTextContent("Turns ended80");
+    const team = within(dialog).getByRole("region", { name: "Team" });
+    expect(team).toHaveTextContent("Roles created3");
+    expect(team).toHaveTextContent("Role edits7");
+    expect(team).toHaveTextContent("Roles deleted2");
+    expect(within(dialog).getByRole("region", { name: "Board activity" })).toHaveTextContent(
+      "Board reads1,000",
+    );
+    expect(dialog).toHaveTextContent("2024-10-04 to 2024-10-10 UTC");
+    expect(dialog).toHaveTextContent("Approximate counts of collected events");
+    expect(dialog).toHaveTextContent("Some recorded activity could not be read and is excluded.");
+    expect(dialog).toHaveTextContent("The read limit was reached; some activity is not included.");
+    expect(
+      recorded.filter(({ path }) => path.startsWith(telemetryPath)).map(({ path }) => path),
+    ).toEqual([`${telemetryPath}?days=7`]);
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+  });
+
+  it.each([undefined, "unreadable_events", "scan_limit"])(
+    "shows an empty collection only when no partial-collection reason exists (%s)",
+    async (partial) => {
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === telemetryPath
+            ? [
+                200,
+                {
+                  ...telemetry,
+                  counts: { "future.event": 1 },
+                  reasons: partial ? ["lossy_collection", partial] : ["lossy_collection"],
+                },
+              ]
+            : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      await screen.findByRole("region", { name: "Work started" });
+      expect(screen.queryByText("No activity recorded for these metrics.") !== null).toBe(
+        partial === undefined,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+      expect(
+        within(dialog)
+          .getAllByRole("definition")
+          .every((value) => value.textContent === "0"),
+      ).toBe(true);
+      expect(dialog.textContent?.includes("could not be read")).toBe(
+        partial === "unreadable_events",
+      );
+      expect(dialog.textContent?.includes("read limit was reached")).toBe(partial === "scan_limit");
+    },
+  );
+
+  it.each([
+    { status: 401, initial: false },
+    { status: 403, initial: false },
+    { status: 404, initial: false },
+    { status: 404, initial: true },
+  ])(
+    "hides refused insights (status $status, initial $initial) and stays closed",
+    async ({ status, initial }) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      let failed = initial;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === telemetryPath
+            ? failed
+              ? [status, { detail: "Not found" }]
+              : [200, telemetry]
+            : undefined,
+      });
+      const client = renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      if (!initial) {
+        await screen.findByRole("region", { name: "Work started" });
+        failed = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
+        });
+      }
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull(),
+      );
+      expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+      failed = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+        await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+      });
+      expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
+      await act(async () => {
+        client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
+      });
+      const button = await screen.findByRole("button", { name: "Insights · Beta" });
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull();
+      fireEvent.click(button);
+      await screen.findByRole("region", { name: "Work started" });
+    },
+  );
+
+  it("polls while open, stops after errors, retries manually and stops when closed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let failed = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, path) =>
+        path === telemetryPath
+          ? failed
+            ? [503, { error: { code: "unavailable", message: "Unavailable" } }]
+            : [200, telemetry]
+          : undefined,
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+    await screen.findByRole("region", { name: "Work started" });
+    const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).getByRole("button", { name: "Close" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Work started" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Insights · Beta" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_000);
+    });
+    expect(reads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(reads()).toBe(2);
+    failed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await screen.findByText("Insights unavailable");
+    expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+    expect(reads()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(3);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(5);
+    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
+      ).toBeNull(),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(5);
+  });
+});
+
+describe("Factory ticket board levels", () => {
+  it("hides cached details after a denied refetch without a live socket", async () => {
+    let denied = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        denied && method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+          ? [403, { error: { code: "forbidden", message: "Access denied" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
+    denied = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+    });
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
+    expect(within(panel).getByRole("heading", { name: "Ticket" })).toBeInTheDocument();
+    expect(within(panel).queryByText("It loops after sign-in.")).toBeNull();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    denied = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    // An authoritative read refusal drops the ticket's stored drafts.
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Fix the login redirect",
+    );
+  });
+
+  it("hides revoked details and re-subscribes activity only after Try again succeeds", async () => {
+    const emitFrame = captureSessionFrames();
+    let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
+    vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+      activity = listener;
+      return () => {
+        activity = undefined;
+      };
+    });
+    let detailReads = 0;
+    let finishRetry!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          detailReads += 1;
+          if (detailReads === 2)
+            return [403, { error: { code: "forbidden", message: "Access denied" } }];
+          if (detailReads === 3)
+            return new Promise<Reply>((resolve) => {
+              finishRetry = resolve;
+            });
+        }
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    const registrations = vi.mocked(watchTicketActivity).mock.calls.length;
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Pending title draft" },
+    });
+    const removeTicket = () => {
+      const frame = {
+        type: "ticket_removed" as const,
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+      };
+      activity?.(frame);
+      emitFrame(frame);
+    };
+    act(removeTicket);
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.status).toBe("error"),
+    );
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(detailReads).toBe(3));
+    act(removeTicket);
+    await act(async () => {
+      finishRetry([200, ticket()]);
+    });
+    expect(within(panel).getByRole("alert")).toBeInTheDocument();
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(activity).toBeUndefined();
+    expect(within(panel).queryByText("Seen on staging too.")).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await within(panel).findByText("Seen on staging too.");
+    expect(activity).toBeDefined();
+    expect(vi.mocked(watchTicketActivity).mock.calls.length).toBe(registrations + 1);
+    expect(within(panel).queryByDisplayValue("Pending title draft")).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Fix the login redirect",
+    );
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      "It loops after sign-in.",
+    );
+  });
+
+  it("purges a revoked ticket whose first detail read is still pending", async () => {
+    const emitFrame = captureSessionFrames();
+    let finishDetail!: (reply: Reply) => void;
+    let reads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          reads += 1;
+          return new Promise<Reply>((resolve) => {
+            finishDetail = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(1));
+    expect(within(panel).getByLabelText("Loading ticket")).toBeInTheDocument();
+    act(() => {
+      const previousEvent = Object.getOwnPropertyDescriptor(window, "event");
+      Object.defineProperty(window, "event", {
+        configurable: true,
+        writable: true,
+        value: new MessageEvent("message"),
+      });
+      try {
+        emitFrame({
+          type: "ticket_removed",
+          project_id: PROJECT_ID,
+          ticket_id: TICKET_ID,
+        });
+      } finally {
+        if (previousEvent) Object.defineProperty(window, "event", previousEvent);
+        else Reflect.deleteProperty(window, "event");
+      }
+    });
+    await within(panel).findByRole("alert");
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(client.getQueryData(factoryKeys.ticket(PROJECT_ID, TICKET_ID))).toBeUndefined();
+    expect(within(panel).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    const reopened = await openTicketCard();
+    await waitFor(() => expect(reads).toBe(2));
+    expect(within(reopened).getByLabelText("Loading ticket")).toBeInTheDocument();
+    expect(within(reopened).queryByText("It loops after sign-in.")).not.toBeInTheDocument();
+    await act(async () => {
+      finishDetail([200, ticket()]);
+    });
+    expect(await within(reopened).findByText("It loops after sign-in.")).toBeInTheDocument();
+  });
+
+  it("shows a Viewer the board and the ticket read-only, and marks what they read", async () => {
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const pullRequest = "https://github.com/example/repo/pull/7";
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/pull-requests`)
+          return [200, { object: "list", data: [{ url: pullRequest }], next_cursor: null }];
+        if (path === `${ticketPath}/pull-requests/status`) {
+          const checks = { failing: 0, pending: 0, total: 0, partial: false };
+          const closed = { url: pullRequest, state: "CLOSED", is_draft: false, checks };
+          return [200, { object: "list", data: [{ ...closed, merge_state_status: null }] }];
+        }
+        return undefined;
+      },
+    });
+    renderHome(true);
+    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    const panel = await openTicketCard();
+    expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
+    // A Viewer sees the ticket's pull requests and their live state too.
+    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(await within(pullRequests).findByTestId("pr-status-pills")).toHaveTextContent(
+      /^Closed$/,
+    );
+    expect(within(panel).getByText("It loops after sign-in.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /New ticket/ })).toBeNull();
+    expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
+    expect(within(panel).queryByRole("combobox", { name: "Stage" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+        body: { position: 1 },
+      }),
+    );
+    expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
+      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+    ]);
+    // Reading it clears its card's unread dot.
+    const lane = screen.getByRole("region", { name: "Open" });
+    await waitFor(() =>
+      expect(
+        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+      ).not.toHaveTextContent("Unread"),
+    );
+  });
+
+  it("shows a pull request an agent links while the ticket is open", async () => {
+    let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
+    vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
+      activity = listener;
+      return () => {
+        activity = undefined;
+      };
+    });
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const pullRequest = "https://github.com/example/repo/pull/7";
+    const output = {
+      id: "event-2",
+      ticket_id: TICKET_ID,
+      position: 2,
+      kind: "output",
+      user_id: "owner@example.com",
+      session_id: null,
+      payload: { type: "pull_request", url: pullRequest },
+      created_at: 1_700_000_200,
+    };
+    let linked = false;
+    let listingReads = 0;
+    const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/events`)
+          return [200, page(linked ? [...events, output] : events)];
+        if (path === `${ticketPath}/pull-requests`) {
+          listingReads += 1;
+          return [200, page(linked ? [{ url: pullRequest }] : [])];
+        }
+        return undefined;
+      },
+    });
+    renderHome(true, "/projects/Payments", { push: true });
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    // Editors can attach a PR even before any links arrive.
+    await waitFor(() => expect(listingReads).toBe(1));
+    const emptySection = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(within(emptySection).getByRole("button", { name: "Attach PR" })).toBeEnabled();
+    expect(within(emptySection).queryByRole("link")).toBeNull();
+    // The agent's output arrives live; its pull request shows without reopening the ticket.
+    linked = true;
+    act(() =>
+      activity?.({
+        type: "ticket_activity",
+        project_id: PROJECT_ID,
+        ticket_id: TICKET_ID,
+        position: 2,
+      }),
+    );
+    const pullRequests = await within(panel).findByRole("region", { name: "Pull requests" });
+    expect(
+      await within(pullRequests).findByRole("link", { name: /example\/repo #7/ }),
+    ).toHaveAttribute("href", pullRequest);
+  });
+
+  it.each([
+    { name: "owner", owned: true, level: LEVEL_MANAGE, ownFlag: true, shown: true },
+    {
+      name: "Manager without their own flag",
+      owned: false,
+      level: LEVEL_MANAGE,
+      ownFlag: false,
+      shown: true,
+    },
+    { name: "Editor", owned: false, level: LEVEL_EDIT, ownFlag: true, shown: false },
+  ])("offers the $name Share beside Team only to manage access", async (access) => {
+    const recorded = serve({ owned: access.owned, level: access.level });
+    renderHome(access.ownFlag, undefined, { factoryAvailable: true });
+    expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(access.shown);
+    // The share list is read only once the dialog opens.
+    expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(false);
+  });
+
+  it("drops Share and keeps the board once a Manager gives up Manager", async () => {
+    // The caller's id is unknown here, so their own downgrade asks first.
+    const project = `/v1/projects/${PROJECT_ID}`;
+    let level = LEVEL_MANAGE;
+    serve({
+      owned: false,
+      level: LEVEL_MANAGE,
+      override: (method, path, body) => {
+        if (path === `${project}/factory/shares` && method === "GET") {
+          const own = level === LEVEL_MANAGE ? "manager" : "viewer";
+          const share = { user_id: "me@example.com", level: own, factory_enabled: true };
+          return [200, { object: "list", data: [share], next_cursor: null }];
+        }
+        if (path === `${project}/factory/shares/me%40example.com` && method === "PUT") {
+          level = LEVEL_READ;
+          const granted = (body as { level: string }).level;
+          return [200, { user_id: "me@example.com", level: granted, factory_enabled: true }];
+        }
+        if (path === `${project}/factory` && level !== LEVEL_MANAGE) {
+          const stages = [{ id: "open", name: "Open" }];
+          return [
+            200,
+            {
+              project_id: PROJECT_ID,
+              enabled: true,
+              mandate: "",
+              stages: { stages, initial_stage_id: "open" },
+              permission_level: level,
+            },
+          ];
+        }
+        return undefined;
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Share" }));
+    const dialog = await screen.findByTestId("factory-share-dialog");
+    fireEvent.pointerDown(
+      await within(dialog).findByRole("combobox", { name: "Level for me@example.com" }),
+      { button: 0, pointerType: "mouse" },
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "Viewer" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Change access" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Share" })).toBeNull());
+    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+    expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Team" })).toBeInTheDocument();
+  });
+
+  it.each([
+    { name: "Editor", owned: false, level: LEVEL_EDIT },
+    { name: "Manager", owned: false, level: LEVEL_MANAGE },
+    { name: "owner", owned: true, level: LEVEL_MANAGE },
+  ])("lets the $name file a ticket and comment on it", async ({ owned, level }) => {
+    let postedComment: string | null = null;
+    const recorded = serve({
+      owned,
+      level,
+      override: (method, path, body) => {
+        if (method === "POST" && path.endsWith("/comments"))
+          postedComment = (body as { text: string }).text;
+        if (
+          method === "GET" &&
+          path === `/v1/projects/${PROJECT_ID}/tickets/${NEW_TICKET_ID}/events`
+        )
+          return [
+            200,
+            {
+              data:
+                postedComment === null
+                  ? []
+                  : [
+                      {
+                        ...events[1],
+                        ticket_id: NEW_TICKET_ID,
+                        payload: { text: postedComment, audience: "human" },
+                      },
+                    ],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Add an audit log" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Record who changed what." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+    );
+    expect(recorded).toContainEqual({
+      method: "POST",
+      path: `/v1/projects/${PROJECT_ID}/tickets`,
+      body: { title: "Add an audit log", description: "Record who changed what." },
+    });
+
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Starting on this." },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "POST",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${NEW_TICKET_ID}/comments`,
+        body: { text: "Starting on this." },
+      }),
+    );
+    await waitFor(() =>
+      expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue(""),
+    );
+    expect(await within(panel).findByText("Starting on this.")).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("drops an unsent comment on a ticket removed while it's open, and a late post keeps it dropped", async () => {
+    const emitFrame = captureSessionFrames();
+    let posted!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "POST" && path.endsWith("/comments")
+          ? new Promise<Reply>((resolve) => {
+              posted = resolve;
+            })
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const box = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(box, { target: { value: "Posted" } });
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await within(panel).findByRole("button", { name: "Posting…" });
+    fireEvent.change(box, { target: { value: "Half a thought" } });
+    const drafts = () =>
+      Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+    expect(drafts()).toHaveLength(1);
+    act(() => emitFrame({ type: "ticket_removed", project_id: PROJECT_ID, ticket_id: TICKET_ID }));
+    await within(panel).findByRole("alert");
+    expect(drafts()).toEqual([]);
+    await act(async () => {
+      posted([200, { ticket: ticket(), comment: { ...events[1], position: 2 } }]);
+    });
+    expect(drafts()).toEqual([]);
+  });
+
+  it("on a 401 reading the project, keeps, for after signing in again, its unsent new ticket", async () => {
+    let refused = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        refused && path === `/v1/projects/${PROJECT_ID}/factory`
+          ? [401, { error: { message: "No" } }]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const draftsFor = await seedNewTicketDrafts();
+    refused = true;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.settings(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(draftsFor(PROJECT_ID)).toHaveLength(1);
+    expect(draftsFor("other-project")).toHaveLength(1);
+  });
+
+  it("keeps an unsent new ticket across closing the form, and files it with Ctrl+Enter", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Add an audit log" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Record who changed what." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cleanup();
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Add an audit log");
+    const description = screen.getByRole("textbox", { name: "Description" });
+    expect(description).toHaveValue("Record who changed what.");
+    expect(recorded.some((request) => request.method === "POST")).toBe(false);
+    fireEvent.keyDown(description, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+    );
+    expect(recorded).toContainEqual({
+      method: "POST",
+      path: `/v1/projects/${PROJECT_ID}/tickets`,
+      body: { title: "Add an audit log", description: "Record who changed what." },
+    });
+    // A filed ticket leaves no draft behind for the next one.
+    expect(Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"))).toEqual(
+      [],
+    );
+  });
+
+  it.each(["leave", "reopen", "edit", "leave, return and edit"])(
+    "handles a closed creation response after %s",
+    async (action) => {
+      let complete!: (reply: Reply) => void;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) =>
+          method === "POST" && path.endsWith("/tickets")
+            ? new Promise<Reply>((resolve) => {
+                complete = resolve;
+              })
+            : undefined,
+      });
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Slow creation" },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+        target: { value: "Keep this description" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+      await screen.findByRole("button", { name: "Creating…" });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      if (action.startsWith("leave")) {
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+      }
+      if (action === "leave, return and edit") {
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+      }
+      if (action !== "leave") {
+        fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+        expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Slow creation");
+        expect(screen.getByRole("button", { name: "Creating…" })).toBeDisabled();
+        fireEvent.submit(screen.getByRole("textbox", { name: "Title" }).closest("form")!);
+        expect(
+          recorded.filter(
+            (request) => request.method === "POST" && request.path.endsWith("/tickets"),
+          ),
+        ).toHaveLength(1);
+        if (action.endsWith("edit"))
+          fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+            target: { value: "Different draft" },
+          });
+      }
+      await act(async () => {
+        complete([200, ticket({ id: NEW_TICKET_ID })]);
+      });
+      // Filing clears the draft even once the form has gone, unless it was edited meanwhile, in
+      // that form or one opened since.
+      const edited = action.endsWith("edit");
+      const drafts = Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+      expect(drafts).toHaveLength(edited ? 2 : 0);
+      if (action === "leave")
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/elsewhere$/);
+      else {
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+        expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue(
+          edited ? "Different draft" : "",
+        );
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+          edited ? "Keep this description" : "",
+        );
+      }
+    },
+  );
+
+  it("shows a write the server refuses as an inline error", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      override: (method, path, body) =>
+        method === "POST" && (path.endsWith("/comments") || path.endsWith("/tickets"))
+          ? [
+              403,
+              {
+                error: {
+                  code: "forbidden",
+                  message: path.endsWith("/tickets")
+                    ? "Ticket creation was refused"
+                    : "This needs Editor access to the project",
+                },
+              },
+            ]
+          : method === "PATCH"
+            ? [
+                409,
+                {
+                  error: {
+                    code: "conflict",
+                    message: (body as { stage_id?: string }).stage_id
+                      ? "Stage change was refused"
+                      : "This ticket has reached its activity limit",
+                  },
+                },
+              ]
+            : undefined,
+    });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Refused ticket" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Keep this creation draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    expect(
+      await within(screen.getByRole("dialog", { name: "New ticket" })).findByRole("alert"),
+    ).toHaveTextContent("You can't do this: Ticket creation was refused");
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Refused ticket");
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Keep this creation draft",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    const panel = await openTicketCard();
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Can I still comment?" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "You can't do this: This needs Editor access to the project",
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Keep my edit" },
+    });
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Description" }), {
+      target: { value: "Keep my description" },
+    });
+    fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
+    expect(
+      await within(panel).findByText("Not saved: This ticket has reached its activity limit"),
+    ).toHaveAttribute("role", "alert");
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "Save" })).toBeEnabled());
+    expect(recorded).toContainEqual({
+      method: "PATCH",
+      path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      body: { title: "Keep my edit", description: "Keep my description" },
+    });
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue("Keep my edit");
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Keep my description",
+    );
+    // The draft survives the refusal.
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue(
+      "Can I still comment?",
+    );
+
+    fireEvent.keyDown(within(panel).getByRole("combobox", { name: "Stage" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await waitFor(() =>
+      expect(
+        within(panel)
+          .getAllByRole("alert")
+          .map((alert) => alert.textContent),
+      ).toContain("Not saved: Stage change was refused"),
+    );
+    expect(recorded).toContainEqual({
+      method: "PATCH",
+      path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      body: { stage_id: "done" },
+    });
+    expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Open");
+    expect(within(panel).getByRole("combobox", { name: "Stage" })).toBeEnabled();
+    expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+});
+
+describe("Factory board cursor and draft handling", () => {
+  it("refuses shared projects with the same name across pages", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) => {
+        if (path !== "/v1/factory/shared-projects") return;
+        return [
+          200,
+          {
+            data: [
+              { id: url.searchParams.has("after") ? NEW_TICKET_ID : PROJECT_ID, name: "Payments" },
+            ],
+            next_cursor: url.searchParams.has("after") ? null : "next",
+          },
+        ];
+      },
+    });
+    renderHome(true);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "More than one shared project has this name",
+    );
+    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    expect(
+      recorded.some(
+        (request) => request.path.includes("/tickets") || request.path.endsWith("/factory"),
+      ),
+    ).toBe(false);
+  });
+
+  it.each(["/projects/Payments", "/projects/Payments?view=files"])(
+    "offers New session in the New ticket split menu from %s",
+    async (entry) => {
+      serve({ owned: true, level: LEVEL_EDIT });
+      renderHome(true, entry);
+      expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      const create = screen.getByRole("button", { name: "New ticket" });
+      fireEvent.click(create);
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(create).toHaveFocus());
+      fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
+        key: "ArrowDown",
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
+      expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      if (entry.includes("view=files"))
+        expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    },
+  );
+
+  it("returns from a file's Ticket link to its originating Files folder", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/files`
+          ? [
+              200,
+              {
+                data: [
+                  {
+                    id: "file",
+                    title: "Linked notes",
+                    filename: "notes.txt",
+                    folder: "design/research",
+                    content_type: "text/plain",
+                    bytes: 12,
+                    created_at: 0,
+                    ticket_id: TICKET_ID,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments?view=files&folder=design%2Fresearch");
+    const files = await screen.findByRole("region", { name: "Project files" });
+    fireEvent.click(await within(files).findByRole("link", { name: "Ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
+  it("opens a newly created ticket from Files", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, "/projects/Payments?view=files");
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Title" }), {
+      target: { value: "New work" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+  });
+
+  it("resets Files drafts when the selected project identity changes with cached settings", async () => {
+    const replacement = "ccccccccccccccccdddddddddddddddd";
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.startsWith(`/v1/projects/${replacement}/`)
+          ? [200, path.endsWith("/summary") ? { stages: [] } : { data: [], next_cursor: null }]
+          : undefined,
+    });
+    const client = renderHome(true, "/projects/Payments?view=files");
+    fireEvent.click(await screen.findByRole("button", { name: "New folder" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
+      target: { value: "Previous project draft" },
+    });
+    act(() => {
+      client.setQueryData(factoryKeys.settings(replacement), {
+        ...client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID)),
+        project_id: replacement,
+      });
+      client.setQueryData(["projects"], [{ id: replacement, name: "Payments" }]);
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "New folder name" })).toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
+  });
+
+  it("keeps Files closed when a pending folder deletion finishes", async () => {
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
+    let deleteStarted = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (method, path) => {
+        if (path !== `/v1/projects/${PROJECT_ID}/files/folders`) return undefined;
+        if (method === "DELETE") {
+          deleteStarted = true;
+          await pendingDelete;
+          return [200, { deleted: true }];
+        }
+        return [200, { data: [{ path: "design/notes", created_at: 0 }], next_cursor: null }];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments?view=files&folder=design%2Fnotes");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    await waitFor(() => expect(deleteStarted).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Close files" }));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    finishDelete();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+  });
+
+  it.each([false, true])(
+    "keeps the board mounted when the Files tool opens and closes (phone=%s)",
+    async (phone) => {
+      viewport.phone = phone;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {
+          openRename: () => undefined,
+          openSettings: () => undefined,
+          openDelete: () => undefined,
+          onMenuOpen: () => undefined,
+          onMenuClose: () => undefined,
+          onCloseAutoFocus: () => undefined,
+        },
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      try {
+        let refuseSettings = false;
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          override: (_method, path) =>
+            refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+              ? [500, { error: { message: "Temporary settings failure" } }]
+              : undefined,
+        });
+        const client = renderHome(true);
+        const board = await screen.findByTestId("factory-ticket-board");
+        board.scrollLeft = 96;
+        const tool = screen.getByRole("button", { name: "Files" });
+        expect(tool.previousElementSibling).toBe(screen.getByRole("button", { name: "Team" }));
+        expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+        expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+        fireEvent.click(tool);
+        const panel = await screen.findByRole("complementary", { name: "Files" });
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]") !== null).toBe(phone);
+        expect(tool).toHaveAttribute("aria-expanded", "true");
+        expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
+        expect(within(panel).getByRole("button", { name: "New folder" })).toBeInTheDocument();
+        await waitFor(() =>
+          expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
+        );
+        fireEvent.click(within(panel).getByRole("button", { name: "New folder" }));
+        const draft = within(panel).getByRole("textbox", { name: "New folder name" });
+        fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+        refuseSettings = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        expect(screen.getByRole("complementary", { name: "Files" })).toBe(panel);
+        expect(draft).toHaveValue("Keep during transient failure");
+        expect(draft).toBeInTheDocument();
+        refuseSettings = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        fireEvent.click(within(panel).getByRole("button", { name: "Close files" }));
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]")).toBeNull();
+        expect(board.scrollLeft).toBe(96);
+        expect(tool).toHaveFocus();
+        expect(tool).toHaveAttribute("aria-expanded", "false");
+        expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+        fireEvent.click(tool);
+        await screen.findByRole("complementary", { name: "Files" });
+        fireEvent.keyDown(document.body, { key: "Escape" });
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(tool).toHaveFocus();
+      } finally {
+        viewport.phone = false;
+      }
+    },
+  );
+
+  it("switches to Files while the session composer is open", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    useProjectComposerStore.getState().setOpen(true);
+    renderHome(true);
+    expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Files" }));
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+  });
+
+  it.each([
+    { level: LEVEL_EDIT, factory: false },
+    { level: LEVEL_READ, factory: true },
+  ])(
+    "prevents session filing from a shared board (level=$level, factory=$factory)",
+    async ({ level, factory }) => {
+      const recorded = serve({ owned: false, level });
+      useProjectComposerStore.getState().setOpen(true);
+      renderHome(factory, undefined, { factoryAvailable: true });
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "More create options" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      if (level === LEVEL_EDIT) {
+        fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+        expect(await screen.findByRole("dialog", { name: "New ticket" })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      } else expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+      expect(recorded.filter(({ method }) => method !== "GET")).toEqual([]);
+      expect(screen.queryByTestId("sessions-board")).toBeNull();
+    },
+  );
+
+  it("allows personal filing only after a shared-name lookup confirms no match", async () => {
+    let finish!: (reply: Reply) => void;
+    const response = new Promise<Reply>((resolve) => {
+      finish = resolve;
+    });
+    let failed = false;
+    serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) => {
+        if (path === "/v1/factory/shared-projects") return failed ? [500, {}] : response;
+        return undefined;
+      },
+    });
+    const client = renderHome(true);
+    await waitFor(() =>
+      expect(client.getQueryState(["factory-shared-project", "Payments"])?.fetchStatus).toBe(
+        "fetching",
+      ),
+    );
+    expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+    await act(async () => {
+      finish([200, { data: [], next_cursor: null }]);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "New session" }));
+    expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
+    failed = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory-shared-project", "Payments"] });
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "New session" })).toBeNull());
+    expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load this project’s board.",
+    );
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "New session" })).toBeInTheDocument();
+    expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("finds a shared project beyond the first page", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        if (path !== "/v1/factory/shared-projects") return;
+        return [
+          200,
+          url.searchParams.has("after")
+            ? { data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null }
+            : { data: [], next_cursor: "shared-next" },
+        ];
+      },
+    });
+    renderHome(true);
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+    expect(recorded.map((request) => request.path)).toContain(
+      "/v1/factory/shared-projects?after=shared-next&limit=200",
+    );
+  });
+
+  it("restores ticket detail controls after an initial request failure and retry", async () => {
+    let unavailable = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" &&
+        path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}` &&
+        unavailable
+          ? [500, {}]
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Couldn’t load this ticket.");
+    expect(within(panel).queryByRole("button", { name: "Edit description" })).toBeNull();
+    unavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    expect(await within(panel).findByRole("button", { name: "Edit description" })).toBeEnabled();
+    expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Open");
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toBeInTheDocument();
+    expect(
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("shows settings failures with retry instead of the sessions fallback", async () => {
+    let unavailable = true;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.endsWith("/factory") && unavailable
+          ? [500, { error: { message: "Unavailable" } }]
+          : undefined,
+    });
+    renderHome(true);
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load");
+    expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
+    expect(screen.queryByTestId("sessions-board")).toBeNull();
+    unavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("retries the displayed settings failure despite a failed projects background refresh", async () => {
+    let settingsUnavailable = true;
+    let projectsUnavailable = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (
+          (path.endsWith("/factory") && settingsUnavailable) ||
+          (path === "/v1/sessions/projects" && projectsUnavailable)
+        )
+          return [500, {}];
+        return undefined;
+      },
+    });
+    const client = renderHome(true);
+    await screen.findByRole("alert");
+    projectsUnavailable = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["projects"] });
+    });
+    settingsUnavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  });
+
+  it("stops shared project paging when a cursor repeats", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === "/v1/factory/shared-projects"
+          ? [200, { data: [], next_cursor: "repeat" }]
+          : undefined,
+    });
+    renderHome(true);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load");
+    expect(
+      recorded.filter(({ path }) => path.startsWith("/v1/factory/shared-projects")),
+    ).toHaveLength(2);
+  });
+
+  it("preserves text typed while a previous comment is posting", async () => {
+    let complete!: (reply: Reply) => void;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "POST" && path.endsWith("/comments")
+          ? new Promise<Reply>((resolve) => {
+              complete = resolve;
+            })
+          : undefined,
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(draft, { target: { value: "First comment" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    await screen.findByRole("button", { name: "Posting…" });
+    fireEvent.change(draft, { target: { value: "Next unsent comment" } });
+    await act(async () => {
+      complete([200, {}]);
+    });
+    await screen.findByRole("button", { name: "Comment" });
+    expect(draft).toHaveValue("Next unsent comment");
+  });
+
+  it("keeps a title draft through a stage change and saves it", async () => {
+    let current = ticket();
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, body, url) => {
+        if (path === `/v1/projects/${PROJECT_ID}/tickets` && method === "GET")
+          return [
+            200,
+            {
+              data: url.searchParams.get("stage_id") === current.stage_id ? [current] : [],
+              next_cursor: null,
+            },
+          ];
+        if (path !== `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) return;
+        if (method === "PATCH") current = { ...current, ...(body as object) };
+        return [200, current];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    expect(within(panel).getByRole("textbox", { name: "Title" }).closest("header")).not.toBeNull();
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Keep my title draft" },
+    });
+    fireEvent.keyDown(within(panel).getByRole("combobox", { name: "Stage" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    await waitFor(() =>
+      expect(within(panel).getByRole("combobox", { name: "Stage" })).toHaveTextContent("Done"),
+    );
+    expect(within(panel).getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Keep my title draft",
+    );
+    const save = within(panel).getByRole("button", { name: "Save" });
+    save.focus();
+    fireEvent.click(save);
+    await waitFor(() => expect(within(panel).queryByRole("textbox", { name: "Title" })).toBeNull());
+    await waitFor(() =>
+      expect(within(panel).getByRole("button", { name: "Edit description" })).toHaveFocus(),
+    );
+    expect(recorded).toContainEqual({
+      method: "PATCH",
+      path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      body: { title: "Keep my title draft" },
+    });
+    expect(
+      await within(panel).findByRole("heading", { name: "Keep my title draft" }),
+    ).toBeInTheDocument();
+    expect(
+      await within(screen.getByRole("region", { name: "Done" })).findByRole("link", {
+        name: /Keep my title draft/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "Open" })).queryByRole("link", {
+        name: /Keep my title draft|Fix the login redirect/,
+      }),
+    ).toBeNull();
+  });
+
+  it("pages linked sessions without dropping the earlier links", async () => {
+    let unavailable = true;
+    let moreUnavailable = true;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        if (!path.endsWith("/sessions")) return;
+        if (unavailable || (url.searchParams.has("after") && moreUnavailable)) return [500, {}];
+        return [
+          200,
+          url.searchParams.has("after")
+            ? {
+                data: [{ session_id: "second-session", involvement: "Second session" }],
+                next_cursor: null,
+              }
+            : {
+                data: [{ session_id: "first-session", involvement: "First session" }],
+                next_cursor: "sessions-next",
+              },
+        ];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load linked sessions",
+    );
+    unavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    // Each linked session is a role card that opens its chat over the ticket.
+    expect(await within(panel).findByRole("link", { name: /First session/ })).toHaveAttribute(
+      "href",
+      `/projects/Payments?ticket=${TICKET_ID}&chat=first-session`,
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Load more linked sessions" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load more linked sessions",
+    );
+    expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
+    moreUnavailable = false;
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    expect(await within(panel).findByRole("link", { name: /Second session/ })).toHaveAttribute(
+      "href",
+      `/projects/Payments?ticket=${TICKET_ID}&chat=second-session`,
+    );
+    expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
+    expect(recorded.map((request) => request.path)).toContain(
+      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions?after=sessions-next&limit=50`,
+    );
+  });
+
+  it("searches tickets and follows the server search cursor", async () => {
+    let failed = true;
+    let moreFailed = true;
+    let complete!: (reply: Reply) => void;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        if (!path.endsWith("/tickets/search")) return;
+        if (failed)
+          return new Promise<Reply>((resolve) => {
+            complete = resolve;
+          });
+        if (!url.searchParams.has("after")) return [200, { data: [], next_cursor: "search-start" }];
+        if (url.searchParams.get("after") === "search-next" && moreFailed) return [500, {}];
+        return [
+          200,
+          url.searchParams.get("after") === "search-next"
+            ? {
+                data: [
+                  {
+                    ...ticket({ id: NEW_TICKET_ID, title: "Other login redirect" }),
+                    match: { field: "title", snippet: "" },
+                  },
+                ],
+                next_cursor: null,
+              }
+            : {
+                data: [
+                  {
+                    ...ticket(),
+                    match: { field: "description", snippet: "The login redirect is broken" },
+                  },
+                  {
+                    ...ticket({
+                      id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                      stage_id: "removed",
+                      title: "Hidden login redirect",
+                    }),
+                    match: { field: "title", snippet: "" },
+                  },
+                ],
+                next_cursor: "search-next",
+              },
+        ];
+      },
+    });
+    renderHome(true);
+    await screen.findByTestId("factory-ticket-board");
+    act(() => useProjectBoardSearchStore.getState().setQuery("login redirect"));
+    await screen.findByText("Searching…");
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    await act(async () => {
+      complete([500, {}]);
+    });
+    await screen.findByText("Couldn’t search tickets.");
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const more = await screen.findByRole("button", { name: "Search more tickets" });
+    expect(screen.getByText("0+ matching tickets")).toBeInTheDocument();
+    expect(screen.getByText("No matching tickets yet")).toBeInTheDocument();
+    expect(screen.queryByText("No matching tickets")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("1+ matching tickets")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Hidden login redirect/ })).toBeNull();
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    expect(screen.getByTestId("factory-ticket-search-results")).toHaveStyle({
+      paddingBottom: "10rem",
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Search more tickets" }));
+    await screen.findByText("Couldn’t search more tickets.");
+    expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    moreFailed = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("link", { name: /Other login redirect/ })).toBeInTheDocument();
+    expect(screen.queryByText("No matching tickets yet")).toBeNull();
+    expect(recorded.map((request) => request.path)).toContain(
+      `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
+    );
+  });
+});
+
+describe("Factory board background refresh", () => {
+  it.each([
+    { resource: "settings", owned: true },
+    { resource: "projects", owned: true },
+    { resource: "settings", owned: false },
+    { resource: "projects", owned: false },
+    { resource: "shared", owned: false },
+  ] as const)(
+    "preserves a comment draft on a transient $resource failure (owned=$owned)",
+    async ({ resource, owned }) => {
+      let unavailable = false;
+      const resourceQuery = {
+        settings: {
+          path: `/v1/projects/${PROJECT_ID}/factory`,
+          key: factoryKeys.settings(PROJECT_ID),
+        },
+        shared: { path: "/v1/factory/shared-projects", key: ["factory-shared-project"] },
+        projects: { path: "/v1/sessions/projects", key: ["projects"] },
+      }[resource];
+      serve({
+        owned,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          unavailable && path === resourceQuery.path
+            ? [500, { error: { message: "Temporarily unavailable" } }]
+            : undefined,
+      });
+      const client = renderHome(true);
+      const panel = await openTicketCard();
+      const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+      fireEvent.change(draft, { target: { value: "Keep this unsent comment" } });
+      unavailable = true;
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey: resourceQuery.key,
+        });
+      });
+      expect(screen.getByRole("textbox", { name: "Comment" })).toBe(draft);
+      expect(draft).toHaveValue("Keep this unsent comment");
+    },
+  );
+
+  it.each([403, 404])("removes the board when settings refetch returns %s", async (status) => {
+    let denied = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        denied && path.endsWith("/factory")
+          ? [status, { error: { message: "No access" } }]
+          : undefined,
+    });
+    const client = renderHome(true, undefined, { client: new QueryClient() });
+    await openTicketCard();
+    const draftsFor = await seedNewTicketDrafts();
+    denied = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-board")).toBeNull());
+    expect(screen.queryByRole("textbox", { name: "Comment" })).toBeNull();
+    // The refusal drops this project's drafts, but no other project's.
+    expect(draftsFor(PROJECT_ID)).toEqual([]);
+    expect(draftsFor("other-project")).toHaveLength(1);
+    if (status === 404) expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+    else expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+});
+
+describe("Factory board groups", () => {
+  const PROJECT = `/v1/projects/${PROJECT_ID}`;
+  const STAGE_IDS = ["open", "done"];
+  const hexId = (seed: number) => seed.toString(16).padStart(32, "a");
+
+  // Opaque cursors bound to one cell or one grouping, with characters a query must escape.
+  const cellCursor = (group: string, cell: string, page: number | "") =>
+    `cell/${group}/${cell}#${page}`;
+  const laneCursor = (group: string, page: number | "") => `lanes/${group}#${page}`;
+  const pageOf = (cursor: string, prefix: string) =>
+    cursor.startsWith(prefix) ? Number(cursor.slice(prefix.length)) : Number.NaN;
+  const cellPath = (stage: string, filter: string, value: string, after?: string) =>
+    `${PROJECT}/tickets?${new URLSearchParams({
+      stage_id: stage,
+      [filter]: value,
+      ...(after === undefined ? {} : { after }),
+      limit: "10",
+    })}`;
+  const countsPath = (values: string[]) =>
+    `${PROJECT}/tickets/counts?${new URLSearchParams([["group", "owner"], ...values.map((value) => ["value", value])])}`;
+
+  /**
+   * A server with ticket filters (unless *filters* says otherwise) that compares *groups*
+   * exactly: *lanePages* is each lanes page, and `cells["<value>|<stage>"]` each page of a
+   * cell. `capped` cells count as 100+.
+   */
+  function serveGroups({
+    lanePages,
+    cells = {},
+    capped = [],
+    filters = () => true,
+    groups = () => ["owner"],
+    stages,
+    level = LEVEL_READ,
+    override,
+  }: {
+    lanePages: TicketGroupLane[][];
+    cells?: Record<string, ReturnType<typeof ticket>[][]>;
+    capped?: string[];
+    /** `null` leaves ticket_filters out, and `undefined` groups the list, as older servers do. */
+    filters?: () => boolean | null;
+    groups?: () => string[] | undefined;
+    /** Stages in place of the default Open and Done. */
+    stages?: { id: string; name: string; is_complete: boolean; outcome?: string | null }[];
+    level?: number;
+    override?: (
+      method: string,
+      path: string,
+      url: URL,
+    ) => Reply | undefined | Promise<Reply | undefined>;
+  }): Recorded[] {
+    return serve({
+      owned: true,
+      level,
+      extraSettings: () => ({
+        ticket_filters: filters() ?? undefined,
+        ticket_filter_groups: groups(),
+        ...(stages && { stages: { stages } }),
+      }),
+      override: async (method, path, _body, url) => {
+        const fromTest = await override?.(method, path, url);
+        if (fromTest) return fromTest;
+        const group = url.searchParams.get("group");
+        const after = url.searchParams.get("after");
+        if (path === `${PROJECT}/tickets/lanes`) {
+          const index = after === null ? 0 : pageOf(after, laneCursor(`${group}`, ""));
+          if (Number.isNaN(index)) return [400, { error: { message: "Wrong lanes cursor" } }];
+          const more = index + 1 < lanePages.length;
+          const next_cursor = more ? laneCursor(`${group}`, index + 1) : null;
+          return [200, { group, lanes: lanePages[index], has_more: more, next_cursor }];
+        }
+        if (path === `${PROJECT}/tickets/counts`) {
+          const count = (value: string, id: string) =>
+            capped.includes(`${value}|${id}`)
+              ? { id, count: 100, more: true }
+              : { id, count: (cells[`${value}|${id}`] ?? []).flat().length, more: false };
+          const values = url.searchParams.getAll("value");
+          const lanes = values.map((value) => ({
+            value,
+            stages: (stages?.map((stage) => stage.id) ?? STAGE_IDS).map((id) => count(value, id)),
+          }));
+          return [200, { group, lanes }];
+        }
+        if (path !== `${PROJECT}/tickets` || !url.searchParams.has("owner")) return undefined;
+        const cell = `${url.searchParams.get("owner")}|${url.searchParams.get("stage_id")}`;
+        const pages = cells[cell] ?? [[]];
+        // Like the server, a cursor from another cell is refused.
+        const index = after === null ? 0 : pageOf(after, cellCursor("owner", cell, ""));
+        if (Number.isNaN(index)) return [400, { error: { message: "Wrong cell cursor" } }];
+        const next_cursor = index + 1 < pages.length ? cellCursor("owner", cell, index + 1) : null;
+        return [200, { object: "list", data: pages[index], next_cursor }];
+      },
+    });
+  }
+
+  async function chooseGroup(current: string, option: string) {
+    fireEvent.keyDown(await screen.findByRole("button", { name: current }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: option }));
+  }
+
+  async function laneCell(lane: string, stage = "Open") {
+    const section = await screen.findByRole("region", { name: `${lane} lane` });
+    return within(section).findByRole("group", { name: stage });
+  }
+
+  function laneLabels() {
+    return screen
+      .getAllByTestId("factory-group-lane")
+      .map((lane) => lane.getAttribute("aria-label"));
+  }
+
+  it("groups by the server's owner lanes and filters each cell by its exact owner and stage", async () => {
+    let releaseCounts = () => {};
+    const countsHeld = new Promise<void>((resolve) => {
+      releaseCounts = resolve;
+    });
+    const recorded = serveGroups({
+      lanePages: [
+        [
+          { value: "sam@example.com" },
+          { value: "pat@example.com" },
+          { value: "BuildBot" },
+          { value: "buildbot" },
+          { value: "none" },
+          { value: "", no_value: true },
+        ],
+      ],
+      cells: {
+        // None of these is on the stage columns' first page, which holds only the login ticket.
+        "sam@example.com|open": [[ticket({ id: hexId(2), title: "Polish the header" })]],
+        "none|done": [[ticket({ id: hexId(3), title: "Owner called none", stage_id: "done" })]],
+        "|open": [[ticket({ id: hexId(4), title: "Filed for no one" })]],
+        "pat@example.com|open": [[ticket()]],
+        // Owner ids compare exactly, so ids differing only in case keep their own lanes.
+        "BuildBot|open": [[ticket({ id: hexId(8), title: "Upper-case owner" })]],
+        "buildbot|open": [[ticket({ id: hexId(9), title: "Lower-case owner" })]],
+      },
+      capped: ["pat@example.com|open"],
+      level: LEVEL_MANAGE,
+      override: async (_method, path) => {
+        if (path.endsWith("/tickets/counts")) await countsHeld;
+        return undefined;
+      },
+    });
+    renderHome(true);
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      key: "ArrowDown",
+    });
+    const options = await screen.findAllByRole("menuitemradio");
+    expect(options.map((option) => option.textContent)).toEqual(["None", "Owner"]);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Owner" }));
+
+    // Cells wait for their lane's counts: none is requested while the counts are outstanding.
+    await waitFor(() =>
+      expect(recorded.some(({ path }) => path.includes("/tickets/counts"))).toBe(true),
+    );
+    expect(await screen.findAllByLabelText("Loading Open")).toHaveLength(6);
+    expect(recorded.filter(({ path }) => path.includes("owner="))).toEqual([]);
+    releaseCounts();
+
+    expect(
+      await within(await laneCell("sam@example.com")).findByRole("link", {
+        name: /Polish the header/,
+      }),
+    ).toBeInTheDocument();
+    expect(laneLabels()).toEqual([
+      "buildbot lane",
+      "BuildBot lane",
+      "none lane",
+      "pat@example.com lane",
+      "sam@example.com lane",
+      "No owner lane",
+    ]);
+    const upper = await laneCell("BuildBot");
+    await within(upper).findByRole("link", { name: /Upper-case owner/ });
+    expect(within(upper).queryByRole("link", { name: /Lower-case owner/ })).toBeNull();
+    await within(await laneCell("buildbot")).findByRole("link", { name: /Lower-case owner/ });
+    await within(await laneCell("none", "Done")).findByRole("link", { name: /Owner called none/ });
+    await within(await laneCell("No owner")).findByRole("link", { name: /Filed for no one/ });
+    expect(await within(await laneCell("pat@example.com")).findByText("100+")).toBeInTheDocument();
+    await within(await laneCell("pat@example.com")).findByRole("link", {
+      name: /Fix the login redirect/,
+    });
+    // A cell the counts show empty says so without a request.
+    expect(
+      within(await laneCell("sam@example.com", "Done")).getByText("No tickets"),
+    ).toBeInTheDocument();
+    const pat = screen.getByRole("region", { name: "pat@example.com lane" });
+    expect(within(pat).getByRole("button", { name: /pat@example\.com/ })).toHaveTextContent("100+");
+    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    // The grouped board keeps the stage columns' toolbar.
+    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+
+    const paths = recorded.map(({ path }) => path);
+    expect(paths).toContain(`${PROJECT}/tickets/lanes?group=owner`);
+    expect(paths.filter((path) => path.includes("/tickets/counts"))).toEqual([
+      countsPath(["buildbot", "BuildBot", "none", "pat@example.com", "sam@example.com", ""]),
+    ]);
+    expect(paths.filter((path) => path.includes("owner=")).toSorted()).toEqual(
+      [
+        cellPath("done", "owner", "none"),
+        cellPath("open", "owner", ""),
+        cellPath("open", "owner", "BuildBot"),
+        cellPath("open", "owner", "buildbot"),
+        cellPath("open", "owner", "pat@example.com"),
+        cellPath("open", "owner", "sam@example.com"),
+      ].toSorted(),
+    );
+  });
+
+  it("marks grouped cards in a cancelled end stage as the stage columns do", async () => {
+    serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: {
+        "pat@example.com|cancelled": [[ticket({ title: "Dropped ticket", stage_id: "cancelled" })]],
+      },
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+    });
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const card = await within(await laneCell("pat@example.com", "Cancelled")).findByRole("link", {
+      name: /Dropped ticket/,
+    });
+    expect(card).toHaveAttribute("data-cancelled");
+  });
+
+  it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }, { value: "sam@example.com" }]],
+      cells: {
+        "pat@example.com|cancelled": [[ticket({ title: "Dropped ticket", stage_id: "cancelled" })]],
+      },
+      capped: ["pat@example.com|merged"],
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+      override: (_method, path) =>
+        path === `${PROJECT}/tickets/summary`
+          ? [
+              200,
+              {
+                stages: [
+                  { id: "open", count: 0, more: false },
+                  { id: "merged", count: 100, more: true },
+                  { id: "cancelled", count: 1, more: false },
+                ],
+              },
+            ]
+          : undefined,
+    });
+    const endCellReads = () =>
+      recorded.filter(
+        (request) =>
+          request.path.includes("owner=") && /stage_id=(merged|cancelled)/.test(request.path),
+      ).length;
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const open = await screen.findByRole("button", { name: "Finished: 100+ Merged, 1 Cancelled" });
+    expect(open).toHaveTextContent("101+");
+    const pat = await screen.findByRole("region", { name: "pat@example.com lane" });
+    expect(
+      await within(pat).findByRole("group", { name: "Finished: 100+ Merged, 1 Cancelled" }),
+    ).toHaveTextContent("101+");
+    // Each lane sums its own counts, not the board's.
+    const sam = screen.getByRole("region", { name: "sam@example.com lane" });
+    expect(
+      await within(sam).findByRole("group", { name: "Finished: 0 Merged, 0 Cancelled" }),
+    ).toHaveTextContent("0");
+    expect(within(pat).queryByRole("group", { name: "Merged" })).toBeNull();
+    expect(endCellReads()).toBe(0);
+    // Opening Finished mounts the end cells, and focus moves to the one control that folds it.
+    fireEvent.click(open);
+    const cancelled = await laneCell("pat@example.com", "Cancelled");
+    expect(await within(cancelled).findByRole("link", { name: /Dropped ticket/ })).toBeVisible();
+    const fold = screen.getAllByRole("button", { name: "Fold finished stages" });
+    expect(fold).toHaveLength(1);
+    await waitFor(() => expect(fold[0]).toHaveFocus());
+    const readsOpen = endCellReads();
+    expect(readsOpen).toBeGreaterThan(0);
+    // Folding again unmounts them, reads nothing more, and gives focus back to Finished.
+    fireEvent.click(fold[0]);
+    const reopen = await screen.findByRole("button", { name: /^Finished: / });
+    await waitFor(() => expect(reopen).toHaveFocus());
+    expect(within(pat).queryByRole("group", { name: "Cancelled" })).toBeNull();
+    expect(endCellReads()).toBe(readsOpen);
+    // The stage columns keep the same choice: Finished opened here stays open there.
+    fireEvent.click(reopen);
+    await chooseGroup("Group: Owner", "None");
+    expect(await screen.findByRole("region", { name: "Merged" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Cancelled" })).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-lane-finished")).toBeNull();
+  });
+
+  it("shows search results instead of a selected grouping", async () => {
+    serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket()]] },
+      level: LEVEL_MANAGE,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [
+              200,
+              {
+                data: [
+                  {
+                    ...ticket(),
+                    match: { field: "description", snippet: "The login redirect is broken" },
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    expect(await screen.findByTestId("factory-ticket-groups")).toBeInTheDocument();
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
+
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    expect(await screen.findByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "pat@example.com lane" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Ticket search results" })).toBeNull();
+  });
+
+  it("pages each cell on its own and starts every cell again when the grouping changes", async () => {
+    let nextPageDown = true;
+    const patNext = cellCursor("owner", "pat@example.com|open", 1);
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }, { value: "sam@example.com" }]],
+      cells: {
+        "pat@example.com|open": [
+          [ticket({ title: "Pat's first" })],
+          [ticket({ id: hexId(5), title: "Pat's second" })],
+        ],
+        "sam@example.com|open": [
+          [ticket({ id: hexId(6), title: "Sam's first" })],
+          [ticket({ id: hexId(7), title: "Sam's second" })],
+        ],
+        // A page can come back empty while the cell has more.
+        "sam@example.com|done": [
+          [],
+          [ticket({ id: hexId(10), title: "Sam's finished", stage_id: "done" })],
+        ],
+      },
+      override: (_method, path, url) =>
+        nextPageDown && path.endsWith("/tickets") && url.searchParams.get("after") === patNext
+          ? [500, { error: { message: "Temporarily unavailable" } }]
+          : undefined,
+    });
+    // Retries on, as in the app, without delay here.
+    const client = renderHome(true, undefined, {
+      client: new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } }),
+    });
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const pat = await laneCell("pat@example.com");
+    const first = await within(pat).findByRole("link", { name: /Pat's first/ });
+    // A failed next page keeps the cell's cards, and Try again resumes from the same cursor.
+    fireEvent.click(within(pat).getByRole("button", { name: "Load more" }));
+    expect(await within(pat).findByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+    expect(within(pat).getByRole("link", { name: /Pat's first/ })).toBe(first);
+    // The failed page was retried automatically before the error showed.
+    const failedPage = cellPath("open", "owner", "pat@example.com", patNext);
+    expect(recorded.filter(({ path }) => path === failedPage)).toHaveLength(4);
+    nextPageDown = false;
+    fireEvent.click(within(pat).getByRole("button", { name: "Try again" }));
+    expect(await within(pat).findByRole("link", { name: /Pat's second/ })).toBeInTheDocument();
+    expect(within(pat).getAllByTestId("factory-ticket-card")).toHaveLength(2);
+    expect(within(pat).queryByRole("alert")).toBeNull();
+    expect(within(pat).queryByRole("button", { name: "Load more" })).toBeNull();
+    const sam = await laneCell("sam@example.com");
+    expect(within(sam).getByRole("link", { name: /Sam's first/ })).toBeInTheDocument();
+    expect(within(sam).queryByRole("link", { name: /Sam's second/ })).toBeNull();
+    expect(within(sam).getByRole("button", { name: "Load more" })).toBeInTheDocument();
+    const paths = () => recorded.map(({ path }) => path);
+    const samOpenPaged = () =>
+      paths().filter((path) => {
+        const url = new URL(path, "http://localhost");
+        const cell = url.searchParams.get("owner") === "sam@example.com";
+        return cell && url.searchParams.get("stage_id") === "open" && url.searchParams.has("after");
+      });
+    expect(samOpenPaged()).toEqual([]);
+    // The other cell pages with its own cursor; reusing Pat's would be refused.
+    fireEvent.click(within(sam).getByRole("button", { name: "Load more" }));
+    expect(await within(sam).findByRole("link", { name: /Sam's second/ })).toBeInTheDocument();
+    expect(samOpenPaged()).toEqual([
+      cellPath("open", "owner", "sam@example.com", cellCursor("owner", "sam@example.com|open", 1)),
+    ]);
+    const samDone = await laneCell("sam@example.com", "Done");
+    expect(within(samDone).getByText("No tickets yet")).toBeInTheDocument();
+    fireEvent.click(within(samDone).getByRole("button", { name: "Load more" }));
+    expect(
+      await within(samDone).findByRole("link", { name: /Sam's finished/ }),
+    ).toBeInTheDocument();
+    expect(within(samDone).queryByText("No tickets yet")).toBeNull();
+
+    await chooseGroup("Group: Owner", "None");
+    await screen.findByTestId("factory-ticket-board");
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const again = await laneCell("pat@example.com");
+    await within(again).findByRole("link", { name: /Pat's first/ });
+    expect(within(again).queryByRole("link", { name: /Pat's second/ })).toBeNull();
+    const firstPage = cellPath("open", "owner", "pat@example.com");
+    expect(paths().filter((path) => path === firstPage)).toHaveLength(2);
+  });
+
+  it("opens the first eight lanes and loads a later lane's counts and cells when opened", async () => {
+    const owners: TicketGroupLane[] = Array.from({ length: 10 }, (_, index) => ({
+      value: `owner${String(index + 1).padStart(2, "0")}@example.com`,
+    }));
+    // A value that names an Object property still starts collapsed past the eighth lane.
+    owners[9] = { value: "constructor" };
+    const ninthOwner = owners[8].value;
+    const recorded = serveGroups({
+      // The second page repeats the ninth lane, as a refetch over shifted pages can.
+      lanePages: [owners.slice(0, 9), [owners[8], owners[9], { value: "", no_value: true }]],
+      cells: {
+        [`${ninthOwner}|open`]: [[ticket({ id: hexId(20), title: "Ninth owner's ticket" })]],
+      },
+    });
+    const client = renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const ninth = await screen.findByRole("region", { name: `${ninthOwner} lane` });
+    expect(laneLabels()).toEqual(owners.slice(0, 9).map((owner) => `${owner.value} lane`));
+    for (const owner of owners.slice(0, 8)) {
+      const lane = screen.getByRole("region", { name: `${owner.value} lane` });
+      expect(within(lane).getByRole("button", { name: /owner/ })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+    }
+    const toggle = within(ninth).getByRole("button", { name: /owner09/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(ninth).queryByRole("group", { name: "Open" })).toBeNull();
+    const paths = () => recorded.map(({ path }) => path);
+    const counted = () => paths().filter((path) => path.includes("/tickets/counts"));
+    const firstEight = owners.slice(0, 8).map((owner) => owner.value);
+    await waitFor(() => expect(counted()).toEqual([countsPath(firstEight)]));
+    const ninthCells = () =>
+      paths().filter(
+        (path) => new URL(path, "http://localhost").searchParams.get("owner") === ninthOwner,
+      );
+    expect(ninthCells()).toEqual([]);
+
+    // Closing one of the first lanes takes it out of the shared count, refreshes included.
+    const firstLane = screen.getByRole("region", { name: `${owners[0].value} lane` });
+    fireEvent.click(within(firstLane).getByRole("button", { name: /owner01/ }));
+    const lastSeven = countsPath(firstEight.slice(1));
+    await waitFor(() => expect(counted()).toContain(lastSeven));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(counted().filter((path) => path === lastSeven)).toHaveLength(2);
+    expect(counted().filter((path) => path.includes("owner01"))).toHaveLength(1);
+
+    fireEvent.click(toggle);
+    await within(await laneCell(ninthOwner)).findByRole("link", { name: /Ninth owner's ticket/ });
+    expect(counted()).toContain(countsPath([ninthOwner]));
+    await waitFor(() => expect(toggle).toHaveTextContent(`${ninthOwner}1`));
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
+    await screen.findByRole("region", { name: "No owner lane" });
+    expect(laneLabels()).toEqual([
+      ...owners.slice(0, 9).map((owner) => `${owner.value} lane`),
+      "constructor lane",
+      "No owner lane",
+    ]);
+    expect(paths()).toContain(
+      `${PROJECT}/tickets/lanes?${new URLSearchParams({ group: "owner", after: laneCursor("owner", 1) })}`,
+    );
+    for (const name of ["constructor", "No owner"]) {
+      const lane = screen.getByRole("region", { name: `${name} lane` });
+      expect(within(lane).getByRole("button", { name: new RegExp(name) })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("button", { name: "Load more lanes" })).toBeNull();
+    expect(paths().filter((path) => path.includes("constructor"))).toEqual([]);
+  });
+
+  it("keeps each lane open or collapsed, and its tickets shown, when a refresh adds a lane", async () => {
+    const owners: TicketGroupLane[] = Array.from({ length: 9 }, (_, index) => ({
+      value: `owner${index + 1}@example.com`,
+    }));
+    const lanePages = [owners];
+    let answerOwnCounts = () => {};
+    const recorded = serveGroups({
+      lanePages,
+      cells: {
+        "owner8@example.com|open": [[ticket({ id: hexId(16), title: "Owner 8's ticket" })]],
+      },
+      override: (_method, path, url) =>
+        path.endsWith("/tickets/counts") &&
+        url.searchParams.getAll("value").join() === "owner8@example.com"
+          ? new Promise<undefined>((resolve) => {
+              answerOwnCounts = () => resolve(undefined);
+            })
+          : undefined,
+    });
+    const client = renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "owner9@example.com lane" });
+    const eighthCard = () =>
+      screen
+        .getByRole("region", { name: "owner8@example.com lane" })
+        .querySelector('[data-testid="factory-ticket-card"]');
+    await waitFor(() => expect(eighthCard()).not.toBeNull());
+    const expanded = (owner: string) =>
+      within(screen.getByRole("region", { name: `${owner}@example.com lane` }))
+        .getByRole("button", { name: new RegExp(owner) })
+        .getAttribute("aria-expanded");
+    expect([expanded("owner8"), expanded("owner9")]).toEqual(["true", "false"]);
+
+    // A new owner sorts first, so the eighth lane moves to ninth place.
+    lanePages[0] = [{ value: "owner0@example.com" }, ...owners];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    await screen.findByRole("region", { name: "owner0@example.com lane" });
+    expect([expanded("owner0"), expanded("owner8"), expanded("owner9")]).toEqual([
+      "true",
+      "true",
+      "false",
+    ]);
+    // The shared request still takes at most eight lanes; the one past it counts itself.
+    await waitFor(() =>
+      expect(recorded.map(({ path }) => path)).toContain(countsPath(["owner8@example.com"])),
+    );
+    // While that count is out, the lane keeps the tickets it already shows.
+    const eighth = within(await laneCell("owner8@example.com"));
+    expect(eighth.getByRole("link", { name: /Owner 8's ticket/ })).toBeInTheDocument();
+    expect(eighth.queryByLabelText("Loading Open")).toBeNull();
+    answerOwnCounts();
+    const heading = within(screen.getByRole("region", { name: "owner8@example.com lane" }));
+    await waitFor(() =>
+      expect(heading.getByRole("button", { name: /owner8/ })).toHaveTextContent(
+        "owner8@example.com1",
+      ),
+    );
+    expect(eighth.getByRole("link", { name: /Owner 8's ticket/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    { filters: false, reported: "false" },
+    { filters: null, reported: "omitted" },
+  ])(
+    "offers no grouping on a server without ticket filters (ticket_filters $reported)",
+    async ({ filters }) => {
+      const recorded = serveGroups({ lanePages: [[]], filters: () => filters });
+      renderHome(true);
+      await screen.findByRole("link", { name: /Fix the login redirect/ });
+      expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
+      const grouped = /\/tickets\/(lanes|counts)|[?&]owner=/;
+      expect(recorded.filter(({ path }) => grouped.test(path))).toEqual([]);
+    },
+  );
+
+  it.each(["lanes", "counts", "cell"] as const)(
+    "drops Owner and returns to the stage columns when a %s request refuses it",
+    async (refused) => {
+      let exact = ["owner"];
+      const refuses = (path: string, url: URL) =>
+        ({
+          lanes: path.endsWith("/tickets/lanes"),
+          counts: path.endsWith("/tickets/counts"),
+          cell: path.endsWith("/tickets") && url.searchParams.has("owner"),
+        })[refused];
+      const message = "Filtering by owner isn't available on this database yet";
+      const recorded = serveGroups({
+        lanePages: [[{ value: "pat@example.com" }]],
+        cells: { "pat@example.com|open": [[ticket({ title: "Pat's ticket" })]] },
+        groups: () => exact,
+        override: (_method, path, url) =>
+          !exact.includes("owner") && refuses(path, url)
+            ? [409, { error: { code: "conflict", message } }]
+            : undefined,
+      });
+      // Retries on, as in the app: a refusal must not be retried before falling back.
+      const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+      renderHome(true, undefined, { client });
+      await screen.findByRole("link", { name: /Fix the login redirect/ });
+      // The server stops comparing owners exactly while the board's settings still list Owner.
+      exact = [];
+      await chooseGroup("Group tickets into lanes", "Owner");
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+      const refusals = recorded.filter(({ path }) =>
+        refuses(path.split("?")[0], new URL(path, "http://localhost")),
+      );
+      expect(refusals).toHaveLength(1);
+      const lane = await screen.findByRole("region", { name: "Open" });
+      expect(
+        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+      ).toBeInTheDocument();
+      // With no grouping left to offer, the Group menu goes.
+      expect(screen.queryByRole("button", { name: /Group/ })).toBeNull();
+
+      // Owner comes back on a later settings read; the board stays on its stage columns.
+      exact = ["owner"];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      });
+      fireEvent.keyDown(await screen.findByRole("button", { name: "Group tickets into lanes" }), {
+        key: "ArrowDown",
+      });
+      expect(await screen.findByRole("menuitemradio", { name: "Owner" })).toBeInTheDocument();
+      expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    },
+  );
+
+  it("keeps the chosen grouping through settings that omit the filter fields", async () => {
+    let reported = true;
+    serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket()]] },
+      filters: () => (reported ? true : null),
+      groups: () => (reported ? ["owner"] : undefined),
+    });
+    const client = renderHome(true);
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByTestId("factory-ticket-groups");
+    // An older replica answers without the fields: the grouping is hidden, not forgotten.
+    reported = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+    expect(screen.queryByRole("button", { name: /Group/ })).toBeNull();
+    reported = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    expect(await screen.findByTestId("factory-ticket-groups")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
+  });
+
+  it.each(["None", "Try again"] as const)(
+    "keeps a refused grouping and its error when the settings re-read fails, then leaves it by %s",
+    async (way) => {
+      let exact = ["owner"];
+      let settingsDown = false;
+      serveGroups({
+        lanePages: [[{ value: "pat@example.com" }]],
+        groups: () => exact,
+        override: (_method, path) => {
+          if (settingsDown && path.endsWith("/factory"))
+            return [500, { error: { message: "Down" } }];
+          return !exact.includes("owner") && path.endsWith("/tickets/lanes")
+            ? [409, { error: { code: "conflict", message: "Owner isn't available" } }]
+            : undefined;
+        },
+      });
+      renderHome(true);
+      await screen.findByRole("link", { name: /Fix the login redirect/ });
+      exact = [];
+      settingsDown = true;
+      await chooseGroup("Group tickets into lanes", "Owner");
+      // Without fresh settings the board can't tell the grouping is gone, so it keeps it with
+      // its error. None returns to the stage columns; so does Try again once the settings
+      // answer, since their list no longer has Owner.
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Couldn’t load the lanes.");
+      expect(screen.getByTestId("factory-ticket-groups")).toBeInTheDocument();
+      if (way === "None") {
+        await chooseGroup("Group: Owner", "None");
+      } else {
+        settingsDown = false;
+        fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+      }
+      expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+      expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    },
+  );
+
+  it("re-reads settings once for a burst of refusals, discarding an older read", async () => {
+    let exact = ["owner"];
+    let releaseStale = () => {};
+    let holdNextSettings = false;
+    let staleGroups: string[] | null = null;
+    let staleAnswered = false;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }, { value: "sam@example.com" }]],
+      cells: Object.fromEntries(
+        ["pat@example.com", "sam@example.com"].flatMap((owner) =>
+          STAGE_IDS.map((stage) => [`${owner}|${stage}`, [[ticket({ stage_id: stage })]]]),
+        ),
+      ),
+      groups: () => {
+        // The held read answers with the groups it saw when it was sent.
+        if (staleGroups === null) return exact;
+        const seen = staleGroups;
+        staleGroups = null;
+        staleAnswered = true;
+        return seen;
+      },
+      override: async (_method, path, url) => {
+        if (path.endsWith("/factory") && holdNextSettings) {
+          holdNextSettings = false;
+          const seen = exact;
+          await new Promise<void>((resolve) => {
+            releaseStale = resolve;
+          });
+          staleGroups = seen;
+          return undefined;
+        }
+        const ownerCell = path.endsWith("/tickets") && url.searchParams.has("owner");
+        return !exact.includes("owner") && ownerCell
+          ? [409, { error: { code: "conflict", message: "Owner isn't available" } }]
+          : undefined;
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, undefined, { client });
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const settingsReads = () => recorded.filter(({ path }) => path === `${PROJECT}/factory`).length;
+    // A settings read starts while Owner is still listed, and its answer is held.
+    holdNextSettings = true;
+    void client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    await waitFor(() => expect(settingsReads()).toBe(2));
+    exact = [];
+    // All four cells refuse Owner at once.
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+    expect(recorded.filter(({ path }) => path.includes("owner="))).toHaveLength(4);
+    expect(settingsReads()).toBe(3);
+    // The older read finishes last, still listing Owner; its answer is discarded.
+    releaseStale();
+    await waitFor(() => expect(staleAnswered).toBe(true));
+    // One more task lets the client read the held reply's body before the checks.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
+    // Had the older read won, the menu would offer Owner again.
+    expect(screen.queryByRole("button", { name: /Group/ })).toBeNull();
+  });
+
+  it("drops a grouped read that answers after the board leaves its grouping", async () => {
+    let answerLate = () => {};
+    let holdFirst = true;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket({ id: hexId(13), title: "Fresh ticket" })]] },
+      override: (_method, path, url) => {
+        const cell = url.searchParams.has("owner") && url.searchParams.get("stage_id") === "open";
+        if (!holdFirst || path !== `${PROJECT}/tickets` || !cell) return undefined;
+        holdFirst = false;
+        const late = ticket({ id: hexId(14), title: "Late ticket" });
+        return new Promise<Reply>((resolve) => {
+          answerLate = () => resolve([200, { object: "list", data: [late], next_cursor: null }]);
+        });
+      },
+    });
+    const client = renderHome(true);
+    const cellRequests = () =>
+      recorded.filter(({ path }) => path === cellPath("open", "owner", "pat@example.com"));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await waitFor(() => expect(cellRequests()).toHaveLength(1));
+    // Leave the grouping and come back while its first cell read is still out.
+    await chooseGroup("Group: Owner", "None");
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const cell = await laneCell("pat@example.com");
+    expect(await within(cell).findByRole("link", { name: /Fresh ticket/ })).toBeInTheDocument();
+    expect(cellRequests()).toHaveLength(2);
+    // The abandoned read answers only now; its ticket never shows.
+    await act(async () => {
+      answerLate();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryByRole("link", { name: /Late ticket/ })).toBeNull();
+    expect(within(cell).getAllByTestId("factory-ticket-card")).toHaveLength(1);
+  });
+
+  it("starts a reopened lane's cells from the first page while a next page is out", async () => {
+    let answerNext = () => {};
+    const patNext = cellCursor("owner", "pat@example.com|open", 1);
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: {
+        "pat@example.com|open": [
+          [ticket({ title: "Pat's first" })],
+          [ticket({ id: hexId(15), title: "Pat's second" })],
+        ],
+      },
+      override: (_method, path, url) =>
+        path === `${PROJECT}/tickets` && url.searchParams.get("after") === patNext
+          ? new Promise<undefined>((resolve) => {
+              answerNext = () => resolve(undefined);
+            })
+          : undefined,
+    });
+    renderHome(true);
+    const reads = (after?: string) =>
+      recorded.filter(({ path }) => path === cellPath("open", "owner", "pat@example.com", after));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const lane = await screen.findByRole("region", { name: "pat@example.com lane" });
+    const cell = await laneCell("pat@example.com");
+    await within(cell).findByRole("link", { name: /Pat's first/ });
+    fireEvent.click(within(cell).getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(reads(patNext)).toHaveLength(1));
+    // Close and reopen the lane while that page is still out.
+    const toggle = within(lane).getByRole("button", { name: /pat@example\.com/ });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(within(lane).queryByRole("group", { name: "Open" })).toBeNull());
+    fireEvent.click(toggle);
+    const reopened = await laneCell("pat@example.com");
+    await within(reopened).findByRole("link", { name: /Pat's first/ });
+    expect(reads()).toHaveLength(2);
+    // The abandoned next page answers now, and isn't appended.
+    await act(async () => {
+      answerNext();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(within(reopened).queryByRole("link", { name: /Pat's second/ })).toBeNull();
+    expect(within(reopened).getAllByTestId("factory-ticket-card")).toHaveLength(1);
+  });
+
+  it("keeps loaded lanes when the next lanes page fails, and retries it", async () => {
+    let lanesDown = true;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }], [{ value: "sam@example.com" }]],
+      override: (_method, path, url) =>
+        lanesDown && path.endsWith("/tickets/lanes") && url.searchParams.has("after")
+          ? [500, { error: { message: "Temporarily unavailable" } }]
+          : undefined,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, undefined, { client });
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "pat@example.com lane" });
+    fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load more lanes.");
+    expect(laneLabels()).toEqual(["pat@example.com lane"]);
+    const next = `${PROJECT}/tickets/lanes?${new URLSearchParams({ group: "owner", after: laneCursor("owner", 1) })}`;
+    expect(recorded.filter(({ path }) => path === next)).toHaveLength(4);
+    lanesDown = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("region", { name: "sam@example.com lane" })).toBeInTheDocument();
+    expect(laneLabels()).toEqual(["pat@example.com lane", "sam@example.com lane"]);
+  });
+
+  it("starts the lanes again from their first page when the grouping returns while more are out", async () => {
+    let answerNext = () => {};
+    const nextLanes = laneCursor("owner", 1);
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }], [{ value: "sam@example.com" }]],
+      override: (_method, path, url) =>
+        path.endsWith("/tickets/lanes") && url.searchParams.get("after") === nextLanes
+          ? new Promise<undefined>((resolve) => {
+              answerNext = () => resolve(undefined);
+            })
+          : undefined,
+    });
+    const client = renderHome(true);
+    const lanesRead = (after?: string) => {
+      const query = new URLSearchParams({ group: "owner", ...(after && { after }) });
+      return recorded.filter(({ path }) => path === `${PROJECT}/tickets/lanes?${query}`);
+    };
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "pat@example.com lane" });
+    fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
+    await waitFor(() => expect(lanesRead(nextLanes)).toHaveLength(1));
+    // Leave the grouping and come back while that page is still out.
+    await chooseGroup("Group: Owner", "None");
+    await screen.findByTestId("factory-ticket-board");
+    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
+    await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
+    await chooseGroup("Group tickets into lanes", "Owner");
+    await screen.findByRole("region", { name: "pat@example.com lane" });
+    expect(lanesRead()).toHaveLength(2);
+    // The abandoned page answers now, and isn't appended.
+    await act(async () => {
+      answerNext();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(laneLabels()).toEqual(["pat@example.com lane"]);
+  });
+
+  it("drops Owner when a later lane's own counts refuse it", async () => {
+    let exact = ["owner"];
+    const owners = Array.from({ length: 9 }, (_, index) => ({
+      value: `owner${index + 1}@example.com`,
+    }));
+    serveGroups({
+      lanePages: [owners],
+      groups: () => exact,
+      override: (_method, path, url) =>
+        !exact.includes("owner") &&
+        path.endsWith("/tickets/counts") &&
+        url.searchParams.getAll("value").length === 1
+          ? [409, { error: { code: "conflict", message: "Owner isn't available" } }]
+          : undefined,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, undefined, { client });
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const ninth = await screen.findByRole("region", { name: "owner9@example.com lane" });
+    exact = [];
+    fireEvent.click(within(ninth).getByRole("button", { name: /owner9/ }));
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-groups")).toBeNull());
+    expect(await screen.findByRole("region", { name: "Open" })).toBeInTheDocument();
+  });
+
+  it("shows a failed lane count with a retry and keeps the lane's tickets", async () => {
+    let countsDown = true;
+    const recorded = serveGroups({
+      lanePages: [[{ value: "pat@example.com" }]],
+      cells: { "pat@example.com|open": [[ticket()]] },
+      override: (_method, path) =>
+        countsDown && path.endsWith("/tickets/counts")
+          ? [500, { error: { message: "Temporarily unavailable" } }]
+          : undefined,
+    });
+    // Retries on, as in the app: the server error is retried, here without delay, before it shows.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: 3, retryDelay: 0 } },
+    });
+    renderHome(true, undefined, { client });
+    await chooseGroup("Group tickets into lanes", "Owner");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn’t load the lane counts.");
+    const cell = await laneCell("pat@example.com");
+    expect(
+      await within(cell).findByRole("link", { name: /Fix the login redirect/ }),
+    ).toBeInTheDocument();
+    // The counts were retried automatically before the error showed.
+    expect(recorded.filter(({ path }) => path.includes("/tickets/counts"))).toHaveLength(4);
+    countsDown = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const pat = screen.getByRole("region", { name: "pat@example.com lane" });
+    await waitFor(() =>
+      expect(within(pat).getByRole("button", { name: /pat@example\.com/ })).toHaveTextContent(
+        "pat@example.com1",
+      ),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    // A later refresh whose counts fail keeps the lane's tickets.
+    countsDown = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load the lane counts.");
+    expect(
+      within(await laneCell("pat@example.com")).getByRole("link", {
+        name: /Fix the login redirect/,
+      }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Factory board retained state", () => {
+  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+    });
+    renderHome(true);
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(factoryRequests(recorded)).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
+  });
+
+  it("keeps ticket cards readable when read markers fail", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) => (path.endsWith("/read-state") ? [500, {}] : undefined),
+    });
+    renderHome(true);
+    expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+  });
+
+  it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
+    let nextPageUnavailable = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        if (url.searchParams.get("stage_id") !== "open") return undefined;
+        const more = url.searchParams.has("after");
+        const id = more ? NEW_TICKET_ID : TICKET_ID;
+        if (path.endsWith("/tickets") && more && nextPageUnavailable) return [500, {}];
+        if (path.endsWith("/tickets"))
+          return [
+            200,
+            {
+              data: [ticket({ id, title: more ? "Second card" : "First card" })],
+              next_cursor: more ? null : "lane-next",
+            },
+          ];
+        if (path.endsWith("/read-state"))
+          return [
+            200,
+            { data: [{ ticket_id: id, unread: more }], next_cursor: more ? null : "lane-next" },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const first = await within(lane).findByRole("link", { name: /First card/ });
+    expect(first).not.toHaveTextContent("Unread");
+    fireEvent.click(within(lane).getByRole("button", { name: "Load more" }));
+    expect(await within(lane).findByRole("alert")).toHaveTextContent("Couldn’t load more tickets.");
+    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+    nextPageUnavailable = false;
+    fireEvent.click(within(lane).getByRole("button", { name: "Try again" }));
+    expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
+      "Unread",
+    );
+    expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
+    expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
+    expect(
+      recorded.filter(
+        ({ path }) =>
+          path === `/v1/projects/${PROJECT_ID}/tickets?stage_id=open&after=lane-next&limit=50`,
+      ),
+    ).toHaveLength(2);
+    for (const resource of ["tickets", "read-state"])
+      expect(recorded.map(({ path }) => path)).toContain(
+        `/v1/projects/${PROJECT_ID}/${resource}?stage_id=open&after=lane-next&limit=50`,
+      );
+  });
+
+  it("keeps loaded cards on a failed lane refresh", async () => {
+    let unavailable = false;
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        unavailable && path.endsWith("/tickets") ? [500, {}] : undefined,
+    });
+    const client = renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    unavailable = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    });
+    expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBe(card);
+  });
+
+  it("ignores stale session-panel state on the Factory board and contains the composer in its board", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?session=old-session&ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    act(() => useProjectComposerStore.getState().setOpen(true));
+    const composer = screen.getByTestId("project-floating-composer");
+    expect(composer.parentElement?.parentElement).toContainElement(
+      screen.getByTestId("factory-ticket-board"),
+    );
+    expect(composer.parentElement?.parentElement).not.toContainElement(panel);
+    const lane = screen.getByTestId("factory-lane-open");
+    expect(lane.lastElementChild).toHaveStyle({ paddingBottom: "10rem" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=old-session");
+    expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  });
+
+  it("opens a role's chat in the ticket's place, and Escape or Close returns to the ticket and its draft", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        path.endsWith("/read-state")
+          ? [
+              200,
+              {
+                object: "list",
+                data: [
+                  {
+                    ticket_id: TICKET_ID,
+                    last_position: 1,
+                    seen_position: 0,
+                    unread: true,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : serveLead(method, path),
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+    expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: /Fix the login redirect/ })).not.toHaveTextContent(
+        "Unread",
+      ),
+    );
+    fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
+      target: { value: "Half-typed" },
+    });
+    const openChat = async () => {
+      fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+      expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}&chat=lead-1`);
+      expect(panel).not.toBeVisible();
+    };
+    await openChat();
+    // Escape closes the chat even from its composer, as the sessions board's panel does.
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Escape" });
+    expect(screen.queryByTestId("project-session-panel")).toBeNull();
+    expect(panel).toBeVisible();
+    expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue("Half-typed");
+    const restoredDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+    expect(restoredDivider).not.toBe(initialDivider);
+    expect(restoredDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
+    await waitFor(() =>
+      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+    );
+    await openChat();
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    expect(panel).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
+    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+    await waitFor(() =>
+      expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+    );
+    // Filing a ticket from an open chat opens the new ticket, not the old chat over it.
+    await openChat();
+    fireEvent.click(screen.getByRole("button", { name: /New ticket/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Follow-up" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${NEW_TICKET_ID}`),
+    );
+    expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
+  });
+
+  it("focuses the ticket when the closed chat has no card to return to", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=unlinked-1`);
+    expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("unlinked-1");
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    await waitFor(() => expect(screen.getByTestId("factory-ticket-panel")).toHaveFocus());
+  });
+
+  it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const originalFile = {
+      id: "original-file",
+      filename: "notes.txt",
+      title: "Original attachment",
+      description: "",
+      kind: "artifact",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: "lead-1",
+      url: `/v1/projects/${PROJECT_ID}/files/original-file/content`,
+    };
+    const originalAttachment = {
+      event_id: "original-output",
+      position: 1,
+      output: { type: "file", file_id: originalFile.id, title: originalFile.title },
+      file: originalFile,
+    };
+    let attachmentsChanged = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path === `${ticketPath}/attachments`)
+          return [
+            200,
+            {
+              object: "list",
+              next_cursor: null,
+              data: attachmentsChanged
+                ? [
+                    { ...originalAttachment, file: null },
+                    {
+                      ...originalAttachment,
+                      event_id: "new-output",
+                      position: 2,
+                      output: { type: "file", file_id: "added-file" },
+                      file: {
+                        ...originalFile,
+                        id: "added-file",
+                        title: "Added during chat",
+                        url: `/v1/projects/${PROJECT_ID}/files/added-file/content`,
+                      },
+                    },
+                  ]
+                : [originalAttachment],
+            },
+          ];
+        if (path === `${ticketPath}/pull-requests`) {
+          const linked = [{ url: "https://github.com/example/repo/pull/7" }];
+          return [200, { object: "list", data: linked, next_cursor: null }];
+        }
+        if (path === `${ticketPath}/pull-requests/status`)
+          return [200, { object: "list", data: [] }];
+        return undefined;
+      },
+    });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`);
+    expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
+    expect(await screen.findByTestId("factory-ticket-panel")).not.toBeVisible();
+    // The hidden ticket has rendered, so its activity would have been read by now.
+    expect(
+      await within(screen.getByTestId("factory-ticket-panel")).findByText(
+        "It loops after sign-in.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      await within(screen.getByTestId("factory-ticket-panel")).findByText("Original attachment"),
+    ).toBeInTheDocument();
+    const attachmentReads = () =>
+      recorded.filter((request) => request.path.split("?")[0] === `${ticketPath}/attachments`)
+        .length;
+    const attachmentReadsUnderChat = attachmentReads();
+    const activity = () =>
+      recorded.filter(
+        (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
+      );
+    expect(activity()).toEqual([]);
+    const ticketReads = () =>
+      recorded.filter(
+        (request) =>
+          request.method === "GET" &&
+          request.path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+      ).length;
+    const pullRequestReads = () =>
+      recorded.filter((request) => request.path.endsWith(`/${TICKET_ID}/pull-requests`)).length;
+    const statusReads = () =>
+      recorded.filter((request) => request.path.endsWith("/pull-requests/status")).length;
+    const readsUnderChat = ticketReads();
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(0));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(0));
+    const pullRequestReadsUnderChat = pullRequestReads();
+    const statusReadsUnderChat = statusReads();
+    attachmentsChanged = true;
+    fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+    );
+    // Closing the chat reads the ticket again, as a removal during it wasn't watched, the
+    // pull requests the chat's work may have linked, and what GitHub now shows of them.
+    expect(ticketReads()).toBeGreaterThan(readsUnderChat);
+    await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(statusReadsUnderChat));
+    expect(await screen.findByRole("button", { name: /Added during chat/ })).toBeInTheDocument();
+    expect(screen.getByText(/Original attachment — File no longer available/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Original attachment/ })).toBeNull();
+    expect(attachmentReads()).toBeGreaterThan(attachmentReadsUnderChat);
+  });
+
+  it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveLead });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    fireEvent.keyDown(draft, { key: "Escape" });
+    expect(draft).toHaveValue("Keep this draft");
+    expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
+    // Open role suggestions take the Escape themselves.
+    fireEvent.change(draft, { target: { value: "Keep this draft for @le" } });
+    expect(await within(panel).findByRole("listbox", { name: "Roles to mention" })).toBeVisible();
+    fireEvent.keyDown(draft, { key: "Escape" });
+    expect(within(panel).queryByRole("listbox")).toBeNull();
+    expect(draft).toHaveValue("Keep this draft for @le");
+    expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  });
+});
+
+/**
+ * A project the caller manages whose board has *stages*, with *counts* tickets by stage and
+ * the ticket listed in *ticketStage*. Opening the ticket reads *opened*, which stage moves
+ * update; a move back to Open clears its finish, as the server does.
+ */
+function serveStages({
+  stages,
+  ticketStage,
+  counts,
+  opened = { stage_id: ticketStage },
+  searchResults = [],
+}: {
+  stages: { id: string; name: string; is_complete: boolean; outcome: string | null }[];
+  ticketStage: string;
+  counts: Record<string, number>;
+  opened?: Record<string, unknown>;
+  searchResults?: unknown[];
+}) {
+  const project = `/v1/projects/${PROJECT_ID}`;
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  return serve({
+    owned: true,
+    level: LEVEL_MANAGE,
+    override: (method, path, body, url) => {
+      const stage = url.searchParams.get("stage_id");
+      if (path === `${project}/factory`) {
+        return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
+      }
+      if (path === `${project}/tickets/summary`) {
+        const summary = stages.map(({ id }) => ({ id, count: counts[id] ?? 0, more: false }));
+        return [200, { stages: summary }];
+      }
+      if (path === `${project}/tickets` && method === "GET") {
+        return [200, list(stage === ticketStage ? [ticket({ stage_id: ticketStage })] : [])];
+      }
+      if (path === `${project}/read-state`) return [200, list([])];
+      if (path === `${project}/tickets/search`) return [200, list(searchResults)];
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "PATCH") {
+        const move = body as { stage_id?: string };
+        Object.assign(opened, move, move.stage_id === "open" && { completed_at: null });
+        return [200, ticket(opened)];
+      }
+      if (path === `${project}/tickets/${TICKET_ID}` && method === "GET") {
+        return [200, ticket(opened)];
+      }
+      return undefined;
+    },
+  });
+}
+
+describe("Factory end stages", () => {
+  // Merged and Cancelled end stages; the opened ticket is in Cancelled unless *opened* says otherwise.
+  const serveEndStages = (opened: Record<string, unknown> = { stage_id: "cancelled" }) =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "cancelled", name: "Cancelled", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "cancelled",
+      counts: { open: 0, merged: 2, cancelled: 1 },
+      opened,
+    });
+
+  it("folds several end stages into one Finished strip that opens and folds them together", async () => {
+    const recorded = serveEndStages();
+    renderHome(true);
+    const strip = await screen.findByRole("button", { name: "Finished: 2 Merged, 1 Cancelled" });
+    await waitFor(() => expect(strip).toHaveTextContent("3"));
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    // Folded lanes read no tickets.
+    const endLaneReads = () =>
+      recorded.filter((request) => /stage_id=(merged|cancelled)/.test(request.path));
+    expect(endLaneReads()).toEqual([]);
+
+    fireEvent.click(strip);
+    const cancelled = await screen.findByRole("region", { name: "Cancelled" });
+    const card = await within(cancelled).findByRole("link", { name: /Fix the login redirect/ });
+    expect(card).toHaveAttribute("data-cancelled");
+    expect(card).toHaveTextContent("Cancelled");
+    const merged = screen.getByRole("region", { name: "Merged" });
+    // One control folds the group, and focus moves to it from the strip it replaced.
+    const fold = within(merged).getByRole("button", { name: "Fold finished stages" });
+    expect(screen.getAllByRole("button", { name: "Fold finished stages" })).toEqual([fold]);
+    await waitFor(() => expect(fold).toHaveFocus());
+    fireEvent.click(fold);
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Cancelled" })).toBeNull();
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Finished:/ })).toHaveFocus());
+  });
+
+  it("replaces folded end lanes with the search results list", async () => {
+    serveEndStages();
+    renderHome(true);
+    await screen.findByRole("button", { name: /^Finished:/ });
+    act(() => useProjectBoardSearchStore.setState({ query: "login" }));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Cancelled" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Finished:/ })).toBeNull();
+  });
+
+  // The row follows completed_at, not the stage: an end-stage ticket can have no finish.
+  it.each([
+    { finish: "a recorded finish", hoursAgo: 3, shown: "3h" },
+    {
+      finish: "a null finish, as when filed straight into an end stage",
+      hoursAgo: null,
+      shown: null,
+    },
+    { finish: "no field, as from an older server", hoursAgo: undefined, shown: null },
+  ])(
+    "shows a cancelled ticket's Finished row only for a recorded finish: $finish",
+    async ({ hoursAgo, shown }) => {
+      const completed_at =
+        typeof hoursAgo === "number" ? Math.floor(Date.now() / 1000) - hoursAgo * 3600 : hoursAgo;
+      serveEndStages({ stage_id: "cancelled", completed_at });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByRole("combobox", { name: "Stage" });
+      const finished = within(panel).queryByTestId("factory-ticket-finished");
+      if (shown === null) {
+        expect(finished).toBeNull();
+      } else {
+        expect(finished).toHaveTextContent(shown);
+        expect(finished?.previousElementSibling).toHaveTextContent("Finished");
+      }
+    },
+  );
+
+  it("lists end stages under Finish as and reopens a cancelled ticket", async () => {
+    const recorded = serveEndStages({
+      stage_id: "cancelled",
+      completed_at: Math.floor(Date.now() / 1000) - 3600,
+    });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const stage = await within(panel).findByRole("combobox", { name: "Stage" });
+    fireEvent.keyDown(stage, { key: "ArrowDown" });
+    const finish = await screen.findByRole("group", { name: "Finish as" });
+    expect(
+      within(finish)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Merged", "Cancelled"]);
+    fireEvent.keyDown(await screen.findByRole("listbox"), { key: "Escape" });
+
+    const reopen = within(panel).getByRole("button", { name: /Reopen/ });
+    expect(reopen).toHaveAttribute("title", "Move back to Open");
+    expect(within(panel).getByTestId("factory-ticket-finished")).toHaveTextContent("1h");
+    fireEvent.click(reopen);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "open" },
+      }),
+    );
+    // The refetched ticket has no finish, so the row goes.
+    await waitFor(() => expect(within(panel).queryByTestId("factory-ticket-finished")).toBeNull());
+  });
+});
+
+describe("Factory board controls", () => {
+  afterEach(() => {
+    viewport.phone = false;
+    localStorage.clear();
+  });
+
+  /** Lays out the lanes side by side, so a drag can land on one, with *more* lanes' boxes. */
+  function layOutLanes(more: Record<string, [number, number, number, number]> = {}) {
+    const boxes: Record<string, [number, number, number, number]> = {
+      "factory-lane-open": [0, 0, 200, 600],
+      "factory-lane-done": [300, 0, 200, 600],
+      "factory-ticket-card": [10, 60, 180, 60],
+      ...more,
+    };
+    const labeled = Object.keys(boxes)
+      .map((id) => `[data-testid="${id}"]`)
+      .join(",");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // An element without a box of its own, such as the drag overlay, takes its content's.
+      const own = this.dataset.testid ?? this.querySelector<HTMLElement>(labeled)?.dataset.testid;
+      const [x, y, width, height] = boxes[own ?? ""] ?? [0, 0, 0, 0];
+      return {
+        x,
+        y,
+        left: x,
+        top: y,
+        width,
+        height,
+        right: x + width,
+        bottom: y + height,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+
+  // Each step renders before the next, as a real drag does, so the drop target is known.
+  async function dragCardToDone(card: HTMLElement) {
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+  }
+
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let that pass between tests.
+  function dragSettled() {
+    return act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 60);
+      });
+    });
+  }
+
+  it("lets an Editor drag a card to another stage, through the ticket's stage write", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    // Time stands still through the drop, so the click that follows it comes at once.
+    const droppedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(droppedAt);
+    await dragCardToDone(card);
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "done" },
+      }),
+    );
+    const moved = () => screen.getAllByRole("link", { name: /Fix the login redirect/ })[0];
+    // The click a drop ends with doesn't also open the card it moved; a later click does.
+    fireEvent.click(moved());
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    clock.mockReturnValue(droppedAt + 1000);
+    fireEvent.click(moved());
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+  });
+
+  it("doesn't let a Viewer drag cards", async () => {
+    const recorded = serve({ owned: false, level: LEVEL_READ });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+  });
+
+  it("holds drags while a move is in flight, then shows its refusal or the moved card", async () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+    let stageNow = "open";
+    let refuse!: (reply: Reply) => void;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, body, url) => {
+        if (path === `${project}/tickets` && method === "GET") {
+          const stage = url.searchParams.get("stage_id");
+          return [200, list(stage === stageNow ? [ticket({ stage_id: stageNow })] : [])];
+        }
+        if (path !== `${project}/tickets/${TICKET_ID}` || method !== "PATCH") return undefined;
+        if (recorded.filter((request) => request.method === "PATCH").length === 1) {
+          return new Promise<Reply>((resolve) => {
+            refuse = resolve;
+          });
+        }
+        stageNow = (body as { stage_id: string }).stage_id;
+        return [200, ticket({ stage_id: stageNow })];
+      },
+    });
+    const moves = () => recorded.filter((request) => request.method === "PATCH");
+    renderHome(true);
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await dragCardToDone(card);
+    await waitFor(() => expect(moves()).toHaveLength(1));
+    // A second drag waits for the first move's answer.
+    await dragCardToDone(card);
+    expect(moves()).toHaveLength(1);
+    await act(async () => {
+      refuse([403, { error: { code: "forbidden", message: "Not allowed to move it" } }]);
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t move Fix the login redirect: You can't do this: Not allowed to move it",
+    );
+    expect(within(open).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+    await dragCardToDone(within(open).getByRole("link", { name: /Fix the login redirect/ }));
+    expect(moves()).toHaveLength(2);
+    const done = screen.getByRole("region", { name: "Done" });
+    await within(done).findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(open).queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+  });
+
+  it("collapses a lane to a strip, remembers it for the project, and expands it again", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    fireEvent.click(within(lane).getByRole("button", { name: "Collapse Open" }));
+    const strip = screen.getByRole("region", { name: "Open" });
+    expect(strip).toHaveAttribute("data-collapsed");
+    // The strip's control still says how many tickets it holds.
+    await waitFor(() =>
+      expect(within(strip).getByRole("button", { name: "Expand Open, 1" })).toHaveFocus(),
+    );
+    expect(
+      JSON.parse(localStorage.getItem(`omnigent.factoryBoard.collapsed.${PROJECT_ID}`) ?? "{}"),
+    ).toEqual({ open: true });
+    cleanup();
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const again = await screen.findByRole("region", { name: "Open" });
+    expect(again).toHaveAttribute("data-collapsed");
+    // A strip shows only the count, so it loads no cards until it opens.
+    const laneReads = () =>
+      recorded.filter((request) =>
+        request.path.startsWith(`/v1/projects/${PROJECT_ID}/tickets?stage_id=open`),
+      );
+    expect(laneReads()).toEqual([]);
+    fireEvent.click(within(again).getByRole("button", { name: /Expand Open/ }));
+    const opened = screen.getByRole("region", { name: "Open" });
+    expect(opened).not.toHaveAttribute("data-collapsed");
+    await within(opened).findByRole("link", { name: /Fix the login redirect/ });
+    expect(laneReads()).toHaveLength(1);
+  });
+
+  // Two active and two end stages, with the ticket in Open.
+  const serveTwoEnds = (searchResults: unknown[] = []) =>
+    serveStages({
+      stages: [
+        { id: "open", name: "Open", is_complete: false, outcome: null },
+        { id: "working", name: "Working", is_complete: false, outcome: null },
+        { id: "merged", name: "Merged", is_complete: true, outcome: "done" },
+        { id: "dropped", name: "Dropped", is_complete: true, outcome: "cancelled" },
+      ],
+      ticketStage: "open",
+      counts: { open: 1 },
+      searchResults,
+    });
+
+  /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
+  function narrowBoard(px = 800) {
+    return vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "factory-ticket-board" ? px : 0;
+    });
+  }
+
+  it("keeps end lanes open when Finished opens on a narrow board, with its fold control", async () => {
+    serveTwoEnds();
+    const width = narrowBoard();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).not.toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
+    // An active lane makes the room instead.
+    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+    await waitFor(() =>
+      expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
+    );
+    width.mockRestore();
+  });
+
+  it.each([800, 532])(
+    "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
+    async (boardPx) => {
+      const recorded = serveTwoEnds();
+      const width = narrowBoard(boardPx);
+      renderHome(true);
+      const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+        "link",
+        { name: /Fix the login redirect/ },
+      );
+      layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
+      await act(async () => {
+        fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
+      expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute(
+        "data-collapsed",
+      );
+      expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
+      expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
+      });
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
+      });
+      await dragSettled();
+      // The strip the drag revealed takes the card.
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "merged" },
+        }),
+      );
+      // The drag showed the end lanes only while it lasted: Finished folds back as it was.
+      expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+      width.mockRestore();
+    },
+  );
+
+  it("keeps the fold control on a first end lane someone collapsed", async () => {
+    localStorage.setItem(
+      `omnigent.factoryBoard.collapsed.${PROJECT_ID}`,
+      JSON.stringify({ merged: true }),
+    );
+    serveTwoEnds();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const merged = await screen.findByRole("region", { name: "Merged" });
+    expect(merged).toHaveAttribute("data-collapsed");
+    fireEvent.click(within(merged).getByRole("button", { name: "Fold finished stages" }));
+    expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
+  });
+
+  it("cleans up a drag when search replaces the board and restores lane controls", async () => {
+    const recorded = serveTwoEnds([
+      { ...ticket(), match: { field: "title", snippet: "Fix the login redirect" } },
+    ]);
+    renderHome(true, "/projects/Payments");
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    expect(await screen.findByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    layOutLanes({ "factory-lane-working": [300, 0, 200, 600] });
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    expect(card).toHaveClass("opacity-40");
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    expect(screen.getByRole("region", { name: "Working" })).toHaveClass("ring-2");
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Collapse Open" })).toBeNull());
+    await dragSettled();
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+
+    act(() => useProjectBoardSearchStore.getState().setQuery(""));
+    const returned = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+      "link",
+      { name: /Fix the login redirect/ },
+    );
+    expect(returned).not.toHaveClass("opacity-40");
+    expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([returned]);
+    expect(screen.getByRole("button", { name: "Collapse Open" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Open" }));
+    expect(screen.getByRole("region", { name: "Open" })).toHaveAttribute("data-collapsed");
+  });
+
+  it("cancels a pending drag when search replaces the board", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [
+              200,
+              {
+                data: [
+                  { ...ticket(), match: { field: "title", snippet: "Fix the login redirect" } },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments");
+    const open = await screen.findByRole("region", { name: "Open" });
+    const card = await within(open).findByRole("link", { name: /Fix the login redirect/ });
+    layOutLanes();
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    expect(
+      await screen.findByRole("region", { name: "Ticket search results" }),
+    ).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    await dragSettled();
+    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
+    });
+  });
+
+  it("shows one stage at a time on phones, from tabs that remember the last one", async () => {
+    viewport.phone = true;
+    // The phone header shows the project's menu, whose actions come from the sidebar.
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Open1", "Done"]);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Done/ }));
+    expect(await screen.findByText("Nothing in Done right now.")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+    cleanup();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [200, { object: "list", data: [], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(true);
+    expect(await screen.findByRole("tab", { selected: true })).toHaveTextContent("Done");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Open/ }));
+    const openPanel = await screen.findByRole("tabpanel");
+    expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
+    fireEvent.click(within(openPanel).getByRole("button", { name: "New ticket" }));
+    expect(await screen.findByRole("dialog", { name: "New ticket" })).toBeVisible();
+  });
+
+  it("keeps the phone first-lane action from Viewers", async () => {
+    viewport.phone = true;
+    localStorage.removeItem(`omnigent.factoryBoard.phoneLane.${PROJECT_ID}`);
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets`
+          ? [200, { object: "list", data: [], next_cursor: null }]
+          : undefined,
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const openPanel = await screen.findByRole("tabpanel");
+    expect(await within(openPanel).findByText("Nothing new right now.")).toBeVisible();
+    expect(within(openPanel).queryByRole("button", { name: "New ticket" })).toBeNull();
+  });
+});

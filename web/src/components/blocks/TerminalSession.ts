@@ -13,9 +13,10 @@
 
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { type FontWeight, type ITheme, Terminal } from "@xterm/xterm";
+import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { withBasePath } from "@/lib/basePath";
+import type { DraftTerminal, TerminalScreen } from "@/lib/claudeTerminalDraft";
 import { type CodeFont, codeFontFamilyForEditor, readCodeFont } from "@/lib/codeFontPreferences";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { terminalSurfaceColors } from "@/lib/terminalPalette";
@@ -659,6 +660,15 @@ export function touchScrollPayload(
 }
 
 /**
+ * The width the fit holds back for the scrollbar, as xterm's fit addon reckons it: none without
+ * scrollback, else the overview ruler's width or 14px.
+ */
+export function terminalFitReserveWidth(term: Pick<Terminal, "options">): number {
+  if (term.options.scrollback === 0) return 0;
+  return term.options.overviewRuler?.width || 14;
+}
+
+/**
  * One xterm ↔ tmux WebSocket bridge tied to a single DOM container.
  *
  * The constructor performs all the setup synchronously — open the
@@ -669,7 +679,8 @@ export function touchScrollPayload(
  * disconnect the observer, dispose the xterm data subscription,
  * close the WS, dispose the terminal.
  */
-export class TerminalSession {
+export class TerminalSession implements DraftTerminal {
+  private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: FitAddon;
   /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
@@ -694,6 +705,8 @@ export class TerminalSession {
   private focusOnConnect: boolean;
   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
   private lastUserInputAt = 0;
+  /** ``performance.now()`` of the last output parsed onto the screen. */
+  private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
   private disposed = false;
   /**
@@ -752,6 +765,7 @@ export class TerminalSession {
     adaptCodexPalette = false,
     onFileLink?: TerminalFileLinkListener,
   ) {
+    this.container = container;
     this.codexPalette = adaptCodexPalette ? new CodexTerminalPalette() : null;
     this.clipboardEnabled = clipboardEnabled;
     this.focusOnConnect = focusOnConnect;
@@ -866,6 +880,7 @@ export class TerminalSession {
     this.ws.addEventListener(
       "close",
       (ev) => {
+        this.clearFittedSize();
         onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
       },
       { signal },
@@ -878,6 +893,10 @@ export class TerminalSession {
       },
       { signal },
     );
+
+    this.term.onWriteParsed(() => {
+      this.lastOutputAt = performance.now();
+    });
 
     // Track IME composition so the key-level guard below only fires while a
     // composition is live. xterm exposes no composition-state event of its
@@ -1070,6 +1089,47 @@ export class TerminalSession {
     this.term.focus();
   }
 
+  /** The visible rows, and the same rows with faint (dim) text such as TUI hints blanked out. */
+  readScreen(): TerminalScreen {
+    const buffer = this.term.buffer.active;
+    const rows: string[] = [];
+    const typedRows: string[] = [];
+    let cell: IBufferCell | undefined;
+    for (let y = buffer.baseY; y < buffer.baseY + this.term.rows; y++) {
+      const line = buffer.getLine(y);
+      let row = "";
+      let typedRow = "";
+      for (let x = 0; x < (line?.length ?? 0); x++) {
+        cell = line?.getCell(x, cell);
+        if (!cell || cell.getWidth() === 0) continue;
+        const chars = cell.getChars() || " ";
+        row += chars;
+        typedRow += cell.isDim() ? " ".repeat(chars.length) : chars;
+      }
+      rows.push(row);
+      typedRows.push(typedRow);
+    }
+    return { rows, typedRows };
+  }
+
+  /** Send *data* as typed input; false while disconnected. */
+  sendInput(data: string): boolean {
+    if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(INPUT_ENCODER.encode(data));
+    return true;
+  }
+
+  /** When this attach last sent input and last drew output, in `performance.now()` time (0 for never). */
+  lastActivity(): { inputAt: number; outputAt: number } {
+    return { inputAt: this.lastUserInputAt, outputAt: this.lastOutputAt };
+  }
+
+  /** Call *listener* each time output has been written to the screen. */
+  onScreenWrite(listener: () => void): () => void {
+    const subscription = this.term.onWriteParsed(listener);
+    return () => subscription.dispose();
+  }
+
   /** Paste without Enter, waiting briefly for safe multiline input support. */
   pasteCommand(text: string, onResult: (error: string | null) => void): () => void {
     const command = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
@@ -1142,6 +1202,7 @@ export class TerminalSession {
     this.disposed = true;
     this.listenerCtl.abort();
     this.resizeObserver.disconnect();
+    this.clearFittedSize();
     this.dataDispose.dispose();
     this.osc52Dispose.dispose();
     this.queryReplies?.dispose();
@@ -1200,6 +1261,13 @@ export class TerminalSession {
     };
   }
 
+  /** A closed or disposed session has no fitted size to say. */
+  private clearFittedSize(): void {
+    delete this.container.dataset.terminalCols;
+    delete this.container.dataset.terminalRows;
+    delete this.container.dataset.terminalFitReserveWidth;
+  }
+
   private sendResize(): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -1208,6 +1276,10 @@ export class TerminalSession {
       return;
     }
     const { cols, rows } = this.term;
+    // The container says its fitted size in cells, so a layout around it can measure in cells.
+    this.container.dataset.terminalCols = String(cols);
+    this.container.dataset.terminalRows = String(rows);
+    this.container.dataset.terminalFitReserveWidth = String(terminalFitReserveWidth(this.term));
     // Skip a no-op resize: the WS-open handler and the ResizeObserver both
     // call this on mount, and a transient re-fit can land the same size. On
     // the control transport an unchanged size is a wasted round-trip (tmux

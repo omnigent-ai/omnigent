@@ -8,7 +8,9 @@ together in Comments.
 ## Sub-features
 
 - `request-selection`: A single PR opens its details directly; multiple PRs open
-  a list with navigation back from details.
+  a list with navigation back from details. The list header's
+  **Filter pull requests by status** menu narrows it to Open, Draft, Merged or
+  Closed with per-status counts; the choice survives opening a PR and returning.
 - `commit-history`: Comments interleave commit and force-push entries by time,
   with short commit links and exact timestamps on hover. Missing history is
   marked incomplete; the Comments badge counts only comments.
@@ -53,6 +55,26 @@ together in Comments.
   other subtabs, the PR list and the collapsed rail stop requesting them.
   A compact **Loading review threads** spinner beside the layout toggle indicates
   an in-flight read. Conversation navigation shares the diff toolbar.
+- `chat-references`: `#1234` and `owner/repo#12` in agent replies, user messages
+  and /btw answers link to the PR. A bare `#1234` links only to a PR the session
+  (or the side chat) links with that number, at its stored URL, on any host. It
+  stays text when no linked PR has it, when linked PRs in two repos share it, and
+  for providers where `#N` isn't a pull request (GitLab and Azure DevOps use `!N`).
+  `owner/repo#12` links to github.com in a github.com checkout. `PR 1234` and
+  `PRs 12 and 34` link each number to the session's linked PR with it, of any
+  provider, or else to the one linked repo whose PR numbers it falls near (half
+  the lowest to twice the highest), and stay text when two repos could be meant.
+  All of them stay text in tool output, code, existing links and after an
+  escaped `#`. Full PR URLs link as before.
+- `chat-link-menu`: With `pull_requests_v2`, right-click, Shift+F10 or the Menu
+  key on a PR link in chat, a side chat included, opens a menu. It offers **Link
+  to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in
+  their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
+  request number**. Link is greyed out with its reason when the session already
+  links the PR, is full, or its host can't check the link. While the link has
+  keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
+  chat's own session. A GitHub Enterprise link gets the menu only where the
+  session already has a PR on that host.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -60,6 +82,16 @@ together in Comments.
 
 - `rail`: Open a session, expand Workspace, choose Pull Requests, then open Changes.
 - `composer-desktop`: Click the desktop composer's PR link, then open Changes.
+- `tabs-sidebar`: With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop
+  browser (not a touch client), open a session and choose **New tab → Pull
+  Requests** in the workspace sidebar; in a window narrower than 1181px, choose
+  Pull Requests from the session-actions menu, which opens the Workspace drawer.
+  The list shows even when the session has one pull request; select one to open
+  it in that tab, then open Changes. The desktop composer's PR link opens a
+  session's only pull request in its own tab. ⌘K → **Show all pull requests**
+  selects the session's Pull Requests tab, or opens one, and shows a collapsed
+  workspace sidebar. A pull request's page has an **All pull requests** button
+  that does the same and leaves the pull request's own tab open.
 - `session-mobile`: Open the session-actions menu, choose Pull Requests, then open Changes in the drawer.
 - `canvas`: Open a conversation beside Canvas, click its composer PR link,
   then open Changes.
@@ -72,6 +104,9 @@ With a pointer, hovering the composer's PR link previews each PR's status. The
 icon beside each title opens that PR in a new browser tab without opening the
 panel. `tests/e2e_ui/github/test_composer_pr_status.py` covers the preview,
 its links and the touch and keyboard paths.
+
+- `chat-transcript`: In a session whose checkout is on github.com, an agent reply,
+  your own message, a side chat or a /btw answer that mentions a PR reference.
 
 On each surface, **Try again** retries failed panel content. Switching sessions
 also clears a failed panel. Healthy chat drafts stay mounted; content inside a
@@ -150,7 +185,31 @@ For an existing comment with a fenced `suggestion`, compare its red removal and
 green addition rows to GitHub, including a multiline replacement. Expand an
 outdated thread and confirm the suggestion uses its labeled original context.
 
+Chat references have component coverage in
+`web/src/components/blocks/ChatMarkdown.prRefs.test.tsx`,
+`web/src/pages/ChatPage.userBubble.test.tsx` and
+`web/src/components/ai-elements/pullRequestRefs.test.ts`; the runner's workspace
+repo choice is in `tests/runner/test_pr_resource.py`. Manually, in a github.com
+checkout, send `See #4242 and acme/lib#7` and have the agent repeat it; both link
+to github.com when the session links #4242. A number the session doesn't link
+stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
+4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
+
+`chat-link-menu`: `web/src/shell/pullRequestLinks/ChatPullRequestLinkMenu.test.tsx`
+covers the items, reasons, linking, side chats, Enterprise hosts and ⌘K, and
+`tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_opens_its_menu`
+right-clicks an agent's PR link, opens the menu again with Shift+F10, and opens
+the PR in the workspace sidebar. Manually, with `pull_requests_v2` on, right-click
+a PR link in an agent reply and choose **Link to this session**; a toast confirms
+it and the Pull Requests tab shows the PR.
+
 ## Gotchas
+
+- A bare chat reference follows the session's linked PRs, not the workspace's
+  repo, so a `#N` the agent mentions without linking its PR stays text. A
+  `PR N` may still link by number range, so a year-like `PR 2024` can link
+  when the session only links PRs in the low thousands.
+  `owner/repo#N` links only to github.com.
 
 - Browser stubs prove UI behavior; runner/host tests prove provider transport.
   They do not constitute a live GitHub write test.

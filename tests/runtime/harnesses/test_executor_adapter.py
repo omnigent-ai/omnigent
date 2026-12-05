@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor
+from omnigent.inner.executor import Executor, ExecutorRuntimeConnection
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 
@@ -262,8 +262,12 @@ def use_error_with_usage(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def use_provider_auth_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MOCK_EXECUTOR_SCRIPT", "provider_auth_failure")
+def use_provider_auth_failure(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> str:
+    script = request.param
+    monkeypatch.setenv("MOCK_EXECUTOR_SCRIPT", script)
+    return script
 
 
 @pytest.fixture
@@ -533,6 +537,156 @@ async def test_executor_error_terminates_with_response_failed(
     assert "mock error" in error_detail["message"]
 
 
+@pytest.mark.parametrize(
+    ("policy", "message", "error_code", "failure_stage"),
+    [
+        (
+            '{"fork": "/private/host/scan"}',
+            "The requested sandbox policy is invalid.",
+            "HarnessSandboxValidationError",
+            None,
+        ),
+        (
+            '{"sandbox": {"type": "linux_bwrap"}}',
+            "The selected harness cannot enforce os_env.sandbox",
+            "UnsupportedHarnessSandboxError",
+            None,
+        ),
+        (
+            '{"sandbox": {"type": "linux_bwrap"}}',
+            "The requested sandbox could not be prepared.",
+            "HarnessSandboxPreparationError",
+            "factory",
+        ),
+        (
+            '{"sandbox": {"type": "linux_bwrap"}}',
+            "The requested sandbox could not be prepared.",
+            "HarnessSandboxPreparationError",
+            "turn",
+        ),
+    ],
+    ids=[
+        "invalid-schema",
+        "unsupported-policy",
+        "factory-preparation-error",
+        "turn-preparation-error",
+    ],
+)
+async def test_executor_policy_failure_releases_turn_for_corrected_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: str,
+    message: str,
+    error_code: str,
+    failure_stage: str | None,
+) -> None:
+    """Policy failures settle the turn and permit a same-session corrected retry."""
+    import asyncio
+    import os
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.inner import antigravity_harness
+    from omnigent.inner.executor import ExecutorEvent, MockExecutor, TextChunk, TurnComplete
+    from omnigent.inner.sandbox import HarnessSandboxPreparationError
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    executor = MockExecutor()
+    executor.enqueue_events(
+        [TextChunk(text="fake retry response"), TurnComplete(response="fake retry response")]
+    )
+    constructor = Mock(return_value=executor)
+    monkeypatch.setattr(antigravity_harness, "AntigravityExecutor", constructor)
+    policy_env = "HARNESS_ANTIGRAVITY_OS_ENV"
+    builder = antigravity_harness._build_antigravity_executor
+    private_diagnostic = "/private/host/scan"
+    monkeypatch.setenv(policy_env, policy)
+    factory = Mock(wraps=builder)
+    preparation_failure = HarnessSandboxPreparationError(
+        f"Containment setup failed: {private_diagnostic}"
+    )
+    if failure_stage == "factory":
+        factory.side_effect = preparation_failure
+    elif failure_stage == "turn":
+        failed_executor = MockExecutor()
+
+        async def fail_turn(**_kwargs: object) -> AsyncIterator[ExecutorEvent]:
+            raise preparation_failure
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(failed_executor, "run_turn", fail_turn)
+        failed_executor.close = AsyncMock()
+        failed_executor.close_session = AsyncMock()
+        factory.side_effect = lambda: failed_executor
+    session_id = "conv_factory_policy_retry"
+    adapter = ExecutorAdapter(executor_factory=factory, session_key=session_id)
+    app = adapter.build()
+    app.state.conversation_id = session_id
+    app.state.harness_auth_token = "spawn-token"
+    try:
+        async with (
+            asyncio.timeout(5),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://harness",
+                headers={"Authorization": "Bearer spawn-token"},
+            ) as client,
+        ):
+            event_url = f"/v1/sessions/{session_id}/events"
+            async with client.stream("POST", event_url, json=_start_turn_body()) as response:
+                assert response.status_code == 200
+                failed_events = [event async for event in _stream_iter(response)]
+            assert [event.event for event in failed_events] == [
+                "response.created",
+                "response.in_progress",
+                "response.failed",
+            ]
+            failed = failed_events[-1].data["response"]
+            assert failed["status"] == "failed"
+            assert failed["error"]["code"] == error_code
+            assert message in failed["error"]["message"]
+            assert private_diagnostic not in json.dumps([event.data for event in failed_events])
+            if error_code == "HarnessSandboxPreparationError" or private_diagnostic in policy:
+                assert private_diagnostic in caplog.text
+            factory.assert_called_once_with()
+            constructor.assert_not_called()
+            assert adapter._executor is None
+            assert adapter._current_ctx is None
+            assert adapter._current_agent is None
+            assert adapter._active_turn_ctx is None
+            assert adapter._in_flight == {}
+
+            if failure_stage is not None:
+                factory.side_effect = constructor
+            else:
+                monkeypatch.setenv(policy_env, '{"sandbox": {"type": "none"}}')
+            async with client.stream("POST", event_url, json=_start_turn_body()) as response:
+                assert response.status_code == 200
+                retry_events = [event async for event in _stream_iter(response)]
+            assert retry_events[0].event == "response.created"
+            assert retry_events[0].data["response"]["id"] != failed["id"]
+            assert retry_events[-1].event == "response.completed"
+            assert retry_events[-1].data["response"]["status"] == "completed"
+            assert any(
+                event.event == "response.output_text.delta"
+                and event.data["delta"] == "fake retry response"
+                for event in retry_events
+            )
+            if failure_stage is not None:
+                assert json.loads(policy) == json.loads(os.environ[policy_env])
+            if failure_stage == "turn":
+                failed_executor.close_session.assert_awaited_once_with(session_id)
+                failed_executor.close.assert_awaited_once_with()
+            assert factory.call_count == 2
+            constructor.assert_called_once()
+            assert adapter._executor is executor
+            assert adapter._current_ctx is None
+            assert adapter._current_agent is None
+            assert adapter._active_turn_ctx is None
+            assert adapter._in_flight == {}
+    finally:
+        await adapter.on_shutdown()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("preserve_session", [False, True])
 @pytest.mark.parametrize("retryable", [False, True])
@@ -625,8 +779,13 @@ async def test_executor_error_usage_reaches_response_failed(
     assert events[-1].data["response"]["error"] is not None
 
 
+@pytest.mark.parametrize(
+    "use_provider_auth_failure",
+    ["provider_auth_failure", "claude_preparation_auth_failure"],
+    indirect=True,
+)
 async def test_provider_auth_required_survives_adapter_and_sse_envelope(
-    use_provider_auth_failure: None,
+    use_provider_auth_failure: str,
     manager: HarnessProcessManager,
 ) -> None:
     conv_id = "conv_provider_auth"
@@ -640,7 +799,7 @@ async def test_provider_auth_required_survives_adapter_and_sse_envelope(
 
     assert events[-1].event == "response.failed"
     error = events[-1].data["response"]["error"]
-    assert error == {
+    expected = {
         "code": "PROVIDER_AUTH_REQUIRED",
         "message": (
             "Provider authentication required for host "
@@ -654,6 +813,14 @@ async def test_provider_auth_required_survives_adapter_and_sse_envelope(
         ),
         "remediation": "ucode configure",
     }
+    if use_provider_auth_failure == "claude_preparation_auth_failure":
+        expected.update(
+            message="Claude model authentication is unavailable; sign in again and retry.",
+            title="Claude authentication required",
+            cause="The selected Claude credential is missing or expired.",
+        )
+        expected.pop("remediation")
+    assert error == expected
     assert "stderr" not in str(error).lower()
     assert "token" not in str(error).lower()
 
@@ -747,7 +914,7 @@ async def test_claude_disk_hold_keeps_only_the_idle_watchdog_alive(
             loop.call_soon_threadsafe(ctx.cancelled.set)
         return outcome != "recovered" or elapsed < 0.8
 
-    monkeypatch.setattr(claude_native_executor, "_transcript_disk_full", disk_full)
+    monkeypatch.setattr(claude_native_executor, "_delivery_disk_full", disk_full)
     injected = Mock()
     reaped = Mock()
     monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)
@@ -2494,6 +2661,54 @@ async def test_executor_adapter_builds_config_from_request() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
+    outcome: str,
+) -> None:
+    import asyncio
+
+    from omnigent.inner.executor import (
+        ExecutorError,
+        ExecutorRuntimeConnection,
+        MockExecutor,
+        TurnCancelled,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, _keep_turn_usage
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    connection = ExecutorRuntimeConnection("connected-runtime", "claude-sdk", "session")
+    usage = {"input_tokens": 41, "output_tokens": 9}
+    event = {
+        "complete": TurnComplete(response="ok", usage=usage, runtime_connection=connection),
+        "cancelled": TurnCancelled(usage=usage, runtime_connection=connection),
+        "error": ExecutorError(
+            message="runtime failure", usage=usage, runtime_connection=connection
+        ),
+    }[outcome]
+    executor = MockExecutor()
+    executor.enqueue_events([event])
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="session")
+    ctx = TurnContext("response", asyncio.Queue(), asyncio.Event())
+    try:
+        if outcome == "error":
+            with pytest.raises(RuntimeError, match="runtime failure"):
+                await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        else:
+            await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        assert ctx.provider_usage is usage
+        assert ctx.runtime_connection is connection
+        assert "runtime_connection" not in ctx.provider_usage
+        if outcome == "complete":
+            legacy_usage = {"input_tokens": 5, "output_tokens": 2}
+            _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
+            assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_executor_adapter_forwards_model_override_to_config() -> None:
     """``request.model_override`` is threaded into ``ExecutorConfig.model``.
 
@@ -3320,6 +3535,11 @@ class _KeptSessionExecutor(Executor):
 
         super().__init__()
         self.stop_outcome = stop_outcome
+        self.runtime_connection = ExecutorRuntimeConnection(
+            id="interrupted-connection", harness="test", session_key="sk"
+        )
+        self.clients = {"sk": object()}
+        self.replacement_client = None
         self.turn_started = asyncio.Event()
         self.stop_requested = asyncio.Event()
         self.turn_unwound = False
@@ -3354,16 +3574,37 @@ class _KeptSessionExecutor(Executor):
             elif self.stop_outcome == "errors":
                 yield ExecutorError(message="native session crashed")
             elif self.stop_outcome == "cancels_with_usage":
-                yield TurnCancelled(usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnCancelled(
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "completes_with_usage":
-                yield TurnComplete(response="partial", usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnComplete(
+                    response="partial",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "errors_with_usage":
                 yield ExecutorError(
-                    message="native session crashed", usage=dict(_INTERRUPTED_TURN_USAGE)
+                    message="native session crashed",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
+            elif self.stop_outcome == "errors_with_replacement":
+                self.replacement_client = object()
+                self.clients["sk"] = self.replacement_client
+                yield ExecutorError(
+                    message="original client crashed",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                    preserve_session=True,
                 )
             elif self.stop_outcome == "streams_then_cancels_with_usage":
                 yield TextChunk(text=" more")
-                yield TurnCancelled(usage=dict(_INTERRUPTED_TURN_USAGE))
+                yield TurnCancelled(
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                )
             elif self.stop_outcome == "keeps_streaming":
                 yield TextChunk(text=" more")
                 await asyncio.Event().wait()
@@ -3394,6 +3635,7 @@ class _KeptSessionExecutor(Executor):
         self.close_requested.set()
         await self.close_released.wait()
         self.closed.append(session_key)
+        self.clients.pop(session_key, None)
 
 
 class _DroppedSessionExecutor(_KeptSessionExecutor):
@@ -3409,6 +3651,7 @@ async def _interrupt_kept_session_turn(
     blocking_close: bool = False,
     blocking_interrupt: bool = False,
     executor_type: type[_KeptSessionExecutor] = _KeptSessionExecutor,
+    initial_runtime_connection: ExecutorRuntimeConnection | None = None,
 ):
     """Start a turn on a :class:`_KeptSessionExecutor`, interrupt it, and return the pieces."""
     import asyncio
@@ -3422,6 +3665,7 @@ async def _interrupt_kept_session_turn(
     )
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
     ctx = TurnContext(response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event())
+    ctx.runtime_connection = initial_runtime_connection
     adapter._in_flight["resp_1"] = ctx
     run_task = asyncio.create_task(
         adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
@@ -3440,6 +3684,7 @@ async def _interrupt_kept_session_turn(
         ("streams_then_cancels_with_usage", _KeptSessionExecutor),
         ("completes_with_usage", _KeptSessionExecutor),
         ("errors_with_usage", _KeptSessionExecutor),
+        ("errors_with_replacement", _KeptSessionExecutor),
         ("cancels_with_usage", _DroppedSessionExecutor),
     ],
 )
@@ -3453,14 +3698,26 @@ async def test_interrupted_turn_keeps_the_usage_it_reports_as_it_ends(
     Those calls were spent, so ``response.cancelled`` carries it, whether or not the
     executor keeps its session.
     """
-    adapter, _, run_task, response = await _interrupt_kept_session_turn(
-        stop_outcome, executor_type=executor_type
+    previous_connection = ExecutorRuntimeConnection(
+        id="previous-connection", harness="test", session_key="sk"
+    )
+    adapter, executor, run_task, response = await _interrupt_kept_session_turn(
+        stop_outcome,
+        executor_type=executor_type,
+        initial_runtime_connection=previous_connection,
     )
     ctx = adapter._in_flight["resp_1"]
 
     assert response.status_code == 204
     await run_task
     assert ctx.provider_usage == _INTERRUPTED_TURN_USAGE
+    assert ctx.runtime_connection is executor.runtime_connection
+    assert ctx.runtime_connection is not previous_connection
+    if stop_outcome == "errors_with_replacement":
+        assert adapter._executor is executor
+        assert executor.replacement_client is not None
+        assert executor.clients["sk"] is executor.replacement_client
+        assert executor.closed == []
 
 
 @pytest.mark.asyncio

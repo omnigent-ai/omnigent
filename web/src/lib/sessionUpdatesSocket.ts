@@ -16,10 +16,23 @@
 // id list is NEVER trusted from the client for authorization — the server
 // access-checks every watched id against the connection's user.
 
-import { isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
+import { getCachedServerInfo, isFeatureEnabled, resolveServerInfo } from "@/lib/capabilities";
+import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
+import { getCurrentUserId } from "@/lib/identity";
+import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
+import {
+  SharedSessionUpdates,
+  SERVER_MAX_WATCHED_TICKETS,
+  type SharedUpdatesEnvironment,
+  type TabChannel,
+  type UpdatesTransport,
+  type TicketWatch,
+  type WatchOptions,
+  ticketWatchesKey,
+} from "@/lib/sharedSessionUpdates";
 
 /** A frame pushed by the server over the updates stream. */
 export type SessionUpdatesFrame =
@@ -30,7 +43,11 @@ export type SessionUpdatesFrame =
   | { type: "access_changed"; ids: string[] }
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
-  | { type: "heartbeat" };
+  | { type: "heartbeat" }
+  // Local control: a different socket now owns this tab's subscriptions.
+  | { type: "ticket_subscriptions_reset" }
+  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
+  | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -84,13 +101,17 @@ function buildUpdatesUrl(): string {
 }
 
 /**
- * Singleton transport for the session-updates WebSocket. One instance per
- * tab; {@link SessionUpdatesProvider} starts it once at app mount.
+ * The session-updates WebSocket itself. One instance per tab; it runs while
+ * the tab is on its own or holds the socket its other tabs share (see
+ * `sharedSessionUpdates.ts`).
  */
-class SessionUpdatesSocket {
+export class SessionUpdatesSocket implements UpdatesTransport {
   private ws: WebSocket | null = null;
   private watched: string[] = [];
   private watchedKey = "";
+  private tickets: TicketWatch[] = [];
+  private ticketsKey = "";
+  private ticketsEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
@@ -102,6 +123,10 @@ class SessionUpdatesSocket {
   private hiddenRetryPending = false;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
+  // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
+  private unansweredWatches: string[][] = [];
+  // The watch-set behind the server's latest snapshot on this connection.
+  private serverWatched: ReadonlySet<string> = new Set();
 
   /** Open the connection (idempotent). */
   start(): void {
@@ -175,13 +200,44 @@ class SessionUpdatesSocket {
    * so callers can recompute and push freely without churning the server.
    *
    * @param ids - Conversation ids currently displayed.
+   * @param options - `force` re-sends an unchanged set, which makes the server
+   *   restate it in a snapshot. `tickets` is capped at SERVER_MAX_WATCHED_TICKETS
+   *   and updates in the same message; `forceTickets` re-acknowledges unchanged ticket interests.
    */
-  setWatched(ids: string[]): void {
+  setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");
-    if (key === this.watchedKey) return;
+    const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
+    const ticketsKey = tickets === undefined ? this.ticketsKey : ticketWatchesKey(tickets);
+    if (
+      key === this.watchedKey &&
+      ticketsKey === this.ticketsKey &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
+      return;
     this.watchedKey = key;
     this.watched = ids;
+    if (tickets !== undefined) {
+      if (tickets.length > 0) this.ticketsEnabled = true;
+      this.tickets = tickets;
+      this.ticketsKey = ticketsKey;
+    }
     this.sendWatch();
+  }
+
+  setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
+    this.setWatched(this.watched, { tickets, forceTickets: options?.force });
+  }
+
+  /**
+   * Whether the server was watching `id` when it sent the frame now being
+   * delivered to subscribers.
+   *
+   * The server answers every watch request with exactly one snapshot, in
+   * order, so the latest snapshot says which request it has reached.
+   */
+  isWatching(id: string): boolean {
+    return this.serverWatched.has(id);
   }
 
   /**
@@ -208,6 +264,9 @@ class SessionUpdatesSocket {
     }
     this.ws = ws;
     this.openedAt = null;
+    // A new connection starts with the server watching nothing.
+    this.unansweredWatches = [];
+    this.serverWatched = new Set();
     ws.onopen = () => {
       this.openedAt = Date.now();
       this.setConnected(true);
@@ -303,7 +362,14 @@ class SessionUpdatesSocket {
 
   private sendWatch(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "watch", session_ids: this.watched }));
+      this.ws.send(
+        JSON.stringify({
+          type: "watch",
+          session_ids: this.watched,
+          ...(this.ticketsEnabled ? { tickets: this.tickets } : {}),
+        }),
+      );
+      this.unansweredWatches.push(this.watched);
     }
   }
 
@@ -318,12 +384,48 @@ class SessionUpdatesSocket {
     } catch {
       return;
     }
+    if (frame.type === "snapshot") {
+      const answered = this.unansweredWatches.shift();
+      if (answered !== undefined) this.serverWatched = new Set(answered);
+    }
     for (const listener of this.listeners) listener(frame);
   }
 }
 
-/** Shared transport instance for the current tab. */
-export const sessionUpdatesSocket = new SessionUpdatesSocket();
+/**
+ * What this tab needs to share a socket with the browser's other tabs, or
+ * null to keep its own: the release flag is off, the browser lacks Web Locks
+ * or BroadcastChannel, or the server or the user isn't known.
+ */
+function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
+  if (!isFeatureEnabled(getCachedServerInfo() ?? "loading", "shared_session_updates_socket")) {
+    return null;
+  }
+  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
+    return null;
+  }
+  if (typeof BroadcastChannel === "undefined") return null;
+  // An embedding host can proxy several servers behind one origin, and one
+  // browser can hold several users' tabs. Only tabs that would open the same
+  // socket as the same user may share one.
+  const server = getOmnigentServerIdentity();
+  const user = getCurrentUserId();
+  if (server === null || user === null) return null;
+  return {
+    locks: navigator.locks,
+    openChannel: (name) => new BroadcastChannel(name) as TabChannel,
+    scope: JSON.stringify([server, buildUpdatesUrl(), user]),
+    tabId: randomUUID(),
+  };
+}
+
+/** The current tab's session-updates connection: its own socket, or a share of another tab's. */
+export const sessionUpdatesSocket = new SharedSessionUpdates(
+  new SessionUpdatesSocket(),
+  sharedUpdatesEnvironment,
+  // The app renders before the server's features have loaded, so the flag may not be readable yet.
+  () => (getCachedServerInfo() === null ? resolveServerInfo() : null),
+);
 
 /**
  * Resolve with the first pushed session row matching `match`.

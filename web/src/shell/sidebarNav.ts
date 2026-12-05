@@ -106,6 +106,12 @@ export const COLLAPSED_SIDEBAR_SECTIONS_STORAGE_KEY = "omnigent:collapsed-sideba
 // when its name is present here.
 export const EXPANDED_PROJECT_SECTIONS_STORAGE_KEY = "omnigent:expanded-project-sections";
 
+// Ids of session families (a session and its nested agents) the user has
+// collapsed. Families default to expanded, so only collapsed ids are stored.
+export const COLLAPSED_SESSION_FAMILIES_STORAGE_KEY = "omnigent:collapsed-session-families";
+// A family deleted while collapsed never leaves the list, so keep only the newest ids.
+export const MAX_STORED_COLLAPSED_SESSION_FAMILIES = 500;
+
 // Snapshot of the active chat's updated_at at the moment the user
 // entered it. Used as the sort key for the active row so subsequent
 // updated_at bumps (the user sending a message) don't move it.
@@ -172,7 +178,10 @@ export function getConversationAgentType(conversation: Conversation): string {
  * ``null`` until identity resolves and is then treated as "not the owner" for
  * shared rows, so they never flash into the viewer's own lists.
  */
-export function isOwnedByViewer(conversation: Conversation, viewerId: string | null): boolean {
+export function isOwnedByViewer(
+  conversation: Pick<Conversation, "owner">,
+  viewerId: string | null,
+): boolean {
   const owner = conversation.owner ?? null;
   if (owner === null) return true;
   return owner === viewerId;
@@ -185,7 +194,9 @@ export function isOwnedByViewer(conversation: Conversation, viewerId: string | n
  * viewer owns it.
  */
 export function sessionBelongsToProject(
-  conversation: Conversation,
+  conversation: Pick<Conversation, "owner" | "project_id"> & {
+    labels?: Record<string, string> | null;
+  },
   project: { id: string | null; name: string },
   viewerId: string | null,
 ): boolean {
@@ -410,6 +421,40 @@ export function moveCustomOrder(
   if (from < 0 || to < 0 || from === to) return null;
   const savedEnd = Math.max(newIds.length + savedIds.length, from + 1, to + 1);
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
+}
+
+/**
+ * Save each fork directly below its source, as dragging it down onto the
+ * source would, when one list and group hold both. Best effort: other forks
+ * keep their slot. Null when no fork moves.
+ */
+export function placeForksBelowSources(
+  order: SidebarCustomOrder,
+  rows: Conversation[],
+  lists: readonly Conversation[][],
+  groupTitles: ReadonlyMap<string, string> | null,
+  forkSources: ReadonlyMap<string, string>,
+  activeOverride: ActiveChatOverride | null,
+  frozenKeys: Map<string, number> | null,
+): SidebarCustomOrder | null {
+  let placed = order;
+  for (const [forkId, sourceId] of forkSources) {
+    const fork = rows.find((row) => row.id === forkId);
+    const source = rows.find((row) => row.id === sourceId);
+    if (!fork || !source || placed.ids.includes(forkId)) continue;
+    // A fork no newer than Custom's cutoff sorts as history; leave it to those rules.
+    if (fork.created_at <= order.since) continue;
+    const sameList = lists.some(
+      (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
+    );
+    if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
+    const moved = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys);
+    // The drop lands a fork from above right below the source's slot, but one
+    // already below it (behind a row from the same second) above; skip that one.
+    const slot = moved?.ids.indexOf(customOrderId(fork)) ?? -1;
+    if (moved && slot > 0 && moved.ids[slot - 1] === customOrderId(source)) placed = moved;
+  }
+  return placed === order ? null : placed;
 }
 
 /** Status groups, in the order the grouped sidebar renders them. */
