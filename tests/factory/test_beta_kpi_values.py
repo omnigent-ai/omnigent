@@ -7,6 +7,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -1380,6 +1381,51 @@ def test_snapshot_refresh_pages_and_cleanup(
     assert (
         snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"] == 33
     )
+
+    # A successor may finish twice and remove its lease before an expired
+    # writer saves progress. That writer must not recreate obsolete state.
+    acquire, checkpoint = runtime.beta.acquire_lease, runtime.beta.checkpoint_lease
+    stale_state: dict[str, Any] = {}
+    successors: list[dict[str, Any]] = []
+
+    def delayed_save(save: Any, *args: Any, **kwargs: Any) -> Any:
+        state = kwargs.get("state")
+        manifest = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+        if (
+            state
+            and not stale_state
+            and manifest is not None
+            and manifest.payload.get("building_generation") == state["generation"]
+        ):
+            stale_state.update(state)
+            clock.now += snapshots.LEASE_SECONDS + 1
+            successors.extend((finish(), finish()))
+        return save(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "acquire_lease", partial(delayed_save, acquire))
+        patch.setattr(runtime.beta, "checkpoint_lease", partial(delayed_save, checkpoint))
+        with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
+            finish()
+    assert stale_state and len(successors) == 2
+    assert successors[0]["generation"] == stale_state["generation"]
+    assert successors[1]["generation"] != stale_state["generation"]
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    assert preserved["generation"] == successors[1]["generation"]
+    assert preserved["total_micros"] == 33
+    assert acquire(f"spend:{project}", "inspect", 60) == {}
+    runtime.beta.release_lease(f"spend:{project}", "inspect", completed=True)
+
+    # Legacy checkpoints can outlive either a newer served generation or a
+    # lost head. Both recover without trying to publish the obsolete build.
+    for lost_head in (False, True):
+        if lost_head:
+            runtime.beta.delete_doc_by_raw_key(project, "spend_attribution_head", b"1")
+        assert acquire(f"spend:{project}", "fixture", 60, state=stale_state) is not None
+        runtime.beta.release_lease(f"spend:{project}", "fixture")
+        replacement = finish()
+        assert replacement["generation"] != stale_state["generation"]
+        assert replacement["total_micros"] == 33
 
     lease = WorkerLease(f"spend:{project}", "another-holder")
     assert runtime.beta.acquire_lease(lease.name, lease.holder, 60) is not None

@@ -947,16 +947,27 @@ def refresh_snapshot(
             state = None
         if state is not None and state.days != days:
             raise SnapshotRefreshConflict("A refresh is already running")
-        if (
-            state is not None
-            and state.phase != "reset"
-            and (
-                not valid_target
-                or (finished is None and saved.get("building_generation") != state.generation)
+        if state is not None and (
+            (
+                finished is not None
+                and saved.get("generation") not in {state.served_at_start, state.generation}
+            )
+            or (finished is None and state.served_at_start is not None)
+            or (
+                state.phase == "reset"
+                and finished is not None
+                and saved.get("generation") != state.generation
+            )
+            or (
+                state.phase != "reset"
+                and (
+                    not valid_target
+                    or (finished is None and saved.get("building_generation") != state.generation)
+                )
             )
         ):
-            # Losing the manifest loses the generation's reachability. Reclaim
-            # it before starting a new build, even if its lease checkpoint survived.
+            # A checkpoint cannot resume against a lost or superseded served
+            # generation. Reclaim its rows before starting a new build.
             state = None
         if state is None and saved.get("building_generation") is not None:
             saved = _abandon(runtime, project, days, saved, lease)
@@ -1052,25 +1063,13 @@ def refresh_snapshot(
                 started_at=int(now),
                 phase="events" if finished is not None else "reset",
             )
-            if (
-                runtime.beta.acquire_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
-                is None
-            ):
-                raise BetaRateLimitError(
-                    "The worker lease is no longer held", retry_after_seconds=5
-                )
+            runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
                 return _progress(saved, state)
         if state.phase == "reset":
             state = reset_step(runtime, project, state, lease, protected)
-            if (
-                runtime.beta.acquire_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
-                is None
-            ):
-                raise BetaRateLimitError(
-                    "The worker lease is no longer held", retry_after_seconds=5
-                )
+            runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
             return _progress(saved, state)
@@ -1087,11 +1086,7 @@ def refresh_snapshot(
             _abandon(runtime, project, days, saved, lease)
             completed = True
             raise
-        if (
-            runtime.beta.acquire_lease(name, holder, LEASE_SECONDS, state=next_state.model_dump())
-            is None
-        ):
-            raise BetaRateLimitError("The worker lease is no longer held", retry_after_seconds=5)
+        runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=next_state.model_dump())
         return _progress(saved, next_state)
     finally:
         runtime.beta.release_lease(name, holder, completed=completed)
