@@ -32,6 +32,7 @@ from urllib.parse import quote
 
 import httpx
 
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.util.tls import client_ssl_context
 
 _logger = logging.getLogger(__name__)
@@ -158,7 +159,12 @@ def _token_from_az_cli() -> AzureToken | None:
     ]
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=_timeout_seconds(), check=False
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=_timeout_seconds(),
+            check=False,
+            env=runner_subprocess_env(allow_exact=("AZURE_CONFIG_DIR",)),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _logger.debug("azure_devops: az token request failed: %s", type(exc).__name__)

@@ -12,7 +12,6 @@ observer imports this module on every tool completion, so the REST client and
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
 import threading
@@ -27,6 +26,7 @@ from omnigent.git_providers.azure_devops import (
     canonical_pr_url,
     parse_azure_devops_remote,
 )
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.runner.git_providers import (
     CHANGED_FILE_OBJECT,
     FILE_DIFF_OBJECT,
@@ -116,7 +116,7 @@ def _git(
             ["git", "-C", root, *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env={**os.environ, **_NO_PROMPT_ENV},
+            env=runner_subprocess_env(extra=_NO_PROMPT_ENV),
             timeout=timeout,
             check=False,
         )

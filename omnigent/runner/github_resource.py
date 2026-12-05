@@ -64,7 +64,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -77,6 +77,7 @@ from omnigent.git_providers.github import GitHubProvider
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
+from omnigent.runner.child_env import FORGE_TOKEN_ENV_NAMES, runner_subprocess_env
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
@@ -154,15 +155,15 @@ def _run(
     *,
     cwd: str,
     timeout: float,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int | None, str, str]:
     """Run a subprocess and capture its output, never raising.
 
     :param argv: Command and arguments.
     :param cwd: Working directory to run in.
     :param timeout: Wall-clock cap in seconds.
-    :param env: Full child environment, or ``None`` to inherit this process's
-        (the default).
+    :param env: Full child environment, or ``None`` for the runner's tool
+        environment (:func:`runner_subprocess_env`).
     :returns: ``(returncode, stdout, stderr)``. ``returncode`` is ``None`` when
         the command could not run at all (spawn error / timeout), so callers can
         distinguish "ran and failed" from "never ran".
@@ -174,7 +175,7 @@ def _run(
             cwd=cwd,
             capture_output=True,
             timeout=timeout,
-            env=env,
+            env=env if env is not None else runner_subprocess_env(),
         )
     except subprocess.TimeoutExpired:
         _logger.warning(
@@ -195,7 +196,9 @@ def _run(
 
 
 def _git(argv: list[str], *, cwd: str) -> tuple[int | None, str, str]:
-    return _run(["git", *argv], cwd=cwd, timeout=_git_timeout_seconds())
+    return _run(
+        ["git", *argv], cwd=cwd, timeout=_git_timeout_seconds(), env=runner_subprocess_env()
+    )
 
 
 def _in_sandbox() -> bool:
@@ -250,16 +253,11 @@ def _gh_invocation(argv: list[str], *, token: str | None, host: str | None) -> G
     # ``token`` deliberately re-adds GH_TOKEN to run this one call as a chosen
     # account (the account selector). It's only ever set outside a sandbox — see
     # _account_token_for — so it never overrides the sandbox's broker identity.
-    env: dict[str, str] | None = None
     if _in_sandbox():
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-        }
+        env = runner_subprocess_env()
+    else:
+        env = runner_subprocess_env(allow_exact=FORGE_TOKEN_ENV_NAMES)
     if token:
-        env = dict(os.environ) if env is None else env
         env["GH_TOKEN"] = token
         env["GH_ENTERPRISE_TOKEN"] = token
         env.pop("GITHUB_TOKEN", None)

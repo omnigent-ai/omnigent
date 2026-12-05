@@ -23,6 +23,7 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.git_providers import load_facet
 from omnigent.runner import github_resource, pr_resource
+from omnigent.runner.child_env import FORGE_TOKEN_ENV_NAMES, runner_subprocess_env
 from omnigent.runner.github_resource import (
     _summarize_checks,
     github_changed_files,
@@ -104,16 +105,17 @@ def test_gh_starts_gh_with_todays_command_and_environment(
 
     result = github_resource._gh(argv, cwd="/workspace", token=token)
 
-    if not sandbox and token is None:
-        expected_env = None
+    # The tool allow-list policy is pinned in tests/runner/test_child_env.py.
+    if sandbox:
+        expected_env = runner_subprocess_env(source=ambient)
     else:
-        expected_env = _without_tokens(ambient) if sandbox else dict(ambient)
-        if token is not None:
-            expected_env = {
-                **_without_tokens(expected_env),
-                "GH_TOKEN": token,
-                "GH_ENTERPRISE_TOKEN": token,
-            }
+        expected_env = runner_subprocess_env(allow_exact=FORGE_TOKEN_ENV_NAMES, source=ambient)
+    if token is not None:
+        expected_env = {
+            **_without_tokens(expected_env),
+            "GH_TOKEN": token,
+            "GH_ENTERPRISE_TOKEN": token,
+        }
     assert result == (0, "answer", "")
     assert gh_starts == [
         {
@@ -136,7 +138,12 @@ def test_gh_keeps_a_callers_timeout_and_starts_nothing_past_its_deadline(
 
     assert late == (None, "", "gh deadline exceeded")
     assert gh_starts == [
-        {"argv": ["gh", "api", "user"], "cwd": "/workspace", "timeout": 90.0, "env": None}
+        {
+            "argv": ["gh", "api", "user"],
+            "cwd": "/workspace",
+            "timeout": 90.0,
+            "env": runner_subprocess_env(allow_exact=FORGE_TOKEN_ENV_NAMES),
+        }
     ]
 
 
@@ -2000,10 +2007,14 @@ def test_gh_scrubs_env_tokens_in_sandbox(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "GITHUB_TOKEN" not in env
 
 
-def test_gh_inherits_env_outside_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Local dev (not a sandbox): env is inherited untouched (env=None), so the
-    # developer's own gh auth / GH_TOKEN keeps working — no regression.
+def test_gh_outside_sandbox_keeps_forge_tokens_and_drops_other_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Local dev (not a sandbox): the developer's GH_TOKEN keeps working, but a
+    # provider key the runner holds does not reach gh.
     monkeypatch.delenv("IS_SANDBOX", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "developer-login")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "provider-canary")
     captured: dict[str, object] = {}
 
     def fake_run(argv: Sequence[str], *, cwd: str, timeout: float, env=None):
@@ -2012,7 +2023,10 @@ def test_gh_inherits_env_outside_sandbox(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(github_resource, "_run", fake_run)
     github_resource._gh(["pr", "diff"], cwd="/tmp")
-    assert captured["env"] is None
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["GH_TOKEN"] == "developer-login"
+    assert "ANTHROPIC_API_KEY" not in env
 
 
 def test_gh_applies_account_token(monkeypatch: pytest.MonkeyPatch) -> None:

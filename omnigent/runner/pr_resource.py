@@ -43,6 +43,7 @@ from omnigent.git_providers import (
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_reports
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.runner.git_providers import (
     PR_DIFF_OBJECT,
     AccountMergeFacet,
@@ -183,7 +184,11 @@ def _git_output(argv: list[str], *, cwd: str) -> tuple[int | None, str]:
     """Run a read-only ``git`` command; the return code is ``None`` when git cannot run."""
     try:
         result = subprocess.run(
-            ["git", *argv], cwd=cwd, capture_output=True, timeout=_git_timeout_seconds()
+            ["git", *argv],
+            cwd=cwd,
+            capture_output=True,
+            timeout=_git_timeout_seconds(),
+            env=runner_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None, ""

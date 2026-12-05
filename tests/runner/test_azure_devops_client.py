@@ -228,6 +228,9 @@ def test_az_command_line_and_epoch_expiry(clock: Clock, fake_az: FakeAz) -> None
         "-o",
         "json",
     ]
+    # The az call runs with the tool allow-list, not the runner's full environment.
+    env = kwargs.pop("env")
+    assert isinstance(env, dict) and "PATH" in env
     assert kwargs == {"capture_output": True, "text": True, "timeout": 15.0, "check": False}
 
 

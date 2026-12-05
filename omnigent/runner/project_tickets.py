@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from omnigent.entities.project_ticket import parse_ticket_number
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.tools.builtins.project_tickets import TICKET_TOOLS
@@ -486,6 +487,7 @@ def _line_stats_checkout(requested: str | None) -> tuple[Path | None, str]:
             capture_output=True,
             text=True,
             timeout=10,
+            env=runner_subprocess_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"couldn't run git in `{path}`: {exc}"

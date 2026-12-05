@@ -834,4 +834,4 @@ def test_with_no_saved_account_the_read_runs_as_ghs_active_one(fake: FakeGraphQL
     _read()
 
     assert [call[0] for call in fake.calls] == ["api"]
-    assert fake.envs == [None]
+    assert all(env is None or "GH_TOKEN" not in env for env in fake.envs)

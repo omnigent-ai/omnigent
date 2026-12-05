@@ -15,6 +15,7 @@ import httpx
 
 from omnigent.git_providers import EnvInstances
 from omnigent.git_providers.gitlab import GitLabProvider, instance_authority
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.util.tls import client_ssl_context
 
 REQUEST_BUDGET_SECONDS = 8.0
@@ -57,7 +58,9 @@ class GitLabClient:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise GitLabTimeoutError("GitLab request timed out. Refresh to retry.")
-        env = os.environ.copy()
+        # GITLAB_TOKEN and GLAB_TOKEN are glab's own fallbacks; the pops below keep
+        # another host's token from reaching glab.
+        env = runner_subprocess_env(allow_exact=("GITLAB_TOKEN", "GLAB_TOKEN"))
         if token := env_token_for_host(self.host):
             env["GITLAB_TOKEN"] = token
         else:

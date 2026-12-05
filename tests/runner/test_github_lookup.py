@@ -295,7 +295,7 @@ def test_the_read_runs_as_ghs_active_account_never_one_saved_for_the_repository(
     assert saved == []
     assert [call[0] for call in fake.calls] == ["api", "api"]
     # No GH_TOKEN is added: gh answers as its active account on the host.
-    assert fake.envs == [None, None]
+    assert all(env is None or "GH_TOKEN" not in env for env in fake.envs)
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from omnigent.git_providers import EnvInstances, ParsedRemote, provider_display
 from omnigent.git_providers.gitlab import GitLabProvider
+from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.runner.git_providers import (
     CHANGED_FILE_OBJECT,
     FILE_DIFF_OBJECT,
@@ -55,6 +56,7 @@ def _git(root: str, args: list[str]) -> tuple[int | None, str]:
             capture_output=True,
             timeout=2,
             check=False,
+            env=runner_subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None, ""

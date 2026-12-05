@@ -514,7 +514,7 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
         assert list_env is not None
         assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
     else:
-        assert fake.envs == [None] * len(gh_commands)
+        assert all(env is not None and "GH_TOKEN" not in env for env in fake.envs)
 
 
 @pytest.mark.parametrize("failure", ["exit", "not-json"])
