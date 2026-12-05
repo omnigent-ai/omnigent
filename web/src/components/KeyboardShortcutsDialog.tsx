@@ -160,10 +160,11 @@ export function KeyboardShortcutsDialog() {
       // ⌘/Ctrl + / toggles the panel. Plain `/` is the composer's slash-menu
       // trigger, so require the platform command modifier and no Shift/Alt to
       // avoid clashing (only ⌘/ on macOS, only Ctrl+/ on Win/Linux).
-      if (matchesShortcut(e, "shortcuts.show")) {
-        e.preventDefault();
-        setOpen((prev) => !prev);
-      }
+      if (!matchesShortcut(e, "shortcuts.show")) return;
+      // A focused terminal sends Ctrl+/ to its program; xterm drops ⌘/, so that still opens.
+      if (e.ctrlKey && document.activeElement?.closest(".xterm")) return;
+      e.preventDefault();
+      setOpen((prev) => !prev);
     };
     const onOpenEvent = () => setOpen(true);
     window.addEventListener("keydown", onKeyDown);
