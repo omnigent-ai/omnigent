@@ -444,7 +444,7 @@ describe("Files tab", () => {
       "Sort Files tree by size",
       "Sort Files tree by type",
       "Hide hidden files",
-      "Show Git-ignored files",
+      "Show git-ignored files",
     ]);
     act(() => listed.find((row) => row.label === "Sort Files tree by type")!.run());
     expect(fileSettings.onSortChange).toHaveBeenCalledWith("type");
@@ -460,7 +460,7 @@ describe("Files tab", () => {
       "Sort Files tree by last edited",
       "Sort Files tree by size",
       "Show hidden files",
-      "Show Git-ignored files",
+      "Show git-ignored files",
     ]);
   });
 
@@ -472,7 +472,7 @@ describe("Files tab", () => {
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).toBe("true");
 
     const hide = registeredPaletteCommands().find((row) => row.id === "files-tree-ignored")!;
-    expect(hide.label).toBe("Hide Git-ignored files");
+    expect(hide.label).toBe("Hide git-ignored files");
     act(() => hide.run());
     expect(captured.tree!.showIgnored).toBe(false);
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).not.toBe("true");

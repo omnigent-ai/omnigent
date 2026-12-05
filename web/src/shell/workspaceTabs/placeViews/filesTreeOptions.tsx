@@ -37,8 +37,8 @@ export const TREE_OPTIONS_LABEL = "Tree options";
 export const FILTER_BY_NAME_LABEL = "Filter by name";
 export const SHOW_HIDDEN_FILES_LABEL = "Show hidden files";
 export const HIDE_HIDDEN_FILES_LABEL = "Hide hidden files";
-export const SHOW_IGNORED_FILES_LABEL = "Show Git-ignored files";
-export const HIDE_IGNORED_FILES_LABEL = "Hide Git-ignored files";
+export const SHOW_IGNORED_FILES_LABEL = "Show git-ignored files";
+export const HIDE_IGNORED_FILES_LABEL = "Hide git-ignored files";
 
 /** The tree's view settings, kept by the sidebar and shared with the classic Files panel. */
 export interface FilesTreeOptions {
