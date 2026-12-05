@@ -39,6 +39,7 @@ import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
 import { type SectionNavItem, SectionNavLayout, useSelectedSection } from "./SectionNav";
 import { SummarySectionHeader } from "./SummarySectionHeader";
 import { TicketLoadError } from "./TicketControls";
+import { TicketStageIcon } from "./TicketStageAppearance";
 import { TicketMarkdown } from "./ticketImages";
 import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketProject, useTicketStages, useTicketStagesEnabled } from "./useProjectTickets";
@@ -249,9 +250,9 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
           >
             <span
               aria-hidden
-              className="row-span-2 flex size-9 items-center justify-center rounded-xl bg-primary/5 text-sm font-medium text-primary tabular-nums"
+              className="row-span-2 flex size-9 items-center justify-center rounded-xl bg-muted/20"
             >
-              {String(index + 1).padStart(2, "0")}
+              <TicketStageIcon stage={stage} className="size-4" />
             </span>
             <p className="flex min-h-9 flex-wrap items-center gap-2 text-sm font-medium">
               <span className="sr-only">{index + 1}. </span>
