@@ -39,6 +39,7 @@ import {
   triggerMessageBudget,
   triggerScopeOperators,
   updateTriggerWorkerPlacement,
+  readTriggerWorkerRepositories,
   updateTriggerWorkerSettings,
   withTriggerEvent,
   TRIGGER_SOURCES,
@@ -122,6 +123,39 @@ describe("saved trigger prompts", () => {
       expect(updateTriggerWorkerPlacement(prompt, "same_host")).toBe(prompt);
     },
   );
+
+  it("gives managed workers the automation's repositories and keeps them through edits", () => {
+    const repositories = ["https://github.com/owner/repo"];
+    const managedArgs = 'placement "managed", repositories ["https://github.com/owner/repo"]';
+    const prompt = renderTriggerPrompt("github", fields(), {
+      ...CTX,
+      placement: "managed",
+      repositories,
+      model: "old",
+    });
+    expect(prompt).toContain(`${managedArgs}, title `);
+    expect(readTriggerWorkerPlacement(prompt)).toBe("managed");
+    expect(readTriggerWorkerRepositories(prompt)).toEqual(repositories);
+    expect(readTriggerWorkerSettings(prompt)).toEqual({ ...AGENT_DEFAULT_WORKERS, model: "old" });
+    expect(updateTriggerWorkerSettings(prompt, { ...AGENT_DEFAULT_WORKERS, model: "new" })).toBe(
+      prompt.replace('model "old"', 'model "new"'),
+    );
+    // Workers beside the polling session share its checkout, so they name no repository.
+    const sameHost = updateTriggerWorkerPlacement(prompt, "same_host");
+    expect(sameHost).toBe(prompt.replace(managedArgs, 'placement "same_host"'));
+    expect(readTriggerWorkerRepositories(sameHost)).toEqual([]);
+    expect(updateTriggerWorkerPlacement(sameHost, "managed", repositories)).toBe(prompt);
+    const other = ["https://github.com/owner/other#main"];
+    expect(updateTriggerWorkerPlacement(prompt, "managed", other)).toBe(
+      prompt.replace(managedArgs, `placement "managed", repositories ${JSON.stringify(other)}`),
+    );
+    expect(updateTriggerWorkerPlacement(prompt, "managed")).toBe(
+      prompt.replace(managedArgs, 'placement "managed"'),
+    );
+    expect(
+      renderTriggerPrompt("github", fields(), { ...CTX, repositories, placement: "same_host" }),
+    ).not.toContain("repositories");
+  });
 
   it("starts workers as workflow runs only for their own sessions, on a server that can", () => {
     const runsWorkflow = fields({ instructions: WORKFLOW_RUN });
