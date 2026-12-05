@@ -13,7 +13,7 @@ turns). It provides, over agy's connect-RPC surface:
   turn — used by the executor instead of agy's ``SendAgentMessage`` RPC (which
   agy records as a ``SYSTEM_MESSAGE``, "not actually sent by the user", and would
   never mirror as a user turn) and instead of typing into the TUI over tmux;
-* **turn interrupt** via ``CancelCascadeSteps`` (:func:`cancel_cascade_steps`),
+* **turn interrupt** via ``CancelCascadeInvocation`` (:func:`cancel_cascade_invocation`),
   used by the executor's interrupt path.
 
 How agy exposes a control surface (verified end-to-end; see
@@ -82,15 +82,7 @@ _logger = logging.getLogger(__name__)
 _LS_SERVICE = "exa.language_server_pb.LanguageServerService"
 _METHOD_HEARTBEAT = "Heartbeat"
 _METHOD_GET_CONVERSATION_METADATA = "GetConversationMetadata"
-# Turn-cancel methods. The NAMES are verified present in the agy 1.0.8 binary
-# (``strings`` → ``LanguageServerService/{CancelCascadeInvocation,
-# CancelCascadeSteps,ForceStopCascadeTree}``), but their request CONTRACTS are
-# NOT verified: the proto field tags show ``CancelCascadeInvocationRequest`` and
-# friends key on an internal ``cascade_id`` / ``invocation_id`` (agy's per-turn
-# identifiers) that the transcript forwarder does NOT have — it only knows the
-# *conversation* id, not the live cascade/invocation id — and the stop semantics
-# are unconfirmed on a live process. The best-effort interrupt
-# (:func:`interrupt_turn`) is therefore wired OFF by default; see its TODO.
+# The post-hoc audit has no verified ownership context for a tree-wide stop.
 _METHOD_FORCE_STOP_CASCADE_TREE = "ForceStopCascadeTree"
 _METHOD_GET_CASCADE_TRAJECTORY_STEPS = "GetCascadeTrajectorySteps"
 _METHOD_CANCEL_CASCADE_STEPS = "CancelCascadeSteps"
@@ -663,7 +655,9 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
 
 def cancel_cascade_steps(port: int, cascade_id: str) -> bool:
     """
-    Request cancellation of the active cascade steps for ``cascade_id``.
+    Send a step-cancel request without selecting individual step indices.
+
+    A successful response does not stop the foreground invocation.
 
     POSTs ``{"cascadeId": cascade_id}`` to ``CancelCascadeSteps`` and returns
     ``True`` when the server responds with a non-error HTTP status (< 400).
@@ -735,6 +729,19 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
         raise AntigravityRpcError(f"transport error contacting agy: {e}") from e
     if response.status_code >= 400:
         raise AntigravityRpcError(response.text)
+
+
+def cancel_cascade_invocation(port: int, cascade_id: str) -> bool:
+    """Interrupt the current invocation without killing the cascade's background tasks."""
+    try:
+        _post_rpc_raising(
+            port,
+            "CancelCascadeInvocation",
+            {"cascadeId": cascade_id, "killBackgroundTasks": False},
+        )
+    except AntigravityRpcError:
+        return False
+    return True
 
 
 def handle_user_interaction(
