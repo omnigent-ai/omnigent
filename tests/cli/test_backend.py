@@ -584,8 +584,13 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     assert torn_down == []  # healthy daemon not torn down
 
 
+@pytest.mark.parametrize("server_url", [None, "https://server.example.com"])
+@pytest.mark.parametrize("session_status", ["idle", "failed"])
 def test_ensure_host_daemon_respawns_on_host_identity_change(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    server_url: str | None,
+    session_status: str,
 ) -> None:
     """A background daemon with a stale host id is torn down + respawned.
 
@@ -595,30 +600,235 @@ def test_ensure_host_daemon_respawns_on_host_identity_change(
     """
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    target = server_url or "local"
     _write_daemon_registry_record(
         tmp_path,
         pid=4242,
-        target="local",
-        mode="local",
-        server_url=None,
+        target=target,
+        mode="server" if server_url else "local",
+        server_url=server_url,
         log_path=str(tmp_path / "daemon.log"),
         started_at=1_000_000,
         host_id="host_old",
         config_sig=cli.server_config_signature(),
-        resolved_server_url="http://127.0.0.1:8123",
+        resolved_server_url=server_url or "http://127.0.0.1:8123",
     )
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_new")
+    monkeypatch.setattr(
+        cli,
+        "_daemon_host_status_probe",
+        lambda record: cli._HostHttpResult(200, {"host_id": "host_old"}),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_sessions_for_daemon",
+        lambda record, **kwargs: cli._DaemonSessionsResult(
+            base_url=server_url or "http://127.0.0.1:8123",
+            sessions=[{"status": session_status}],
+            error=None,
+        ),
+    )
     torn_down: list[str] = []
     monkeypatch.setattr(
         cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
     )
 
-    _ensure_host_daemon(None)
+    _ensure_host_daemon(server_url)
 
     assert len(torn_down) == 1 and "identity" in torn_down[0]
     assert "args" in captured
+
+
+@pytest.mark.parametrize("server_url", [None, "https://server.example.com"])
+@pytest.mark.parametrize("session_status", ["running", "waiting", "unknown", None, "list_error"])
+def test_identity_change_preserves_unfinished_daemon_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    server_url: str | None,
+    session_status: str | None,
+) -> None:
+    """Automatic identity repair cannot terminate old work or claim the new identity."""
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    target = server_url or "local"
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target=target,
+        mode="server" if server_url else "local",
+        server_url=server_url,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        host_id="host_old",
+        config_sig=cli.server_config_signature(),
+        resolved_server_url=server_url or "http://127.0.0.1:8123",
+    )
+    original_record = cli._find_daemon_record(target)
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_new")
+    monkeypatch.setattr(
+        cli,
+        "_daemon_host_status_probe",
+        lambda record: cli._HostHttpResult(200, {"host_id": "host_old"}),
+    )
+    queried: list[tuple[str | None, bool, bool]] = []
+
+    def sessions(record, *, connected_only=False, include_sub_agents=False):
+        queried.append((record.host_id, connected_only, include_sub_agents))
+        return cli._DaemonSessionsResult(
+            base_url=server_url or "http://127.0.0.1:8123",
+            sessions=[] if session_status == "list_error" else [{"status": session_status}],
+            error="session listing failed" if session_status == "list_error" else None,
+        )
+
+    monkeypatch.setattr(cli, "_sessions_for_daemon", sessions)
+    observations: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        cli,
+        "record_startup_event",
+        lambda event, *, details: observations.append((event, dict(details))),
+    )
+    torn_down: list[str] = []
+    monkeypatch.setattr(
+        cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
+    )
+
+    with pytest.raises(click.ClickException, match="host identity changed"):
+        _ensure_host_daemon(server_url)
+
+    assert queried == [("host_old", False, True)]
+    assert observations == [
+        (
+            "host_state_observed",
+            {
+                "host_mode": "remote" if server_url else "local",
+                "host_process_state_at_launch": "running",
+                "host_process_action": "identity_change_refused",
+                "previous_host_id": "host_old",
+                "daemon_pid": 4242,
+                "ownership_verified": True,
+                "workspace_verified": True,
+            },
+        )
+    ]
+    assert torn_down == []
+    assert "args" not in captured
+    assert cli._find_daemon_record(target) == original_record
+
+
+@pytest.mark.parametrize(
+    "owner_probe",
+    [
+        None,
+        cli._HostHttpResult(403, {"detail": "not your host"}),
+        cli._HostHttpResult(404, {"detail": "host not found"}),
+        cli._HostHttpResult(200, "unexpected response"),
+        cli._HostHttpResult(200, {"host_id": "another_host"}),
+    ],
+)
+def test_identity_change_cannot_use_another_principals_empty_session_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, owner_probe: cli._HostHttpResult | None
+) -> None:
+    """An empty owner-scoped list is not proof that another principal's host is idle."""
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    target = "https://server.example.com"
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        host_id="host_old",
+    )
+    original_record = cli._find_daemon_record(target)
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_new")
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", lambda record: owner_probe)
+    queried: list[object] = []
+    monkeypatch.setattr(
+        cli,
+        "_sessions_for_daemon",
+        lambda *args, **kwargs: (
+            queried.append(args)
+            or cli._DaemonSessionsResult(base_url=target, sessions=[], error=None)
+        ),
+    )
+    stopped: list[object] = []
+    monkeypatch.setattr(
+        cli, "_terminate_host_unit", lambda record, **kwargs: stopped.append(record)
+    )
+
+    with pytest.raises(click.ClickException, match="host identity changed") as refused:
+        _ensure_host_daemon(target)
+
+    from omnigent.cli_diagnostics import suppresses_recovery_hint
+
+    assert suppresses_recovery_hint(refused.value)
+    assert queried == []
+    assert stopped == []
+    assert "args" not in captured
+    assert cli._find_daemon_record(target) == original_record
+
+
+@pytest.mark.parametrize("bound_org", [None, "111"])
+@pytest.mark.parametrize("selected_org", [None, "111", "222"])
+def test_identity_change_checks_the_recorded_workspace_before_idle_sessions(
+    monkeypatch: pytest.MonkeyPatch, bound_org: str | None, selected_org: str | None
+) -> None:
+    """The same host id in a different workspace cannot authorize old-work termination."""
+    from omnigent.cli_auth import databricks_org_pin
+
+    server = "https://account.example.com/api/2.0/omnigent"
+    target = f"{server}?o={bound_org}" if bound_org else server
+    record = cli._HostDaemonRecord(
+        pid=4242,
+        target=target,
+        mode="server",
+        server_url=server,
+        log_path="host.log",
+        started_at=1_000_000,
+        host_id="old_host",
+        workspace_id=bound_org,
+        org_pin=databricks_org_pin(server, bound_org) if bound_org else None,
+    )
+    monkeypatch.setattr(cli, "_find_daemon_record", lambda requested: record)
+    monkeypatch.setattr(cli, "_daemon_owner_is_live", lambda existing: True)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "new_host")
+    monkeypatch.setattr(cli, "_selected_org_id", lambda requested: selected_org)
+    probes: list[object] = []
+    monkeypatch.setattr(
+        cli,
+        "_daemon_host_status_probe",
+        lambda existing: (
+            probes.append(existing) or cli._HostHttpResult(200, {"host_id": "old_host"})
+        ),
+    )
+    lists: list[object] = []
+    monkeypatch.setattr(
+        cli,
+        "_sessions_for_daemon",
+        lambda existing, **kwargs: (
+            lists.append(existing)
+            or cli._DaemonSessionsResult(base_url=server, sessions=[], error=None)
+        ),
+    )
+    stopped: list[object] = []
+    monkeypatch.setattr(
+        cli, "_terminate_host_unit", lambda existing, **kwargs: stopped.append(existing)
+    )
+
+    if bound_org == selected_org == "111":
+        assert cli._reuse_existing_daemon_record(target).reuse is False
+        assert probes == lists == stopped == [record]
+    else:
+        with pytest.raises(click.ClickException, match="host identity changed"):
+            cli._reuse_existing_daemon_record(target)
+        assert probes == lists == stopped == []
 
 
 @pytest.mark.parametrize(

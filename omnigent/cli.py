@@ -3258,6 +3258,66 @@ def _reuse_existing_daemon_record(target: str) -> _DaemonReuseDecision:
 
     background = existing.log_path is not None
     if background and _daemon_host_identity_changed(existing):
+        from omnigent.util.server_url import is_workspace_hosted_url
+
+        management_url = _daemon_base_url(existing)
+        workspace_verified = management_url is not None
+        if management_url and is_workspace_hosted_url(management_url):
+            workspace_verified = (
+                (
+                    existing.org_pin is not None
+                    or existing.workspace_id is not None
+                    or ServerUrl(api_base=existing.target).org_id is not None
+                )
+                and _selected_org_id(management_url) is not None
+                and _daemon_binding_matches(existing, management_url)
+            )
+        # The host detail route is owner-only; an empty "mine" list is not an idle proof.
+        old_host = _daemon_host_status_probe(existing) if workspace_verified else None
+        owned = (
+            old_host is not None
+            and old_host.status_code == 200
+            and isinstance(old_host.body, dict)
+            and isinstance(reported_host_id := old_host.body.get("host_id"), str)
+            and normalize_uuid(reported_host_id) == normalize_uuid(existing.host_id)
+        )
+        sessions = (
+            _sessions_for_daemon(
+                replace(existing, host_id=normalize_uuid(existing.host_id)),
+                include_sub_agents=True,
+            )
+            if owned
+            else None
+        )
+        if (
+            sessions is None
+            or sessions.error is not None
+            or any(
+                session.get("status") not in {"idle", "failed"} for session in sessions.sessions
+            )
+        ):
+            from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+            record_startup_event(
+                "host_state_observed",
+                details={
+                    "host_mode": "local" if existing.mode == "local" else "remote",
+                    "host_process_state_at_launch": "running",
+                    "host_process_action": "identity_change_refused",
+                    "previous_host_id": existing.host_id,
+                    "daemon_pid": existing.pid,
+                    "ownership_verified": owned,
+                    "workspace_verified": workspace_verified,
+                },
+            )
+            exc = click.ClickException(
+                "The host identity changed, but the existing host has unfinished "
+                "sessions or could not be verified idle. The existing host was left "
+                "running. Finish its sessions before retrying, or explicitly stop "
+                "that host if you intend to interrupt its work."
+            )
+            setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+            raise exc
         _terminate_host_unit(existing, reason="host identity changed")
         return _DaemonReuseDecision(reuse=False, config_changed=False)
 
