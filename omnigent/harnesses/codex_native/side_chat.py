@@ -107,6 +107,15 @@ def unregister_side_chat_forwarder(bridge_dir: Path, codex_client: CodexAppServe
         _side_chat_forwarders.pop(bridge_dir)
 
 
+def session_has_running_subagents(session_id: str) -> bool:
+    """Whether the live forwarder of a Codex session still has a sub-agent turn running."""
+    return any(
+        forwarder.state.parent_session_id == session_id
+        and forwarder.state.has_running_child_threads()
+        for forwarder in tuple(_side_chat_forwarders.values())
+    )
+
+
 async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
     """Restore a saved side chat on its parent's existing forwarder connection."""
     from omnigent.harnesses.claude_native.bridge import url_component
