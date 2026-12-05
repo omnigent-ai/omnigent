@@ -909,6 +909,23 @@ async def _run_fire_for_task(
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
         return
+    from omnigent.factory.slack_trigger import factory_target
+
+    target = factory_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    if target is not None and factory is not None and factory.may_be_enabled():
+        from omnigent.factory.beta.slack_manager import pause_unbound_manager
+
+        await recorder.check()
+        problem = await asyncio.to_thread(
+            pause_unbound_manager, factory, deps.scheduled_task_store, task, target
+        )
+        if problem is not None:
+            _logger.warning("scheduled fire: Slack manager %s paused: %s", task.id, problem)
+            await recorder.finish(
+                "skipped", error=problem, error_code="factory_slack_binding_unavailable"
+            )
+            return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
         if skip is not None:

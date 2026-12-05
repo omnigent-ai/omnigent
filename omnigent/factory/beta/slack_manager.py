@@ -19,6 +19,7 @@ from omnigent.factory.beta.slack_link import (
     record,
 )
 from omnigent.factory.beta.store import BetaStoreError
+from omnigent.factory.project_settings import factory_settings
 from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
 if TYPE_CHECKING:
@@ -157,6 +158,42 @@ def manager_state(factory: FactoryRuntime, project: Project, binding: dict[str, 
     if router is None or factory.live_identity_session(project, router) is None:
         return "lead_not_started"
     return "active"
+
+
+def pause_unbound_manager(
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    target: tuple[str, str],
+) -> str | None:
+    """Pause an orphan before polling, using only its project and one binding read."""
+    if not factory.enabled_for(task.user_id):
+        return None
+    project_id, binding_id = target
+    project = factory.project(project_id, refresh_gate=False)
+    if project is not None:
+        if factory_settings(project.config).get("enabled") is not True:
+            return None
+        if project.user_id == task.user_id:
+            if not factory.beta_ready():
+                raise OmnigentError(
+                    "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
+                )
+            binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
+            if (
+                binding is not None
+                and binding.payload.get("v") == 1
+                and binding.payload.get("manager_task_id") == task.id
+            ):
+                return None
+    reason = "The Slack link or its project is no longer available; the manager is paused."
+
+    def unchanged(current: ScheduledTask) -> None:
+        if current.user_id != task.user_id or factory_target(current.prompt) != target:
+            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+
+    tasks.update(task.id, state="paused", guard=unchanged)
+    return reason
 
 
 def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
@@ -433,9 +470,21 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
     """Stop a deleted project's managers before retention discards their binding records."""
     tasks = factory.slack_manager_tasks()
     page = factory.beta.list_docs_after_gate(project_id, BINDING_KIND, limit=100)
-    if page.next_cursor is not None or page.unreadable:
+    if page.next_cursor is not None:
         raise OmnigentError("Cannot read all Slack managers for cleanup", code=ErrorCode.CONFLICT)
+    if page.unreadable:
+        _logger.warning(
+            "Deleting permanently damaged Slack bindings for project %s; "
+            "orphaned managers stop before polling",
+            project_id,
+        )
     for doc in page.items:
+        if doc.payload.get("v") != 1:
+            _logger.warning(
+                "Deleting an unsupported Slack binding for project %s without interpreting it",
+                project_id,
+            )
+            continue
         if doc.payload.get("manager_task_id"):
             if tasks is None:
                 raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)

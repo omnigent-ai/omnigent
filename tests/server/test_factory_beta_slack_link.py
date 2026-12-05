@@ -629,12 +629,28 @@ async def test_manager_drift_is_visible_and_repairable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", [False, True])
 async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, damaged: bool
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
+    if damaged:
+        from tests.factory.test_beta_claims import _damage
+
+        _damage(db_uri, project, slack_link.BINDING_KIND)
+        path = f"{_links(project)}/{binding['id']}"
+        assert (await client.delete(path, headers=BOB_HEADERS)).status_code == 404
+        assert (await client.delete(path)).status_code == 200
+        assert _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code) == {}
+        audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+        assert (audit[-1]["action"], audit[-1]["actor"], audit[-1]["binding_id"]) == (
+            "unlinked",
+            ALICE,
+            binding["id"],
+        )
+        return
     original = tasks.delete
     calls = []
 
@@ -658,22 +674,72 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("condition", ["readable", "damaged", "unsupported", "cipher-outage"])
 async def test_deleted_project_sweep_stops_manager_before_discarding_link(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, condition: str
 ) -> None:
     from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
     from omnigent.factory.beta.workers import run_sweep
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    cipher = _XorCipher()
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, cipher)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
+    if condition in ("damaged", "unsupported"):
+        from tests.factory.test_beta_claims import _damage
+
+        payload = app.state.factory.beta.get_doc(
+            project, slack_link.BINDING_KIND, binding["id"]
+        ).payload
+        _damage(
+            db_uri,
+            project,
+            slack_link.BINDING_KIND,
+            {**payload, "v": 2} if condition == "unsupported" else None,
+        )
+        assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+        for _ in range(2):
+            run_sweep(
+                app.state.factory.beta,
+                holder="damaged-slack-manager",
+                before_delete=lambda project_id: stop_deleted_project_managers(
+                    app.state.factory, project_id
+                ),
+            )
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlBetaFactoryDoc)
+                    .where(SqlBetaFactoryDoc.project_id == project)
+                )
+                == 0
+            )
+        assert (
+            tasks.get(task_id).state == "active"
+        )  # Never interpret an unknown payload's task fields.
+        return
     monkeypatch.setattr(tasks, "_cleanup_batch_size", 2)
     # No persistent scheduler participates: repeated retention passes must finish cleanup.
     app.state.scheduled_task_dispatch_enabled = False
     for scheduled_at in range(5):
         tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", scheduled_at)
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    if condition == "cipher-outage":
+        with monkeypatch.context() as fault:
+            _cipher_down(fault, cipher, "decrypt")
+            with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+                run_sweep(
+                    app.state.factory.beta,
+                    holder="cipher-slack-manager",
+                    before_delete=lambda project_id: stop_deleted_project_managers(
+                        app.state.factory, project_id
+                    ),
+                )
+        assert _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code)
+        assert tasks.get(task_id).state == "active"
     delete = tasks.delete
     stopped: list[str] = []
 

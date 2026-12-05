@@ -241,6 +241,8 @@ def manager_operation(
     doc = store.get_doc(project_id, BINDING_KIND, binding_id)
     if doc is None:
         raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
+    if doc.payload.get("v") != 1:
+        raise OmnigentError("The Slack link version is not supported", code=ErrorCode.CONFLICT)
     previous = doc.payload.get("manager_operation")
     if previous is not None and not (
         isinstance(previous, dict)
@@ -448,6 +450,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
 
         def remove() -> str | None:
+            if store.get_doc(caller.project.id, BINDING_KIND, key) is None:
+                # Damaged rows have no trustworthy task fields. The fire guard stops orphans.
+                if unlink(store, caller.project.id, key, actor=caller.user_id):
+                    return None
+                raise OmnigentError(
+                    "This project has no such Slack link", code=ErrorCode.NOT_FOUND
+                )
             with manager_operation(store, caller.project.id, key) as payload:
                 task_id = payload.get("manager_task_id")
                 tasks = request.app.state.factory.slack_manager_tasks()

@@ -148,6 +148,66 @@ async def test_early_gates_run_no_factory_query(manager: Any, condition: str) ->
     assert not any("project_identities" in s for s in statements)
     if condition == "off":
         assert not any("FROM scheduled_tasks" in s for s in statements)
+        from omnigent.server.scheduled import fire
+        from tests.server.scheduled.test_fire import (
+            FakeAgentStore,
+            FakeHostRegistry,
+            FakeHostStore,
+            FakeScheduledTaskStore,
+            _deps,
+            _drain,
+            _FakeAgent,
+            _FakeHost,
+            _task,
+        )
+
+        saved = env.tasks.get(env.task_id)
+        for targeted, enabled, ready in (
+            (False, False, True),
+            (True, False, True),
+            (False, True, True),
+            (True, True, True),
+            (True, True, False),
+        ):
+            env.app.state.factory._may_be_enabled = lambda enabled=enabled: enabled
+            env.app.state.factory._beta_ready = lambda ready=ready: ready
+            task = _task(
+                id=env.task_id,
+                user_id=ALICE,
+                agent_id=saved.agent_id,
+                prompt=saved.prompt if targeted else "Ordinary scheduled work",
+                host_id="fire-host",
+                workspace="/workspace",
+            )
+            fired = FakeScheduledTaskStore(rows={task.id: task})
+            deps = _deps(
+                fired,
+                app_state=env.app.state,
+                agent_store=FakeAgentStore({task.agent_id: _FakeAgent(task.agent_id)}),
+                host_store=FakeHostStore({"fire-host": _FakeHost("fire-host", ALICE)}),
+                host_registry=FakeHostRegistry({"fire-host"}),
+            )
+            launched: list[str] = []
+
+            async def launch(conv: Any, current: Any, launched: list[str] = launched) -> None:
+                launched.append(current.id)
+
+            with recorded_statements(
+                engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+            ) as fire_reads:
+                await fire.build_on_fire(deps, launch_dispatch=launch)(0, task.id)
+                await _drain()
+            if not ready:
+                assert launched == []
+                assert not fired.updates
+                assert not _beta_reads(fire_reads)
+            else:
+                assert launched == [task.id]
+            if targeted and enabled and ready:
+                assert len(_beta_reads(fire_reads)) == 1
+                assert "doc_key =" in _beta_reads(fire_reads)[0]
+            elif ready:
+                assert fire_reads == []
 
 
 @pytest.mark.asyncio
@@ -170,7 +230,15 @@ async def test_unlabeled_source_adds_no_query(manager: Any) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "condition,reads", [("missing", 1), ("stolen", 2), ("lost-association", 1)]
+    "condition,reads",
+    [
+        ("missing", 1),
+        ("stolen", 2),
+        ("lost-association", 1),
+        ("damaged", 1),
+        ("unsupported", 1),
+        ("project-deleted", 0),
+    ],
 )
 async def test_binding_and_claim_checks_are_bounded_primary_keys(
     manager: Any, condition: str, reads: int
@@ -187,6 +255,20 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
             {"manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
         )
+    elif condition in ("damaged", "unsupported"):
+        from tests.factory.test_beta_claims import _damage
+
+        payload = store.get_doc(env.project, slack_link.BINDING_KIND, env.binding).payload
+        _damage(
+            env.db_uri,
+            env.project,
+            slack_link.BINDING_KIND,
+            {**payload, "v": 2} if condition == "unsupported" else None,
+        )
+    elif condition == "project-deleted":
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        assert SqlAlchemyProjectStore(env.db_uri).delete(env.project, user_id=ALICE)
     else:
         with get_or_create_engine(env.db_uri).begin() as conn:
             conn.execute(
@@ -209,6 +291,49 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
     assert len(beta) == reads
     assert all("doc_key =" in s and "project_id =" in s and "kind =" in s for s in beta)
     assert not any("project_identities" in s for s in statements)
+    if condition != "stolen":
+        import time
+
+        from omnigent.server.scheduled import fire
+        from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+        from tests.server.scheduled.test_fire import _deps, _drain
+
+        launched: list[str] = []
+
+        async def launch(conv: Any, task: Any) -> None:
+            launched.append(task.id)
+
+        deps = _deps(env.tasks, app_state=env.app.state)
+        for persistent in (False, True):
+            env.tasks.update(env.task_id, state="active")
+            if persistent:
+                timestamp = int(time.time())
+                env.tasks.configure_dispatch(True)
+                task = env.tasks.get(env.task_id)
+                if task.next_run_at is None:
+                    assert env.tasks.initialize_next_run_at(task, timestamp)
+                task = env.tasks.get(env.task_id)
+                run = env.tasks.claim_scheduled_run(
+                    task,
+                    now=timestamp,
+                    next_run_at=timestamp + 3600,
+                    host_id=None,
+                    lease_seconds=120,
+                )
+                assert run is not None
+                lease = StartupLease(
+                    env.tasks, run, now=lambda timestamp=timestamp: timestamp, lease_seconds=120
+                )
+                await fire.ClaimedRunExecutor(deps, launch_dispatch=launch).fire(task, lease)
+            else:
+                await fire.build_on_fire(deps, launch_dispatch=launch)(0, env.task_id)
+                await _drain()
+            assert env.tasks.get(env.task_id).state == "paused"
+            assert not launched
+            assert (
+                env.tasks.list_runs(env.task_id)[0][0].error_code
+                == "factory_slack_binding_unavailable"
+            )
 
 
 @pytest.mark.asyncio
