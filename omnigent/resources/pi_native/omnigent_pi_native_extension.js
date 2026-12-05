@@ -708,21 +708,69 @@ async function callOmnigentTool(config, toolName, args) {
   return piResultFromMcpResponse(retry.json);
 }
 
+function appendTextBlock(joined, text) {
+  if (!text) return joined;
+  if (!joined) return text;
+  if (!/\s$/.test(joined) && !/^\s/.test(text)) {
+    return `${joined}\n\n${text}`;
+  }
+  return joined + text;
+}
+
+function blockPhase(block) {
+  if (!block || typeof block !== "object") return undefined;
+  let phase = typeof block.phase === "string" ? block.phase : "";
+  if (!phase && typeof block.textSignature === "string" && block.textSignature) {
+    try {
+      const parsed = JSON.parse(block.textSignature);
+      if (parsed && typeof parsed.phase === "string") phase = parsed.phase;
+    } catch (_err) {
+      // Non-JSON signature; leave unphased.
+    }
+  }
+  return phase && phase.length <= 64 ? phase : undefined;
+}
+
 function textFromContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  const parts = [];
+  let joined = "";
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     // OpenAI o-series / gpt-oss models return content as an array with typed
     // blocks: {type:"text",text:"..."} and {type:"reasoning",summary:[...]}.
-    // Only collect text blocks; skip reasoning/summary blocks.
-    if (block.type === "reasoning") continue;
+    // Only collect text blocks; skip reasoning/thinking blocks.
+    if (block.type === "reasoning" || block.type === "thinking") continue;
     const text =
       block.text || block.input_text || block.output_text || block.content;
-    if (typeof text === "string") parts.push(text);
+    if (typeof text === "string") joined = appendTextBlock(joined, text);
   }
-  return parts.join("");
+  return joined;
+}
+
+function assistantTextSegments(message) {
+  if (!message || typeof message !== "object") return [];
+  const raw = message.content || message.parts || message.message || "";
+  if (!Array.isArray(raw)) {
+    const text = textFromContent(raw);
+    return text ? [{ text, phase: blockPhase(message) }] : [];
+  }
+  const segments = [];
+  for (const block of raw) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "reasoning" || block.type === "thinking") continue;
+    const text =
+      block.text || block.input_text || block.output_text || block.content;
+    if (typeof text !== "string" || !text) continue;
+    const phase = blockPhase(block);
+    const prev = segments[segments.length - 1];
+    if (prev && prev.phase === phase) {
+      prev.text = appendTextBlock(prev.text, text);
+    } else {
+      segments.push({ text, phase });
+    }
+  }
+  return segments;
 }
 
 function textFromMessage(message) {
@@ -1154,7 +1202,7 @@ function createHistoryQueue(config) {
   };
 }
 
-function assistantMessageSourceId(message, responseId, text) {
+function assistantMessageSourceId(message, responseId, text, segmentIndex) {
   const response =
     message && typeof message.responseId === "string" && message.responseId
       ? `response:${message.responseId}`
@@ -1163,7 +1211,12 @@ function assistantMessageSourceId(message, responseId, text) {
     message && typeof message.timestamp === "number"
       ? `timestamp:${message.timestamp}`
       : "";
-  const identity = response || timestamp || `turn:${responseId}:${fingerprint(text)}`;
+  const baseIdentity =
+    response || timestamp || `turn:${responseId}:${fingerprint(text)}`;
+  const identity =
+    typeof segmentIndex === "number" && segmentIndex > 0
+      ? `${baseIdentity}:seg:${segmentIndex}`
+      : baseIdentity;
   return boundedSourceId(`pi:assistant:${identity}`);
 }
 
@@ -1780,6 +1833,9 @@ module.exports = function (pi) {
   let streamingMessageOrdinal = 0;
   // streamedTextIndex: message_id -> next 0-based chunk index.
   const streamedTextIndex = new Map();
+  // streamedTextState: message_id -> { lastContentIndex, endedWithWhitespace }
+  // so a new text block without boundary whitespace gets a paragraph break.
+  const streamedTextState = new Map();
   // finalizedTextBlocks: message_ids whose final delta was already posted,
   // so a duplicate text_end (or a stray text_delta after end) can't reopen
   // or double-finalize the preview.
@@ -2344,7 +2400,25 @@ module.exports = function (pi) {
     if (!update || typeof update.delta !== "string" || !update.delta) return;
     const messageId = streamingMessageId(responseId);
     if (finalizedTextBlocks.has(messageId)) return;
-    await postOutputTextDelta(messageId, update.delta);
+    let delta = update.delta;
+    const contentIndex =
+      typeof update.contentIndex === "number" ? update.contentIndex : undefined;
+    const prev = streamedTextState.get(messageId);
+    if (
+      prev &&
+      contentIndex !== undefined &&
+      prev.lastContentIndex !== undefined &&
+      contentIndex !== prev.lastContentIndex &&
+      !prev.endedWithWhitespace &&
+      !/^\s/.test(delta)
+    ) {
+      delta = `\n\n${delta}`;
+    }
+    streamedTextState.set(messageId, {
+      lastContentIndex: contentIndex,
+      endedWithWhitespace: /\s$/.test(delta),
+    });
+    await postOutputTextDelta(messageId, delta);
   }
 
   async function finalizeStreamingMessage(responseId) {
@@ -2355,6 +2429,7 @@ module.exports = function (pi) {
     // preview in place. Only finalize a message we actually streamed (a
     // message with no text_delta has no live preview to close).
     const messageId = streamingMessageId(responseId);
+    streamedTextState.delete(messageId);
     if (finalizedTextBlocks.has(messageId)) return;
     if (!streamedTextIndex.has(messageId)) return;
     finalizedTextBlocks.add(messageId);
@@ -2811,37 +2886,59 @@ module.exports = function (pi) {
       turnResult = { item, outcome: "failed", output: `Pi model error: ${errorMessage}` };
       return;
     }
-    const text = textFromMessage(message);
+    const segments = assistantTextSegments(message);
     const outcome = stopReason === "aborted" ? "cancelled"
       : stopReason === "toolUse" || stopReason === "error" ? "failed" : "completed";
-    if (!text) {
+    if (!segments.length) {
       turnResult = { outcome, output: "", item: null };
       return;
     }
-    const sourceId = assistantMessageSourceId(message, responseId, text);
-    if (postedAssistantMessages.has(sourceId)) return;
-    // The authoritative assistant item. The web UI retires + replaces the
-    // oldest in-flight live preview in place with this (FIFO; one preview
-    // per message), so the streamed partials never duplicate the final.
-    const item = history.enqueue(
-      {
-        response_id: responseId,
-        item_type: "message",
-        item_data: {
-          role: "assistant",
-          agent: "Pi",
-          content: [{ type: "output_text", text }],
+    let lastItem = null;
+    let lastText = "";
+    let anyEnqueued = false;
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index];
+      const sourceId = assistantMessageSourceId(
+        message,
+        responseId,
+        segment.text,
+        index,
+      );
+      if (postedAssistantMessages.has(sourceId)) continue;
+      const itemData = {
+        role: "assistant",
+        agent: "Pi",
+        content: [{ type: "output_text", text: segment.text }],
+      };
+      if (segment.phase) itemData.phase = segment.phase;
+      // The authoritative assistant item. The web UI retires + replaces the
+      // oldest in-flight live preview in place with the first item (FIFO),
+      // and any later phase segment (e.g. final_answer after commentary)
+      // appends cleanly behind it.
+      const item = history.enqueue(
+        {
+          response_id: responseId,
+          item_type: "message",
+          item_data: itemData,
         },
-      },
-      sourceId,
-      {
-        onAccepted: () => postedAssistantMessages.add(sourceId),
-        onFailure: () => ctx?.ui?.notify?.(
-          "Omnigent could not save the assistant response; see host logs.", "error",
-        ),
-      },
-    );
-    turnResult = { item, outcome, output: item ? text : "History delivery rejected" };
+        sourceId,
+        {
+          onAccepted: () => postedAssistantMessages.add(sourceId),
+          onFailure: () => ctx?.ui?.notify?.(
+            "Omnigent could not save the assistant response; see host logs.", "error",
+          ),
+        },
+      );
+      anyEnqueued = true;
+      lastItem = item;
+      lastText = segment.text;
+    }
+    if (!anyEnqueued) return;
+    turnResult = {
+      item: lastItem,
+      outcome,
+      output: lastItem ? lastText : "History delivery rejected",
+    };
   });
 
   pi.on("turn_end", async (event, ctx) => {
