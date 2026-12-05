@@ -121,6 +121,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
+        "terminal_theme_colors": False,
     }
     assert data["sibling_sessions"] is True
     # Spaces are off: the top-level capabilities the web reads say so too.

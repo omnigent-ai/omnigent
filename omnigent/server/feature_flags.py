@@ -77,6 +77,7 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    TERMINAL_THEME_COLORS = "terminal_theme_colors"
 
 
 class FeatureIntent(StrEnum):
@@ -488,6 +489,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_THEME_COLORS,
+        description="Color terminal panes from the active theme, including custom themes",
+        owner="web",
         review_by_release="0.30.0",
     ),
 )

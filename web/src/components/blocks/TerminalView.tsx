@@ -16,7 +16,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import {
@@ -63,7 +63,6 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
-  terminalTheme,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -301,14 +300,16 @@ export function TerminalView({
   // Lets the close handler tell "stable connection finally dropped"
   // (reset the budget) from "re-dial died straight away" (burn it).
   const connectedAtRef = useRef<number | null>(null);
-  // A Settings change re-themes a live terminal through the setTheme effect below.
-  const isDark = useTerminalIsDark();
-  const terminalBackground = terminalTheme(isDark).background;
+  // A Settings or theme change re-themes a live terminal through the setTheme effect below.
+  const { isDark, colors: terminalColors } = useTerminalSurfaceColors();
+  const terminalBackground = terminalColors.background;
   // Stable ref so the theme-update effect can reach the live session
   // without adding isDark to the attachSession deps (which would
   // reconnect the WebSocket on every theme change).
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const terminalColorsRef = useRef(terminalColors);
+  terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
@@ -675,6 +676,7 @@ export function TerminalView({
           focusOnConnectRef.current,
           terminalId === "terminal_codex_main",
           notifyFileLink,
+          terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -715,8 +717,8 @@ export function TerminalView({
 
   // Push theme changes into the live session without remounting.
   useEffect(() => {
-    sessionRef.current?.setTheme(isDark);
-  }, [isDark]);
+    sessionRef.current?.setTheme(isDark, terminalColors);
+  }, [isDark, terminalColors]);
 
   useEffect(() => {
     sessionRef.current?.setClipboardEnabled(!readOnly && active);

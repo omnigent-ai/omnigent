@@ -25,6 +25,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
@@ -129,6 +130,7 @@ from omnigent.server.feature_flags import (
     harness_install_enabled,
     resolve_feature_flags,
 )
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -249,6 +251,7 @@ from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
 
 if TYPE_CHECKING:
+    from omnigent.db.utils import SchemaOptions
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
@@ -2020,6 +2023,7 @@ def create_app(
     base_path: str | None = None,
     host_sharded: bool = False,
     *,
+    plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
@@ -2231,6 +2235,7 @@ def create_app(
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
         root deployment.
+    :param plane: Route and worker ownership: all (default), session or project.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -2241,6 +2246,9 @@ def create_app(
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
     """
+    if plane not in ("all", "session", "project"):
+        raise ValueError("plane must be session, project or all")
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
 
@@ -2325,7 +2333,7 @@ def create_app(
     # an AccountStore, defeating the whole "accounts is opt-in"
     # framing.
     _bootstrap_result = None  # populated below for the lifespan hook
-    if auth_provider is not None and account_store is not None:
+    if plane != "project" and auth_provider is not None and account_store is not None:
         from omnigent.server.auth import UnifiedAuthProvider
 
         if isinstance(auth_provider, UnifiedAuthProvider) and auth_provider._source == "accounts":
@@ -2437,6 +2445,9 @@ def create_app(
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
 
+        if plane != "all":
+            logging.getLogger(__name__).info("Starting server plane: %s", plane)
+
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
 
@@ -2449,6 +2460,28 @@ def create_app(
 
         _log_level_name = _os.environ.get("OMNIGENT_LOG_LEVEL", "INFO").upper()
         logging.getLogger("omnigent").setLevel(getattr(logging, _log_level_name, logging.INFO))
+
+        if plane == "project":
+            # This read-only plane shares a database with the process owning workers.
+            metrics_publish_task = asyncio.create_task(
+                publish_server_metrics_periodically(
+                    server_metrics, otel_publisher=server_metrics_otel
+                )
+            )
+            try:
+                with monitor_event_loop():
+                    yield
+            finally:
+                metrics_publish_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await metrics_publish_task
+                if app_inst.state.factory is not None:
+                    app_inst.state.factory.close()
+                await pull_request_refresher.aclose()
+                await background_title_coordinator.shutdown()
+                await runner_router.aclose()
+                await _mcp_pool.shutdown_all()
+            return
 
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
@@ -2727,6 +2760,10 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Reads only for forks, so other sessions' inits need no worker thread.
+        unregister_fork_environment_instructions = register_session_instructions_provider(
+            ForkEnvironmentInstructionsProvider(conversation_store)
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -2763,6 +2800,7 @@ def create_app(
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            unregister_fork_environment_instructions()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
@@ -2853,7 +2891,11 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+    app.state.host_sharded = host_sharded
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2872,6 +2914,8 @@ def create_app(
     )
 
     app.state.session_inputs = factory_inputs
+    # Deployments can replace this session-side boundary before workers start.
+    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -2882,20 +2926,23 @@ def create_app(
         automatic: str | None,
     ) -> bool | None:
         """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
-        if factory_inputs is None:
+        if factory_inputs is None or session.project_id is None:
             return False
         if actor.level_cap is not None:
             # A saved turn records only its user, whose own level the tools then use.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        return await deliver_turn(
-            app,
-            factory_inputs,
-            session,
-            text,
-            user_id=actor.user_id,
-            stable_id=stable_id,
-            automatic=automatic,
+        delivery: TurnDelivery = app.state.turn_delivery
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+                project_id=session.project_id,
+            ),
         )
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
@@ -6289,7 +6336,9 @@ def create_app(
         ):
             from omnigent.server.device_grant_store import DeviceGrantStore
 
-            device_grant_store = DeviceGrantStore(permission_store.storage_location)
+            device_grant_store = DeviceGrantStore(
+                permission_store.storage_location, **schema_kwargs
+            )
             auth_provider.set_grant_revocation_check(device_grant_store.is_revoked)
 
         if (
@@ -6335,7 +6384,9 @@ def create_app(
             ):
                 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
-                oidc_account_store = SqlAlchemyAccountStore(permission_store.storage_location)
+                oidc_account_store = SqlAlchemyAccountStore(
+                    permission_store.storage_location, **schema_kwargs
+                )
 
             app.include_router(
                 create_auth_router(
@@ -6525,6 +6576,42 @@ def create_app(
         # Only wired when a base path is configured: a root deployment pays
         # no per-request cost.
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
+
+    if plane != "all":
+        # Retain the existing endpoints and dependencies; only their ownership changes.
+        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
+        project_route = "/v1/projects/{project_id}/factory"
+        app.router.routes[:] = [
+            route
+            for route in app.routes
+            if (
+                (
+                    getattr(route, "path", None) in (project_route, "/health")
+                    and getattr(route, "methods", None) == {"GET"}
+                )
+                if plane == "project"
+                else not (
+                    getattr(route, "path", None) == project_route
+                    and getattr(route, "methods", None) == {"GET"}
+                )
+            )
+        ]
+
+    if plane == "session":
+
+        async def project_plane_only() -> None:
+            raise StarletteHTTPException(status_code=404, detail="Not Found")
+
+        # Keep this ahead of PUT and the optional SPA fallback on the same path.
+        app.router.routes.insert(
+            0,
+            APIRoute(
+                "/v1/projects/{project_id}/factory",
+                project_plane_only,
+                methods=["GET"],
+                include_in_schema=False,
+            ),
+        )
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)

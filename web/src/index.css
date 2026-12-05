@@ -109,6 +109,7 @@
   --color-status-green: var(--status-green);
   --color-status-yellow: var(--status-yellow);
   --color-status-red: var(--status-red);
+  --color-status-purple: var(--status-purple);
   --color-status-gray: var(--status-gray);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
@@ -319,6 +320,8 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  /* Merged pull requests, deep enough to read as text on light surfaces. */
+  --status-purple: #753fcc;
   --status-gray: #8e99a4;
   --chart-1: #3b8ff5;
   --chart-2: #2272b4;
@@ -387,6 +390,7 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  --status-purple: #bfa8ff;
   --status-gray: #8e99a4;
   --chart-1: oklch(0.64 0.22 254);
   --chart-2: oklch(0.65 0.14 200);
@@ -1838,6 +1842,11 @@ html[data-electron-mac]
 html[data-electron-mac] .traffic-light-clearance {
   padding-left: var(--mac-header-actions-clearance);
 }
+/* The workspace sidebar, while a pane dragged over it would go back there. */
+aside[data-app-pane-drop-target] {
+  box-shadow: inset 0 0 0 2px var(--primary);
+  background-color: color-mix(in oklab, var(--primary) 8%, transparent);
+}
 /* A pane's strip row at the window corner starts after the lights and the title-bar cluster
  * while the sidebar is closed, the same room the chat header's left slot keeps. */
 .pane-strip-window-inset {
@@ -2482,9 +2491,10 @@ body {
  * a short link like "#3090" stacks one or two characters per line while the
  * prose columns hog the width. `break-word` still wraps overlong URLs, but
  * keeps min-content at the longest unbreakable run so the column can't be
- * squeezed below it. */
+ * squeezed below it. A PR link drawn with its status carries `data-pull-request-state` instead,
+ * since the link rule's color would hide its state's. */
 :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"])
-  [data-streamdown="link"] {
+  :is([data-streamdown="link"], [data-pull-request-state]) {
   overflow-wrap: break-word;
 }
 
