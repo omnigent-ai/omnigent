@@ -12,6 +12,7 @@ import type { JournalEntry } from "./sessionJournal";
 // Python class name lowercased (e.g. ResponseCreated → "response_created").
 
 import type { RoutingDecisionExtras } from "./routingDecision";
+import type { RoutingSavings } from "./routingSavings";
 import type {
   AgyPermission,
   BackgroundTaskInfo,
@@ -606,6 +607,7 @@ export interface SessionUsageEvent {
   contextWindow?: number;
   totalCostUsd?: number;
   costHidden?: true;
+  routingSavings?: RoutingSavings;
   usageByModel?: Record<string, ModelUsage>;
 }
 

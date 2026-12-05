@@ -5468,6 +5468,11 @@ def register_core_routes(
             viewer_id=user_id,
             request=request,
         )
+        if {"subagent_routing_override", "cost_control_mode_override"} & body.model_fields_set:
+            from omnigent.server import routing_savings
+
+            await asyncio.to_thread(routing_savings.controls_changed, updated, conversation_store)
+            await routing_savings.update(session_id, conversation_store)
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
         return snapshot
 
@@ -6275,6 +6280,15 @@ def register_core_routes(
 
         try:
             await record_profile(request, new_conv.id, sandbox_profile, conversation_store)
+            from omnigent.server import routing_savings
+
+            if routing_savings.enabled():
+                await asyncio.to_thread(
+                    routing_savings.initialize,
+                    new_conv,
+                    conversation_store,
+                    created=not copy_history,
+                )
         except Exception:
             if clone_location is not None:
                 await _delete_unreturned_agent_copy(new_conv.id, fork_agent_id, clone_location)

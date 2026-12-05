@@ -10,6 +10,7 @@ vi.mock("./SessionOverviewSubagents", () => ({ SessionOverviewSubagents: () => n
 beforeEach(() => {
   useChatStore.setState({
     sessionCostUsd: null,
+    sessionRoutingSavings: null,
     sessionUsageByModel: null,
     loadingConversation: false,
     sessionUsageLoading: false,
@@ -30,6 +31,47 @@ function modelUsage(totalTokens: number | null, totalCostUsd: number | null): Mo
 }
 
 describe("SessionOverview", () => {
+  it.each([false, true])("shows an estimate with an honest extra-cost state (%s)", (extra) => {
+    useChatStore.setState({
+      sessionRoutingSavings: {
+        status: "ready",
+        revision: "generation:1",
+        actualCostUsd: extra ? 1.5 : 0.5,
+        baselineCostUsd: 1,
+        savedUsd: extra ? -0.5 : 0.5,
+        percent: extra ? -50 : 50,
+        expiresAt: Date.now() + 60000,
+      },
+    });
+    render(<SessionOverview onClose={() => {}} />);
+    expect(screen.getByText(extra ? "Est. extra cost" : "Est. saved")).toBeVisible();
+    expect(screen.getByText("$0.50 (50%)")).toBeVisible();
+    expect(screen.getByText(/Same recorded tokens/)).toBeVisible();
+  });
+
+  it("removes an expired estimate without needing a later server event", () => {
+    vi.useFakeTimers();
+    try {
+      useChatStore.setState({
+        sessionRoutingSavings: {
+          status: "ready",
+          revision: "generation:1",
+          actualCostUsd: 0.5,
+          baselineCostUsd: 1,
+          savedUsd: 0.5,
+          percent: 50,
+          expiresAt: Date.now() + 1000,
+        },
+      });
+      render(<SessionOverview onClose={() => {}} />);
+      expect(screen.getByText("Est. saved")).toBeVisible();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByText("Est. saved")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     [{ loadingConversation: true }, null, null],
     [{ sessionUsageLoading: true }, null, null],

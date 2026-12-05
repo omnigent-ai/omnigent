@@ -1161,6 +1161,7 @@ async def test_forwarded_model_override_reaches_the_harness() -> None:
                 "content": [{"type": "input_text", "text": "hi"}],
                 "harness": "claude-native",
                 "model_override": "databricks-claude-sonnet-5",
+                "routing_savings_id": "input-savings-1",
             },
         )
         assert resp.status_code == 202
@@ -1174,6 +1175,7 @@ async def test_forwarded_model_override_reaches_the_harness() -> None:
         "the routed model was dropped between the runner's message intake and "
         f"the harness body: {hc.posted_bodies[0].keys()}"
     )
+    assert hc.posted_bodies[0].get("routing_savings_id") == "input-savings-1"
 
 
 @pytest.mark.asyncio

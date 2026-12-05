@@ -2739,6 +2739,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         ):
             assert config is not None
             captured["model"] = config.model
+            captured["routing_savings"] = config.extra.get("routing_savings")
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
@@ -2751,6 +2752,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         model="my_coding_agent",
         input="hi",
         model_override="openai/gpt-5.4-mini",
+        routing_savings_id="input-savings-1",
     )
     await adapter.run_turn(request, ctx)
     # The override flowed into config.model. The inner executor's
@@ -2759,6 +2761,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
     # — that request.model_override lands on the config it hands
     # to the executor.
     assert captured["model"] == "openai/gpt-5.4-mini"
+    assert captured["routing_savings"] is True
 
 
 class _AcceptingInjectionExecutor:

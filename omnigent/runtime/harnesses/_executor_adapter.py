@@ -286,6 +286,8 @@ class ExecutorAdapter(HarnessApp):
         for message in messages:
             message["session_id"] = self._session_key
         extra: dict[str, Any] = {}
+        if request.routing_savings_id is not None:
+            extra["routing_savings"] = True
         if request.reasoning is not None:
             effort = request.reasoning.get("effort")
             if effort:

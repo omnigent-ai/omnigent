@@ -4480,6 +4480,24 @@ class ClaudeSDKExecutor(Executor):
         # CLI can render text chunks and tool-call progress in real time.
         response_text = ""
         turn_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        from omnigent.smart_routing_savings import ClaudeSavingsUsage, price_authority
+
+        savings_usage = (
+            ClaudeSavingsUsage() if self._gateway and cfg.extra.get("routing_savings") else None
+        )
+        # The native gateway shim may rewrite options.env to loopback during connect.
+        savings_gateway = (
+            price_authority(
+                env.get("ANTHROPIC_BASE_URL", ""),
+                dict(
+                    line.split(":", 1)
+                    for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines()
+                    if ":" in line
+                ),
+            )
+            if savings_usage is not None
+            else None
+        )
         # The concrete model the SDK reports on its assistant messages, e.g.
         # ``"claude-opus-4-8"``. Captured from the stream because the resolved
         # config ``model`` is ``None`` when the spec pins none and the gateway
@@ -4665,6 +4683,10 @@ class ClaudeSDKExecutor(Executor):
                         got_stream_events = True
                         stream_evt = cast(_StreamEventObj, message)
                         evt = stream_evt.event
+                        if savings_usage is not None:
+                            savings_usage.observe(
+                                evt, getattr(stream_evt, "parent_tool_use_id", None)
+                            )
                         evt_type = evt.get("type")
 
                         if evt_type == "message_start":
@@ -4958,6 +4980,11 @@ class ClaudeSDKExecutor(Executor):
                                 # observed_model (config model is None when no model is pinned).
                                 "model": observed_model or model,
                             }
+                            if savings_usage is not None:
+                                turn_usage["routing_savings_usage"] = savings_usage.finish(
+                                    raw_usage
+                                )
+                                turn_usage["routing_savings_gateway"] = savings_gateway
 
                     elif isinstance(message, sdk.SystemMessage):
                         system_msg = cast(_SystemMessageObj, message)

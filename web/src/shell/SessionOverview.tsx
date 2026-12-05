@@ -10,6 +10,7 @@ import { formatSessionCostUsd, formatTokenCount } from "@/lib/formatCost";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
+import { RoutingSavings } from "@/components/RoutingSavings";
 import { SessionOverviewChanges } from "./SessionOverviewChanges";
 import { SessionOverviewSubagents } from "./SessionOverviewSubagents";
 
@@ -97,6 +98,7 @@ export function SessionCostButton({
                 )}
               >
                 <SessionCostValue unavailable="—" />
+                <RoutingSavings compact />
                 <span className="sr-only"> Session overview</span>
               </button>
             </PopoverTrigger>
@@ -181,6 +183,7 @@ export function SessionOverview({
         <OverviewRow label="Session cost" testId="session-overview-cost">
           <SessionCostValue unavailable="Unavailable" />
         </OverviewRow>
+        <RoutingSavings />
         {models.map(([model, usage]) => (
           <OverviewRow key={model} label={model} title={model}>
             {usage.totalCostUsd !== null && formatSessionCostUsd(usage.totalCostUsd)}

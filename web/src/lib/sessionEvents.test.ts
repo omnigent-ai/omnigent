@@ -1101,6 +1101,53 @@ describe("response.elicitation_resolved (FLAT envelope)", () => {
 });
 
 describe("session.usage (FLAT envelope)", () => {
+  it.each(["disabled", "pending", "unavailable", "unknown"])(
+    "carries a savings-only invalidation (%s)",
+    (status) => {
+      const events = parse("session.usage", {
+        type: "session.usage",
+        conversation_id: "conv_abc",
+        routing_savings: { version: 1, status },
+      });
+      expect(events).toEqual([
+        {
+          type: "session_usage",
+          conversationId: "conv_abc",
+          routingSavings: { status: status === "unknown" ? "unavailable" : status },
+        },
+      ]);
+    },
+  );
+
+  it("preserves negative savings and rejects incomplete ready records", () => {
+    const raw = {
+      version: 1,
+      status: "ready",
+      revision: "generation:1",
+      actual_cost_usd: 2,
+      baseline_cost_usd: 1,
+      saved_usd: -1,
+      percent: -100,
+      expires_at: 2000000000,
+    };
+    const read = (value: unknown) =>
+      (
+        parse("session.usage", {
+          type: "session.usage",
+          conversation_id: "conv_abc",
+          routing_savings: value,
+        })[0] as SessionUsageEvent
+      ).routingSavings;
+    expect(read(raw)).toMatchObject({
+      status: "ready",
+      savedUsd: -1,
+      percent: -100,
+      expiresAt: 2000000000000,
+    });
+    expect(read({ ...raw, saved_usd: 1 })).toEqual({ status: "unavailable" });
+    expect(read({ ...raw, expires_at: null })).toEqual({ status: "unavailable" });
+  });
+
   it("lifts conversation_id and context_tokens", () => {
     const out = parse("session.usage", {
       type: "session.usage",

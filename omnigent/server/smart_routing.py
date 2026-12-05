@@ -1094,6 +1094,7 @@ class RoutingSettings:
     servable_aliases: Mapping[str, str] | None = None
     current_generation_models: Mapping[str, Sequence[str]] | None = None
     model_effort_caps: ModelEffortCaps | None = None
+    savings_enabled: bool = False
 
 
 def _string_list(raw: Any) -> tuple[str, ...] | None:  # type: ignore[explicit-any]  # parsed YAML
@@ -1186,6 +1187,7 @@ def parse_routing_tables(
         "servable_aliases": _alias_table(cfg.get("servable_aliases")),
         "current_generation_models": _id_table(cfg.get("current_generation_models")),
         "model_effort_caps": caps,
+        "savings_enabled": cfg.get("savings_enabled") is True,
     }
 
 
@@ -1840,6 +1842,29 @@ class ExternalRoutingClient:
         # routing API pays one request, not one per turn.
         self.permanently_unavailable = False
         self._permanent_error: str | None = None
+
+    @property
+    def savings_price_scope(self) -> str:
+        """Configured pricing authority, excluding credentials and transient token values."""
+        import hashlib
+
+        return hashlib.sha256(
+            f"{self._url}\n{self._databricks_profile or ''}".encode()
+        ).hexdigest()
+
+    async def savings_endpoint_rates(self, models: Sequence[str]) -> tuple[str | None, object]:
+        """Fetch endpoint USD rates using the router's existing workspace credentials."""
+        auth, headers = await asyncio.to_thread(self._resolve_credentials)
+        from omnigent.smart_routing_savings import price_authority
+
+        authority = price_authority(self._url, headers)
+        url = httpx.URL(self._url).copy_with(path="/api/ai-gateway/v2/endpoint-rates:batchGet")
+        for model in models:
+            url = url.copy_add_param("databricks_hosted_model_services", f"system.ai.{model}")
+        async with httpx.AsyncClient(auth=auth, headers=headers, timeout=10.0) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            return authority, response.json()
 
     def _resolve_credentials(self) -> tuple[Any, Mapping[str, str]]:  # type: ignore[explicit-any]
         """Resolve one request's credentials as ``(httpx auth, extra headers)``.

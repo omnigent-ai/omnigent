@@ -2703,9 +2703,11 @@ def test_parse_routing_tables_reads_every_table() -> None:
             "servable_aliases": {"ACME.Sol": "acme.serving.sol"},
             "current_generation_models": {"gpt": ["acme-sol"]},
             "effort_caps": {"acme-sol": {"fallback": "medium", "unsupported": ["xhigh", "max"]}},
+            "savings_enabled": True,
         }
     )
     assert tables["menus"] == {"cc": ("acme-opus",), "codex": ("acme-sol",)}
+    assert tables["savings_enabled"] is True
     # Alias keys are the comparison spelling, so a dotted/upper id still matches.
     assert tables["servable_aliases"] == {"acme-sol": "acme.serving.sol"}
     assert tables["current_generation_models"] == {"gpt": ("acme-sol",)}
@@ -2725,6 +2727,7 @@ def test_parse_routing_tables_leaves_absent_or_malformed_tables_at_their_default
     assert tables["servable_aliases"] is None
     assert tables["current_generation_models"] is None
     assert tables["model_effort_caps"] is None
+    assert tables["savings_enabled"] is False
 
 
 def test_configured_tables_reach_the_behaviour_through_the_config_block() -> None:

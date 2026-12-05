@@ -557,7 +557,11 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
     :param delta: Increments to apply (same layout as ``session_usage``).
     """
     for key, value in delta.items():
-        if key == "by_model":
+        if key == "routing_savings" and isinstance(value, dict):
+            from omnigent.smart_routing_savings import apply_savings_delta
+
+            apply_savings_delta(current, value)
+        elif key == "by_model":
             by_model = current.setdefault("by_model", {})
             for model_id, model_delta in value.items():
                 bucket = by_model.setdefault(model_id, {})

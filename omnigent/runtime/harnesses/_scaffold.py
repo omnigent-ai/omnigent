@@ -2116,6 +2116,8 @@ class HarnessApp:
                 # Authoritative per-turn cost reported by the harness (e.g. Copilot
                 # AI credits); preferred over the catalog estimate. None if absent.
                 cost_usd=u.get("cost_usd"),
+                routing_savings_usage=u.get("routing_savings_usage"),
+                routing_savings_gateway=u.get("routing_savings_gateway"),
             )
         response = ResponseObject(
             id=ctx.response_id,

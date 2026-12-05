@@ -1115,6 +1115,11 @@ class Usage(BaseModel):
     model: str | None = None
     cost_usd: float | None = None
 
+    # Complete accepted usage, with input/output/cache-read/5m-write/1h-write buckets.
+    # Older or unsupported reporters omit this; aggregates without provenance are insufficient.
+    routing_savings_usage: dict[str, list[int]] | None = None
+    routing_savings_gateway: str | None = None
+
 
 class ErrorDetail(BaseModel):
     """
@@ -1256,6 +1261,8 @@ class CreateResponseRequest(BaseModel):
     # the message, so the runner can drop the buffered copy and not
     # re-deliver it in a continuation turn. ``None`` for fresh turns.
     injection_id: str | None = None
+    # Server-issued accepted-input identity enables exact usage collection for this turn.
+    routing_savings_id: str | None = None
     # Server-side identity of the native web input, independent of native transcript matching.
     input_stable_id: str | None = None
     pending_id: str | None = None
@@ -2357,6 +2364,19 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class RoutingSavings(BaseModel):
+    """Explicit availability of a token-for-token estimate for routing-enabled work."""
+
+    version: Literal[1] = 1
+    status: Literal["disabled", "pending", "unavailable", "ready"]
+    revision: str | None = None
+    actual_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    baseline_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    saved_usd: float | None = Field(default=None, allow_inf_nan=False)
+    percent: float | None = Field(default=None, allow_inf_nan=False)
+    expires_at: float | None = Field(default=None, allow_inf_nan=False)
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2676,6 +2696,7 @@ class SessionResponse(BaseModel):
     last_total_tokens: int | None = None
     total_cost_usd: float | None = None
     cost_hidden: bool | None = None
+    routing_savings: RoutingSavings | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
     usage_included: bool = True
     native_usage_baseline: NativeUsageBaseline | None = None
@@ -4583,6 +4604,7 @@ class SessionUsageEvent(_SSEEventBase):
     context_window: int | None = None
     total_cost_usd: float | None = None
     cost_hidden: bool | None = None
+    routing_savings: RoutingSavings | None = None
     usage_by_model: dict[str, ModelUsage] | None = None
 
 

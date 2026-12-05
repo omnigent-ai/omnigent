@@ -139,7 +139,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import routing_savings, session_live_state, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -2704,6 +2704,7 @@ async def _persist_external_session_usage(
     # Reuses the tree summed above, so a flush loads it once. No-op for a
     # top-level session (no ancestors). Threaded: it sums the tree per ancestor.
     await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
+    await routing_savings.update(session_id, conversation_store, tree)
     return raw_tokens
 
 
@@ -9082,6 +9083,40 @@ async def _forward_event_to_runner(
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
 
+    if body.type == "message" and routing_savings.enabled():
+        runner_body["routing_savings_id"] = persisted_items[0].id
+        await asyncio.to_thread(
+            routing_savings.prepare_turn,
+            conv,
+            conversation_store,
+            identity=persisted_items[0].id,
+            main_model=_attempted_override or conv.model_override or _resolve_llm_model(conv),
+            selected_model=effective_runner_override
+            or conv.model_override
+            or _resolve_llm_model(conv),
+            harness=_effective_harness or _resolve_harness(conv),
+            routed=bool(
+                _parent_routing_on
+                and (
+                    (
+                        not _route_failed
+                        and not _turn_unapplied
+                        and _verdict
+                        and _verdict.get("router_source") == "databricks-aigw"
+                    )
+                    or (
+                        not _auto_route_failed
+                        and _auto_card_verdict
+                        and _auto_card_verdict.get("router_source") == "databricks-aigw"
+                    )
+                )
+            ),
+            gateway_backed=_gateway_backed(
+                await _session_routing_host(conv, host_store),
+                (_effective_harness or _resolve_harness(conv) or "",),
+            ),
+        )
+
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
@@ -9144,6 +9179,8 @@ async def _forward_event_to_runner(
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         _publish_input_consumed(session_id, persisted_items[0])
+        if routing_savings.enabled():
+            await routing_savings.update(session_id, conversation_store)
         _logger.info(
             "turn dispatched to runner for session=%s",
             session_id,
@@ -11432,6 +11469,9 @@ async def _relay_runner_stream_once(
                             session_id,
                             conversation_store,
                         )
+                        routing_savings.record_response(
+                            event.get("response", {}), session_id, conversation_store
+                        )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
                         from omnigent.runtime import get_runner_router
@@ -11531,6 +11571,9 @@ async def _relay_runner_stream_once(
                                 load_session_usage_and_tree,
                                 session_id,
                                 conversation_store,
+                            )
+                            await routing_savings.update(
+                                session_id, conversation_store, _usage_tree
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)
@@ -14430,6 +14473,9 @@ async def _create_session_from_existing_agent(
     )
     telemetry.set_session_id(conv.id)
 
+    if routing_savings.enabled():
+        await asyncio.to_thread(routing_savings.initialize, conv, conversation_store, created=True)
+
     if _native_smart_routing:
         # Surface the create-time pick as a transcript card, so the user sees
         # which native harness + model was chosen (or why it fell back).
@@ -16218,6 +16264,12 @@ async def _get_session_snapshot(
     response.inference_configured = inference_configured
     response.inference_error = inference_error
     response.usage_included = include_usage
+    if include_usage:
+        from omnigent.server.schemas import RoutingSavings
+
+        response.routing_savings = RoutingSavings.model_validate(
+            await routing_savings.update(session_id, conv_store, publish=False)
+        )
     startup = session_inputs(request.app) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs = await startup.snapshot(session_id)

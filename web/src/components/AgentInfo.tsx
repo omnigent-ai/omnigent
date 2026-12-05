@@ -57,6 +57,7 @@ import { agentRootName } from "@/lib/forkHarness";
 import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { copyText } from "@/lib/clipboard";
 import { useChatStore } from "@/store/chatStore";
+import { RoutingSavings } from "@/components/RoutingSavings";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useSessionHostVersion } from "@/hooks/RunnerHealthProvider";
@@ -1476,6 +1477,7 @@ export function AgentInfoContent({
             {usageByModel != null && Object.keys(usageByModel).length > 0 && (
               <ModelUsageBreakdown usageByModel={usageByModel} />
             )}
+            <RoutingSavings />
           </div>
         )}
       <McpServersSection

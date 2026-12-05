@@ -334,6 +334,75 @@ describe("chatStore — lazy subtree usage", () => {
     expect(useChatStore.getState().sessionUsageByModel).toEqual(liveModels);
   });
 
+  it.each(["disabled", "pending", "unavailable"] as const)(
+    "keeps a live savings invalidation over late hydration (%s)",
+    async (status) => {
+      let finishUsage!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finishUsage = resolve;
+      });
+      routeUsage("conv_usage", () => pending);
+      await useChatStore.getState().switchTo("conv_usage");
+      handleSessionEvent({
+        type: "session_usage",
+        conversationId: "conv_usage",
+        routingSavings: { status },
+      });
+      finishUsage(
+        mockResponse({
+          id: "conv_usage",
+          routing_savings: {
+            version: 1,
+            status: "ready",
+            revision: "generation:1",
+            actual_cost_usd: 0.5,
+            baseline_cost_usd: 1,
+            saved_usd: 0.5,
+            percent: 50,
+            expires_at: Date.now() / 1000 + 60,
+          },
+        }),
+      );
+      await tick();
+      expect(useChatStore.getState().sessionRoutingSavings).toEqual({ status });
+      await useChatStore.getState().switchTo("conv_other");
+      expect(useChatStore.getState().sessionRoutingSavings).toBeNull();
+    },
+  );
+
+  it("does not restore an old savings total after a newer turn starts", async () => {
+    await useChatStore.getState().switchTo("conv_usage");
+    await tick();
+    handleSessionEvent({
+      type: "session_usage",
+      conversationId: "conv_usage",
+      routingSavings: { status: "pending", revision: "generation:4" },
+    });
+    const ready = {
+      status: "ready",
+      revision: "generation:3",
+      actualCostUsd: 0.5,
+      baselineCostUsd: 1,
+      savedUsd: 0.5,
+      percent: 50,
+      expiresAt: Date.now() + 60000,
+    } as const;
+    handleSessionEvent({
+      type: "session_usage",
+      conversationId: "conv_usage",
+      routingSavings: ready,
+    });
+    expect(useChatStore.getState().sessionRoutingSavings?.status).toBe("pending");
+    handleSessionEvent({
+      type: "session_usage",
+      conversationId: "conv_usage",
+      routingSavings: { ...ready, revision: "generation:4" },
+    });
+    expect(useChatStore.getState().sessionRoutingSavings?.status).toBe("ready");
+    handleSessionEvent({ type: "session_usage", conversationId: "conv_usage", costHidden: true });
+    expect(useChatStore.getState().sessionRoutingSavings).toBeNull();
+  });
+
   it.each(["cost", "models"])(
     "preserves a reaffirmed %s field during reconnect without blocking the other field",
     async (field) => {

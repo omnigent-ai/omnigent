@@ -22,6 +22,7 @@ import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitles
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
+import { parseRoutingSavings, type RoutingSavings } from "./routingSavings";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
 import type {
   BackgroundTaskInfo,
@@ -218,6 +219,7 @@ interface SessionResponseWire {
   total_cost_usd?: number | null;
   /** `true` when the operator hides USD cost; clients clear any cached cost. */
   cost_hidden?: boolean | null;
+  routing_savings?: unknown;
   /**
    * Per-model breakdown of the same subtree usage, keyed by the raw harness
    * model id. Each value is a `ModelUsage` (the five token buckets + optional
@@ -422,6 +424,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     usageIncluded: wire.usage_included ?? true,
     totalCostUsd: wire.total_cost_usd,
     costHidden: wire.cost_hidden === true,
+    routingSavings: parseRoutingSavings(wire.routing_savings) ?? null,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
     pendingElicitations: wire.pending_elicitations ?? [],
@@ -1676,6 +1679,7 @@ export interface SessionUsageSnapshot {
   id: string;
   totalCostUsd: number | null;
   costHidden: boolean;
+  routingSavings?: RoutingSavings | null;
   usageByModel: Record<string, ModelUsage> | null;
 }
 
@@ -1696,12 +1700,16 @@ export async function getSessionUsage(
   );
   const wire =
     await readJsonOrThrow<
-      Pick<SessionResponseWire, "id" | "total_cost_usd" | "cost_hidden" | "usage_by_model">
+      Pick<
+        SessionResponseWire,
+        "id" | "total_cost_usd" | "cost_hidden" | "usage_by_model" | "routing_savings"
+      >
     >(res);
   return {
     id: wire.id,
     totalCostUsd: wire.total_cost_usd ?? null,
     costHidden: wire.cost_hidden === true,
+    routingSavings: parseRoutingSavings(wire.routing_savings) ?? null,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
   };
 }

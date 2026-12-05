@@ -14,6 +14,7 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 import type { ConversationItem } from "./conversationItems";
 import type { McpServerStartup } from "./events";
 import type { MessageContentBlock } from "./blocks";
+import type { RoutingSavings } from "./routingSavings";
 
 /** Reference to a conversation, as returned on response objects. */
 export interface ConversationRef {
@@ -457,6 +458,7 @@ export interface Session {
   totalCostUsd?: number | null;
   /** True when the operator hides USD cost: clear a cached cost, keep tokens. */
   costHidden?: boolean;
+  routingSavings?: RoutingSavings | null;
   /**
    * Per-model breakdown of the same subtree usage, keyed by the raw harness
    * model id (e.g. `"claude-sonnet-4-6"`). Each value is the model's token

@@ -6592,6 +6592,8 @@ def create_runner_app(
         _model_override = msg_body.get("model_override")
         if isinstance(_model_override, str) and _model_override:
             harness_body["model_override"] = _model_override
+        if isinstance(msg_body.get("routing_savings_id"), str):
+            harness_body["routing_savings_id"] = msg_body["routing_savings_id"]
         # The web's stable id for this message: stamped on the turn's failure
         # so the server can settle exactly this queued entry, not the oldest.
         _stable_id = msg_body.get("stable_id")
@@ -7580,6 +7582,23 @@ def create_runner_app(
 
                             _defer_publish = False
                             if event is not None:
+                                if (
+                                    event.get("type")
+                                    in {
+                                        "response.completed",
+                                        "response.failed",
+                                        "response.cancelled",
+                                        "response.incomplete",
+                                    }
+                                    and isinstance(event.get("response"), dict)
+                                    and body.get("routing_savings_id")
+                                ):
+                                    event["response"]["routing_savings_id"] = body.get(
+                                        "routing_savings_id"
+                                    )
+                                    if data_index is not None:
+                                        frame_lines[data_index] = f"data: {_json.dumps(event)}"
+                                        raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
                                 has_native_acceptance = "native_acceptance" in event
                                 raw_native_acceptance = event.pop("native_acceptance", None)
                                 if has_native_acceptance and data_index is not None:

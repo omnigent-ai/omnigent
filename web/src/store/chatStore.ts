@@ -43,6 +43,7 @@
 //     deduping by item id.
 
 import { getCachedServerInfo } from "@/lib/capabilities";
+import { mergeRoutingSavings, type RoutingSavings } from "@/lib/routingSavings";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -1172,6 +1173,7 @@ export interface ConversationState {
    * ``null`` while unknown or unpriced, never a misleading ``$0.00``.
    */
   sessionCostUsd: number | null;
+  sessionRoutingSavings: RoutingSavings | null;
   /**
    * Per-model usage breakdown over the active session's subtree (itself +
    * sub-agents), keyed by raw harness model id. Hydrated separately on
@@ -1672,7 +1674,10 @@ const sessionUsageHydrations = new WeakSet<AbortController>();
 // settles, later background reads keep the known answer on screen.
 const firstSessionUsageHydration = new WeakMap<ConversationEntry, AbortController>();
 const settledSessionUsage = new WeakSet<ConversationEntry>();
-const sessionUsageRevisions = new WeakMap<ConversationEntry, { cost: number; models: number }>();
+const sessionUsageRevisions = new WeakMap<
+  ConversationEntry,
+  { cost: number; models: number; savings: number }
+>();
 
 // Snapshot reconciliation must teach the already-running stream pump which
 // native preview messages have finalized, including warm session revisits.
@@ -2628,6 +2633,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   contextWindow: null,
   tokensUsed: null,
   sessionCostUsd: null,
+  sessionRoutingSavings: null,
   sessionUsageByModel: null,
   sessionUsageLoading: false,
   gitBranch: null,
@@ -6228,6 +6234,11 @@ async function bindStream(
             : session.costHidden
               ? withoutModelCosts(session.usageByModel ?? state.sessionUsageByModel)
               : (session.usageByModel ?? state.sessionUsageByModel),
+        sessionRoutingSavings: session.costHidden
+          ? null
+          : state.sessionRoutingSavings !== stateBeforeFetch.sessionRoutingSavings
+            ? state.sessionRoutingSavings
+            : mergeRoutingSavings(state.sessionRoutingSavings, session.routingSavings ?? null),
         todos: (session.todos ?? []) as {
           content: string;
           status: "pending" | "in_progress" | "completed";
@@ -6277,7 +6288,11 @@ async function hydrateSessionUsage(id: string): Promise<void> {
     firstSessionUsageHydration.set(entry, controller);
     entrySetter(entry)({ sessionUsageLoading: true });
   }
-  const revisionsBeforeFetch = sessionUsageRevisions.get(entry) ?? { cost: 0, models: 0 };
+  const revisionsBeforeFetch = sessionUsageRevisions.get(entry) ?? {
+    cost: 0,
+    models: 0,
+    savings: 0,
+  };
   try {
     const usage = await getSessionUsage(id, { signal: controller.signal });
     if (
@@ -6289,9 +6304,20 @@ async function hydrateSessionUsage(id: string): Promise<void> {
       return;
     }
     if (usage.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
-    const revisions = sessionUsageRevisions.get(entry) ?? { cost: 0, models: 0 };
+    const revisions = sessionUsageRevisions.get(entry) ?? { cost: 0, models: 0, savings: 0 };
     // A live cost/model update during the read wins independently for each field.
     entrySetter(entry)((state) => ({
+      ...(usage.costHidden
+        ? { sessionRoutingSavings: null }
+        : revisions.savings === revisionsBeforeFetch.savings &&
+            state.sessionRoutingSavings === before.sessionRoutingSavings
+          ? {
+              sessionRoutingSavings: mergeRoutingSavings(
+                state.sessionRoutingSavings,
+                usage.routingSavings ?? null,
+              ),
+            }
+          : {}),
       ...(revisions.cost === revisionsBeforeFetch.cost &&
       state.sessionCostUsd === before.sessionCostUsd
         ? {
@@ -6498,6 +6524,7 @@ function reconnectStatusPatch(
   patch.backgroundAgents = snapshotBackgroundAgents(session);
   if (session.contextWindow != null) patch.contextWindow = session.contextWindow;
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
+  patch.sessionRoutingSavings = session.costHidden ? null : (session.routingSavings ?? null);
   if (session.costHidden) {
     if (queryClient !== null) invalidateAgentCosts(queryClient, true);
     patch.sessionCostUsd = null;
@@ -6707,6 +6734,7 @@ async function reconcileActiveSessionStatus(
     current.contextWindow !== stateBeforeFetch.contextWindow ||
     current.tokensUsed !== stateBeforeFetch.tokensUsed ||
     current.sessionCostUsd !== stateBeforeFetch.sessionCostUsd ||
+    current.sessionRoutingSavings !== stateBeforeFetch.sessionRoutingSavings ||
     current.sessionUsageByModel !== stateBeforeFetch.sessionUsageByModel
   ) {
     return;
@@ -9835,6 +9863,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         tokensUsed?: number;
         contextWindow?: number;
         sessionCostUsd?: number | null;
+        sessionRoutingSavings?: RoutingSavings | null;
         sessionUsageByModel?: Record<string, ModelUsage>;
       } = {};
       if (event.contextTokens !== undefined) {
@@ -9848,12 +9877,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       } else if (event.totalCostUsd !== undefined) {
         patch.sessionCostUsd = event.totalCostUsd;
       }
+      if (event.costHidden) patch.sessionRoutingSavings = null;
+      else if (event.routingSavings !== undefined)
+        patch.sessionRoutingSavings = event.routingSavings;
       if (event.usageByModel !== undefined) {
         patch.sessionUsageByModel = event.usageByModel;
       }
       const costChanged = event.totalCostUsd !== undefined || event.costHidden === true;
       const modelsChanged = event.usageByModel !== undefined || event.costHidden === true;
-      if (costChanged || modelsChanged) {
+      const savingsChanged = event.routingSavings !== undefined || event.costHidden === true;
+      if (costChanged || modelsChanged || savingsChanged) {
         const entry =
           sourceConversationId === null
             ? undefined
@@ -9864,6 +9897,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           sessionUsageRevisions.set(entry, {
             cost: (revisions?.cost ?? 0) + (costChanged ? 1 : 0),
             models: (revisions?.models ?? 0) + (modelsChanged ? 1 : 0),
+            savings: (revisions?.savings ?? 0) + (savingsChanged ? 1 : 0),
           });
         }
       }
@@ -9874,7 +9908,17 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           sessionUsageByModel: withoutModelCosts(event.usageByModel ?? s.sessionUsageByModel),
         }));
       } else if (Object.keys(patch).length > 0) {
-        applyToConversation(patch);
+        applyToConversation((state) => ({
+          ...patch,
+          ...(event.routingSavings !== undefined
+            ? {
+                sessionRoutingSavings: mergeRoutingSavings(
+                  state.sessionRoutingSavings,
+                  event.routingSavings,
+                ),
+              }
+            : {}),
+        }));
       }
       return;
     }
