@@ -995,6 +995,9 @@ function longestUnbrokenRun(text: string): number {
 function isPathologicalText(text: string): boolean {
   if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
   if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
+  // Math (`$$`, or `\(` `\)` `\[` `\]`, which the renderer rewrites to `$$`) lays out
+  // its whole source unbroken, link syntax included.
+  if (/\$\$|\\[()[\]]/.test(text)) return true;
   // Parsing crafted markdown of this size can take seconds, so only parse when
   // cutting every `](http…` tail, link or not, could bring the runs under the limit.
   let linkTails = 0;
@@ -1003,9 +1006,10 @@ function isPathologicalText(text: string): boolean {
     return "";
   });
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
-  // Bracket, emphasis, `<` and tiny-link floods make the parse superlinear (>100ms past these).
+  // Delimiter, table and tiny-link floods make the parse superlinear; these budgets cut off
+  // the worst, but other crafted shapes (e.g. deep list nesting) can still take seconds.
   if (linkTails > MAX_PARSED_LINK_TAILS) return true;
-  if ((linkTailsCut.match(/[[\]*_`~<]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  if ((linkTailsCut.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
   try {
     return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
   } catch {
@@ -1034,8 +1038,8 @@ function withoutLinkDestinations(text: string): string {
       const from = lastChild.position?.end.offset;
       const to = node.position?.end.offset;
       if (from === undefined || to === undefined) throw new Error("link without offsets");
-      // Autolinks end in their own URL text (or `>`), so nothing laid out is cut.
-      if (text.startsWith("](", from)) cuts.push([from, to]);
+      // An autolink's cut is empty, or its closing `>`, which isn't laid out either.
+      cuts.push([from, to]);
       return;
     }
     node.children?.forEach(visit);

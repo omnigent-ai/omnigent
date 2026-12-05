@@ -2955,18 +2955,18 @@ describe("BlockRenderer dispatch", () => {
     // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
     const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
 
-    it("renders a link whose long URL only fills the href", async () => {
+    it.each([
+      ["in a list item", `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`],
+      ["with a title", `[SomeAlert (for 2m)](${longAlertUrl} "Backtest")`],
+      [
+        "in a table cell",
+        `| Alert | State |\n| --- | --- |\n| [SomeAlert (for 2m)](${longAlertUrl}) | firing |`,
+      ],
+    ])("renders a link whose long URL only fills the href, %s", async (_label, text) => {
       const { container } = render(
         <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
           <BlockRenderer
-            items={[
-              {
-                kind: "text",
-                itemId: "t1",
-                text: `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`,
-                final: true,
-              },
-            ]}
+            items={[{ kind: "text", itemId: "t1", text, final: true }]}
             sessionStatus="idle"
           />
         </TestProviders>,
@@ -2984,6 +2984,17 @@ describe("BlockRenderer dispatch", () => {
       ["an image with a long data URL", `![x](data:image/png;base64,${"A".repeat(10_000)})`],
       ["an emphasis flood beside a long link", `[L](${longAlertUrl})\n\n${"*a".repeat(2_001)}`],
       ["a link whose text is a long unbroken run", `[${"B".repeat(10_000)}](https://example.com)`],
+      ["a link in a code span", `\`[a](${longAlertUrl})\``],
+      ["a link inside link text", `[[a](https://example.com)](${longAlertUrl})`],
+      ["a link after an escaped bracket", `\\[a](${longAlertUrl})`],
+      ["link syntax that an entity breaks", `&#91;a](${longAlertUrl})`],
+      [
+        "a link wrapping an image with a long data URL",
+        `[![x](data:image/png;base64,${"A".repeat(10_000)})](https://example.com)`,
+      ],
+      ["a reference link with a long definition", `[x][ref]\n\n[ref]: ${longAlertUrl}`],
+      ["a link inside $$ math", `$$[a](${longAlertUrl})$$`],
+      ["a link inside \\( \\) math", `\\([a](${longAlertUrl})\\)`],
     ])("still falls back for %s", (_label, text) => {
       const { container } = renderText(text);
 
