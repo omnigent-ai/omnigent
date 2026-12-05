@@ -1,4 +1,4 @@
-"""Require exactly one hook per supported executor; adapters assert launch consumption."""
+"""Require launch policy hooks and the caller-settings reapplication boundary."""
 
 import ast
 import contextlib
@@ -26,6 +26,7 @@ def test_every_supported_executor_has_exactly_one_launch_hook():
     }
     assert listed == supported
     calls = Counter()
+    settings_reapplications = 0
     root = Path(__file__).resolve().parents[1] / "omnigent"
     for path in root.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -44,8 +45,20 @@ def test_every_supported_executor_has_exactly_one_launch_hook():
                 (keyword.value for keyword in node.keywords if keyword.arg == "executor"), None
             )
             assert isinstance(executor, ast.Constant), str(path)
-            calls[executor.value] += 1
+            if path == root / "harnesses/claude_native/caller_settings.py":
+                assert executor.value == "claude-native"
+                assert name == "apply_claude_settings"
+                discovery = next(
+                    keyword.value
+                    for keyword in node.keywords
+                    if keyword.arg == "discover_inherited"
+                )
+                assert isinstance(discovery, ast.Constant) and discovery.value is False
+                settings_reapplications += 1
+            else:
+                calls[executor.value] += 1
     assert calls == Counter(dict.fromkeys(listed, 1))
+    assert settings_reapplications == 1
 
 
 @pytest.mark.parametrize(
@@ -203,9 +216,30 @@ def test_native_failure_metadata_is_bounded_and_excludes_private_values(
         assert metadata["startup_observer_cache"]["servers"] == {}
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "post-success", "poll-error", "diagnostic-error"])
-def test_native_failure_traceback_and_junit_exclude_request_bodies(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(
+    ("outcome", "control"),
+    [
+        ("timeout", "switch"),
+        ("post-success", "switch"),
+        ("poll-error", "switch"),
+        ("diagnostic-error", "switch"),
+        ("timeout", "strict"),
+    ],
+)
+def test_native_failure_traceback_and_junit_exclude_request_bodies(
+    tmp_path, monkeypatch, outcome, control
+):
     from tests.e2e import test_mcp_disabled_servers as scenario
+
+    fixture_request = MagicMock()
+    fixture_request.getfixturevalue.side_effect = {
+        "mcp_enabled_server": "http://enabled.example.test",
+        "mcp_flagless_server": "http://flagless.example.test",
+    }.__getitem__
+    selected_server = scenario.mcp_journey_server.__wrapped__(fixture_request, control)
+    assert selected_server == (
+        "http://enabled.example.test" if control == "switch" else "http://flagless.example.test"
+    )
 
     client = MagicMock()
     client.__enter__.return_value = client
@@ -269,7 +303,11 @@ def test_native_failure_traceback_and_junit_exclude_request_bodies(tmp_path, mon
         monkeypatch.setattr(scenario, "_mcp_failure_metadata", fail_diagnostics)
     with pytest.raises((AssertionError, RuntimeError, ValueError)) as captured:
         scenario.test_disabled_server_absent_from_real_native_session(
-            "http://server.example.test", "http://provider.example.test", tmp_path, "codex"
+            selected_server,
+            "http://provider.example.test",
+            tmp_path,
+            "codex",
+            control,
         )
     representation = captured.getrepr(style="long", showlocals=True)
     formatted = str(representation)

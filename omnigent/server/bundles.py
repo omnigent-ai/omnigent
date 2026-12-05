@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import io
@@ -146,10 +147,62 @@ def _reject_uploaded_escaping_sandbox_grants(spec: AgentSpec) -> None:
         _reject_uploaded_escaping_sandbox_grants(sub)
 
 
+_CEL_POLICY_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
+
+
+def _reject_uploaded_invalid_policy_params(spec: AgentSpec) -> None:
+    """Dry-run CEL policies in the agent and all sub-agents within one bundle-wide budget.
+
+    Applies the check that session-policy creation uses
+    (:func:`omnigent.policies.registry.validate_factory_params`) to
+    ``cel_policy``, so an expression that cannot evaluate on some event type is
+    rejected at upload instead of silently abstaining at runtime. Other
+    handlers are not checked here. The error names the policy and the failing
+    event type; for evaluation failures it does not echo the expression
+    (a compile error does include the offending text).
+    """
+    from omnigent.policies.builtins.cel import bundle_validation_budget
+
+    with bundle_validation_budget():
+        _dry_run_cel_policies(spec)
+
+
+def _dry_run_cel_policies(spec: AgentSpec) -> None:
+    """Dry-run *spec*'s CEL policies, then its sub-agents', sharing the active budget."""
+    from omnigent.policies.registry import resolve_function_policy, validate_factory_params
+    from omnigent.spec.types import FunctionPolicySpec
+
+    guardrails = spec.guardrails
+    for policy in (guardrails.policies if guardrails is not None else None) or []:
+        if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
+            continue
+        handler, params = resolve_function_policy(policy.function.path, policy.function.arguments)
+        if handler != _CEL_POLICY_HANDLER:
+            continue
+        invalid = f"guardrails policy {policy.name!r} is invalid: "
+        if params is not None and not all(isinstance(key, str) for key in params):
+            raise OmnigentError(
+                f"{invalid}parameter names must be strings",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        try:
+            error = validate_factory_params(handler, None if params is None else dict(params))
+        except (TypeError, ValueError) as exc:
+            raise OmnigentError(
+                f"{invalid}parameters could not be validated ({type(exc).__name__})",
+                code=ErrorCode.INVALID_INPUT,
+            ) from None
+        if error is not None:
+            raise OmnigentError(f"{invalid}{error}", code=ErrorCode.INVALID_INPUT)
+    for sub in spec.sub_agents:
+        _dry_run_cel_policies(sub)
+
+
 def validate_agent_bundle(
     bundle_bytes: bytes,
     *,
     enforce_handler_allowlist: bool = True,
+    validate_policy_params: bool = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -171,6 +224,10 @@ def validate_agent_bundle(
         registered policy handler, before the inner loader can resolve and
         call it. HTTP entry points always enforce this, including local
         single-user servers. ``False`` is for direct trusted in-process callers.
+    :param validate_policy_params: When ``True`` (only with
+        *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
+        rejecting one that raises on some event type. Set by the upload / create /
+        install entry points. Stored-bundle rereads skip the dry run.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
@@ -211,6 +268,10 @@ def validate_agent_bundle(
 
     # HTTP entry points always enforce these uploaded-code boundaries.
     if enforce_handler_allowlist:
+        if validate_policy_params:
+            # Policies that cannot evaluate on every event type would silently abstain.
+            _reject_uploaded_invalid_policy_params(spec)
+
         # Terminals and nested agents can override the session working directory.
         _reject_uploaded_escaping_cwd(spec)
 
@@ -269,6 +330,125 @@ def redacted_agent_bundle(
         member.mode = 0o644
         archive.addfile(member, io.BytesIO(config))
     return output.getvalue()
+
+
+def bundle_without_tool_groups(source_bundle: bytes, groups: frozenset[str]) -> bytes:
+    """*source_bundle* with *groups* taken out of every agent spec's ``tool_groups``.
+
+    For runners released before those groups: their spec parser refuses a ``tool_groups``
+    key it doesn't know, so an author's opt-out would stop the session from starting. Such
+    a runner offers none of those tools anyway, so dropping the key loses nothing. The
+    specs are the files the loader reads (:func:`_spec_member_names`); other files, a
+    nested ``assets/config.yaml`` included, are copied unchanged, and a bundle whose specs
+    name none of *groups* is returned as it is.
+    """
+    import yaml
+
+    from omnigent.spec.parser import _ConfigYamlLoader
+
+    def stripped(data: bytes) -> bytes | None:
+        try:
+            config = yaml.load(data.decode("utf-8"), Loader=_ConfigYamlLoader)
+        except (UnicodeDecodeError, yaml.YAMLError):
+            return None  # Not ours to fix; the runner reports it as it would have.
+        tool_groups = config.get("tool_groups") if isinstance(config, dict) else None
+        if not isinstance(tool_groups, dict) or not groups & tool_groups.keys():
+            return None
+        kept = {key: value for key, value in tool_groups.items() if key not in groups}
+        if kept:
+            config["tool_groups"] = kept
+        else:
+            del config["tool_groups"]
+        return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
+
+    with (
+        gzip.GzipFile(fileobj=io.BytesIO(source_bundle)) as source,
+        tarfile.open(fileobj=source, mode="r") as archive,
+    ):
+        members = [
+            (member, archive.extractfile(member).read() if member.isfile() else None)  # type: ignore[union-attr]
+            for member in archive.getmembers()
+        ]
+    specs = _spec_member_names(members)
+    changed = False
+    rewritten = []
+    for member, data in members:
+        if data is not None and _member_path(member.name) in specs:
+            replacement = stripped(data)
+            if replacement is not None:
+                member = copy.copy(member)
+                member.size = len(replacement)
+                data = replacement
+                changed = True
+        rewritten.append((member, data))
+    if not changed:
+        return source_bundle
+    output = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
+        for member, data in rewritten:
+            archive.addfile(member, io.BytesIO(data) if data is not None else None)
+    return output.getvalue()
+
+
+def _member_path(name: str) -> str:
+    """A tar member's path relative to the bundle root, without a leading ``./``."""
+    return posixpath.normpath(name).lstrip("/") if name not in ("", ".") else ""
+
+
+def _spec_member_names(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> set[str]:
+    """The members the spec loader reads as agent specs, by its own rules.
+
+    ``config.yaml`` at the root and in each sub-agent directory (``agents/<dir>/``, at any
+    depth). A root without ``config.yaml`` is a single-file bundle instead: its one
+    root-level ``.yaml`` or ``.yml`` agent spec (a mapping with a name and a prompt, and no
+    ``spec_version``), as :func:`omnigent.spec._find_omnigent_yaml_in_dir` picks it.
+    """
+    import yaml
+
+    from omnigent.spec._omnigent_compat import (
+        _OMNIGENT_DISCRIMINATOR_KEY,
+        _OMNIGENT_NAME_KEY,
+        _OMNIGENT_SYSTEM_PROMPT_KEYS,
+    )
+
+    files = {_member_path(member.name): data for member, data in members if data is not None}
+    specs = {
+        path
+        for path in files
+        if path == "config.yaml"
+        or (path.endswith("/config.yaml") and _is_sub_agent_dir(path.rsplit("/", 1)[0]))
+    }
+    if "config.yaml" in files:
+        return specs
+    candidates = []
+    for path, data in files.items():
+        if "/" in path or PurePosixPath(path).suffix.lower() not in (".yaml", ".yml"):
+            continue
+        try:
+            raw = yaml.safe_load(data.decode("utf-8"))  # type: ignore[union-attr]
+        except (UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if (
+            isinstance(raw, dict)
+            and _OMNIGENT_DISCRIMINATOR_KEY not in raw
+            and _OMNIGENT_NAME_KEY in raw
+            and _OMNIGENT_SYSTEM_PROMPT_KEYS & raw.keys()
+        ):
+            candidates.append(path)
+    if len(candidates) == 1:
+        specs.add(candidates[0])
+    return specs
+
+
+def _is_sub_agent_dir(directory: str) -> bool:
+    """Whether *directory* is ``agents/<dir>``, or one nested in another sub-agent's."""
+    parts = directory.split("/")
+    return (
+        len(parts) >= 2 and len(parts) % 2 == 0 and all(part == "agents" for part in parts[0::2])
+    )
 
 
 def copy_agent_bundle(

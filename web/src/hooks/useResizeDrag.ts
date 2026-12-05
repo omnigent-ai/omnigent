@@ -90,6 +90,8 @@ export function useResizeDrag<T extends Element = Element>({
   }, []);
 
   const cancelDrag = useCallback(() => finishDrag(false), [finishDrag]);
+  /** Ends the live drag as a release, for a caller that detects one the handle missed. */
+  const commitDrag = useCallback(() => finishDrag(true), [finishDrag]);
 
   const onPointerDown = useCallback(
     (event: React.PointerEvent<T>) => {
@@ -205,5 +207,5 @@ export function useResizeDrag<T extends Element = Element>({
     [onPointerDown, onPointerMove, onPointerUp, onPointerCancel],
   );
 
-  return { cancelDrag, handleProps };
+  return { cancelDrag, commitDrag, handleProps };
 }

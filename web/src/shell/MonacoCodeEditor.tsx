@@ -159,11 +159,18 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  } = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}
@@ -507,8 +514,10 @@ function MonacoCodeEditorInner({
       cursorStyle: canEdit ? "line" : "underline-thin",
       // Toggling only updates options on the live editor, so edits and cursor survive.
       wordWrap: wrapLines ? "on" : "off",
+      // In Markdown prose, word suggestions can take an Enter meant to start a new line.
+      ...(lang === "markdown" ? { wordBasedSuggestions: "off" as const } : {}),
     };
-  }, [canEdit, wrapLines]);
+  }, [canEdit, wrapLines, lang]);
 
   // Apply live code-font changes to the mounted editor. Monaco is a fixed-pixel
   // widget with no CSS-variable path like the chrome font, so the new

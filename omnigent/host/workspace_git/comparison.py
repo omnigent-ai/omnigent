@@ -7,6 +7,9 @@ same commands, limits and safeguards as the working-copy comparison.
 
 from __future__ import annotations
 
+import atexit
+import os
+import tempfile
 from pathlib import Path
 
 from connectrpc.code import Code
@@ -25,6 +28,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     COMPARISON_PROBLEM_NO_COMMON_HISTORY,
     COMPARISON_PROBLEM_NOT_A_REPOSITORY,
     BranchCommit,
+    ChangedFile,
     ComparisonField,
     ListBranchCommitsRequest,
     ListBranchCommitsResponse,
@@ -48,6 +52,7 @@ from omnigent.host.workspace_git.working_copy import (
     LISTING_DEADLINE_S,
     ComparisonBase,
     ComparisonUnavailableError,
+    UnlistedFile,
     WorkingCopyChanges,
     as_unavailable,
     connect_error,
@@ -60,6 +65,7 @@ from omnigent.host.workspace_git.working_copy import (
     mark_filtered,
     parse_raw_diff,
     run_allowing_absent,
+    unrepresentable_names,
     verify_commit,
 )
 
@@ -214,6 +220,49 @@ async def _is_root_commit(repository: GitRepository, commit: str, deadline: Dead
     return True
 
 
+_order_file: Path | None = None
+
+
+def git_order() -> str:
+    """``-O`` with an empty file this host owns: Git's own order, whatever ``diff.orderFile``."""
+    global _order_file
+    if _order_file is None or not _order_file.exists():
+        descriptor, name = tempfile.mkstemp(prefix="omnigent-diff-order-")
+        os.close(descriptor)
+        _order_file = Path(name)
+        atexit.register(_order_file.unlink, missing_ok=True)
+    return f"-O{_order_file}"
+
+
+async def committed_changes(
+    repository: GitRepository, base: str, head: str, deadline: Deadline
+) -> tuple[list[ChangedFile], list[UnlistedFile]]:
+    """The files that differ between two commits beneath the folder, in Git's order.
+
+    :returns: Their entries, and the files whose names weren't UTF-8.
+    """
+    output = await repository.run(
+        [
+            "diff",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--relative",
+            git_order(),
+            "--end-of-options",
+            base,
+            head,
+            "--",
+            ".",
+        ],
+        deadline=deadline,
+        stdout_bytes=LISTING_OUTPUT_BYTES,
+    )
+    return parse_raw_diff(output, committed_head=True)
+
+
 async def list_revision_changes(
     repository: GitRepository, base: ComparisonBase, deadline: Deadline
 ) -> WorkingCopyChanges:
@@ -224,25 +273,7 @@ async def list_revision_changes(
     """
     if base.head_is_working_copy:
         return await list_changes(repository, base, deadline)
-    output = await repository.run(
-        [
-            "diff",
-            "--raw",
-            "-z",
-            "--no-abbrev",
-            "--no-renames",
-            "--ignore-submodules=dirty",
-            "--relative",
-            "--end-of-options",
-            base.base,
-            base.head,
-            "--",
-            ".",
-        ],
-        deadline=deadline,
-        stdout_bytes=LISTING_OUTPUT_BYTES,
-    )
-    entries, unrepresentable = parse_raw_diff(output, committed_head=True)
+    entries, unlisted = await committed_changes(repository, base.base, base.head, deadline)
     await mark_base_objects(repository, entries, deadline)
     await mark_committed_objects(repository, entries, deadline)
     await mark_filtered(repository, entries, deadline)
@@ -265,7 +296,9 @@ async def list_revision_changes(
         ],
     )
     entries.sort(key=lambda entry: entry.path)
-    return WorkingCopyChanges(base=base, files=entries, unrepresentable_names=unrepresentable)
+    return WorkingCopyChanges(
+        base=base, files=entries, unrepresentable_names=unrepresentable_names(unlisted)
+    )
 
 
 def _is_remote_head(full_name: str, symbolic_target: str) -> bool:
@@ -400,13 +433,19 @@ async def _log_commits(
 
 
 async def list_branch_commits(
-    root: Path, request: ListBranchCommitsRequest, checked: CheckedRepository = None
+    root: Path,
+    request: ListBranchCommitsRequest,
+    checked: CheckedRepository = None,
+    *,
+    workspace: Path | None = None,
 ) -> ListBranchCommitsResponse:
     """The commits a head (HEAD when empty) has past its merge base with the base, newest first.
 
-    A base that can't be compared answers with its reason in ``base.unavailable``.
+    A base that can't be compared answers with its reason in ``base.unavailable``. With
+    working-copy snapshots on, HEAD's list also carries the working copy as a commit above it.
 
     :param checked: The repository a folder check already found at ``root``, reused as is.
+    :param workspace: The workspace the request reads; defaults to ``root``.
     """
     deadline = Deadline(LISTING_DEADLINE_S)
     try:
@@ -428,6 +467,14 @@ async def list_branch_commits(
         return ListBranchCommitsResponse(
             base=WorkingCopyBase(unavailable=as_unavailable(error).to_message())
         )
-    return ListBranchCommitsResponse(
+    response = ListBranchCommitsResponse(
         base=comparison.to_message(), commits=commits, truncated=truncated
     )
+    # Only a client that asks: no other caller would read it, so none pays for a capture.
+    if request.include_working_copy and request.head_revision in ("", "HEAD"):
+        from omnigent.host.workspace_git.snapshot_comparison import working_copy_entry
+
+        entry = await working_copy_entry(repository, comparison.head, workspace or root)
+        if entry is not None:
+            response.working_copy.CopyFrom(entry)
+    return response

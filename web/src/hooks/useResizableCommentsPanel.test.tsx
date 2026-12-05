@@ -540,4 +540,41 @@ describe("useResizableCommentsPanel drag overlay", () => {
     expect(document.body.style.cursor).toBe("");
     expect(document.body.style.userSelect).toBe("");
   });
+
+  it("ends a drag on window blur and allows another resize", () => {
+    const { result } = renderHook(() => useResizableCommentsPanel());
+    const panel = document.createElement("div");
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({ right: 1000 } as DOMRect);
+    result.current.containerRef.current = panel;
+    const target = makeHandleTarget();
+    const start = () =>
+      act(() =>
+        result.current.handleProps.onPointerDown(pointerEvent(target, { pointerType: "mouse" })),
+      );
+    const move = (clientX: number) =>
+      act(() =>
+        result.current.handleProps.onPointerMove(
+          pointerEvent(target, { pointerType: "mouse", clientX }),
+        ),
+      );
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    move(700);
+    act(() => void window.dispatchEvent(new Event("blur")));
+    expect(overlaySelector()).toBeNull();
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+    // useResizeDrag cancels on blur, which rolls back to the pre-drag width.
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBeNull();
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    move(600);
+    act(() =>
+      result.current.handleProps.onPointerUp(pointerEvent(target, { pointerType: "mouse" })),
+    );
+    expect(overlaySelector()).toBeNull();
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBe(400);
+  });
 });

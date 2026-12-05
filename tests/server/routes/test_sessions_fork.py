@@ -47,12 +47,18 @@ from omnigent.server.routes import _session_create_validation as create_validati
 from omnigent.server.routes.sessions import create_sessions_router, routes_core
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.server.helpers import create_test_agent
 
@@ -341,6 +347,7 @@ class _ConversationStore:
             title=title or f"Fork of {src.title}",
             agent_id=effective_agent_id,
             labels=fork_labels,
+            project_id=project_id,
             side_chat_parent_id=side_chat_parent_id,
         )
         self._convs[fork_id] = fork
@@ -584,6 +591,7 @@ def _build_app(
     auth_provider: AuthProvider | None = None,
     file_store: _FileStore | None = None,
     artifact_store: _ArtifactStore | None = None,
+    project_store: ProjectStore | None = None,
 ) -> FastAPI:
     """
     Build a FastAPI app with the sessions router and error handler.
@@ -620,6 +628,7 @@ def _build_app(
         auth_provider=auth_provider,
         file_store=file_store,  # type: ignore[arg-type]
         artifact_store=artifact_store,  # type: ignore[arg-type]
+        project_store=project_store,
     )
     app = FastAPI()
 
@@ -1030,7 +1039,10 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
+async def test_fork_session_happy_path(
+    monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
+) -> None:
     """POST /sessions/{id}/fork returns 201 and binds the fork to the
     source's own agent row (no copy within one user).
 
@@ -1061,7 +1073,24 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
         }
     )
-    client = TestClient(_build_app(conv_store, agent_store=agent_store))
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
+    if project_state == "missing-human":
+        conv.project_id = "e" * 32
+    projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
+    if projects is not None:
+        projects.create("e" * 32, "Owned project", None)
+    app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
+    if scope_project:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        app.state.agent_session_scope = SimpleNamespace(
+            project_for_create=Mock(return_value=scope_project)
+        )
+    client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
     chokepoint_calls = 0
 
@@ -1073,8 +1102,16 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(create_validation, "resolve_project_session_create", _recording_resolver)
 
     resp = client.post(
-        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={"title": "My Fork"}
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"title": "My Fork"},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
     )
+
+    if project_state == "missing":
+        assert resp.status_code == 404, resp.text
+        assert not conv_store.fork_calls
+        app.state.agent_session_scope.project_for_create.assert_called_once()
+        return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
     body = resp.json()
@@ -1098,6 +1135,9 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
+    assert body["project_id"] == (scope_project if project_state == "owned" else None)
+    if scope_project:
+        app.state.agent_session_scope.project_for_create.assert_called_once()
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 
@@ -1105,6 +1145,7 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     # multiple times; 0 means it never forked.
     assert len(conv_store.fork_calls) == 1
     fork_call = conv_store.fork_calls[0]
+    assert fork_call["project_id"] == body["project_id"]
     assert fork_call["source"] == "e9f8f58523cec9a57d3bdf93be543e8c"
     assert fork_call["title"] == "My Fork"
     # No copy: the store is asked to bind the existing agent.
@@ -1243,7 +1284,12 @@ async def test_fork_copies_all_file_rows_without_probing_blobs() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side_chat", [False, True])
-async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -> None:
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
+async def test_fork_session_run_config_overrides_pass_through(
+    side_chat: bool, approval_label: str | None
+) -> None:
     """The dialog's model / effort / launch-args picks reach the store as
     explicit overrides with their set-flags on.
 
@@ -1253,6 +1299,8 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
     an inherited value the user never touched.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
     client = TestClient(_build_app(conv_store))
 
@@ -1265,6 +1313,11 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
             "terminal_launch_args": ["--permission-mode", "auto"],
         },
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     fork_call = conv_store.fork_calls[0]
@@ -1296,8 +1349,10 @@ async def test_fork_session_run_config_omitted_inherits() -> None:
     assert fork_call["override_model_override_set"] is False
     assert fork_call["override_reasoning_effort_set"] is False
     assert fork_call["override_terminal_launch_args_set"] is False
-    # No run-config pick, so the route asks for no conditional drop at all.
-    assert fork_call["dropped_label_keys"] == frozenset()
+    # Lifecycle attribution is always dropped; run-config labels still inherit.
+    assert fork_call["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
+    )
 
 
 @pytest.mark.asyncio
@@ -1779,13 +1834,19 @@ async def test_fork_same_agent_keeps_permission_mode_label() -> None:
     resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
-    # Nothing conditional to drop, so the permission-mode label carries over.
-    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset()
+    # Only lifecycle attribution is dropped, preserving the permission-mode label.
+    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 async def test_fork_codex_bypass_stamps_label_on_codex_target(
     monkeypatch: pytest.MonkeyPatch,
+    approval_label: str | None,
 ) -> None:
     """The bypass opt-in stamps the codex label via ``extra_labels``.
 
@@ -1795,6 +1856,8 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
     wins. Gated on the target actually being codex-native.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(
         conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
         items_by_conv={
@@ -1819,6 +1882,11 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"agent_id": "44b4151dd6cdfed6ee19430832398e05", "codex_bypass_sandbox": True},
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     extra = conv_store.fork_calls[0]["extra_labels"]

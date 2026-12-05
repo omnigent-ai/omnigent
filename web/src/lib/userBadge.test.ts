@@ -9,6 +9,18 @@ describe("userInitials", () => {
     expect(userInitials("a_b@example.com")).toBe("AB");
   });
 
+  it("splits a name on spaces, as a role's is", () => {
+    expect(userInitials("Platform Engineer")).toBe("PE");
+  });
+
+  it("skips segments with no letter or digit and keeps number segments", () => {
+    expect(userInitials("UI / UX Reviewer")).toBe("UU");
+    expect(userInitials("Engineer 2")).toBe("E2");
+    expect(userInitials("(Lead) Router")).toBe("LR");
+    expect(userInitials("/// ops")).toBe("O");
+    expect(userInitials("///")).toBe("/");
+  });
+
   it("falls back to a single initial for unsegmented local parts", () => {
     expect(userInitials("bob@example.com")).toBe("B");
   });

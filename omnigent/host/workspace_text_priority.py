@@ -32,8 +32,8 @@ from omnigent.host.workspace_git.runner import GitError, start_owned_process, tr
 from omnigent.host.workspace_git.working_copy import list_working_copy_changes
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.runner.environment_filesystem import (
-    _lstat_beneath,
     _validate_path,
+    lstat_beneath,
     read_regular_file_beneath,
 )
 from omnigent.workspace_content_search import literal_glob
@@ -253,7 +253,7 @@ def _text_files(root: Path, paths: Sequence[str]) -> list[str]:
 
 
 def _real_directory(root: Path, path: str) -> bool:
-    found = _lstat_beneath(root, path)
+    found = lstat_beneath(root, path)
     return found is not None and stat.S_ISDIR(found.st_mode)
 
 

@@ -118,9 +118,9 @@ async def test_deny_on_specific_tool_call(
         f"Expected DENY for echo tool call; got {body['result']}. "
         "The YAML-declared policy did not fire."
     )
-    assert body["reason"] == "echo tool is blocked by YAML policy.", (
-        f"Unexpected reason: {body.get('reason')!r}"
-    )
+    assert (
+        body["reason"] == "Denied by policy 'deny_echo': echo tool is blocked by YAML policy."
+    ), f"Unexpected reason: {body.get('reason')!r}"
 
 
 async def test_deny_does_not_block_other_tools(
@@ -332,7 +332,7 @@ async def test_request_phase_policies_check_a_timers_wake(
 
     [finished] = store.list_runs(timer.id)[0]
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-    denials = [item for item in items if "[Denied by policy:" in str(item)]
+    denials = [item for item in items if "[Denied by policy" in str(item)]
     if action == "allow":
         assert send.await_count == 1
         assert (finished.status, finished.error_code) == ("succeeded", None)

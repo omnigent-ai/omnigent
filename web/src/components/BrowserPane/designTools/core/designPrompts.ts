@@ -1,5 +1,19 @@
-// Chat messages for the Browser tab's design tools that lib/designModePrompt doesn't build
-// (Annotate's is its design-mode message): Draw's, and the page address both name.
+// Chat messages for the Browser tab's design tools: Annotate's builds on lib/designModePrompt,
+// adding what the page's React says about the element; Draw's is built here.
+import { buildDesignModePrompt, type DesignModeElement } from "@/lib/designModePrompt";
+import { reactPromptLines, type ReactDetails } from "./reactDetails";
+
+/** The Annotate message: the request, the element, and its React component and source. */
+export function buildAnnotatePrompt(
+  element: DesignModeElement,
+  react: ReactDetails | undefined,
+  request: string,
+): string {
+  const prompt = buildDesignModePrompt(element, request);
+  const lines = react ? reactPromptLines(react) : [];
+  // A function, so `$&` and the like in page text stay literal.
+  return lines.length > 0 ? prompt.replace(/\n---$/, () => `\n${lines.join("\n")}\n---`) : prompt;
+}
 
 /**
  * The page's address as the agent is told it: its origin only. The path, query and fragment

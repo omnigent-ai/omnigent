@@ -163,7 +163,6 @@ describe("ExecutionLogsPanel open/close gating", () => {
         ]}
         onSubmit={vi.fn()}
         onReject={onReject}
-        keyboardActive
       />,
     );
     const { onClose } = renderPanel({ open: true });

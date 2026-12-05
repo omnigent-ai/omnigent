@@ -12,12 +12,14 @@ from typing import Any, Protocol, cast
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.conversation import COMPACTION_SUMMARY_REPLAY_PROMPT
 from omnigent.inner.executor import INTERRUPTION_MARKER_TEXT
 from omnigent.runner.app_support import (
     _resolve_forwarded_message_content,
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -197,11 +199,7 @@ def build_session_history(
                         "content": [
                             {
                                 "type": "input_text",
-                                "text": (
-                                    "[Automatically generated summary of prior "
-                                    "conversation context.]\n\n"
-                                    "Please provide a summary of our conversation so far."
-                                ),
+                                "text": COMPACTION_SUMMARY_REPLAY_PROMPT,
                             }
                         ],
                     }
@@ -237,7 +235,7 @@ def build_session_history(
                     {
                         "type": "message",
                         "role": item.get("role", "user"),
-                        "content": item.get("content", []),
+                        "content": agent_message_content(item),
                         "id": item.get("id"),
                     }
                 )
@@ -364,11 +362,7 @@ def build_session_history(
                     "content": [
                         {
                             "type": "input_text",
-                            "text": (
-                                "[Automatically generated summary of prior "
-                                "conversation context.]\n\n"
-                                "Please provide a summary of our conversation so far."
-                            ),
+                            "text": COMPACTION_SUMMARY_REPLAY_PROMPT,
                         }
                     ],
                 },

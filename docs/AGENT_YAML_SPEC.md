@@ -49,7 +49,7 @@ of the agent YAML.
 | `terminals` | Optional | Named interactive terminal environments the agent can launch. |
 | `async` | Optional | Whether async work tools are exposed. Defaults to `true`. |
 | `cancellable` | Optional | Whether the session can be cancelled. Defaults to `true`. |
-| `timers` | Optional | Whether timer tools are exposed. Defaults to `false`. |
+| `timers` | Optional | Whether timer tools are exposed. Defaults to `true`; set `false` to turn them off. |
 | `tool_groups` | Optional | Opt out of framework-owned tool groups the agent cannot use. Every group defaults to `true`. |
 
 ## Executor
@@ -750,6 +750,13 @@ to share one policy across `sys_os_*` and terminals, and how to set up network
 egress rules, see the `sandbox:` examples below and the sandbox source under
 `omnigent/inner/`.
 
+`sandbox.docker_build` is an experimental boolean request for Linux bwrap
+build support, and defaults to `false`. This release has no build engine:
+setting it to `true` logs read-only prerequisite diagnostics and leaves the
+existing sandbox restrictions intact. Unverified storage, launcher permissions
+and shared resource accounting are reported as unavailable. It never connects
+to a host Docker daemon. With the option absent or `false`, no build checks run.
+
 Runner-local `sys_os_read`, `sys_os_write` and `sys_os_edit` calls reuse a helper
 within a session when the environment spec, sandbox mounts and inherited
 environment values remain unchanged.
@@ -1362,6 +1369,7 @@ tool_groups:
   user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
+  spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
 ```
 
 Every group except `files` defaults to `true`, so omitting the block changes
@@ -1369,14 +1377,18 @@ nothing; `files` defaults to `false`, so an agent that shares files with the
 user sets `files: true`. Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
-requires the server's `workflows` feature flag, which defaults off; enable it
-with `OMNIGENT_FEATURES=workflows` on the server. The `user_inbox` group, which
+requires the server's `workflows` feature flag, which defaults on. To disable
+workflows for all agents, append `-workflows` to the server's
+`OMNIGENT_FEATURES`. The `user_inbox` group, which
 posts to and reads the session owner's Inbox, requires the server's `user_inbox`
 feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+The `spaces` group requires the server's `spaces` feature flag, which
+defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
-[Session journal](session-journal.md)). The block is read the same way from a
+[Session journal](session-journal.md)), and disabling `spaces` drops the
+agent-facing `space` skill. The block is read the same way from a
 `config.yaml` bundle and a single-file agent YAML.
 
 The `memory` group is the long-term memory tools. It applies only when the server
@@ -1411,10 +1423,17 @@ entries and rename such policy selectors to the `sys_` names.
 `sys_agent_list` / `sys_agent_get`.
 
 The session read tools (`sys_session_list` / `sys_session_get_history` /
-`sys_session_get_info`), `sys_session_rename`, `ui_open_file`, and `sys_cancel_task`
+`sys_session_get_info`), `sys_session_rename`, `sys_session_compact`, `ui_open_file`, and `sys_cancel_task`
 have no key: any agent in a multi-agent session needs the reads, and async work
 handles point at the cancel tool. [`ui_open_file`](agent-ui-api.md) asks current
 session viewers to open a workspace-relative file without switching sessions.
+`sys_session_compact()` queues compaction of the calling session after its turn
+ends. Save essential working state first, call it directly, then finish the turn.
+Pending requests coalesce; a queued result confirms acceptance, not completion.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
+It uses the existing compaction support in Claude SDK and native Claude, Codex,
+OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
 ## Complete example
 

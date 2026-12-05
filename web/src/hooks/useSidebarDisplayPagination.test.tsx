@@ -74,6 +74,51 @@ it("grows by whole pages to list the reveal row and keeps that window", () => {
   expect(result.current.rows).toHaveLength(10);
 });
 
+it("pages by listed rows, keeping unlisted rows with the listed row before them", () => {
+  const fetch = vi.fn();
+  // Rows 2-4 and 7-8 are unlisted, as a collapsed family's nested members are.
+  const isListed = (row: number) => ![2, 3, 4, 7, 8].includes(row);
+  const familyRows = rows.slice(0, 9);
+  const { result, rerender } = renderHook(
+    ({ listed }) => useSidebarDisplayPagination(familyRows, "project", 2, false, fetch, -1, listed),
+    { initialProps: { listed: isListed } },
+  );
+  expect(result.current.rows).toEqual([0, 1, 2, 3, 4]);
+  expect(result.current.hasMore).toBe(true);
+  act(() => result.current.loadMore());
+  // The last listed row brings its unlisted rows, so nothing is left behind Show more.
+  expect(result.current.rows).toEqual(familyRows);
+  expect(result.current.hasMore).toBe(false);
+  // Expanding and re-collapsing the family keeps both pages already shown.
+  rerender({ listed: () => true });
+  expect(result.current.rows).toEqual([0, 1, 2, 3]);
+  rerender({ listed: isListed });
+  expect(result.current.rows).toEqual(familyRows);
+
+  // An unlisted reveal row grows the window to list the row it follows.
+  const revealed = renderHook(() =>
+    useSidebarDisplayPagination(familyRows, "project", 1, false, fetch, 3, isListed),
+  );
+  expect(revealed.result.current.rows).toEqual([0, 1, 2, 3, 4]);
+
+  // Trailing unlisted rows are not cached listed rows, so Show more fetches; fetched
+  // unlisted rows join the listed row before them without using the page.
+  const fetchPage = vi.fn();
+  const paged = renderHook(
+    ({ data }) => useSidebarDisplayPagination(data, "project", 2, true, fetchPage, -1, isListed),
+    { initialProps: { data: rows.slice(0, 4) } },
+  );
+  expect(paged.result.current.rows).toEqual([0, 1, 2, 3]);
+  act(() => paged.result.current.loadMore());
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  paged.rerender({ data: rows.slice(0, 11) });
+  expect(paged.result.current.rows).toEqual(familyRows);
+  expect(paged.result.current.hasMore).toBe(true);
+  act(() => paged.result.current.loadMore());
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  expect(paged.result.current.rows).toEqual(rows.slice(0, 11));
+});
+
 it.each([undefined, false, 0, -1, 1.5, Infinity] as const)(
   "preserves existing pagination for %s",
   (size) => {

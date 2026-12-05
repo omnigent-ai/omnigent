@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from filelock import FileLock
 
 from omnigent.harnesses.antigravity_native.bridge import (
     bridge_dir_for_bridge_id as antigravity_bridge_dir,
@@ -70,6 +72,7 @@ from omnigent.harnesses.qwen_native.bridge import (
 from omnigent.inner.native_attachments import attachment_cache_dir, materialize_attachment
 from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests._helpers.native_bridge import isolate_native_bridge_roots
 from tests.runner.conftest import _runner_client
 from tests.runner.helpers import NullServerClient
 
@@ -90,6 +93,12 @@ BRIDGE_DIR_RESOLVERS: dict[str, Callable[[str], Path]] = {
     "pi": pi_bridge_dir,
     "qwen": qwen_bridge_dir,
 }
+
+
+@pytest.fixture(autouse=True)
+def isolated_bridge_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep teardown tests inside their own bridge roots for every native harness."""
+    isolate_native_bridge_roots(tmp_path / "native-bridges", monkeypatch)
 
 
 @pytest.fixture
@@ -153,7 +162,8 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     # Materialize the token-bearing dir the harness would have left behind.
     if bridge_present:
         bridge_dir.mkdir(parents=True, exist_ok=True)
-        (bridge_dir / "bridge.json").write_text("{}")
+        record = {"active_session_id": session_id} if family == "claude" else {}
+        (bridge_dir / "bridge.json").write_text(json.dumps(record))
     cached = materialize_attachment(
         {
             "type": "input_file",
@@ -171,6 +181,19 @@ async def test_cleanup_resources_removes_native_bridge_dir(
         f"{family} bridge dir must be deleted on the real /resources path"
     )
     assert not attachment_cache_dir(bridge_dir).exists()
+
+
+async def test_cleanup_absent_bridges_creates_no_roots(
+    client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    # Empty deletes must not accumulate persistent locks across unused harness roots.
+    bridge_roots = tmp_path / "native-bridges"
+    assert not bridge_roots.exists()
+
+    resp = await client.delete("/v1/sessions/absent-session/resources")
+
+    assert resp.status_code == 200
+    assert not bridge_roots.exists(), "absent bridges must not create roots or lock files"
 
 
 # ── #3728: spec-fill generation guard ───────────────────────────────────────
@@ -465,3 +488,82 @@ async def test_delete_session_bounds_the_wait_on_a_slow_init_unwind(
             create_request.cancel()
             with contextlib.suppress(BaseException):
                 await create_request
+
+
+@pytest.mark.parametrize(
+    ("harness", "record_owner", "removed"),
+    [
+        (harness, *case)
+        for harness in ("claude", "codex", "antigravity", "opencode")
+        for case in (
+            ("own", True),
+            ("other", False),
+        )
+    ]
+    + [
+        pytest.param("antigravity", "own-external", True, id="antigravity-both-ids"),
+        pytest.param("claude", "fallback", True, id="claude-conversation-fallback"),
+        pytest.param("claude", "handoff", False, id="handoff-under-lock"),
+    ],
+)
+async def test_session_cleanup_ownership_grid(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    record_owner: str,
+    removed: bool,
+) -> None:
+    # Shared bridge IDs after clear/fork make cross-session deletion easy to miss.
+    from omnigent.runner.native.orchestration import _delete_native_bridge_dirs
+
+    directory = BRIDGE_DIR_RESOLVERS[harness]("rotated")
+    directory.mkdir(parents=True)
+    record = "bridge.json" if harness == "claude" else "state.json"
+    if harness != "claude":
+        (directory / "bridge.json").write_text(json.dumps({"token": "secret"}))
+    payload = (
+        {"active_session_id": record_owner, "conversation_id": "own"}
+        if harness == "claude"
+        else {"session_id": record_owner}
+    )
+    if record_owner in {"fallback", "handoff"}:
+        payload = {"conversation_id": "own"}
+    if record_owner == "own-external":
+        # Antigravity's native conversation ID is not its owning session ID.
+        payload = {"session_id": "own", "conversation_id": "native-conversation"}
+    (directory / record).write_text(json.dumps(payload))
+    # Successor attachments must survive the same ownership veto as their bridge.
+    cached = materialize_attachment(
+        {
+            "type": "input_file",
+            "filename": "shared.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+        directory,
+    )
+    assert cached is not None
+    # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
+    (directory / "owner.pid").write_text(str(os.getpid()))
+    if record_owner == "handoff":
+        # A real lock acquisition hands off ownership after selection, before the recheck.
+        acquire = FileLock.acquire
+
+        def handoff(lock: FileLock, *args: Any, **kwargs: Any) -> Any:
+            holder = acquire(lock, *args, **kwargs)
+            (directory / record).write_text(json.dumps({"active_session_id": "successor"}))
+            return holder
+
+        monkeypatch.setattr(FileLock, "acquire", handoff)
+    label = "omnigent." + harness + "_native.bridge_id"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"labels": {label: "rotated"}})
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
+        await _delete_native_bridge_dirs(server_client=client, session_id="own")
+        assert directory.exists() is not removed
+        assert cached.exists() is not removed
+        if record_owner == "handoff":
+            assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
+            # The successor must also be able to remove the shared cache after clear.
+            await _delete_native_bridge_dirs(server_client=client, session_id="successor")
+            assert not directory.exists()
+            assert not attachment_cache_dir(directory).exists()

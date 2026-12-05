@@ -42,6 +42,7 @@ vi.mock("@/components/diff-review/DiffReview", () => ({
     <div data-testid="review">
       {props.presentation?.toolbar?.({} as DiffReviewToolbarProps)}
       <pre data-testid="loaded-text">{JSON.stringify([...props.contents])}</pre>
+      <p data-testid="empty-title">{props.presentation?.messages?.empty?.title}</p>
     </div>
   ),
 }));
@@ -105,23 +106,20 @@ function source(shared: WorkingCopyChanges, overrides: Partial<LocalComparisonIn
       {
         id: "compare-automatic",
         label: "Automatic",
-        name: "Automatic",
         checked: false,
         unavailableReason: null,
         run: automatic,
       },
       {
         id: "compare-head",
-        label: "Uncommitted Changes",
-        name: "Uncommitted changes",
+        label: "Uncommitted changes",
         checked: true,
         unavailableReason: null,
         run: vi.fn(),
       },
       {
         id: "refresh-changes",
-        label: "Refresh Changes",
-        name: "Refresh changes",
+        label: "Refresh changes",
         unavailableReason: null,
         run: vi.fn(),
       },
@@ -239,7 +237,18 @@ describe("Changes review's comparison notes", () => {
     ]);
   });
 
-  it("says once, under its toolbar, how many files the branch-point listing left out", async () => {
+  it.each([
+    [
+      "files with names it can't show",
+      { unrepresentableNames: 2 },
+      "2 files with names that can't be shown",
+    ],
+    [
+      "changed files the snapshot left out",
+      { unrepresentableNames: 1, snapshotSkippedFiles: 2 },
+      "1 file with a name that can't be shown. 2 changed files aren't shown: they're too large, can't be read, or Git can't record them",
+    ],
+  ])("says once, under its toolbar, how many %s", async (_what, counts, note) => {
     const comparison: BranchPointComparison = {
       id: "cmp_1",
       ref: "origin/main",
@@ -247,16 +256,41 @@ describe("Changes review's comparison notes", () => {
       headOid: "b".repeat(40),
       refOid: "c".repeat(40),
       entries: [],
-      unrepresentableNames: 2,
       listedAt: 1,
+      ...counts,
     };
     const shared = changes({ comparison: { base: "branch-point", comparison, status: null } });
     mocks.source.mockReturnValue(source(shared));
     renderReview();
     await screen.findByTestId("review");
-    expect(screen.getAllByText("2 files with names that can't be shown")).toHaveLength(1);
-    expect(screen.getByTestId("changes-review-left-out")).toBeInTheDocument();
+    expect(screen.getAllByTestId("changes-review-left-out")).toHaveLength(1);
+    expect(screen.getByTestId("changes-review-left-out")).toHaveTextContent(note);
   });
+
+  it.each([
+    [true, "Reading the Working Copy"],
+    [false, "Working Copy Is Clean"],
+  ])(
+    "says the working copy is clean only once it's been read (pending %s)",
+    async (pending, title) => {
+      const comparison: BranchPointComparison = {
+        id: "cmp_snapshot",
+        ref: "origin/main",
+        baseOid: "a".repeat(40),
+        headOid: "b".repeat(40),
+        refOid: "c".repeat(40),
+        entries: [],
+        unrepresentableNames: 0,
+        snapshotPending: pending,
+        listedAt: 1,
+      };
+      const shared = changes({ comparison: { base: "branch-point", comparison, status: null } });
+      mocks.source.mockReturnValue(source(shared));
+      renderReview();
+      await screen.findByTestId("review");
+      expect(screen.getByTestId("empty-title")).toHaveTextContent(title);
+    },
+  );
 });
 
 describe("why Automatic shows the last commit", () => {

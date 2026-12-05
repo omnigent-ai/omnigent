@@ -34,6 +34,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionResponse
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests.budgets import budget
 
 
 async def _drain_model_options(session_id: str) -> None:
@@ -1291,12 +1292,12 @@ async def test_session_snapshot_preserves_status_published_during_probe(
         _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
     )
     try:
-        await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+        await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
         helpers._publish_status(
             session_id, published_status, failure_origin="synthetic_native_failure"
         )
         runner_client.release.set()
-        snapshot = await asyncio.wait_for(snapshot_task, timeout=1.0)
+        snapshot = await asyncio.wait_for(snapshot_task, timeout=budget(1.0))
 
         assert snapshot.status == (
             "running" if published_status == "waiting" else published_status
@@ -1343,7 +1344,7 @@ async def test_session_status_edge_before_probe_task_starts_takes_precedence(
         assert _sessions_mod._runner_status_probe_inflight.get(session_id) is not None
         helpers._publish_status(session_id, "idle")
         runner_client.release.set()
-        assert await asyncio.wait_for(probe, timeout=1.0) == "idle"
+        assert await asyncio.wait_for(probe, timeout=budget(1.0)) == "idle"
         assert _sessions_mod._session_status_cache.get(session_id) == "idle"
     finally:
         runner_client.release.set()
@@ -1448,7 +1449,7 @@ async def test_session_snapshot_concurrent_cache_misses_share_one_status_probe()
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
@@ -1476,7 +1477,7 @@ async def test_session_snapshot_cancelled_caller_does_not_abort_shared_status_pr
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
@@ -3664,30 +3665,83 @@ async def test_persist_error_labels_keeps_host_runner_exit_cause(
 
 
 @pytest.mark.asyncio
-async def test_persist_error_labels_short_message_stored_verbatim() -> None:
-    """A short failure message is stored without modification."""
+async def test_persist_error_labels_timestamp_and_recovery_preserve_activity(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure occurrence and recovery leave the transcript timestamp unchanged."""
+    from omnigent.server.routes._sessions import helpers
     from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
-    captured: dict[str, dict[str, str]] = {}
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    error = ErrorDetail(code="runner_error", message="Process exited with code 1")
+
+    for occurred_at in (conversation.updated_at + 60, conversation.updated_at + 120):
+        monkeypatch.setattr(helpers.time, "time", lambda occurred_at=occurred_at: occurred_at)
+        await _persist_session_status_error_labels(conversation.id, error, store)
+
+        stored = store.get_conversation(conversation.id)
+        assert stored is not None
+        assert stored.labels["omnigent.last_task_error_message"] == error.message
+        assert stored.labels["omnigent.last_task_error_code"] == error.code
+        assert stored.labels["omnigent.last_task_error_at"] == str(occurred_at)
+        assert stored.updated_at == conversation.updated_at
+
+    await _persist_session_status_error_labels(conversation.id, None, store)
+
+    recovered = store.get_conversation(conversation.id)
+    assert recovered is not None
+    assert recovered.labels["omnigent.last_task_error_at"] == ""
+    assert all(
+        value == ""
+        for key, value in recovered.labels.items()
+        if key.startswith("omnigent.last_task_error_")
+    )
+    assert recovered.updated_at == conversation.updated_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "keep_run_interruption", "expected"),
+    [
+        ("runner_disconnected", False, "1700000000"),
+        ("runner_interrupted", False, "1700000000"),
+        ("session_recovery_failed", False, "1700000000"),
+        # A genuine task failure replaces an earlier interruption.
+        ("runner_error", False, ""),
+        # Any clear ends it, except a passive runner reconnect.
+        (None, False, ""),
+        (None, True, None),
+    ],
+)
+async def test_persist_error_labels_marks_run_interruptions(
+    monkeypatch: pytest.MonkeyPatch,
+    code: str | None,
+    keep_run_interruption: bool,
+    expected: str | None,
+) -> None:
+    """Only host or runner loss marks a run interrupted; only a passive reconnect keeps it."""
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    captured: dict[str, str] = {}
 
     class _MockStore:
         def set_labels(self, session_id: str, updates: dict[str, str]) -> None:
-            captured[session_id] = updates
+            captured.update(updates)
 
-    error = ErrorDetail(code="runner_error", message="Process exited with code 1")
-
+    monkeypatch.setattr(helpers.time, "time", lambda: 1_700_000_000)
+    error = None if code is None else ErrorDetail(code=code, message="The turn stopped.")
     await _persist_session_status_error_labels(
-        "d6e1678fb446a1cf5a892e0df60aaba3", error, _MockStore()
-    )  # type: ignore[arg-type]
+        "cc33dd44ee55ff667788990011223344",
+        error,
+        _MockStore(),  # type: ignore[arg-type]
+        keep_run_interruption=keep_run_interruption,
+    )
 
-    assert (
-        captured["d6e1678fb446a1cf5a892e0df60aaba3"]["omnigent.last_task_error_message"]
-        == "Process exited with code 1"
-    )
-    assert (
-        captured["d6e1678fb446a1cf5a892e0df60aaba3"]["omnigent.last_task_error_code"]
-        == "runner_error"
-    )
+    assert captured.get(RUN_INTERRUPTED_AT_LABEL_KEY) == expected
 
 
 # ── _runner_reject_detail ────────────────────────────────────────────────────

@@ -11,6 +11,20 @@ from omnigent.entities import Agent, PagedList
 _UNSET: Any = object()
 
 
+def is_original_agent(agent_id: str, bundle_location: str) -> bool:
+    """Whether an agent is an original: its bundle is stored under its own id.
+
+    Installs, uploads, edits and forks all store an agent's bundle under its own id. A
+    fork or switch copy made by an older server stores the bundle of the agent it copied
+    instead; the owner's agent lists skip such copies. Whether a conversation uses the
+    agent plays no part.
+
+    :param agent_id: The agent's id, e.g. ``"0f1a2b3c..."``.
+    :param bundle_location: Its artifact key, e.g. ``"0f1a2b3c.../<sha256>"``.
+    """
+    return bundle_location.startswith((f"{agent_id}/", f"ag_{agent_id}/"))
+
+
 class AgentStore(ABC):
     """
     Abstract base for agent persistence.
@@ -66,6 +80,10 @@ class AgentStore(ABC):
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
         ...
+
+    def get_for_factory(self, agent_id: str) -> Agent | None:
+        """Read an agent's project scope, only after the caller passes the Factory gate."""
+        return self.get(agent_id)
 
     def get_many(self, agent_ids: builtins.list[str]) -> dict[str, Agent]:
         """Batch-fetch agent metadata, omitting missing ids.
@@ -230,6 +248,47 @@ class AgentStore(ABC):
         """
         raise NotImplementedError("this agent store does not support user agents")
 
+    def create_project_agent(
+        self,
+        agent_id: str,
+        name: str,
+        bundle_location: str,
+        *,
+        owner: str | None,
+        project_id: str,
+        description: str | None = None,
+    ) -> Agent:
+        """Insert a user agent owned by *owner* that belongs to project *project_id*.
+
+        :raises NotImplementedError: When the store doesn't support user agents.
+        """
+        raise NotImplementedError("this agent store does not support user agents")
+
+    def list_project_agents(
+        self,
+        owner: str | None,
+        project_id: str,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> PagedList[Agent]:
+        """List *owner*'s agents in project *project_id*, newest first.
+
+        Pages as :meth:`list_user_agents` does; empty when the store doesn't
+        support user agents.
+        """
+        del owner, project_id, limit, after
+        return PagedList(data=[], first_id=None, last_id=None, has_more=False)
+
+    def promote_project_agent(
+        self, agent_id: str, *, owner: str | None, project_id: str
+    ) -> Agent | None:
+        """Make *owner*'s agent in *project_id* a personal agent, so any project can use it.
+
+        :returns: The agent, or ``None`` when *owner* has no such agent in the project.
+        :raises NotImplementedError: When the store doesn't support user agents.
+        """
+        raise NotImplementedError("this agent store does not support user agents")
+
     def list_user_agents(
         self,
         owner: str | None,
@@ -239,9 +298,9 @@ class AgentStore(ABC):
         """
         List *owner*'s own agents, newest first, each by its own id.
 
-        Returns originals only (a bundle stored under the row's own id; legacy
-        fork and switch copies are skipped). Names may repeat: callers address
-        an agent by id. Reads a bounded number of rows per call, so a page may
+        Returns originals, including project agents. Legacy fork and switch copies
+        (a bundle stored under another id) are skipped. Names may repeat: callers
+        address an agent by id. Reads a bounded number of rows per call, so a page may
         hold fewer than ``limit`` agents; ``last_id`` is the last row read and
         continues the listing.
 

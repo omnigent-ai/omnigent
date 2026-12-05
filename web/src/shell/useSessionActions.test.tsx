@@ -8,7 +8,7 @@ import type * as ConversationsModule from "@/hooks/useConversations";
 import type { Conversation } from "@/hooks/useConversations";
 
 import { usePublishOpenSession } from "./openSession";
-import { useSessionActions } from "./useSessionActions";
+import { SessionActionsProvider, useSessionActions } from "./useSessionActions";
 
 const leave = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
 const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
@@ -25,7 +25,11 @@ const toasts = vi.hoisted(() => [] as string[]);
 vi.mock("@/components/ui/toast", () => ({ showToast: (message: string) => toasts.push(message) }));
 
 // The open session's root is the session itself here; sub-agents aren't part of these cases.
-vi.mock("@/hooks/useSession", () => ({ useActiveRootSessionId: (id: string | null) => id }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useActiveRootSessionId: (id: string | null) => id,
+}));
 
 const SHARED: Conversation = {
   id: "conv_a",
@@ -82,12 +86,14 @@ function renderAt(path: string, onLeave: () => void) {
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={[path]}>
-        <Shell />
-        <Routes>
-          <Route path="/c/conv_a" element={<ListedRow onLeave={onLeave} />} />
-          <Route path="/" element={<ListedRow onLeave={onLeave} />} />
-          <Route path="*" element={null} />
-        </Routes>
+        <SessionActionsProvider>
+          <Shell />
+          <Routes>
+            <Route path="/c/conv_a" element={<ListedRow onLeave={onLeave} />} />
+            <Route path="/" element={<ListedRow onLeave={onLeave} />} />
+            <Route path="*" element={null} />
+          </Routes>
+        </SessionActionsProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -118,6 +124,7 @@ describe("useSessionActions Leave, reporting after its caller unmounts", () => {
     act(() => dropRow());
     await act(async () => finishLeave());
     expect(goHome).toHaveBeenCalledOnce();
+    expect(goHome).toHaveBeenCalledWith("leave");
   });
 
   it("stays on the session the user switched to before the Leave succeeds", async () => {
@@ -156,7 +163,9 @@ describe("useSessionActions Leave, by default", () => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter initialEntries={["/c/conv_a"]}>
-          <Row onLeave={goHome} reportsAfterUnmount={false} />
+          <SessionActionsProvider>
+            <Row onLeave={goHome} reportsAfterUnmount={false} />
+          </SessionActionsProvider>
         </MemoryRouter>
       </QueryClientProvider>,
     );
@@ -168,6 +177,7 @@ describe("useSessionActions Leave, by default", () => {
     );
     act(() => leave.mutate.mock.calls[0]![1].onSuccess());
     expect(goHome).toHaveBeenCalledOnce();
+    expect(goHome).toHaveBeenCalledWith("leave");
   });
 });
 
@@ -197,7 +207,9 @@ describe("useSessionActions Stop, reporting after its caller unmounts", () => {
     const view = render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter>
-          <StopRow />
+          <SessionActionsProvider>
+            <StopRow />
+          </SessionActionsProvider>
         </MemoryRouter>
       </QueryClientProvider>,
     );

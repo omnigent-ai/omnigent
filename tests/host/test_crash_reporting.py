@@ -19,6 +19,7 @@ import pytest
 
 from omnigent.host import crash_reporting as cr
 from omnigent.process_logging import LOG_TTY_FD_ENV_VAR
+from tests.budgets import budget
 
 
 def _events(caplog: pytest.LogCaptureFixture, name: str) -> list[logging.LogRecord]:
@@ -72,6 +73,17 @@ def test_exit_events_never_carry_url_credentials(
     for record in records:
         assert record.attributes["daemon_target"] == "https://example.invalid/api"  # type: ignore[attr-defined]
         assert "synthetic-password" not in json.dumps(record_to_row(record, "host"))
+
+
+def test_host_started_reports_how_long_the_process_took_to_start(
+    fresh_hooks: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=cr.__name__)
+
+    cr.log_host_started()
+
+    (started,) = _events(caplog, cr.HOST_STARTED_EVENT)
+    assert started.attributes["process_age_ms"] >= 0  # type: ignore[attr-defined]
 
 
 _CREDENTIAL_URL = "https://synthetic-user:synthetic-password@example.invalid/login"
@@ -236,12 +248,15 @@ cr.install_host_crash_hooks()
 """
 
 
-def _run_child(body: str, rows_path: Path) -> subprocess.Popen[str]:
+def _run_child(
+    body: str, rows_path: Path, *, capture_stderr: bool = False
+) -> subprocess.Popen[str]:
     script = _CHILD_PRELUDE + textwrap.dedent(body)
     return subprocess.Popen(
         [sys.executable, "-c", script, str(rows_path)],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # Capture stderr only when the caller reads it, so an unread pipe cannot fill.
+        stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
         text=True,
     )
 
@@ -258,9 +273,11 @@ def _exit_rows(rows_path: Path) -> list[dict[str, object]]:
 def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: int) -> None:
     rows_path = tmp_path / "rows.jsonl"
     marker = tmp_path / "hangup"
+    stopped = tmp_path / "stopped"
     proc = _run_child(
         f"""
         cr.set_hangup_callback(lambda: open({str(marker)!r}, "w").close())
+        cr.set_signal_exit_callback(lambda: open({str(stopped)!r}, "w").close())
         cr.install_host_signal_handlers()
         print("ready", flush=True)
         while True:
@@ -281,6 +298,8 @@ def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: in
     assert proc.returncode == -signum
     # A terminal hangup lets runners finish their turns first; a stop does not.
     assert marker.exists() is (signum == signal.SIGHUP)
+    # Either signal stops what the host owns, such as its Chrome.
+    assert stopped.exists()
     (row,) = _exit_rows(rows_path)
     attrs = row["attributes"]
     assert isinstance(attrs, dict)
@@ -310,7 +329,7 @@ def test_stop_signal_exit_row_reaches_the_terminal_mirror(tmp_path: Path) -> Non
         proc = subprocess.Popen(
             [sys.executable, "-c", script, str(tmp_path / "rows.jsonl")],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             env={**os.environ, LOG_TTY_FD_ENV_VAR: str(write_fd)},
             pass_fds=(write_fd,),
@@ -334,7 +353,7 @@ def test_stop_signal_exit_row_reaches_the_terminal_mirror(tmp_path: Path) -> Non
 
 def test_uncaught_crash_reaches_sink(tmp_path: Path) -> None:
     rows_path = tmp_path / "rows.jsonl"
-    proc = _run_child('raise RuntimeError("daemon exploded")\n', rows_path)
+    proc = _run_child('raise RuntimeError("daemon exploded")\n', rows_path, capture_stderr=True)
     _, stderr = proc.communicate(timeout=30)
 
     assert proc.returncode == 1
@@ -393,13 +412,18 @@ def test_wedged_flush_still_dies_by_signal_after_the_deadline(tmp_path: Path) ->
 
 
 _STARTUP_CHILD = """
-import functools, json, sys, time
+import faulthandler
+import functools, json, signal, sys, time
 from pathlib import Path
 import omnigent.git_credential_github as git_credential_github
 import omnigent.host.connect as connect
 import omnigent.process_logging as process_logging
 
 rows_path = sys.argv[1]
+stacks_file = open(sys.argv[3], "w")
+faulthandler.register(signal.SIGUSR2, file=stacks_file, all_threads=True)
+# An inherited SIG_IGN would make the host skip its stop-signal handler.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 def send(batch):
     with open(rows_path, "a") as f:
@@ -414,21 +438,78 @@ def stuck_startup(*_args, **_kwargs):
     print("ready", flush=True)
     time.sleep(60)  # e.g. a slow credential broker
 
-git_credential_github.configure_host_git = stuck_startup
+git_credential_github.begin_host_github_setup = stuck_startup
 connect.run_host_process(
     server_url="https://app.example.databricks.com", config_path=Path(sys.argv[2])
 )
 """
 
 
+def _startup_timeout_diagnostics(proc: subprocess.Popen[str], stacks_path: Path) -> str:
+    """Capture the stuck child's signal state and stacks before reaping it."""
+    process_path = Path(f"/proc/{proc.pid}")
+    details = []
+    try:
+        status = (process_path / "status").read_text()
+        details.extend(
+            line
+            for line in status.splitlines()
+            if line.startswith(("State:", "SigBlk:", "SigPnd:", "ShdPnd:", "SigIgn:", "SigCgt:"))
+        )
+    except OSError as exc:
+        details.append(f"Child status unavailable: {exc}")
+    proc.send_signal(signal.SIGUSR2)
+    dump_deadline = time.monotonic() + 1.0
+    for path in sorted((process_path / "task").glob("*/wchan")):
+        try:
+            details.append(f"Thread {path.parent.name}: {path.read_text().strip()}")
+        except OSError as exc:
+            details.append(f"Thread {path.parent.name} wait channel unavailable: {exc}")
+    previous_size = 0
+    while time.monotonic() < dump_deadline:
+        size = stacks_path.stat().st_size
+        if size > 0 and size == previous_size:
+            break
+        previous_size = size
+        time.sleep(min(0.05, max(0.0, dump_deadline - time.monotonic())))
+    else:
+        details.append("Child stack dump did not stabilize within 1 second.")
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        details.append("Diagnostic could not reap the child within 5 seconds after SIGKILL.")
+    try:
+        with stacks_path.open("rb") as stacks_file:
+            stack_bytes = stacks_file.read(64 * 1024)
+            total_bytes = os.fstat(stacks_file.fileno()).st_size
+        stacks = stack_bytes.decode("utf-8", errors="replace") or "No stack dump received."
+        if total_bytes > len(stack_bytes):
+            stacks += f"\n[truncated, {total_bytes} bytes total]"
+        details.append("Child stacks:\n" + stacks)
+    except OSError as exc:
+        details.append(f"Child stack dump unavailable: {exc}")
+    return "\n".join(details)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
     """A stop signal before the host loop starts still reports and drains."""
     rows_path = tmp_path / "rows.jsonl"
+    stacks_path = tmp_path / "child-stacks.txt"
     proc = subprocess.Popen(
-        [sys.executable, "-c", _STARTUP_CHILD, str(rows_path), str(tmp_path / "config.yaml")],
+        [
+            sys.executable,
+            "-c",
+            _STARTUP_CHILD,
+            str(rows_path),
+            str(tmp_path / "config.yaml"),
+            str(stacks_path),
+        ],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # The test never reads stderr, so discard it before a full pipe can block the child.
+        stderr=subprocess.DEVNULL,
         text=True,
     )
     try:
@@ -438,10 +519,26 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
             line = proc.stdout.readline()
         assert line.strip() == "ready"
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=budget(10))
+        except subprocess.TimeoutExpired as exc:
+            try:
+                exc.add_note(_startup_timeout_diagnostics(proc, stacks_path))
+            except OSError as diagnostic_error:
+                exc.add_note(f"Child diagnostics unavailable: {diagnostic_error}")
+            raise
     finally:
+        pending_error = sys.exception()
         if proc.poll() is None:
             proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            if pending_error is None:
+                raise
+            pending_error.add_note(
+                "Cleanup could not reap the child within 5 seconds after SIGKILL."
+            )
 
     assert proc.returncode == -signal.SIGTERM
     (row,) = _exit_rows(rows_path)

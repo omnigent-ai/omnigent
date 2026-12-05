@@ -20,6 +20,7 @@ from ._responses import ResponsesNamespace
 from ._session import Session
 from ._sessions import SessionsNamespace
 from ._sessions_chat import SessionsChat, ToolCallable
+from ._timeouts import _HELD_INPUT_READ_TIMEOUT_S
 from ._tool_handler import StreamHooks, ToolHandler
 
 # Default User-Agent for SDK requests, e.g. ``omnigent-client/0.22.0 python-httpx/0.28.1``.
@@ -77,6 +78,10 @@ async def _refuse_cross_origin_redirects(response: httpx.Response) -> None:
     )
 
 
+#: Timeout for non-streaming requests when the caller sets none.
+_DEFAULT_TIMEOUT_S = 30.0
+
+
 class OmnigentClient:
     """Typed Python client for the omnigent server API.
 
@@ -114,13 +119,16 @@ class OmnigentClient:
         flows. ``None`` (default) relies on static ``headers``.
     :param request_hooks: Async HTTP request hooks, run after authentication.
     :param transport: Optional ``httpx.AsyncBaseTransport`` that sends every
-        request, e.g. one that routes requests across server replicas or a
-        test ``httpx.MockTransport``. ``None`` uses httpx's network transport.
-    :param timeout: Default timeout for non-streaming HTTP requests in
-        seconds. SSE streams use a 600-second read timeout so server-side
+        request, e.g. a test ``httpx.MockTransport``. ``None`` routes each
+        session request to its session's host across server replicas
+        (:class:`omnigent.session_host.SessionRoutingTransport`).
+    :param timeout: Timeout for non-streaming HTTP requests in seconds; 30
+        when omitted. SSE streams use a 600-second read timeout so server-side
         tool execution can pause the stream for several minutes. Session
         creation with ``host_id`` allows at least 3660 seconds for the
-        server's host-launch acknowledgement.
+        server's host-launch acknowledgement. When omitted, a posted input
+        also waits up to 270 seconds while the server holds it for the
+        session's runner; an explicit value applies to posted inputs too.
 
     The client follows 3xx redirects on the configured origin (including
     http→https upgrades on the same host) and refuses cross-origin hops
@@ -134,7 +142,7 @@ class OmnigentClient:
         *,
         headers: dict[str, str] | None = None,
         auth: httpx.Auth | None = None,
-        timeout: float = 30.0,
+        timeout: float | None = None,
         request_hooks: list[Callable[[httpx.Request], Awaitable[None]]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -153,12 +161,14 @@ class OmnigentClient:
         )
         if headers:
             default_headers.update(headers)
-        # Only a caller's transport replaces httpx's own; None leaves the default in place.
-        transport_kwargs: dict[str, Any] = {} if transport is None else {"transport": transport}
+        if transport is None:
+            from omnigent.session_host import SessionRoutingTransport
+
+            transport = SessionRoutingTransport(trust_env=not is_loopback_url(self._base_url))
         self._http = httpx.AsyncClient(
             headers=default_headers,
             auth=auth,
-            timeout=httpx.Timeout(timeout),
+            timeout=httpx.Timeout(_DEFAULT_TIMEOUT_S if timeout is None else timeout),
             # Follow proxy/gateway redirects (3xx) transparently, streams
             # included, but only on the configured origin: the response hook
             # refuses cross-origin hops so headers and bodies never leave
@@ -173,10 +183,15 @@ class OmnigentClient:
             # environment for local targets. Loopback is plain HTTP with
             # explicit headers, so losing netrc/CA env with it costs nothing.
             trust_env=not is_loopback_url(self._base_url),
-            **transport_kwargs,
+            transport=transport,
         )
 
-        self.sessions = SessionsNamespace(self._http, self._base_url)
+        # A caller's own timeout wins; only the default waits out a held input.
+        self.sessions = SessionsNamespace(
+            self._http,
+            self._base_url,
+            held_input_read_timeout_s=_HELD_INPUT_READ_TIMEOUT_S if timeout is None else None,
+        )
         self.files = FilesNamespace(self._http, self._base_url)
         self.responses = ResponsesNamespace(self._http, self._base_url)
 
@@ -370,7 +385,7 @@ class OmnigentClient:
         :raises OmnigentError: On non-2xx status or a non-JSON body.
         """
         resp = await self._http.get(f"{self._base_url}/v1/info")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(resp, "GET /v1/info")
 
     async def usage(self) -> UsageReport:
@@ -389,7 +404,7 @@ class OmnigentClient:
             a 2xx body does not match the ``UsageReport`` schema.
         """
         resp = await self._http.get(f"{self._base_url}/v1/usage")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/usage")
         try:
             return UsageReport.model_validate(body)
@@ -415,7 +430,7 @@ class OmnigentClient:
             lacks a well-formed ``hosts`` array.
         """
         resp = await self._http.get(f"{self._base_url}/v1/hosts")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         hosts = require_json_object(resp, "GET /v1/hosts").get("hosts")
         if not isinstance(hosts, list) or not all(isinstance(host, dict) for host in hosts):
             raise OmnigentError(
