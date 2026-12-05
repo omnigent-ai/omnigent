@@ -95,7 +95,9 @@ function SectionNav<Key extends string>({
                 )}
               >
                 <Icon aria-hidden className="hidden size-4 shrink-0 @min-[48rem]/sections:block" />
-                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                <span className="min-w-0 flex-1 @min-[48rem]/sections:whitespace-normal">
+                  {item.label}
+                </span>
                 {item.attention && (
                   <>
                     <span aria-hidden className="size-2 shrink-0 rounded-full bg-brand-accent" />
@@ -144,7 +146,7 @@ export function SectionNavLayout<Key extends string>({
   return (
     <div className="@container/sections flex min-h-0 flex-1 flex-col overflow-hidden">
       {header}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:grid @min-[48rem]/sections:grid-cols-[11rem_minmax(0,1fr)] @min-[48rem]/sections:grid-rows-[minmax(0,1fr)] @min-[48rem]/sections:gap-10">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:grid @min-[48rem]/sections:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/sections:grid-rows-[minmax(0,1fr)] @min-[48rem]/sections:gap-10">
         <SectionNav label={label} items={items} selected={selected} testId={testId} />
         <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:mt-0">
           <div

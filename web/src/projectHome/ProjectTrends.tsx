@@ -14,6 +14,15 @@ import type { StatusDrilldown } from "./ProjectStatusItems";
 
 type TrendField = Exclude<keyof ProjectStatusTrendDay, "day_utc">;
 
+const UTC_DAY = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  timeZone: "UTC",
+});
+/** A bucket's UTC day as people read it, e.g. "Dec 4, 2026". */
+const readableDay = (day: string) => UTC_DAY.format(new Date(`${day}T00:00:00Z`));
+
 const CALCULATIONS: Record<TrendField, string> = {
   tickets_filed:
     "Distinct project tickets created in each period, grouped by creation time. The total sums the period counts.",
@@ -168,7 +177,10 @@ function Chart({
             }}
             onPointerLeave={() => setActiveIndex(null)}
             aria-label={`${chart.title} per ${trends.bucket}: ${days
-              .map((day) => `${unit}${day.day_utc} ${format(day[chart.field], chart.money)}`)
+              .map(
+                (day) =>
+                  `${unit}${readableDay(day.day_utc)} ${format(day[chart.field], chart.money)}`,
+              )
               .join(", ")}`}
             data-testid="project-trend-line"
           >
@@ -218,23 +230,30 @@ function Chart({
             {days.map((day, index) => {
               const value = day[chart.field];
               if (value === null) return null;
+              const horizontal = days.length === 1 ? 200 : 8 + (index / (days.length - 1)) * 384;
+              const vertical = 152 - (value / max) * 144;
+              // A zero-length round-capped line stays a round dot however far the chart stretches.
               return (
-                <circle
+                <line
                   key={day.day_utc}
-                  cx={days.length === 1 ? 200 : 8 + (index / (days.length - 1)) * 384}
-                  cy={152 - (value / max) * 144}
-                  r={activeIndex === index ? 5 : 3}
-                  fill="currentColor"
+                  x1={horizontal}
+                  x2={horizontal}
+                  y1={vertical}
+                  y2={vertical}
+                  stroke="currentColor"
+                  strokeWidth={activeIndex === index ? 10 : 6}
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
                   opacity={activeIndex === index ? 1 : index === days.length - 1 ? 0.5 : 1}
                   tabIndex={0}
                   role="img"
-                  aria-label={`${unit}${day.day_utc}: ${format(value, chart.money)}`}
+                  aria-label={`${unit}${readableDay(day.day_utc)}: ${format(value, chart.money)}`}
                   aria-describedby={activeIndex === index ? tooltipId : undefined}
                   onFocus={() => setActiveIndex(index)}
                   onBlur={() => setActiveIndex(null)}
                 >
-                  <title>{`${unit}${day.day_utc}${index === days.length - 1 ? " (so far)" : ""}: ${format(value, chart.money)}`}</title>
-                </circle>
+                  <title>{`${unit}${readableDay(day.day_utc)}${index === days.length - 1 ? " (so far)" : ""}: ${format(value, chart.money)}`}</title>
+                </line>
               );
             })}
           </svg>
@@ -251,7 +270,7 @@ function Chart({
             >
               <p className="text-muted-foreground">
                 {unit}
-                {activeDay.day_utc} · UTC
+                {readableDay(activeDay.day_utc)} · UTC
               </p>
               <p className="mt-1 font-medium">
                 {chart.title}: {format(activeDay[chart.field], chart.money)}
@@ -268,7 +287,7 @@ function Chart({
         </div>
       )}
       <p className="flex justify-between px-3 pb-3 text-sm text-muted-foreground tabular-nums">
-        <span>{days[0]?.day_utc}</span>
+        <span>{days[0] ? readableDay(days[0].day_utc) : null}</span>
         <span>{trends.bucket === "week" ? "this week" : "today"}</span>
       </p>
     </figure>

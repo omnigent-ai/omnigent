@@ -35,7 +35,7 @@ describe("trendCharts", () => {
         <ProjectTrends projectId="project" statusWindow="7d" onDrill={vi.fn()} />
       </QueryClientProvider>,
     );
-    const point = screen.getByRole("img", { name: "2026-03-10: 2" });
+    const point = screen.getByRole("img", { name: "Mar 10, 2026: 2" });
     fireEvent.focus(point);
     expect(screen.getByRole("tooltip").textContent).toContain("Tickets filed: 2");
     expect(screen.getByRole("tooltip").textContent).toContain("still in progress");
