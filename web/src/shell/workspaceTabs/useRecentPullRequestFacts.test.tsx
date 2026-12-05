@@ -190,6 +190,45 @@ describe("useRecentPullRequestFacts", () => {
     expect(ownLater.result.current.detailsUpdatedAt?.get(URL_338)).toBe(later);
   });
 
+  it("follows the new pull request page's reads the session owns, without fetching", async () => {
+    const { client, result } = setup({ conversationId: "conv", urls: [URL_338, URL_321] });
+    act(() => {
+      client.setQueryData(
+        ["pr-page-github-info", "other", URL_338],
+        detailInfo({ url: URL_338, number: 338, title: "Another session's read" }),
+      );
+      client.setQueryData(
+        ["pr-page-github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Retry uploads" }),
+      );
+      // The new page's read of the session's own branch.
+      client.setQueryData(["pr-page-github-info", "conv"], {
+        ...sessionInfo([]),
+        pr: { url: URL_338, number: 338, title: "Show who wrote each review comment" },
+      });
+    });
+    await waitFor(() => expect(result.current.details.get(URL_321)?.title).toBe("Retry uploads"));
+    expect(result.current.details.get(URL_338)?.title).toBe("Show who wrote each review comment");
+    expect(prRequests()).toEqual([]);
+  });
+
+  it("keeps the later read when the classic and new pages both hold a PR's details", async () => {
+    const { client, result } = setup({ conversationId: "conv", urls: [URL_321] });
+    act(() => {
+      client.setQueryData(
+        ["github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Earlier title" }),
+        { updatedAt: Date.UTC(2026, 0, 1, 10, 0) },
+      );
+      client.setQueryData(
+        ["pr-page-github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Later title" }),
+        { updatedAt: Date.UTC(2026, 0, 1, 11, 0) },
+      );
+    });
+    await waitFor(() => expect(result.current.details.get(URL_321)?.title).toBe("Later title"));
+  });
+
   it("drops details cached for another session", async () => {
     const { client, result, rerender } = setup({ conversationId: "conv", urls: [URL_338] });
     act(() => {

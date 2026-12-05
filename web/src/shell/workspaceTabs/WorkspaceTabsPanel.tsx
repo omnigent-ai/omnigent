@@ -192,6 +192,7 @@ import {
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -690,7 +691,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
-  const pullRequestsV2 = usePullRequestsV2();
+  // A PR tab is named by its title only where the new page shows: the flag on and the session's
+  // route serving it. An empty session asks for no route while the flag is off.
+  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
+  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -724,7 +728,7 @@ function WorkspaceTabsPanelImpl({
       page: page ? { url: page.url, title: page.title } : undefined,
       // The classic pull request page keeps its tabs' numbered names.
       pullRequest:
-        place.kind === "pull" && pullRequestsV2
+        place.kind === "pull" && newPullRequestPage
           ? {
               number: pullRequestFacts.details.get(place.url)?.number,
               title: knownPullRequestTitle(place.url, pullRequestFacts),
