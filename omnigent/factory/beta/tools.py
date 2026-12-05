@@ -93,7 +93,8 @@ class BetaTool:
 TOOLS: dict[str, BetaTool] = {
     "line_stats_record": BetaTool(
         "Record line counts computed on your checkout for up to 50 full commit SHAs. "
-        "Existing counts are kept. Needs Editor access.",
+        "Existing counts are kept. A rate limit may leave a committed prefix: honor "
+        "Retry-After and resend the same batch. Needs Editor access.",
         RecordLineStats.model_json_schema(),
         record_tool,
         min_level=LEVEL_EDIT,
