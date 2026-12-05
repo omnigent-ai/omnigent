@@ -80,6 +80,7 @@ from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
+    NO_REMOTE,
     PR_ATTACHMENT_OBJECT,
     PR_DETAILS_OBJECT,
     PR_DIFF_OBJECT,
@@ -1202,7 +1203,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
 
     :param root: Absolute path to the session workspace.
     :returns: A ``session.github.info`` object. ``available`` is false only when
-        this isn't a git repo (``reason: not_a_git_repo``). ``gh_available`` /
+        this isn't a git repo (``reason: not_a_git_repo``). A checkout with no remote,
+        whose repo ``gh`` couldn't resolve otherwise, stays available with
+        ``reason: no_remote`` and no accounts. ``gh_available`` /
         ``authenticated`` report whether the ``gh`` CLI is present and signed in;
         ``repo`` / ``pr`` / ``base_ref`` are null without it. ``accounts`` /
         ``selected_account`` are populated only when the repo can't be reached (to
@@ -1288,6 +1291,13 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             payload["repo"] = _repo_payload(nwo, url)
             payload["workspace_repo"] = dict(payload["repo"])
             return payload  # -> no-pr
+
+    # With no remote and no repository gh found otherwise (e.g. ``GH_REPO``), there's
+    # nothing to look up, and no account choice would change that.
+    rc, out, _ = _git(["remote"], cwd=root)
+    if rc == 0 and not out.strip():
+        payload["reason"] = NO_REMOTE
+        return payload
 
     # Repo unreachable / not signed in — enumerate accounts so the panel can offer
     # the account selector (the only state where it's shown).
