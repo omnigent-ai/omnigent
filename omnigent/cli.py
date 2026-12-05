@@ -4716,8 +4716,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     "--plane",
     type=click.Choice(["all", "session", "project"]),
     default="all",
-    show_default=True,
-    help="Select the routes and workers for this foreground server.",
+    hidden=True,
+    help="Advanced: run only the session or project plane (default: all).",
 )
 @click.option(
     "--host",

@@ -385,6 +385,13 @@ def test_server_start_alias_warns_on_stderr_only(monkeypatch: pytest.MonkeyPatch
     assert "deprecated" not in result.stdout
 
 
+def test_server_plane_is_hidden_from_help() -> None:
+    result = CliRunner().invoke(cli, ["server", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--plane" not in result.output
+
+
 def test_server_start_alias_is_hidden_from_help() -> None:
     """``server --help`` documents only the flag, not the compat alias.
 
