@@ -251,7 +251,9 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), {**_EIGHT_FILES, **_LONG})
     sidebar, review = open_diffs(page, base_url, session_id)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("9 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 9 viewed", timeout=30_000
+    )
     _wheel_down_to(page, review, "value_5_10 = 1")
 
     files_tab = workspace_tab(sidebar, "Files")
@@ -290,7 +292,9 @@ def test_crossing_into_the_narrow_layout_and_back_keeps_the_readers_place(
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _EIGHT_FILES)
     _sidebar, review = open_diffs(page, base_url, session_id)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("8 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 8 viewed", timeout=30_000
+    )
     target = _wheel_down_to(page, review, "value_5_10 = 1")
     scroller = review.locator(".diff-review-scroll")
     scrolled = scroller.evaluate("(element) => element.scrollTop")
@@ -509,7 +513,9 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     sidebar, review = open_diffs(page, base_url, session_id, WIDE)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("4 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 4 viewed", timeout=30_000
+    )
     header = sidebar.get_by_test_id("changes-review-header")
     toolbar = review.get_by_role("toolbar", name="Diff review")
     reached = []
@@ -577,7 +583,7 @@ def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     commit_then_edit(_repository(tmp_path), files)
     _sidebar, review = open_diffs(page, base_url, session_id, WIDE)
     expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
-        "100 files", timeout=120_000
+        "0 / 100 viewed", timeout=120_000
     )
 
     # One match per file: every file's 10,000 lines are loaded and searched.
