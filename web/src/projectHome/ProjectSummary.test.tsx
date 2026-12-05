@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -352,6 +352,10 @@ describe("ProjectSummary", () => {
     expect(within(shipped).getByText("Target: at least 5")).toBeTruthy();
     expect(within(shipped).getByText("9")).toBeTruthy();
     expect(within(shipped).getByTestId("project-kpi-bars").children).toHaveLength(8);
+    const day = within(shipped).getByTestId("project-kpi-bars").querySelector("button")!;
+    fireEvent.focus(day);
+    expect((await screen.findByRole("tooltip")).textContent).toContain("Completed day");
+    fireEvent.blur(day);
     expect(within(leadTime).getByText("Off target")).toBeTruthy();
     expect(within(leadTime).getByText("30.5 h")).toBeTruthy();
     expect(within(leadTime).getByText("Last 7 days, from 18 tickets")).toBeTruthy();
@@ -571,9 +575,9 @@ describe("drill-down", () => {
     expect(await within(agents).findByText("Lead")).toBeTruthy();
     expect(within(agents).getByText("Owner")).toBeTruthy();
     expect(within(agents).queryByText("Member")).toBeNull();
-    await userEvent.click(screen.getByRole("link", { name: "People" }));
+    await userEvent.click(screen.getByRole("link", { name: "Tickets created" }));
     expect(screen.queryByRole("region", { name: "Agents" })).toBeNull();
-    const people = screen.getByRole("region", { name: "People" });
+    const people = screen.getByRole("region", { name: "Tickets created" });
     const names = within(people)
       .getAllByRole("rowheader")
       .map((cell) => cell.textContent);

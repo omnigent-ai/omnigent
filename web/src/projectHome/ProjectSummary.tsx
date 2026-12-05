@@ -55,11 +55,11 @@ import { useTicketProject } from "./useProjectTickets";
 
 type SummarySection = "about" | "status" | "kpis" | "agents" | "people" | "insights";
 const SUMMARY_SECTIONS: SectionNavItem<SummarySection>[] = [
-  { key: "status", label: "Overview", icon: ChartNoAxesCombinedIcon },
+  { key: "status", label: "Highlights", icon: ChartNoAxesCombinedIcon },
   { key: "kpis", label: "KPIs", icon: TargetIcon },
   { key: "insights", label: "Insights", icon: LightbulbIcon, dividerAfter: true },
   { key: "agents", label: "Agents", icon: BotIcon },
-  { key: "people", label: "People", icon: UsersIcon },
+  { key: "people", label: "Tickets created", icon: UsersIcon },
   { key: "about", label: "About this project", icon: AlignLeftIcon },
 ];
 
@@ -108,7 +108,7 @@ export function ProjectSummary({ projectName }: { projectName: string }) {
         {selected === "status" && (
           <section aria-label="Headline numbers" className="@container/scorecards">
             <SummarySectionHeader
-              title="Overview"
+              title="Highlights"
               about="Project activity and results over the selected time period."
               actions={
                 <>
@@ -170,9 +170,9 @@ export function ProjectSummary({ projectName }: { projectName: string }) {
           </section>
         )}
         {selected === "people" && (
-          <section aria-label="People">
+          <section aria-label="Tickets created">
             <SummarySectionHeader
-              title="People"
+              title="Tickets created"
               about="Tickets each person asked for, including ones an agent filed for them."
               actions={<WindowPicker value={statusWindow} onChange={setStatusWindow} />}
             />

@@ -1,7 +1,7 @@
 import { SummarySectionHeader } from "./SummarySectionHeader";
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { InfoIcon, TargetIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   PROJECT_KPIS_MAX,
   UNMEASURED_METRIC,
@@ -119,7 +120,7 @@ export function ProjectKpiTiles({
         </p>
       ) : (
         <>
-          <ul className="grid grid-cols-1 gap-3 @lg/kpis:grid-cols-2 @3xl/kpis:grid-cols-3">
+          <ul className="grid grid-cols-1 items-stretch gap-4 @lg/kpis:grid-cols-2">
             {kpis.data.kpis.map((kpi) => (
               <KpiTile key={kpi.position} kpi={kpi} onDrill={drill} />
             ))}
@@ -151,16 +152,23 @@ function KpiFooter({ kpis }: { kpis: ProjectKpis }) {
     ? "the Lead"
     : (kpis.updated_by_user_id ?? "the project owner");
   return (
-    <p className="text-xs text-muted-foreground" data-testid="project-kpi-footer">
-      Set by {who}, {lowerFirst(formatUploadTime(kpis.updated_at))}. Each tile covers the 7 full UTC
-      days ending yesterday; today is shown separately.
+    <p
+      className="mt-6 border-t border-border/60 pt-4 text-sm text-muted-foreground"
+      data-testid="project-kpi-footer"
+    >
+      <span className="block">
+        Set by {who}, {lowerFirst(formatUploadTime(kpis.updated_at))}.
+      </span>
+      <span className="block">
+        Each tile covers the 7 full UTC days ending yesterday; today is shown separately.
+      </span>
     </p>
   );
 }
 
-const STATUS_BADGE: Record<KpiStatus, { label: string; className?: string }> = {
-  met: { label: "On target", className: "bg-success/10 text-success" },
-  missed: { label: "Off target", className: "bg-destructive/10 text-destructive" },
+const STATUS_BADGE: Record<KpiStatus, { label: string; variant?: "secondary" | "destructive" }> = {
+  met: { label: "On target", variant: "secondary" },
+  missed: { label: "Off target", variant: "destructive" },
   no_data: { label: "No data yet" },
   unavailable: { label: "Not tracked here" },
   not_measured: { label: "Not measured yet" },
@@ -170,10 +178,11 @@ function StatusBadge({ status }: { status: KpiStatus }) {
   const badge = STATUS_BADGE[status];
   return (
     <Badge
-      variant={badge.className ? "secondary" : "outline"}
-      className={cn("text-xs font-normal", badge.className)}
+      variant={badge.variant ?? "secondary"}
+      className={cn(status === "met" && "bg-success/10 text-success")}
       data-testid="project-kpi-status"
     >
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current" />
       {badge.label}
     </Badge>
   );
@@ -193,32 +202,52 @@ export function KpiTile({
   const sample = trend?.last_7_days_sample_size;
   return (
     <li
-      className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/60 p-3"
+      className="flex min-w-0 flex-col gap-4 rounded-[16px] border border-border/60 bg-background p-3 shadow-sm"
       data-testid="project-kpi-tile"
     >
-      {/* A long name keeps whole words; the status drops below it rather than squeezing it. */}
-      <div className="flex flex-wrap items-start gap-x-2 gap-y-1">
-        <h3 className="min-w-[min(100%,9rem)] flex-1 font-medium text-pretty wrap-break-word">
-          {kpi.name}
-        </h3>
+      <div className="flex items-center gap-2">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+          <TargetIcon aria-hidden className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start gap-1.5">
+            <h3 className="text-sm leading-none font-medium text-pretty wrap-break-word">
+              {kpi.name}
+            </h3>
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={`About ${kpi.name}`}
+                    className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <InfoIcon aria-hidden className="size-3.5" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-80 text-sm">{kpi.why}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          </div>
+          {target && <p className="text-sm leading-none text-muted-foreground">Target: {target}</p>}
+        </div>
         <StatusBadge status={status} />
       </div>
-      {target && <p className="text-xs text-muted-foreground">Target: {target}</p>}
       {measured ? (
         <>
-          <div className="flex items-end justify-between gap-3">
+          <div className="mt-auto flex min-h-24 items-end justify-between gap-3 rounded-xl bg-muted/20 p-3">
             <div>
-              <p className="text-2xl font-semibold tabular-nums">
+              <p className="text-3xl font-semibold tracking-tight tabular-nums">
                 {formatKpiValue(trend.last_7_days, kpi.unit)}
               </p>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-sm text-muted-foreground">
                 Last 7 days
                 {TIME_METRICS.has(kpi.metric) && sample
                   ? `, from ${sample} ${sample === 1 ? "ticket" : "tickets"}`
                   : ""}
               </p>
             </div>
-            <p className="text-right text-xs text-muted-foreground">
+            <p className="text-right text-sm text-muted-foreground">
               Today so far
               <span className="block text-sm font-medium text-foreground tabular-nums">
                 {formatKpiValue(trend.today, kpi.unit)}
@@ -228,9 +257,9 @@ export function KpiTile({
           <KpiBars kpi={kpi} />
           {onDrill && trend.status !== "unavailable" && (
             <Button
-              variant="ghost"
+              variant="outline"
               size="sm"
-              className="-ml-2 self-start"
+              className="self-end"
               onClick={() =>
                 onDrill({
                   label: kpi.name,
@@ -248,9 +277,6 @@ export function KpiTile({
           {kpi.not_measured_reason || "There's no metric for it yet."}
         </p>
       )}
-      <p className="line-clamp-2 text-xs text-muted-foreground" title={kpi.why}>
-        {kpi.why}
-      </p>
     </li>
   );
 }
@@ -260,31 +286,57 @@ function KpiBars({ kpi }: { kpi: ProjectKpiValue }) {
   const days = kpi.trend?.days ?? [];
   const max = Math.max(0, ...days.map((day) => day.value ?? 0));
   return (
-    <div
-      className="flex h-10 items-end gap-1"
-      role="img"
-      aria-label={`Per day: ${days
-        .map((day) => `${day.day_utc} ${formatKpiValue(day.value, kpi.unit)}`)
-        .join(", ")}`}
-      data-testid="project-kpi-bars"
-    >
-      {days.map((day, index) => {
-        const today = index === days.length - 1;
-        const height = max > 0 && day.value ? Math.max(6, (day.value / max) * 100) : 0;
-        return (
-          <span
-            key={day.day_utc}
-            title={`${day.day_utc}${today ? " (today)" : ""}: ${formatKpiValue(day.value, kpi.unit)}`}
-            className="flex h-full flex-1 items-end rounded-sm bg-muted/60"
-          >
-            <span
-              className={cn("w-full rounded-sm bg-primary", today && "opacity-40")}
-              style={{ height: `${height}%` }}
-            />
-          </span>
-        );
-      })}
-    </div>
+    <TooltipProvider delayDuration={0}>
+      <div
+        className="flex h-20 items-end gap-1"
+        role="group"
+        aria-label={`Per day: ${days
+          .map((day) => `${day.day_utc} ${formatKpiValue(day.value, kpi.unit)}`)
+          .join(", ")}`}
+        data-testid="project-kpi-bars"
+      >
+        {days.map((day, index) => {
+          const today = index === days.length - 1;
+          const height = max > 0 && day.value ? Math.max(6, (day.value / max) * 100) : 0;
+          return (
+            <Tooltip key={day.day_utc}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`${day.day_utc}${today ? " (today)" : ""}: ${formatKpiValue(day.value, kpi.unit)}`}
+                  className="group flex h-full min-w-0 flex-1 items-end rounded-sm bg-muted/20 transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=delayed-open]:ring-2 data-[state=delayed-open]:ring-primary/50"
+                >
+                  <span
+                    className={cn(
+                      "pointer-events-none w-full rounded-sm bg-primary transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100",
+                      today && "opacity-40",
+                    )}
+                    style={{ height: `${height}%` }}
+                  />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-72 text-sm">
+                <p className="text-muted-foreground">
+                  {new Date(`${day.day_utc}T00:00:00Z`).toLocaleDateString("en-US", {
+                    month: "short",
+                    day: "numeric",
+                    year: "numeric",
+                    timeZone: "UTC",
+                  })}{" "}
+                  · UTC
+                </p>
+                <p className="mt-1 font-medium">
+                  {kpi.name}: {formatKpiValue(day.value, kpi.unit)}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {today ? "Today · still in progress" : "Completed day"}
+                </p>
+              </TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
+    </TooltipProvider>
   );
 }
 
