@@ -88,6 +88,17 @@ def test_data_story_source_chips_stay_inside_their_card(page: Page, spaces_serve
     # The chip is cut short inside the card rather than running past its right edge.
     assert chip_box["right"] <= card_box["right"] + 0.5, (chip_box, card_box)
     assert chip_box["left"] >= card_box["left"] - 0.5, (chip_box, card_box)
+    # The name is truncated with an ellipsis: it is wider than the chip shows, on one line.
+    truncation = chip.evaluate(
+        """(element) => ({
+          overflow: element.scrollWidth - element.clientWidth,
+          whiteSpace: getComputedStyle(element).whiteSpace,
+          textOverflow: getComputedStyle(element).textOverflow,
+        })"""
+    )
+    assert truncation["overflow"] > 0, truncation
+    assert truncation["whiteSpace"] == "nowrap", truncation
+    assert truncation["textOverflow"] == "ellipsis", truncation
 
 
 @pytest.mark.browser_context_args(viewport=_PHONE, is_mobile=True, has_touch=True)
