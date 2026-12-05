@@ -20,7 +20,7 @@ Recordings linked in chat and opened from Files render in an inline player with 
 - Chat: ask the agent to save a recording in the workspace and return a Markdown link labeled `Screen recording` targeting `demo.webm` or its absolute path. Click Play recording in its reply.
 - Chat file link: click the recording name in the player header to open the file viewer.
 - Unsaved edits remain guarded while the workspace is hidden: `tests/browser_ui/files/test_hidden_file_navigation.py::test_hidden_workspace_guards_unsaved_markdown_navigation`.
-- Remote recording, with zero requests before Play: open a conversation containing a direct HTTP MP4, WebM, MOV, M4V, or OGV link.
+- Remote recording, with zero requests before Play: open a conversation containing a direct HTTP MP4, WebM, MOV, M4V, OGV, or MKV link.
 - Files: open the Files panel, choose Explore or Changes, and select a recording.
 - Deep link: open a conversation URL with `?file=demo.webm`.
 - Mobile web: use the same deep link or file selection at a narrow viewport; playback stays inline.
