@@ -159,6 +159,49 @@ describe("a chat PR link's hover card", () => {
     expect(host.lookups.map(({ session }) => session)).toEqual(["conv_side"]);
   });
 
+  it("gives each session its own lookup cap, so a full one doesn't hold back the next", async () => {
+    const pullUrl = (number: number) => `https://github.com/acme/app/pull/${number}`;
+    const links = (numbers: number[]) =>
+      numbers.map((number) => `[PR ${number}](${pullUrl(number)})`).join(" and ");
+    const firstSession = Array.from({ length: 61 }, (_, index) => index + 1);
+    const tree = (sessionId: string, message: string) => (
+      <QueryClientProvider client={queryClient}>
+        <FileViewerContext.Provider value={viewer}>
+          <ChatPullRequestReferenceScope sessionId={sessionId}>
+            {/* Each session's messages are its own, as the chat keys them. */}
+            <FilePathAwareMessageResponse key={sessionId}>{message}</FilePathAwareMessageResponse>
+          </ChatPullRequestReferenceScope>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    const view = render(tree("conv_1", links(firstSession)));
+    // A few are read at a time, so each batch is answered as it arrives, until none are left.
+    for (let answered = 0; answered < 60;) {
+      // oxlint-disable-next-line no-await-in-loop -- each batch comes once the last is answered
+      await waitFor(() => expect(host.lookups.length).toBeGreaterThan(answered));
+      const batch = host.lookups.slice(answered);
+      answered = host.lookups.length;
+      // oxlint-disable-next-line no-await-in-loop -- each batch comes once the last is answered
+      await act(async () => {
+        for (const lookup of batch) lookup.answer(null);
+      });
+    }
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    // The 61st link is over conv_1's cap of 60.
+    expect(host.lookups).toHaveLength(60);
+    expect(host.lookups.map(({ url }) => url)).not.toContain(pullUrl(61));
+
+    // Another session's chat starts with a cap of its own, and reads its link through its host.
+    view.rerender(tree("conv_2", links([61])));
+    await waitFor(() =>
+      expect(host.lookups.at(-1)).toMatchObject({ session: "conv_2", url: pullUrl(61) }),
+    );
+  });
+
   it("keeps the chat it wraps mounted when the view moves to another session", async () => {
     const mounts = vi.fn();
     function Transcript() {
