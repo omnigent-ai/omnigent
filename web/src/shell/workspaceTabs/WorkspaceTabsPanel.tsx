@@ -191,6 +191,7 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -689,6 +690,7 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
+  const pullRequestsV2 = usePullRequestsV2();
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -720,8 +722,9 @@ function WorkspaceTabsPanelImpl({
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
       page: page ? { url: page.url, title: page.title } : undefined,
+      // The classic pull request page keeps its tabs' numbered names.
       pullRequest:
-        place.kind === "pull"
+        place.kind === "pull" && pullRequestsV2
           ? {
               number: pullRequestFacts.details.get(place.url)?.number,
               title: knownPullRequestTitle(place.url, pullRequestFacts),

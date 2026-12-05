@@ -142,6 +142,9 @@ vi.mock("../ContentSearchPanel", () => ({
     return <input aria-label="Search text in workspace" ref={props.inputRef} />;
   },
 }));
+// Off as these tests' server reports it; a test turns the new pull request page on.
+const pullRequestPage = vi.hoisted(() => ({ v2: false }));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestPage.v2 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
   facts: null as null | RecentPullRequestFacts,
@@ -302,6 +305,7 @@ afterEach(() => {
   queryClient.clear();
   resetSessionResumes();
   knownPullRequests.facts = null;
+  pullRequestPage.v2 = false;
   panesGate.shown = false;
   resetPaneSplitsCache();
   resetTerminalPlacement();
@@ -2162,6 +2166,7 @@ describe("closing a group of tabs", () => {
 
 describe("a pull request tab's label", () => {
   it("is the PR's title once its details are read, and its number until then", async () => {
+    pullRequestPage.v2 = true;
     const conversationId = "s-pull-title";
     const url = "https://github.example.com/acme/repo/pull/12";
     knownPullRequests.facts = { linked: [], details: new Map() };
@@ -2181,6 +2186,23 @@ describe("a pull request tab's label", () => {
     rerender([{ conversationId }]);
     const tab = await screen.findByRole("tab", { name: /^Show who wrote each comment/ });
     expect(tab).not.toHaveTextContent("#12");
+  });
+
+  it("keeps its number on the classic pull request page", async () => {
+    const conversationId = "s-pull-title-classic";
+    const url = "https://github.example.com/acme/repo/pull/12";
+    knownPullRequests.facts = {
+      linked: [],
+      details: new Map([
+        [url, { url, number: 12, title: "Show who wrote each comment" } as PullRequest],
+      ]),
+    };
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
   });
 });
 
