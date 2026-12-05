@@ -109,6 +109,7 @@
   --color-status-green: var(--status-green);
   --color-status-yellow: var(--status-yellow);
   --color-status-red: var(--status-red);
+  --color-status-purple: var(--status-purple);
   --color-status-gray: var(--status-gray);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
@@ -319,6 +320,8 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  /* Merged pull requests, deep enough to read as text on light surfaces. */
+  --status-purple: #753fcc;
   --status-gray: #8e99a4;
   --chart-1: #3b8ff5;
   --chart-2: #2272b4;
@@ -387,6 +390,7 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  --status-purple: #bfa8ff;
   --status-gray: #8e99a4;
   --chart-1: oklch(0.64 0.22 254);
   --chart-2: oklch(0.65 0.14 200);

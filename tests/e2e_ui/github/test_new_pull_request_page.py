@@ -5,11 +5,12 @@ The page reads only through the workspace API, so this runs its own server, with
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. The list shows each PR's diff size and last update
-from the host's stats read, newest update first. A PR opened from the list shows full width,
-and the list shows beside it only once shown in that tab, which keeps it. A PR link in the chat
-opens a menu that shows the PR in a sidebar tab. A push while Changes is open keeps the
-previous push's changes, marked Outdated, until the new ones load. With ``pull_requests_v2``
-off, the same host's session shows the classic page in the tabs sidebar. On a server with
+from the host's stats read, newest update first, and a merged PR in the theme's merged
+purple. A PR opened from the list shows full width, and the list shows beside it only once
+shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
+sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
+until the new ones load. With ``pull_requests_v2`` off, the same host's session shows the
+classic page in the tabs sidebar. On a server with
 sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
 and Automatic turns them off again.
 
@@ -27,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -96,6 +97,7 @@ def _pull_request_stack(
     linked: bool = True,
     features: str = _FEATURES,
     others: dict[int, str] | None = None,
+    merged: frozenset[int] = frozenset(),
     stats: dict[int, dict[str, Any]] | None = None,
     login: str = "contributor",
     other_logins: list[str] | None = None,
@@ -106,6 +108,7 @@ def _pull_request_stack(
     :param linked: Whether the PR starts linked to the session.
     :param features: The server's ``OMNIGENT_FEATURES``.
     :param others: Titles by number of more open PRs in the repository, linked too.
+    :param merged: Numbers among ``others`` that are merged rather than open.
     :param stats: What the list's stats read answers, by PR number.
     :param login: gh's active github.com account on the host.
     :param other_logins: More github.com accounts gh is signed in to, not active.
@@ -137,6 +140,7 @@ def _pull_request_stack(
         login=login,
         draft=draft,
         others=others,
+        merged=merged,
         stats=stats,
         other_logins=other_logins,
     )
@@ -382,6 +386,29 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         sidebar.get_by_role("button", name="Full screen").click()
         for index, diff in enumerate(["+40−3", "+1.2k−85", "+9−2"]):
             expect(rows.nth(index)).to_contain_text(re.compile(r"\s*".join(map(re.escape, diff))))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize(
+    ("color_scheme", "purple"),
+    [("light", "rgb(117, 63, 204)"), ("dark", "rgb(191, 168, 255)")],
+)
+def test_a_merged_pull_request_shows_in_the_themes_merged_purple(
+    page: Page,
+    built_spa: None,
+    tmp_path: Path,
+    color_scheme: Literal["light", "dark"],
+    purple: str,
+) -> None:
+    """A merged PR's state icon, and its group's, take the theme's merged purple."""
+    page.emulate_media(color_scheme=color_scheme)
+    others = {12: "Split words on any whitespace"}
+    with _pull_request_stack(tmp_path, others=others, merged=frozenset({12})) as session:
+        sidebar = _open_pull_request_list(page, session)
+        merged = sidebar.get_by_role("region", name="Merged", exact=True)
+        row = merged.locator(f'[data-pull-request-row="https://github.com/{_REPO}/pull/12"]')
+        icon = row.get_by_role("img", name=re.compile("merged", re.IGNORECASE))
+        expect(icon).to_have_css("color", purple, timeout=60_000)
         _assert_no_gh_call_failed(session.gh_binary)
 
 
