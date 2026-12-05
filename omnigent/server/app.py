@@ -25,6 +25,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
@@ -6548,6 +6549,7 @@ def create_app(
 
     if plane != "all":
         # Retain the existing endpoints and dependencies; only their ownership changes.
+        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
         project_route = "/v1/projects/{project_id}/factory"
         app.router.routes[:] = [
             route
@@ -6564,6 +6566,22 @@ def create_app(
                 )
             )
         ]
+
+    if plane == "session":
+
+        async def project_plane_only() -> None:
+            raise StarletteHTTPException(status_code=404, detail="Not Found")
+
+        # Keep this ahead of PUT and the optional SPA fallback on the same path.
+        app.router.routes.insert(
+            0,
+            APIRoute(
+                "/v1/projects/{project_id}/factory",
+                project_plane_only,
+                methods=["GET"],
+                include_in_schema=False,
+            ),
+        )
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)

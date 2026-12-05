@@ -70,7 +70,20 @@ def test_default_and_all_mount_the_same_routes(plane_app) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plane", ["project", "session"])
-async def test_plane_route_mounting(plane_app, db_uri: str, plane: str) -> None:
+@pytest.mark.parametrize("web_ui", [False, True], ids=["api-only", "with-web-ui"])
+async def test_plane_route_mounting(
+    plane_app,
+    db_uri: str,
+    plane: str,
+    web_ui: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ui = tmp_path / "web-ui"
+    if web_ui:
+        ui.mkdir()
+        (ui / "index.html").write_text("<!doctype html><title>Test UI</title>")
+    monkeypatch.setattr(app_module, "_WEB_UI_DIST", ui)
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project.id, actor_user_id=ALICE, changes={"enabled": True}
