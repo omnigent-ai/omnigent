@@ -17,6 +17,7 @@ import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceCompo
 import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
+import { cancelOpenSpace } from "./spaceTelemetry";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
@@ -155,6 +156,8 @@ export async function openSpaceFullScreen(
       return;
     } catch (error) {
       if (!sessionGone(error)) {
+        // The open is abandoned, so it is not timed.
+        cancelOpenSpace(app.id);
         throw error;
       }
     }

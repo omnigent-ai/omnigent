@@ -32,7 +32,10 @@ describe("Space in the sidebar", () => {
     expect(onNavigate).toHaveBeenCalled();
     const location = screen.getByLabelText("location");
     expect(location).toHaveTextContent("/space/kpi");
-    expect(location).toHaveAttribute("data-state", JSON.stringify({ keepSidebar: true }));
+    expect(location).toHaveAttribute(
+      "data-state",
+      JSON.stringify({ keepSidebar: true, entry: "sidebar" }),
+    );
   });
 
   it("marks Space active on its pages", () => {

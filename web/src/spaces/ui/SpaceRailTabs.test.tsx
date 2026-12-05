@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import {
   exitSpaceRailFullScreen,
   noteSpaceFrameConnected,
@@ -29,6 +30,7 @@ import {
   listSpaceTemplateShares,
 } from "@/spaces/api/spaceApi";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
+import { forgetSpaceTelemetry } from "@/spaces/host/spaceTelemetry";
 import {
   SpaceMobileDrawer,
   SpaceNewSessionPanel,
@@ -108,6 +110,7 @@ function Rail({
   onShow = showTab,
   onReveal,
   mobile = false,
+  panelOpen = true,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -115,6 +118,7 @@ function Rail({
   onShow?: () => boolean | void;
   onReveal?: () => void;
   mobile?: boolean;
+  panelOpen?: boolean;
 }) {
   const [showing, setShowing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -133,6 +137,7 @@ function Rail({
       setKeptSidebar(Boolean(options?.keepSidebar));
     },
     mobile,
+    panelOpen,
   });
   return (
     <div>
@@ -585,6 +590,56 @@ describe("space tabs in a session's side panel", () => {
     expect(drawer).toHaveAttribute("data-state", "closed");
   });
 
+  it("reports a space page view once per opening of the phone drawer, and none while it is closed", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      renderWithSpaces(<Rail conversationId="conv_1" mobile />);
+      await screen.findByRole("tab", { name: "Board" });
+      expect(spaceViews()).toBe(0);
+
+      act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+      const drawer = await screen.findByTestId("space-panel-drawer");
+      await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+      expect(spaceViews()).toBe(1);
+
+      fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+      expect(drawer).toHaveAttribute("data-state", "closed");
+      expect(spaceViews()).toBe(1);
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
+  it("reports a desktop space page view only while the panel is open on the space", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      // A session restored with its space tab selected, in a panel that is closed.
+      const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" panelOpen={false} />);
+      await screen.findByRole("tab", { name: "Board" });
+      act(() => requestSpaceRailTab("conv_1", "space:1"));
+      await screen.findByText("shows Board");
+      expect(spaceViews()).toBe(0);
+
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(1);
+
+      rerender(<Rail conversationId="conv_1" panelOpen={false} />);
+      expect(spaceViews()).toBe(1);
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(2);
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
   it("keeps a full screen space full screen when the viewport narrows to a phone and widens back", async () => {
     const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
       path: "/c/conv_1",
@@ -962,6 +1017,27 @@ describe("New space tab", () => {
     expect(await within(content).findByText("Link failed")).toBeVisible();
     fireEvent.click(within(content).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
+  });
+
+  it("times a space the viewer opens in the panel, as a session-panel open", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    forgetSpaceTelemetry();
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    try {
+      renderWithSpaces(<Rail conversationId="conv_1" />);
+      fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "interaction_phase",
+          interactionKind: "open_space",
+          phase: "start",
+          name: "session_panel",
+        }),
+      );
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it.each([

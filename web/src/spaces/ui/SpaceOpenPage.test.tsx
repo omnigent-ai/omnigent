@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import { SpaceApiError, getSpace, getSpaceShelf } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceOpenPage } from "./SpaceOpenPage";
@@ -31,9 +32,30 @@ function StateProbe() {
   );
 }
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  setOmnigentHostConfig({});
+});
 
 describe("a space's link", () => {
+  it("starts timing the open before the space's metadata loads", () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    // The metadata never arrives: the open is timed from the page, not from the metadata.
+    vi.mocked(getSpace).mockReturnValue(new Promise(() => {}));
+
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "interaction_phase",
+        interactionKind: "open_space",
+        phase: "start",
+        name: "link",
+      }),
+    );
+  });
+
   it("opens the space full screen in the viewer's space session", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
@@ -124,6 +146,29 @@ describe("a space's link", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
+  });
+
+  it("times the retried open of a space as a new open", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen)
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce(undefined);
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+    const opens = () =>
+      events.filter(
+        (event) =>
+          event.type === "interaction_phase" &&
+          event.interactionKind === "open_space" &&
+          event.phase === "start",
+      ).length;
+    await waitFor(() => expect(opens()).toBe(1));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(opens()).toBe(2));
+    setOmnigentHostConfig({});
   });
 
   it("says a deleted or unshared space isn't available, without retrying, and offers Unpin", async () => {

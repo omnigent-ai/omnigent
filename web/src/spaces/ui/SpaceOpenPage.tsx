@@ -10,14 +10,16 @@ import { PageScroll } from "@/components/PageScroll";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
 import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
+import { beginOpenSpace } from "@/spaces/host/spaceTelemetry";
 import { SpaceUnavailable } from "./SpaceUnavailable";
-import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
+import { appPathFromUrl, spaceOpenEntry, spaceOpenKeepsSidebar } from "./spaceNavigation";
 import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
+  const entry = spaceOpenEntry(location);
   const space = useSpace(spaceId);
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
@@ -34,6 +36,11 @@ export function SpaceOpenPage() {
   );
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
+
+  // Timed from the page's own open, before the space's metadata loads; a retry is a new open.
+  useEffect(() => {
+    beginOpenSpace(spaceId, entry);
+  }, [spaceId, entry, attempt]);
 
   const data = space.data;
   useEffect(() => {

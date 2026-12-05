@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { useLocation, useNavigate, useRebasePath, useReplaceSearchParams } from "@/lib/routing";
 import { readSessionWorkspaceState, saveSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -32,6 +33,7 @@ import { scrollTabIntoView } from "@/shell/WorkspaceTabsScroller";
 import { type Space, type SpaceContent, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
+import { ensureOpenSpace } from "@/spaces/host/spaceTelemetry";
 import {
   mayHaveBeenDelivered,
   openSpaceSession,
@@ -379,6 +381,7 @@ export function useSpaceRailTabState(
     onMaximizedChange,
     mobile = false,
     routed = true,
+    panelOpen = true,
   }: {
     readOnly: boolean;
     /** Whether the panel shows its space tab mode now. */
@@ -395,6 +398,8 @@ export function useSpaceRailTabState(
     mobile?: boolean;
     /** Whether this is the page's own panel, which names its full screen space in the URL. */
     routed?: boolean;
+    /** Whether the panel is open on the screen, so a shown space tab is seen. */
+    panelOpen?: boolean;
   },
 ): SpaceRailTabState {
   useLinkedSpacesSync();
@@ -708,6 +713,13 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
+  // A space tab the panel shows is a page view, once each time it becomes the shown tab. On a phone
+  // the tab shows in the drawer, which is open only while the space is full screen.
+  const railSpaceId = selected === null ? null : spaceIdFromRailKey(selected);
+  const spaceTabShown = (mobile ? mobileOpen : showing && panelOpen) && railSpaceId !== null;
+  useEffect(() => {
+    if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
+  }, [conversationId, selected, spaceTabShown]);
   const newItems = useMemo<SpaceRailNewItem[]>(() => {
     const create: SpaceRailNewItem[] =
       readOnly || spaces === undefined
@@ -744,6 +756,9 @@ export function useSpaceRailTabState(
       clearSpaceRailRequest();
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
+      // Selecting another space tab opens that space. A tab already selected is not an open.
+      const spaceId = spaceIdFromRailKey(key);
+      if (spaceId !== null && key !== selected) ensureOpenSpace(spaceId, "session_panel");
     },
     close: (key) => {
       clearSpaceRailRequest();

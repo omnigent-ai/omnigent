@@ -46,7 +46,7 @@ import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
+import { appPathFromUrl, inAppSpaceOpen, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,
   usePinSpace,
@@ -158,7 +158,7 @@ function SpaceRow({
         onClick={() =>
           draft
             ? void resumeDraft(space, navigate, queryClient)
-            : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
+            : navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("list") })
         }
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >

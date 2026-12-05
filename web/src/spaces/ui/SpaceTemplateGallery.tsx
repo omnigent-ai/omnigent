@@ -40,7 +40,7 @@ import {
   rememberSpaceTemplate,
 } from "@/spaces/templates/spaceTemplates";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
+import { inAppSpaceOpen } from "./spaceNavigation";
 import { SharedSpaceTemplates } from "./SharedSpaceTemplates";
 
 /** The longest name the server takes. */
@@ -324,7 +324,7 @@ export function SpaceTemplatesSection(props: SpaceTemplateGalleryProps) {
   const headingId = useId();
   const navigate = useNavigate();
   const openBoard = (space: Space) =>
-    navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN });
+    navigate(spaceBoardPath(space.id), { state: inAppSpaceOpen("template") });
   return (
     <section aria-labelledby={headingId} className="flex flex-col gap-3">
       <div className="flex items-center gap-3 before:flex-1 before:border-t before:border-border before:content-[''] after:flex-1 after:border-t after:border-border after:content-['']">

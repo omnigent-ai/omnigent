@@ -125,6 +125,8 @@ export interface StartSpaceBridgeOptions {
    */
   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   onRevisionChanged?: () => void;
+  /** Receives the wire code of a data call the server refused or failed (not a revision change). */
+  onRpcFailed?: (code: string) => void;
   onClosed?: (reason: SpaceBridgeCloseReason) => void;
   now?: () => number;
 }
@@ -736,6 +738,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     pendingInput,
     watchCache,
     onRevisionChanged,
+    onRpcFailed,
     onClosed,
   } = options;
   const now = options.now ?? Date.now;
@@ -967,7 +970,17 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       const token = keeping ? keeping.cache.begin(keeping.context) : "";
       keptToken = token;
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
-      const result = await callRpc(message.method, rpcParams, controller.signal);
+      const result = await callRpc(message.method, rpcParams, controller.signal).catch(
+        (error: unknown) => {
+          // A failed call, whether the server refused it or the request never got an answer. A
+          // call the frame cancelled or the deadline ended is not a failure to report.
+          if (!controller.signal.aborted) {
+            const code = toWireError(error).code;
+            if (code !== "REVISION_CHANGED") onRpcFailed?.(code);
+          }
+          throw error;
+        },
+      );
       answered = true;
       if (!stillCurrent()) {
         forgetKeptRead();
