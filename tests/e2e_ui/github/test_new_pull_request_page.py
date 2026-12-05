@@ -369,7 +369,7 @@ def test_a_clicked_section_tab_draws_no_focus_ring_until_a_key_moves_focus(
     expect(full_screen).to_have_attribute("aria-pressed", "true")
     expect(changes).to_be_focused()
     page.keyboard.press("Escape")
-    # Once the tab's focus transition ends, so a ring on its way in would show.
+    # Wait for the tab's focus transition to end, so a ring on its way in would show.
     page.wait_for_function("() => document.activeElement.getAnimations().length === 0")
     drawn = page.evaluate(_FOCUS_DRAWN)
     assert drawn["name"].startswith("tab Changes"), drawn
