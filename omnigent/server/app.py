@@ -129,6 +129,7 @@ from omnigent.server.feature_flags import (
     harness_install_enabled,
     resolve_feature_flags,
 )
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -2727,6 +2728,10 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Reads only for forks, so other sessions' inits need no worker thread.
+        unregister_fork_environment_instructions = register_session_instructions_provider(
+            ForkEnvironmentInstructionsProvider(conversation_store)
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
@@ -2763,6 +2768,7 @@ def create_app(
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            unregister_fork_environment_instructions()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
