@@ -825,37 +825,66 @@ async def _clear_unanswered_elicitation(
         )
 
 
+_HookPrompt = tuple[str, _ParkedHarnessElicitation | _SeveredHarnessElicitation]
+
+
+def _hook_prompts_by_session(session_ids: set[str]) -> dict[str, list[_HookPrompt]]:
+    """
+    Snapshot the parked and severed hook prompts of ``session_ids``.
+
+    :param session_ids: Sessions to collect, e.g. ``{"conv_abc123"}``.
+    :returns: Each session's ``(elicitation_id, entry)`` pairs; sessions
+        without hook prompts are omitted.
+    """
+    prompts: dict[str, list[_HookPrompt]] = {}
+    for registry in (_harness_parked_elicitations, _harness_severed_elicitations):
+        for elicitation_id, entry in registry.items():
+            if entry.session_id in session_ids:
+                prompts.setdefault(entry.session_id, []).append((elicitation_id, entry))
+    return prompts
+
+
 async def _expire_stopped_runner_elicitations(
     session_id: str,
+    prompts: Sequence[_HookPrompt],
     conversation_store: ConversationStore,
 ) -> None:
     """
-    Expire a session's harness prompts once its runner has exited.
+    Expire the hook prompts a session had when its runner's stop was acknowledged.
 
     No hook is left to answer or re-park them, so their cards clear now
     instead of after the re-park grace or the hook timeout.
 
     :param session_id: Session whose runner stopped, e.g. ``"conv_abc123"``.
+    :param prompts: The session's prompts from :func:`_hook_prompts_by_session`.
     :param conversation_store: Store used to mirror the clears into
         ancestor streams.
     """
-    for parked in _harness_parked_elicitations.values():
-        if parked.session_id == session_id:
-            parked.expired = True
-            parked.resolved_elsewhere.set()
-    for elicitation_id, severed in _harness_severed_elicitations.items():
-        if severed.session_id != session_id:
+    for elicitation_id, prompt in prompts:
+        if isinstance(prompt, _ParkedHarnessElicitation):
+            prompt.expired = True
+            prompt.resolved_elsewhere.set()
             continue
-        if _harness_severed_elicitations.get(elicitation_id) is not severed:
+        if _harness_severed_elicitations.get(elicitation_id) is not prompt:
             continue
-        _harness_severed_elicitations.pop(elicitation_id, None)
-        severed.clear_task.cancel()
-        await _clear_unanswered_elicitation(
-            session_id,
-            elicitation_id,
-            conversation_store,
-            native_delivery_attempt=severed.native_delivery_attempt,
-        )
+        try:
+            await _clear_unanswered_elicitation(
+                session_id,
+                elicitation_id,
+                conversation_store,
+                native_delivery_attempt=prompt.native_delivery_attempt,
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Cannot clear prompt %s of a stopped runner; keeping its re-park grace clear",
+                elicitation_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            continue
+        if _harness_severed_elicitations.get(elicitation_id) is prompt:
+            _harness_severed_elicitations.pop(elicitation_id, None)
+        prompt.clear_task.cancel()
 
 
 async def _best_effort_stop(
@@ -1066,6 +1095,8 @@ async def _stop_host_runner_intentionally(
         if acknowledged:
             # Native forwarders and hooks can outlive the relay. The host
             # acknowledgement confirms they have exited.
+            # Snapshot before awaiting: a prompt raised later is a replacement runner's.
+            stopped_prompts = _hook_prompts_by_session(stop_targets)
             bindings: dict[str, str | None] | None = None
             try:
                 bindings = await asyncio.to_thread(
@@ -1084,8 +1115,15 @@ async def _stop_host_runner_intentionally(
                 if handle is not None and handle.runner_id != runner_id:
                     continue
                 # A replacement runner's hooks may own the rebound session's prompts.
-                if bindings is not None and bindings.get(related_id) in (None, runner_id):
-                    await _expire_stopped_runner_elicitations(related_id, conversation_store)
+                prompts = stopped_prompts.get(related_id)
+                if (
+                    prompts
+                    and bindings is not None
+                    and bindings.get(related_id) in (None, runner_id)
+                ):
+                    await _expire_stopped_runner_elicitations(
+                        related_id, prompts, conversation_store
+                    )
                 if (
                     _session_status_cache.get(related_id, statuses[related_id])
                     not in _MID_TURN_STATUSES

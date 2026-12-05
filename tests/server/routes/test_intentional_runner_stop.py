@@ -107,7 +107,7 @@ async def _collect_resolved(session_id: str, resolved: list[dict]) -> None:
             resolved.append(event)
 
 
-@pytest.mark.parametrize("handoff", ["stopped", "rebound", "failed"])
+@pytest.mark.parametrize("handoff", ["stopped", "rebound", "rebound_after_ack", "failed"])
 async def test_host_stop_ack_settles_late_native_activity(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -137,14 +137,41 @@ async def test_host_stop_ack_settles_late_native_activity(
         return True
 
     monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+    if handoff == "rebound_after_ack":
+        loop = asyncio.get_running_loop()
+        read_bindings = store.get_runner_ids
+
+        async def replacement_hook_prompt() -> None:
+            hook_waits.append(
+                _wait_for_hook_prompt(_HookRequest(), store, child_id, "elicit_agy_replacement")
+            )
+            while "elicit_agy_replacement" not in _pending(child_id):
+                await asyncio.sleep(0.01)
+
+        def rebind_after_read(session_ids):
+            bindings = read_bindings(session_ids)
+            # A replacement runner takes over before the stop expires its prompts.
+            store.replace_runner_id(child_id, "runner-replacement")
+            asyncio.run_coroutine_threadsafe(replacement_hook_prompt(), loop).result(budget(5.0))
+            return bindings
+
+        monkeypatch.setattr(store, "get_runner_ids", rebind_after_read)
     try:
         assert await orchestration._stop_host_runner_intentionally(
             ids["parent"], "host", _RUNNER, None, store
         )
         await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
-        expected = {"stopped": "idle", "rebound": "running", "failed": "failed"}[handoff]
+        expected = {
+            "stopped": "idle",
+            "rebound": "running",
+            "rebound_after_ack": "running",
+            "failed": "failed",
+        }[handoff]
         assert sessions._session_status_cache[child_id] == expected
-        assert _pending(child_id) == ({"elicit_agy_late"} if handoff == "rebound" else set())
+        assert _pending(child_id) == {
+            "rebound": {"elicit_agy_late"},
+            "rebound_after_ack": {"elicit_agy_replacement"},
+        }.get(handoff, set())
         assert store.get_conversation(child_id).live_status == expected
         if handoff == "stopped":
             await sessions._mark_runner_sessions_offline(
@@ -164,8 +191,15 @@ async def test_host_stop_ack_settles_late_native_activity(
         session_live_state.configure(None)
 
 
-@pytest.mark.parametrize("stop", ["acknowledged", "unacknowledged", "binding_unavailable"])
-@pytest.mark.parametrize("hook", ["parked", "severed"])
+@pytest.mark.parametrize(
+    ("hook", "stop"),
+    [
+        (hook, stop)
+        for hook in ("parked", "severed")
+        for stop in ("acknowledged", "unacknowledged", "binding_unavailable")
+    ]
+    + [("severed", "ancestor_lookup_fails")],
+)
 async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -206,10 +240,33 @@ async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
             raise RuntimeError("store temporarily unavailable")
 
         monkeypatch.setattr(store, "get_runner_ids", unavailable)
+    release_grace = asyncio.Event()
+    if stop == "ancestor_lookup_fails":
+
+        async def hold_grace(delay: float) -> None:
+            if delay == sessions._HARNESS_ELICITATION_REPARK_GRACE_S:
+                await release_grace.wait()
+            else:
+                await asyncio.sleep(delay)
+
+        monkeypatch.setattr(
+            orchestration, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": hold_grace})
+        )
     try:
         async with asyncio.timeout(budget(5.0)):
             while _pending(ids["parent"]) != set(prompt_ids.values()):
                 await asyncio.sleep(0.01)
+        if stop == "ancestor_lookup_fails":
+            lookup_ancestors = helpers._ancestor_session_ids
+            failed_lookups: list[str] = []
+
+            def flaky_ancestor_lookup(conv_store, session_id):
+                if not failed_lookups:
+                    failed_lookups.append(session_id)
+                    raise RuntimeError("store temporarily unavailable")
+                return lookup_ancestors(conv_store, session_id)
+
+            monkeypatch.setattr(helpers, "_ancestor_session_ids", flaky_ancestor_lookup)
         if hook == "severed":
             for request in requests.values():
                 request.disconnected.set()
@@ -223,6 +280,29 @@ async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
         assert await orchestration._stop_host_runner_intentionally(
             ids["parent"], "host", _RUNNER, None, store
         ) is (stop != "unacknowledged")
+        unanswered = {
+            "type": "response.elicitation_resolved",
+            "elicitation_id": prompt_ids[child_id],
+            "reason": "unanswered",
+        }
+        if stop == "ancestor_lookup_fails":
+            assert failed_lookups == [child_id]
+            # The stop still settles its other sessions.
+            for session_id in (ids["active"], ids["grandchild"]):
+                assert sessions._session_status_cache[session_id] == "idle"
+            assert _pending(child_id) == {"elicit_policy_approval"}
+            assert _pending(ids["parent"]) == set(prompt_ids.values())
+            # The kept re-park grace clear still reaches the ancestor.
+            release_grace.set()
+            async with asyncio.timeout(budget(5.0)):
+                while prompt_ids[child_id] in _pending(ids["parent"]):
+                    await asyncio.sleep(0.01)
+            assert [
+                event
+                for event in resolved[ids["parent"]]
+                if event["elicitation_id"] == prompt_ids[child_id]
+            ] == [unanswered]
+            return
         if stop != "acknowledged":
             # The runner may still answer its prompts unless the host confirmed it exited.
             assert _pending(child_id) == {prompt_ids[child_id], "elicit_policy_approval"}
@@ -240,14 +320,9 @@ async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
             while not all(resolved.values()):
                 await asyncio.sleep(0.01)
         for events in resolved.values():
-            assert events == [
-                {
-                    "type": "response.elicitation_resolved",
-                    "elicitation_id": prompt_ids[child_id],
-                    "reason": "unanswered",
-                }
-            ]
+            assert events == [unanswered]
     finally:
+        release_grace.set()
         for task in (*waits.values(), *collectors):
             task.cancel()
         await asyncio.gather(*waits.values(), *collectors, return_exceptions=True)
