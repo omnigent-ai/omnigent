@@ -977,10 +977,12 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     assert calls == [None]
 
 
+@pytest.mark.parametrize("failure", ["refusal", "cipher"])
 def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
     store: SqlAlchemyBetaFactoryStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
     from omnigent.errors import ErrorCode, OmnigentError
 
@@ -1003,10 +1005,22 @@ def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
     def prepare(project_id: str) -> None:
         assert current_workspace_id() == 0
         prepared.append(project_id)
-        if project_id == refused:
+        if failure == "cipher":
+            store.list_docs_after_gate(project_id, "slack_binding")
+        elif project_id == refused:
             raise OmnigentError("private cleanup details", code=ErrorCode.CONFLICT)
 
-    run_sweep(store, holder="cleanup-test", before_delete=prepare, sleep=lambda _seconds: None)
+    read_bindings = store.list_docs_after_gate
+
+    def cipher_outage(project_id: str, *args: Any, **kwargs: Any) -> Any:
+        if project_id == refused:
+            raise EnvelopeCipherUnavailableError("private cleanup details")
+        return read_bindings(project_id, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        if failure == "cipher":
+            fault.setattr(store, "list_docs_after_gate", cipher_outage)
+        run_sweep(store, holder="cleanup-test", before_delete=prepare, sleep=lambda _seconds: None)
     assert prepared == [refused, healthy]
     assert store.list_docs(refused, "slack_binding").items
     assert store.list_docs(healthy, "slack_binding").items == []

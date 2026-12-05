@@ -239,6 +239,10 @@ async def test_unlabeled_source_adds_no_query(manager: Any) -> None:
         ("damaged", 1),
         ("unsupported", 1),
         ("project-deleted", 0),
+        ("read-share", 2),
+        ("public-share", 2),
+        ("editor-share", 2),
+        ("unshared", 2),
     ],
 )
 async def test_binding_and_claim_checks_are_bounded_primary_keys(
@@ -270,6 +274,15 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
         from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
         assert SqlAlchemyProjectStore(env.db_uri).delete(env.project, user_id=ALICE)
+    elif condition in ("read-share", "public-share", "editor-share", "unshared"):
+        from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_PUBLIC
+
+        if condition != "unshared":
+            recipient = RESERVED_USER_PUBLIC if condition == "public-share" else BOB
+            env.app.state.permission_store.ensure_user(recipient)
+            env.app.state.permission_store.grant(
+                recipient, env.source, LEVEL_EDIT if condition == "editor-share" else LEVEL_READ
+            )
     else:
         with get_or_create_engine(env.db_uri).begin() as conn:
             conn.execute(
@@ -286,25 +299,49 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
     with recorded_statements(
         engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
     ) as statements:
-        with pytest.raises(OmnigentError):
-            _context(env)
+        if condition in ("read-share", "public-share", "unshared"):
+            assert _context(env) is not None
+        else:
+            with pytest.raises(OmnigentError):
+                _context(env)
     beta = _beta_reads(statements)
     assert len(beta) == reads
     assert all("doc_key =" in s and "project_id =" in s and "kind =" in s for s in beta)
-    assert not any("project_identities" in s for s in statements)
+    if condition not in ("read-share", "public-share", "unshared"):
+        assert not any("project_identities" in s for s in statements)
     if condition != "stolen":
         import time
 
         from omnigent.server.scheduled import fire
         from omnigent.server.scheduled.dispatch_scheduler import StartupLease
-        from tests.server.scheduled.test_fire import _deps, _drain
+        from tests.server.scheduled.test_fire import (
+            FakeAgentStore,
+            FakeHostRegistry,
+            FakeHostStore,
+            _deps,
+            _drain,
+            _FakeAgent,
+            _FakeHost,
+        )
 
         launched: list[str] = []
 
         async def launch(conv: Any, task: Any) -> None:
             launched.append(task.id)
 
-        deps = _deps(env.tasks, app_state=env.app.state)
+        saved = env.tasks.get(env.task_id)
+        host_id = uuid.uuid4().hex
+        env.tasks.update(saved.id, host_id=host_id, workspace="/workspace")
+        env.conversations.set_host_id(env.source, host_id, workspace="/workspace")
+        deps = _deps(
+            env.tasks,
+            app_state=env.app.state,
+            conversation_store=env.conversations,
+            permission_store=env.app.state.permission_store,
+            agent_store=FakeAgentStore({saved.agent_id: _FakeAgent(saved.agent_id)}),
+            host_store=FakeHostStore({host_id: _FakeHost(host_id, ALICE)}),
+            host_registry=FakeHostRegistry({host_id}),
+        )
         for persistent in (False, True):
             env.tasks.update(env.task_id, state="active")
             if persistent:
@@ -329,12 +366,16 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
             else:
                 await fire.build_on_fire(deps, launch_dispatch=launch)(0, env.task_id)
                 await _drain()
-            assert env.tasks.get(env.task_id).state == "paused"
-            assert not launched
-            assert (
-                env.tasks.list_runs(env.task_id)[0][0].error_code
-                == "factory_slack_binding_unavailable"
-            )
+            if condition == "unshared":
+                assert env.tasks.get(env.task_id).state == "active"
+                assert len(launched) == (2 if persistent else 1)
+            else:
+                assert env.tasks.get(env.task_id).state == "paused"
+                assert not launched
+                runs = env.tasks.list_runs(env.task_id)[0]
+                assert runs[0].error_code == "factory_slack_binding_unavailable"
+                if condition in ("read-share", "public-share", "editor-share"):
+                    assert "needs repair" in (runs[0].error or "")
 
 
 @pytest.mark.asyncio

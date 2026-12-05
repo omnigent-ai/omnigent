@@ -20,6 +20,7 @@ from functools import partial
 from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import OmnigentError
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.beta import store as beta_store
@@ -280,6 +281,13 @@ def run_sweep(
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)
                     _logger.warning("Background principal unavailable in workspace %d", workspace)
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d "
+                        "while the cipher is unavailable",
+                        project,
+                        workspace,
+                    )
             if run.stopped:
                 break
             state["cursor"] = cursor

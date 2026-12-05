@@ -757,18 +757,33 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
         tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", scheduled_at)
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
     if condition == "cipher-outage":
+        healthy = (await client.post("/v1/projects", json={"name": "Other project"})).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            healthy, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        healthy_binding = (await _link(client, healthy, "C0HEALTHY")).json()
+        assert SqlAlchemyProjectStore(db_uri).delete(healthy, user_id=ALICE)
+        read_bindings = app.state.factory.beta.list_docs_after_gate
+
+        def cipher_outage(project_id: str, *args: Any, **kwargs: Any) -> Any:
+            if project_id == project:
+                raise envelope.EnvelopeCipherUnavailableError("private cipher details")
+            return read_bindings(project_id, *args, **kwargs)
+
         with monkeypatch.context() as fault:
-            _cipher_down(fault, cipher, "decrypt")
-            with pytest.raises(envelope.EnvelopeCipherUnavailableError):
-                run_sweep(
-                    app.state.factory.beta,
-                    holder="cipher-slack-manager",
-                    before_delete=lambda project_id: stop_deleted_project_managers(
-                        app.state.factory, project_id
-                    ),
-                )
+            fault.setattr(app.state.factory.beta, "list_docs_after_gate", cipher_outage)
+            run_sweep(
+                app.state.factory.beta,
+                holder="cipher-slack-manager",
+                before_delete=lambda project_id: stop_deleted_project_managers(
+                    app.state.factory, project_id
+                ),
+            )
         assert _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code)
         assert tasks.get(task_id).state == "active"
+        assert len(tasks.list_runs(task_id)[0]) == 5
+        assert not _docs(db_uri, healthy, kinds.DOC_KINDS[slack_link.BINDING_KIND].code)
+        assert tasks.get(healthy_binding["manager_task_id"]) is None
     delete = tasks.delete
     stopped: list[str] = []
 

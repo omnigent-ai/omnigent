@@ -195,12 +195,19 @@ def pause_unbound_manager(
             )
         binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
         if binding is not None and binding.payload.get("v") == 1:
-            if binding.payload.get("manager_task_id") == task.id or not task.session_id:
+            if binding.payload.get("manager_task_id") == task.id:
+                if not task.session_id or _usable_manager_session(factory, task) is not None:
+                    return None
+                reason = (
+                    "This Slack manager's session needs repair; it is shared or no longer usable."
+                )
+            elif not task.session_id:
                 # One bootstrap fire creates the session and origin needed for association.
                 return None
-            reason = (
-                "This Slack manager isn't associated with its link; associate it to resume it."
-            )
+            else:
+                reason = (
+                    "This Slack manager isn't associated with its link; associate it to resume it."
+                )
 
     def unchanged(current: ScheduledTask) -> None:
         if current.user_id != task.user_id or factory_target(current.prompt) != target:
