@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import time
@@ -32,6 +33,7 @@ from omnigent.debug_logging import add_audit_attrs, debug_event, set_current_use
 from omnigent.errors import ErrorCategory, ErrorCode, ErrorImpact, ErrorPhase, OmnigentError
 from omnigent.runner.identity import (
     RUNNER_ID_MISMATCH_REASON,
+    RUNNER_NONCE_HEADER,
     RUNNER_SLOT_BUSY_CLOSE_CODE,
     RUNNER_SLOT_BUSY_REASON,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -265,6 +267,42 @@ async def _admit_takeover(registry: TunnelRegistry, runner_id: str, hello: Hello
         runner_id,
         extra=debug_event("runner_tunnel_takeover", runner_id=runner_id, outcome="replaced"),
     )
+    return True
+
+
+async def _mint_allowed_beside_live_tunnel(
+    registry: TunnelRegistry, runner_id: str, presented_nonce: str | None
+) -> bool:
+    """Whether a token mint may proceed, given the runner's live tunnel.
+
+    A mint that carries the live tunnel's process nonce is the runner's own renewal. With
+    no live tunnel, or a live one from an older build with no nonce, the mint proceeds as
+    before. Otherwise the mint is refused only while the live tunnel answers a ping: a
+    copy of the binding token cannot mint beside a running runner, and a silent tunnel
+    does not block the real runner's recovery.
+
+    :param registry: The tunnel registry.
+    :param runner_id: The token-bound runner id from the path.
+    :param presented_nonce: The ``X-Omnigent-Runner-Nonce`` header, or ``None``.
+    :returns: ``True`` when the mint may proceed.
+    """
+    live = registry.get(runner_id)
+    if live is None:
+        return True
+    advertised = live.hello.runner_nonce
+    if advertised is None:
+        return True
+    presented = (presented_nonce or "").strip()
+    if presented and hmac.compare_digest(advertised.encode(), presented.encode()):
+        return True
+    if await _tunnel_answers_ping(registry, live):
+        _logger.warning(
+            "Refused a runner token mint for runner %s: a live tunnel answers and the mint "
+            "carries another process's nonce",
+            runner_id,
+            extra=debug_event("runner_token_mint", runner_id=runner_id, outcome="refused"),
+        )
+        return False
     return True
 
 
@@ -524,6 +562,10 @@ def create_runner_tunnel_router(
             )
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         if not token or token_bound_runner_id(token) != runner_id:
+            raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
+        if not await _mint_allowed_beside_live_tunnel(
+            registry, runner_id, request.headers.get(RUNNER_NONCE_HEADER)
+        ):
             raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
         if mint_managed_runner_token is not None:
             bearer = await asyncio.to_thread(

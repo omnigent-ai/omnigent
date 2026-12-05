@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import signal
 import time
 import uuid
@@ -84,6 +85,11 @@ TOKEN_NOT_AUTHORIZED_REASON = "runner tunnel token is not authorized"
 # Not fatal: the runner retries from its initial backoff.
 RUNNER_SLOT_BUSY_CLOSE_CODE = 4009
 RUNNER_SLOT_BUSY_REASON = "runner id is held by a live tunnel"
+# Random per runner process, drawn at import (process start). The tunnel hello and the
+# managed-runner token mint both send it, so the server can tell this process from a copy
+# of its binding token. It is never written to env or disk.
+RUNNER_PROCESS_NONCE: str = secrets.token_urlsafe(16)
+RUNNER_NONCE_HEADER = "X-Omnigent-Runner-Nonce"
 # Set to "1" on a single-user loopback server to accept tokenless runner tunnels, e.g.
 # a manual runner started with no binding token. Off by default.
 RUNNER_TUNNEL_TOKENLESS_OPT_IN_ENV_VAR = "OMNIGENT_ALLOW_TOKENLESS_RUNNER_TUNNEL"

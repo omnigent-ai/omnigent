@@ -1216,12 +1216,15 @@ def _mint_managed_owner_token(
     from omnigent.cli_auth import databricks_request_headers
     from omnigent.runner.identity import (
         OMNIGENT_INTERNAL_WS_ORIGIN,
+        RUNNER_NONCE_HEADER,
+        RUNNER_PROCESS_NONCE,
         RUNNER_TUNNEL_TOKEN_HEADER,
     )
 
     headers = {
         "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
         RUNNER_TUNNEL_TOKEN_HEADER: binding_token,
+        RUNNER_NONCE_HEADER: RUNNER_PROCESS_NONCE,
         **databricks_request_headers(server_url, bearer_token=proxy_bearer),
     }
     with httpx.Client(timeout=10.0, trust_env=not is_loopback_url(server_url)) as client:
