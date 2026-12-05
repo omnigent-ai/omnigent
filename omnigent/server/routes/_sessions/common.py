@@ -646,6 +646,9 @@ _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _session_status_revisions: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, set[str]]] = (
+    WorkspaceScopedCache()
+)
 
 
 @dataclass
@@ -1327,6 +1330,7 @@ __all__ = [
     "_session_status_cache",
     "_session_status_revisions",
     "_session_terminal_pending_cache",
+    "_session_turn_end_notifications",
     "_unbound_managed_launch_tasks",
     "get_server_host_registry",
     "get_server_runner_router",

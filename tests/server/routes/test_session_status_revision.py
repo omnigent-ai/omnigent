@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -30,6 +31,7 @@ class _StatusDriver:
     publish: Callable[[str], Awaitable[None]]
     published: Mock
     module: Any
+    response_id: str | None = None
 
     def statuses(self) -> list[str]:
         return [
@@ -60,6 +62,8 @@ async def status_driver(
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
             event = {"type": "session.status", "status": self.status}
+            if driver.response_id is not None:
+                event["response_id"] = driver.response_id
             if self.status == "idle":
                 event["turn_completed"] = True
             if self.status == "failed":
@@ -82,6 +86,8 @@ async def status_driver(
                     await orchestration._relay_runner_stream_once(session_id, runner, store)
             else:
                 data = {"status": status}
+                if driver.response_id is not None:
+                    data["response_id"] = driver.response_id
                 if status == "idle":
                     data["turn_completed"] = True
                 if status == "failed":
@@ -93,13 +99,14 @@ async def status_driver(
                 assert response.status_code == 202, response.text
 
         try:
-            yield _StatusDriver(
+            driver = _StatusDriver(
                 session_id,
                 store,
                 publish,
                 published,
                 orchestration if request.param == "relay" else routes_events,
             )
+            yield driver
         finally:
             orchestration._relinquish_session_live_state(session_id)
             assert session_id not in common._session_status_revisions
@@ -290,3 +297,126 @@ async def test_duplicate_status_does_not_discard_pending_change(
         helpers._publish_status(driver.session_id, initial_status)
     assert common._session_status_cache[driver.session_id] == pending_status
     assert driver.statuses() == [initial_status, pending_status]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["idle", "failed"])
+@pytest.mark.parametrize(
+    ("identified", "already_ended", "other_turn"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+async def test_superseded_terminal_edge_keeps_completion_once(
+    status_driver: _StatusDriver,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_status: str,
+    already_ended: bool,
+    identified: bool,
+    other_turn: bool,
+) -> None:
+    from omnigent.server import session_live_state
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests.server.routes.test_subagent_status import _flush_live_state
+
+    driver = status_driver
+    driver.response_id = "completed-turn" if identified else None
+    scheduled = SqlAlchemyScheduledTaskStore(db_uri)
+    task_id, run_id = uuid4().hex, uuid4().hex
+    scheduled.create(
+        scheduled_task_id=task_id,
+        name="Test completion",
+        prompt="test",
+        rrule="FREQ=HOURLY",
+        user_id=None,
+        agent_id=uuid4().hex,
+        timezone="UTC",
+    )
+    scheduled.create_run(
+        run_id=run_id,
+        scheduled_task_id=task_id,
+        status="running",
+        scheduled_at=1000,
+        conversation_id=driver.session_id,
+        fired_at=1001,
+    )
+    updated = Mock(wraps=scheduled.update_run)
+    notified, titled = Mock(), Mock()
+    monkeypatch.setattr(scheduled, "update_run", updated)
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
+    monkeypatch.setattr(helpers.background_session_titles, "notify_turn_end", titled)
+    session_live_state.configure(driver.store, scheduled)
+    try:
+        helpers._publish_status(driver.session_id, "waiting", response_id=driver.response_id)
+        driver.published.reset_mock()
+        async with _status_waiting(driver, terminal_status, monkeypatch):
+            if already_ended:
+                helpers._publish_status(
+                    driver.session_id,
+                    terminal_status,
+                    response_id="another-completed-turn" if other_turn else driver.response_id,
+                    turn_completed=True,
+                )
+                await _flush_live_state()
+            helpers._publish_status(driver.session_id, "running", response_id="next-turn")
+        await _flush_live_state()
+        run = scheduled.get_run(run_id)
+        assert run is not None
+        assert run.status == ("succeeded" if terminal_status == "idle" else "failed")
+        assert updated.call_count == 1
+        assert notified.call_count == (
+            (2 if other_turn else 1) if terminal_status == "idle" else 0
+        )
+        assert titled.call_count == ((2 if other_turn else 1) if terminal_status == "idle" else 0)
+        assert common._session_status_cache[driver.session_id] == "running"
+        assert driver.statuses() == ([terminal_status] if already_ended else []) + ["running"]
+    finally:
+        await _flush_live_state()
+        session_live_state.configure(None)
+
+
+@pytest.mark.asyncio
+async def test_recovered_duplicate_idle_keeps_revision(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.schemas import ErrorDetail
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    error = ErrorDetail(code="runner_disconnected", message="The runner disconnected.")
+    helpers._publish_status(session_id, "failed", error)
+    await helpers._persist_session_status_error_labels(session_id, error, store)
+    reached, release = threading.Event(), threading.Event()
+    original = store.get_conversation
+
+    def paused_read(*args: Any, **kwargs: Any) -> Any:
+        conversation = original(*args, **kwargs)
+        reached.set()
+        assert release.wait(5)
+        return conversation
+
+    monkeypatch.setattr(store, "get_conversation", paused_read)
+    task = asyncio.create_task(
+        orchestration._publish_runner_recovered_status_impl(
+            session_id, store, require_disconnect_code=True
+        )
+    )
+    try:
+        assert await asyncio.to_thread(reached.wait, 5)
+        helpers._publish_status(session_id, "idle", turn_completed=True)
+        revision = common._session_status_revisions[session_id]
+        release.set()
+        await asyncio.wait_for(task, 5)
+        assert common._session_status_revisions[session_id] == revision
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        orchestration._relinquish_session_live_state(session_id)
+        session_stream.close(session_id)

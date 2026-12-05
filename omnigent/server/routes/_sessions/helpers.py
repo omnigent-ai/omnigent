@@ -277,6 +277,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_status_revisions,
     _session_terminal_pending_cache,
+    _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     build_policy_engine,
     get_agent_cache,
@@ -5419,6 +5420,35 @@ def _failure_log_detail(error: ErrorDetail | None) -> str:
     return f"{message[:_FAILURE_LOG_DETAIL_MAX_CHARS]}… (+{dropped} chars)"
 
 
+def _notify_status_turn_end(
+    session_id: str,
+    *,
+    response_id: str | None = None,
+    expected_revision: int | None = None,
+) -> None:
+    """Notify once for a completed turn, even when its status publication is stale."""
+    last_revision, notified_responses = _session_turn_end_notifications.get(
+        session_id, (-1, set())
+    )
+    if response_id is not None and response_id in notified_responses:
+        return
+    if (
+        expected_revision is not None
+        and (response_id is None or not notified_responses)
+        and last_revision > expected_revision
+    ):
+        return
+    session_pull_requests.notify_turn_end(session_id)
+    background_session_titles.notify_turn_end(session_id)
+    if response_id is not None:
+        # Retain turn identities until this replica relinquishes the session.
+        notified_responses.add(response_id)
+    _session_turn_end_notifications[session_id] = (
+        _session_status_revisions.get(session_id, 0),
+        notified_responses,
+    )
+
+
 def _publish_status(
     session_id: str,
     status: str,
@@ -5436,6 +5466,7 @@ def _publish_status(
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
     expected_revision: int | None = None,
+    status_at_intake: str | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -5455,8 +5486,9 @@ def _publish_status(
 
     :param expected_revision: Revision captured before awaiting status preparation.
         A newer status change supersedes this edge, without undoing label writes.
-        A superseded edge skips publication and its turn-end notifications and
-        scheduled-run completion.
+        A superseded terminal edge still completes its scheduled run and notifies
+        turn-end listeners without replacing the newer status.
+    :param status_at_intake: Cached status before the caller awaited preparation.
     :param session_id: Session/conversation identifier.
     :param status: New session status value.
     :param error: Failure detail to forward on a ``"failed"``
@@ -5497,6 +5529,37 @@ def _publish_status(
             expected_revision,
             _session_status_revisions.get(session_id, 0),
         )
+        # Completion belongs to the ended turn, even when a newer turn is running.
+        # The store transitions a scheduled run only while that run is still running.
+        if status == "idle" and scheduled_run_outcome != "failed":
+            session_live_state.persist_scheduled_run_completion(
+                session_id, "succeeded", turn_completed=turn_completed
+            )
+            if status_at_intake in ("running", "waiting") and persist_live_status:
+                _notify_status_turn_end(
+                    session_id,
+                    response_id=response_id if turn_completed else None,
+                    expected_revision=expected_revision,
+                )
+        elif status == "failed" or scheduled_run_outcome == "failed":
+            session_live_state.persist_scheduled_run_completion(
+                session_id,
+                "failed",
+                error_code=(
+                    "incomplete"
+                    if scheduled_run_outcome == "failed"
+                    else error.code
+                    if error is not None
+                    else None
+                ),
+                error=(
+                    "runner disappeared before the turn reached a terminal state"
+                    if scheduled_run_outcome == "failed"
+                    else error.message
+                    if error is not None
+                    else None
+                ),
+            )
         return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
@@ -5544,8 +5607,7 @@ def _publish_status(
         # A turn can open or merge a PR while nobody watches, and the first turn's
         # reply can name a session better than its first message did. Stops and
         # archives publish idle without persisting it, and skip both.
-        session_pull_requests.notify_turn_end(session_id)
-        background_session_titles.notify_turn_end(session_id)
+        _notify_status_turn_end(session_id, response_id=response_id if turn_completed else None)
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.

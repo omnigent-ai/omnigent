@@ -2947,6 +2947,7 @@ def register_events_routes(
             return {"queued": False}
         if body.type in (_EXTERNAL_SESSION_STATUS_TYPE, _SUBAGENT_STATUS_TYPE):
             status_revision = _session_status_revisions.get(session_id, 0)
+            status_at_intake = _session_status_cache.get(session_id)
             status = body.data.get("status")
             if body.type == _SUBAGENT_STATUS_TYPE:
                 if body.data.get("idle") is not True:
@@ -3148,6 +3149,7 @@ def register_events_routes(
                 status_error,
                 turn_completed=turn_completed,
                 expected_revision=status_revision,
+                status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
                 failure_intake=failure_intake,
                 failure_context=data.get("failure_context"),

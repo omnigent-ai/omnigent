@@ -265,6 +265,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_status_revisions,
     _session_terminal_pending_cache,
+    _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     get_caps,
     get_server_runner_router,
@@ -4934,8 +4935,10 @@ async def _publish_runner_recovered_status_impl(
         last_error = _last_task_error_from_labels(conv.labels) if conv is not None else None
         if last_error is None or last_error.get("code") != "runner_disconnected":
             return
+    previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = "idle"
-    _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
+    if previous_status != "idle":
+        _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
         type="session.status",
@@ -10144,6 +10147,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
     _session_status_revisions.pop(session_id, None)
+    _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -10855,6 +10859,7 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     status_revision = _session_status_revisions.get(session_id, 0)
+                    status_at_intake = _session_status_cache.get(session_id)
                     evt_type = event.get("type", "")
                     # The runner emits session.status events
                     # directly.
@@ -11081,6 +11086,8 @@ async def _relay_runner_stream_once(
                                     else None
                                 ),
                                 expected_revision=status_revision,
+                                status_at_intake=status_at_intake,
+                                turn_completed=event.get("turn_completed") is True,
                                 failure_origin="relayed_runner_status",
                                 failure_intake=(
                                     failed_status_intake_attributes(
