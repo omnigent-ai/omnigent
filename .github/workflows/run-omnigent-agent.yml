@@ -62,11 +62,45 @@ jobs:
 
       - name: Start Interactive Session
         if: ${{ inputs.enable_ssh }}
-        uses: owenthereal/action-upterm@v1
-        with:
-          limit-access-to-actor: false
-          limit-access-to-users: ""
-          wait-timeout-minutes: 55
+        shell: bash
+        run: |
+          # Install upterm
+          curl -sL https://github.com/owenthereal/upterm/releases/latest/download/upterm_linux_amd64.tar.gz | sudo tar xzf - -C /usr/local/bin
+          
+          # Generate SSH key for upterm
+          ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N "" -q
+          
+          # Start upterm with tmux
+          tmux new-session -d -s main
+          upterm host --server wss://uptermd.upterm.dev -- tmux attach -t main &
+          UPTERM_PID=$!
+          
+          # Wait for session and get info
+          echo "Waiting for upterm to connect..."
+          sleep 10
+          
+          for i in {1..30}; do
+            SESSION_OUTPUT=$(upterm session current 2>&1 || true)
+            if echo "$SESSION_OUTPUT" | grep -q "SSH Session"; then
+              break
+            fi
+            sleep 2
+          done
+          
+          # Display session info
+          echo ""
+          echo "============================================================"
+          echo "   INTERACTIVE TERMINAL READY"
+          echo "============================================================"
+          upterm session current
+          echo ""
+          echo "============================================================"
+          echo "   Once connected, run: omnigent setup"
+          echo "============================================================"
+          echo ""
+          
+          # Keep alive
+          wait $UPTERM_PID || sleep 3300
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
