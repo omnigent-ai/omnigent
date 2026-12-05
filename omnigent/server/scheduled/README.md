@@ -1,12 +1,20 @@
 # Persistent task scheduling
 
+Recurring schedules have a minimum interval of **10 minutes** on every execution
+target and session mode, including a sandbox that starts a new session each run.
+Use `FREQ=MINUTELY;INTERVAL=10` for a ten-minute schedule.
+
 Scheduled tasks ("automations") run a saved prompt on a recurring schedule or on
 demand. `PersistentTaskScheduler` keeps the schedule in the database, so every
 occurrence runs once even with several server replicas, and an occurrence
 interrupted by a crash is still resolved instead of staying in `starting` forever.
 
-The `automations_v2` feature flag turns this scheduler on. It is off by default,
-and the server then uses the older in-memory timers ("legacy timers").
+For what automations do from a user's point of view, with worked examples, see
+[EXAMPLES.md](EXAMPLES.md).
+
+The `automations_v2` feature flag turns this scheduler on. It is on by default;
+with `OMNIGENT_FEATURES=-automations_v2` the server uses the older in-memory
+timers ("legacy timers") instead.
 
 Terms used below:
 
@@ -98,6 +106,201 @@ the same way as for a scheduled occurrence.
 - Once the request is recorded, the route returns 202, even if starting it here
   fails; a later poll starts it. It returns 503 when the scheduler is not running.
 
+## Retries
+
+A task's `max_retries` retries a startup that failed before its prompt reached
+the agent. The routes save `max_retries` above 0 only with the
+`automation_retries` release feature, and then give an automation whose create
+leaves it out `DEFAULT_SCHEDULED_TASK_RETRIES`; the scheduler follows whatever
+is saved.
+
+- **Recording.** The executor passes `retryable=True` to `lease.finish("failed")`
+  only for an error code in `RETRYABLE_STARTUP_ERROR_CODES` and only when the
+  prompt send never began. A failed dispatch into a continued session is also
+  left out while that session's sandbox relaunch backs off
+  (`ManagedLaunchTracker.unattended_backoff`), since a retry's wake would be
+  refused too. Recovery's `on_expired` returns `unsent` instead of
+  `failed` when it can show the prompt never left its executor; the scheduler
+  records both as `failed` (`startup_expired`) and retries only `unsent`.
+  `transition_starting_run` then records the retry in the same write: a
+  `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
+  the failure time, or one second after the failed run's own if the startup
+  failed within that second, so a retry always sorts after the run it retries.
+- **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
+  to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
+  live lease, and the built-in executor calls it just before it sends the prompt
+  to a runner or saves it for a sandbox's host to deliver. Recovery returns
+  `unsent` only for a run still at `not_started` whose session, if it has one,
+  shows no sign of the prompt. It does not read the session's harness or the
+  task, which can both change after the claim, and a run claimed by a release
+  that doesn't record the column (`NULL`) is `failed`. A sandbox launch is the
+  one exception: its prompt is saved before the launch, so its proof is that the
+  host never bound. A launch already marked failed on the session counts only
+  when this server's own launch tracker shows it never bound, since a launch
+  that fails after binding drops its host and leaves the same mark. A session
+  that a failed move left with the mark ran before the move, so it doesn't count
+  either. The tracker
+  keeps one launch per session, so the executor marks the launch it begins with
+  its run (`ManagedLaunch.scheduled_run_id`), and it and recovery go by that
+  launch alone: a later launch of the session shows nothing about the run, and
+  neither does the run's own once another has replaced it, since a binding is
+  recorded on the session's current launch. An
+  unbound launch this server has no record of, because another server ran it,
+  this one restarted, or a later launch took its place, is `failed` once its
+  dispatch began: its host may have bound and been dropped again, and an empty
+  transcript proves nothing, since a prompt a native harness took may not be
+  echoed yet. A prompt whose save for
+  the sandbox failed is not retried, since the save may have landed. The
+  executor goes by the launch it began in the same way
+  when that launch fails or its registration wait runs out: it retries only a
+  launch that has ended with its record still unbound. A launch that bound as
+  the wait ran out, is still stopping, or succeeded may have delivered the
+  prompt. Both the executor and recovery fail the saved
+  prompt before they record a failure that can be retried, so a retry that
+  continues the same session never finds it waiting.
+- **When no retry is recorded.** Once `attempt` reaches `max_retries`; for a
+  paused or timer task; once the task's `next_run_at` has come; when a
+  scheduled occurrence due after the failed one already has a run that was not
+  skipped, which happens when a startup outlasts the schedule's interval; and
+  when the task already has a retry waiting. A retry row has its own date, so
+  "after the failed one" is measured from the run it retries, found by its
+  original key. The last rule keeps a task to one waiting retry.
+- **Lookups.** `trigger_kind` repeats the key's prefix as a code, so the waiting
+  retry is one seek of `ix_scheduled_task_runs_task_status` on status and kind,
+  and the later occurrence one seek on status, kind and `scheduled_at`. Neither
+  reads the task's other pending runs or its history.
+- **Starting.** Retries are pending runs, so `_claim_pending` finds them like Run
+  now requests and starts them on the next poll. A retry's host comes from its
+  own key, so a new-session sandbox retry gets a new sandbox.
+- **Dropping.** `update` and `pause_invalid_schedule` record the task's waiting
+  retry as `skipped` in the same write when they pause the task (`task_paused`)
+  or leave `max_retries` below the retry's attempt (`retry_cancelled`). A retry
+  that is ruled out therefore never stays pending, and undoing the edit doesn't
+  bring it back. `claim_pending_run` checks both again before it starts one.
+- **Superseding.** Recording a due occurrence, whether it is claimed,
+  [skipped or queued](#overlap-mode), records the task's waiting retry as
+  `skipped` (`retry_superseded`). A retry claimed once that occurrence is due is
+  superseded too: a sandbox occurrence and its retry have different hosts, so
+  another replica may record the occurrence only afterwards. Starting a queued
+  occurrence supersedes a waiting retry as well.
+- **Latest run.** `list_latest_run_status_for_tasks` and `list_inbox_failures`
+  pass over a `skipped` retry, so the failure it would have retried stays the
+  task's latest run. A skipped retry is dated after the run it would have
+  retried, and runs dated in the same second sort by ID, so nothing bounds how
+  many of them are newer than that run, and the lookups don't read back
+  through them. When a task's newest run is one, they seek
+  `ix_scheduled_task_runs_task_status` once per other status and kind for the
+  newest run of each, and take the newest of those. A retry sorts above the run
+  it retries, so that run's failure is not the task's latest run while its
+  retry waits or runs.
+
+A database scheduler from before this release starts a pending retry like a Run
+now request, even once the task's next occurrence is due. Keep
+`automation_retries` off until every scheduler polling the database has this
+release. Before rolling back to one, turn the feature off and set `max_retries`
+to 0 on every task that has it: that drops its waiting retry in the same write,
+so no pending retry is left for the older scheduler.
+
+## Overlap mode
+
+A task's `overlap_mode` decides what a due occurrence does while the previous
+run is still going. The routes save a mode other than `allow` only with the
+`automation_overlap_mode` release feature; the scheduler follows whatever is
+saved.
+
+- **The check.** Before claiming a due occurrence of an automation whose mode
+  is `skip` or `queue`, the scheduler asks the store's `has_unfinished_run`. The
+  previous run is still going when it finds a `starting` or `running` run (a
+  `running` one that began `STALE_RUN_MAX_AGE_SECONDS` ago or earlier is stale)
+  or a waiting Run now request. Failing that, for a task that continues a
+  session, the scheduler asks its `session_busy` callback
+  (`build_session_busy`), which says whether the session shows a turn in
+  progress or waits on an approval or a question. The session part has no age
+  limit. A waiting retry and a queued occurrence don't count. The check applies
+  with a custom `on_fire` hook too.
+- **Skipping.** `skip_overlapping_occurrence` advances `next_run_at` and records
+  the occurrence as a `skipped` run with `previous_run_active`. It shares
+  `_record_due_occurrence` with `claim_scheduled_run`, so it makes the same
+  snapshot check and supersedes a waiting retry the same way. That retry is not
+  brought back, so the occurrence that failed is not run again.
+- **A run that ends during the check.** When a run was what kept the task busy,
+  the skip checks `has_unfinished_run` again under the task lock and records
+  nothing if the run has ended; the next poll then starts the occurrence. A
+  startup failure takes the same lock to decide its retry, so the two can't
+  interleave into a failed run with no retry and a skipped occurrence. The
+  session check is not repeated under the lock: a session that stops being busy
+  between the check and the write still skips the occurrence.
+- **A run that starts during the check.** When the check finds nothing going,
+  the scheduler passes `running_since` to `claim_scheduled_run`, which asks
+  `has_unfinished_run` again under the task lock. A run may have started since:
+  another replica that read the clock before the occurrence came due can still
+  claim the task's waiting retry. The claim then records nothing and leaves the
+  occurrence due. The next poll decides again: it skips or queues the
+  occurrence while that run is going, and starts it otherwise. Claiming first
+  works the other way round: the claim supersedes the waiting retry, so it
+  can't start. The scheduler passes `running_since` only in this case, so a
+  store asked to claim for any other task never sees the argument.
+- **Queuing.** With `queue`, `queue_overlapping_occurrence` makes the same write
+  but records the occurrence as a pending `scheduled` run under its own
+  `schedule:<time>` key, or as `skipped` (`queue_full`) if the task already has
+  one queued, which it reads under the task lock. A due occurrence of a task
+  with one queued is deferred the same way even when the previous run has
+  finished, so the queued one starts first.
+- **Starting a queued run.** `_claim_pending` finds a queued run like a Run now
+  request. On the replica that owns its host it reads the task (`get_run_task`)
+  and asks the same check, and leaves the run pending while the task still
+  queues and its previous run is going. Pausing a task records its queued run as
+  `skipped` (`task_paused`) in the same write, as it does a waiting retry, so
+  resuming doesn't bring it back. A deleted task's queued run isn't held back
+  either: `claim_pending_run` records it as `skipped` (`task_deleted`). Moving
+  a task to `skip` records its queued run as `skipped` (`previous_run_active`)
+  in the same write, as `skip` would have recorded the occurrence when it came
+  due. Moving it to `allow` starts the queued run at the next poll; if the
+  task moves on to `skip` before that, the run is recorded as `skipped` the
+  same way.
+- **What the claim checks again.** The scheduler passes the task it read to
+  `claim_pending_run`. Under the task lock, the claim leaves the run pending if
+  the task has changed since, or if it still queues and `has_unfinished_run`
+  holds. So an edit, or a retry started by another replica, between the check
+  and the claim can't start a queued run beside its previous one; the next poll
+  decides again. Claiming a queued run supersedes a waiting retry,
+  whatever `max_retries` is, as claiming a due occurrence does.
+- **Polling cost.** A queued run stays on the page of pending runs that Run now
+  requests share, and costs the replica that owns its host a task read and the
+  check on every poll. `_claim_pending` reads one page (100 runs) per poll, so
+  with more queued runs than that waiting, a Run now request can take several
+  polls to be reached.
+- **What never checks.** Run now, retries, timers, reminders and trigger
+  automations. Under `skip`, the last occurrence of a schedule that ends is
+  claimed without the check, since skipping it would complete the task without
+  running it; under `queue` it is queued and starts after the task is
+  `completed`, or is `skipped` (`queue_full`) when one is already queued, which
+  then runs last. A failed check claims the occurrence, or starts the queued
+  run.
+
+`has_unfinished_run` makes four seeks of `ix_scheduled_task_runs_task_status`,
+each stopping at its limit: a `starting` run, a waiting Run now request (status
+and `trigger_kind`), a request saved before `trigger_kind` (status, and no
+kind), and up to 20 `running` runs, whose age it checks in code.
+Twenty stale `running` runs could hide a newer one behind them, so the check
+can't tell. It fails that page under the task lock, as the stale-run backstop
+does on a read of the run history, and answers "unfinished" until a later poll
+can tell. The skip and a queued run's start do the same and change nothing else
+for such a page, so stale runs delay an occurrence by a few polls and never
+skip it. The queued-run lookup is one seek on status and `trigger_kind`.
+
+A database scheduler from before overlap modes doesn't read the mode and
+starts every occurrence. One that has `skip` but not `queue` reads a `queue`
+task as `allow`, so it starts every occurrence too; it also starts a queued run
+at once, like a Run now request. The routes save `queue` only with the
+`automation_overlap_queue` release feature, on top of
+`automation_overlap_mode`. Keep each feature off until every scheduler
+polling the database has the release that follows it. Before rolling back to
+one without `queue`, turn the feature off and move every `queue` task to
+`skip`, or pause it: either skips its queued run in the same write. Moving it
+to `allow` instead leaves the queued run to start on a following poll, so wait
+until the task has none left before the older scheduler starts.
+
 ## Startup leases
 
 Only the server doing a startup renews its lease. If a renewal fails, it keeps
@@ -182,14 +385,51 @@ A task that continues a session replaces steps 2 to 4 once it has a
 `session_id`: it checks the session, wakes its runner the way a user message
 would, and sends the prompt, also while the session is busy with an earlier turn.
 It records `succeeded` once the prompt is delivered, without waiting for the turn.
+Trigger automations are the exception. A trigger automation is such a task whose
+prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
+Google Calendar trigger template, the same check the web form uses. The database scheduler
+checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
+instead of on its saved schedule, though never past the schedule's next
+occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
+and its last occurrence is sent even while the session is busy. It also
+configures the store so that a trigger
+that is created or resumed, or edited into a trigger, is first checked two
+minutes later; after an upgrade, an existing trigger switches over at its next
+saved poll. Before claiming a poll, the scheduler asks the check built by
+`build_busy_until` when the session can be polled. A session that shows as
+running (a turn in progress, or waiting on an approval or question) is checked
+again two minutes later. An idle one is polled once it has been quiet for two
+minutes after its last change (`updated_at`), since an agent can pause between
+steps. Either way, a poll goes out once the latest run went out (`fired_at`) ten
+minutes ago, so a stale status cannot stall the trigger. A skip only moves
+`next_run_at` to the next check: it writes no run row and logs
+`scheduled_run_skipped_busy`. The
+status is read from session activity, which needs no caller access check, so the
+poll does not act as the owner. A failed check sends the prompt. Other continued
+tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no busy
+check) follow the saved schedule, and so does Run now. Of these, only an
+automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run
 never finds a recorded session it cannot continue. Of two first runs, the one that records
-second deletes its unused session and records `skipped`.
+second deletes its unused session and sends its prompt into the recorded session
+through the normal continuation path. Each run keeps its own prompt and run record.
+Sandbox tasks accept an optional repository URL in `workspace`, validated with
+the same repository grammar as a new sandbox session. The selected repository is
+passed to sandbox launch and recorded in the session's repository labels for
+relaunch. `host_id` remains forbidden. The API advertises this support as
+`scheduled_task_sandbox_workspaces`; older servers reject sandbox workspaces.
+Selecting Provider default clears a repository pin with `workspace: null`.
+Edits also clear legacy directory pins without resetting an unchanged continued
+session, since those pins already use the provider default.
+Switching execution targets clears the old workspace unless the request supplies
+a replacement, since connected-host paths and repository URLs are different inputs.
+
 A sandbox task's first run starts its sandbox under the task's host ID. If that
 host already exists, left by a reset session, the new session joins it in that
-session's workspace, or replaces its sandbox when that session is unknown.
+session's workspace, or replaces its sandbox when that session is unknown or
+the selected repository changed.
 
 Known failures record `failed` with the same `error_code` as legacy fires, such as
 `host_offline` or `launch_failed`. A managed launch records where it failed instead:
@@ -208,7 +448,7 @@ fires. If `fire_identity` is set, it enters that first:
 | When entering the identity… | Result |
 | --- | --- |
 | Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, and no session is created. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
-| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. |
+| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
 leaves the run for a later pass. `FireIdentityRevoked` records `failed` without
@@ -327,8 +567,8 @@ host; with a single replica, that is the restarted server.
 | Server stops… | Saved state | What happens next | Result |
 | --- | --- | --- | --- |
 | Before the claim commits | Nothing changed | The next poll claims the occurrence | Runs normally, just late |
-| After the claim, before the session exists | Run is `starting`, no session | Recovery finds nothing was launched | `failed` (`startup_expired`); the occurrence is not retried |
-| Connected host, session created, prompt not sent | Session without the prompt | Recovery finds no prompt, agent output, or active turn | `failed`; the prompt is never resent, and a runner already started on the host is left idle |
+| After the claim, before the session exists | Run is `starting`, no session | Recovery finds nothing was launched | `failed` (`startup_expired`); the occurrence runs again only if recovery reports it `unsent` and the task has a [retry](#retries) left |
+| Connected host, session created, prompt not sent | Session without the prompt | Recovery finds no prompt, agent output, or active turn | `failed`; recovery never resends the prompt, and a runner already started on the host is left idle. If the result is `unsent`, a retry the task has left starts a new run |
 | Connected host, prompt sent, `running` not recorded | Session has the prompt | Recovery reads the session | `running`, `succeeded` if the turn already ended, or `failed` if the session failed |
 | Managed sandbox, prompt saved, sandbox still starting | Saved prompt, no host bound | Recovery waits `shutdown_drain_s` past the lease expiry, because a shutting-down server may still bind the sandbox | Bound in time: `running`, and the sandbox's server delivers the prompt. Otherwise: sandbox torn down, prompt failed, `failed` |
 | Managed sandbox, launch already failed | Session startup marked failed | Recovery tears down any sandbox for the run | `failed` |
@@ -343,7 +583,10 @@ host; with a single replica, that is the restarted server.
 ### How recovery decides
 
 When a startup's lease expires, recovery inspects what the run saved and chooses its
-final status without resending the prompt, as shown below.
+final status without resending the prompt, as shown below. `unsent` is a failure
+with proof that the prompt never left its executor (see [Retries](#retries)). It
+is saved as `failed` like the others, and is the only result a task's retries
+act on.
 
 ```mermaid
 flowchart TD
@@ -354,31 +597,31 @@ flowchart TD
     Id -- "authorization revoked" --> FX["failed, no cleanup"]
     Id -- "temporary error" --> U0["Check again on a later sweep"]
     Id -- ok --> B{"Session attached<br/>to the run?"}
-    B -- No --> F1["failed<br/>nothing was launched"]
+    B -- No --> F1["unsent if the run's dispatch<br/>never began, else failed"]
     B -- Yes --> C{"Session still exists?"}
     C -- No --> T1["Tear down sandbox if managed"] --> F2["failed"]
     C -- Yes --> D{"Managed sandbox run?<br/>(from the run's host ID,<br/>not the task's current target)"}
 
     D -- "No, connected host" --> E{"Prompt or agent output<br/>in the transcript,<br/>or a turn active?"}
-    E -- No --> F3["failed<br/>prompt never sent, never resent"]
+    E -- No --> F3["unsent if the run's dispatch<br/>never began, else failed;<br/>never resent"]
     E -- Yes --> O{"Session state"}
 
     D -- Yes --> G{"Launch already<br/>marked failed?"}
-    G -- Yes --> T2["Tear down sandbox"] --> F4["failed"]
+    G -- Yes --> T2["Tear down sandbox"] --> F4["unsent if the launch this run began here<br/>never bound its host and no move<br/>settled the failure; else failed"]
     G -- No --> H{"Host bound<br/>to the session?"}
     H -- Yes --> P{"Prompt still pending?"}
     P -- Yes --> R1["running"]
     P -- No --> O
     H -- No --> I{"Still starting on this server,<br/>or within shutdown_drain_s<br/>after the lease expired?"}
     I -- Yes --> U["Check again on a later sweep"]
-    I -- No --> T3["Tear down sandbox,<br/>fail the saved prompt"] --> F5["failed"]
+    I -- No --> T3["Tear down sandbox,<br/>fail the saved prompt"] --> F5["unsent if the launch this run began here never<br/>bound its host, or this server has no record of<br/>that launch and the run's dispatch never began;<br/>else failed"]
 
     O -- "session failed" --> F6["failed"]
     O -- "idle, newest item is the agent's reply" --> S["succeeded"]
     O -- otherwise --> R2["running"]
 
     R1 & R2 & S & F1 & F2 & F3 & F4 & F5 & F6 & FX --> W{"Does the run still have<br/>the same expired lease?"}
-    W -- Yes --> Done["Result recorded<br/>failed uses startup_expired"]
+    W -- Yes --> Done["Result recorded<br/>failed and unsent are saved as<br/>failed with startup_expired"]
     W -- No --> Gone["Already recorded elsewhere"]
 ```
 
@@ -399,6 +642,73 @@ deployment:
   task waits for its next scheduled time.
 - Each poll reads one page of pending Run now requests, so on a server with many
   pending requests for other replicas' hosts, a request can wait a few polls.
+
+## Agent timers
+
+`sys_timer_set` saves a timer of at least 120 seconds (`DURABLE_TIMER_MIN_SECONDS`) in
+a top-level session as one hidden `kind="timer"` task whose ID is the `timer_id`,
+through `POST /v1/sessions/{id}/timers`. `sys_timer_cancel` deletes it through
+`DELETE /v1/sessions/{id}/timers/{timer_id}`. Both authorize the caller as a message
+to the session would, and a cancel must come from the timer's own session and owner.
+Saving needs the database scheduler and the default-off `session_timers` release
+feature, which `/v1/info` reports; the automations gate doesn't hide these routes.
+The runner keeps every other timer in its own memory and says so in the tool's
+result: a shorter one, one on a server that doesn't save timers, and one in a
+sub-agent's session or a side chat, which the route answers with `durable: false`
+instead of saving. Enable the separate `session_loops` feature once all schedulers
+sharing the database understand loop timers.
+
+`/loop` is a non-critical convenience feature. Extra complexity and ongoing
+overhead are not worth handling rare interruptions. Successfully armed loops
+survive server and runner restarts using existing timer rows and conversation
+labels. A candidate stays paused until the session names it, then becomes active.
+
+See [loop tradeoffs](../../../docs/AUTOMATIONS.md) for the
+accepted interruption cases and the recovery machinery they avoid. Successful
+cleanup permanently disables loops on the source session, including after resume;
+the successor starts with an empty slot.
+
+After placement succeeds, clear/rewind attempts one superseded-label write before
+redirecting. It logs and ignores cleanup errors, including in sessions without
+loops. This still adds one best-effort database write; it adds no persisted
+in-progress state or new reason to reject ordinary messages. If the move itself
+fails, cleanup is not attempted and the existing loop can continue.
+
+`/v1/info.session_loops` reports API support, and `session_loop_creation` reports
+whether new loops are enabled. Cancellation remains available when creation is off.
+
+- **Schedule.** `FREQ=SECONDLY;INTERVAL=<n>`, plus `COUNT=1` for a one-shot, with `n`
+  the delay rounded up to whole seconds. Firings fall at `created_at + k * n`
+  (`next_timer_time`), skipping missed ones, and timers are exempt from the automation
+  minimum interval. A firing comes up to one poll (15 seconds by default) late.
+- **Delivery.** The executor skips budgets, sharing and run labels, and sends the
+  hidden (`is_meta`) wake, or a `/loop` timer's prompt as a visible message tagged
+  `origin: "loop"`, through the continued-session dispatch, in the session's
+  current permission mode. A session that was deleted, archived or closed, or that
+  the owner can no longer send to, stops the timer (`timer_session_unavailable`). A
+  `/loop` timer fires only while the session's shared loop label still names it;
+  one the label no longer names, left behind when replacing or stopping it failed
+  partway, retires itself instead (`loop_superseded`). So does every loop in a
+  session whose successful `/clear` or `/rewind` recorded the best-effort cleanup
+  mark. A tick can overlap the move before cleanup; cleanup failure leaves the old
+  loop running until it is stopped manually.
+  The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
+  no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
+  be reached or declines the wake fails the firing (`launch_failed`), which is not
+  retried.
+- **Hosts.** The replica that owns a timer's saved host claims its firings. When the
+  session has since moved to another host, or got one after the timer was saved, that
+  replica records the firing `skipped` (`timer_host_moved`) without sending it, saves
+  the session's host on the timer and makes it due a second later, so the replica
+  that owns the new host claims it at its next poll. A one-shot reopens for that.
+- **History.** A timer claims one firing at a time and keeps only its newest run. It
+  never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
+  (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
+  sharing refuse them.
+- **Limits.** A cancel can't stop a firing already claimed, and recovery marks an
+  expired startup `failed` without resending. Every server on the database must read
+  timer rows before the feature is turned on; turning it off stops new timers, while
+  existing ones keep firing and can still be cancelled.
 
 ## Custom callbacks
 
@@ -492,6 +802,7 @@ executor's job.
 | `"running"` | Startup was handed off; keep the work. |
 | `"succeeded"` | The prompt was delivered and the turn already finished. Recovery records this itself, because the turn-completion hook only updates `running` runs. |
 | `"failed"` | Startup cannot continue, and cleanup is done. |
+| `"unsent"` | As `"failed"`, and the prompt provably never reached the agent. It is recorded as `failed`, and the task's [retries](#retries) may start the run again. Return `"failed"` when unsure. |
 | `None`, or an exception | The outcome or cleanup is unclear; check again on a later pass. |
 
 - The store accepts the result only if the run still has the same expired lease.
@@ -508,7 +819,7 @@ These are the defaults, set in the server YAML configuration:
 ```yaml
 scheduled_task_scheduler:
   startup_retry_seconds: 30  # Wait before retrying a failed scheduler start, in either mode
-  poll_seconds: 30       # Time between checks for due tasks and expired startups
+  poll_seconds: 15       # Time between checks for due tasks and expired startups
   renewal_seconds: 30    # Time between startup heartbeats
   lease_seconds: 120     # How long a lease lasts after each renewal
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
@@ -540,13 +851,40 @@ gate does not stop the scheduler: tasks created while it was on keep running,
 and can be paused or deleted only once it is on again. Omitting it enables
 automations.
 
+## Sub-hour schedule rollout
+
+API validation and both schedulers always support the ten-minute minimum above.
+`/v1/info` reports the fixed `scheduled_task_subhour` capability, and
+`scheduled_task_subhour_new_sandbox` for new sandbox sessions, so newer clients
+retain the hourly floor on older servers. The custom UI also needs `automations_v2`.
+
+Upgrade scheduler replicas before API replicas begin accepting sub-hour schedules,
+and avoid routing writes across mixed API versions during the rollout. Older API
+replicas reject short schedules; older schedulers can pause them as invalid.
+Keep the existing scheduler mode unchanged during the version upgrade.
+
+Updates validate a proposed recurrence outside the database transaction, then
+compare the saved recurrence, session mode and target under the task row lock.
+A concurrent change returns HTTP 409 without applying any fields; reload and
+revalidate before retrying. Metadata-only writes do not revalidate saved cadences.
+
+Before rolling binaries back to a version with the hourly-only parser, stop
+accepting sub-hour schedules, pause them and change their recurrence to hourly
+or slower (or delete them). Rolling back to a version that still needs an hour
+for new sandbox sessions needs the same for those automations only. An old scheduler can durably pause unsupported rules
+and clear `next_run_at`, even before its host-ownership filter. Restoring the new
+binary does not automatically resume tasks paused by an old scheduler.
+
 ## Switching schedulers
 
-**Turning it on.** Set `OMNIGENT_FEATURES=automations_v2` and restart all
-scheduler replicas together. The app needs a store that supports persistent
-dispatch. Without `scheduled_task_dispatch`, it uses the built-in executor and owns
-every host, which suits a single replica. A deployment with several replicas passes
-its own `owned_hosts`.
+**Turning it on.** It is on by default, so upgrading from a release where it was
+off switches schedulers; elsewhere, remove `-automations_v2` from
+`OMNIGENT_FEATURES` (or add `automations_v2`). Either way, restart all scheduler
+replicas together. The app needs a store that supports persistent dispatch.
+Without `scheduled_task_dispatch`, it uses the built-in executor and owns every
+host, which suits a single replica. A deployment with several replicas passes its
+own `owned_hosts`. A deployment that can't do this yet, such as one on Cloudflare
+D1 (below), sets `OMNIGENT_FEATURES=-automations_v2` before upgrading.
 
 **Turning it off.**
 
@@ -588,68 +926,199 @@ together.
 
 ## Debug-log events
 
-The scheduler writes structured events with `debug_event`, like the rest of the
-server. When the debug-log sink is on, they land in the same table as session
-lifecycle events, so dashboards can compute scheduler metrics with SQL.
+Persistent dispatch (`automations_v2`) writes structured `debug_event` records to
+normal server logs and, when enabled, the shared debug-log table. Delivery and
+startup results, including failures, are INFO events: dashboards need INFO
+capture. The sink is best-effort, so missing events are not proof that a prompt
+was never sent.
 
-- Claims, sessions, startup results (including failures), and recovery results are
-  logged at INFO. Only operation failures, recovery timeouts, and recovery errors
-  are WARNING or higher, so the metrics need the INFO log level.
-- Every run event includes `task_id`, `run_id`, `task_workspace_id`, and
-  `scheduled_at`. `claim_skipped` has no `run_id`, because no run was created.
-- Once a session exists, the row's `session_id` links the run to that session's
-  events.
+Run events carry `task_id`, `run_id`, `task_workspace_id`, `scheduled_at`, and
+`trigger_key`. Due-occurrence observations, claim attempts, and skipped claims have no run ID. Use
+`(task_workspace_id, task_id, trigger_key)` for occurrence identity: manual runs
+can share a timestamp with a scheduled run without being duplicates. A retry's key
+is its occurrence's key behind `retry:<attempt>:`; strip that prefix to count an
+occurrence together with its retries.
+
+The executor scopes ordinary server logs and child tasks with occurrence IDs,
+`target`, and `session_mode`. Managed startup inputs persist these fields in
+`startup_options` and restore them on the delivering replica, including after a
+restart. They are not forwarded as prompt content. Host launch frames and runner HTTP requests carry the same context. The host
+scopes launch logs and the runner scopes request logs; shared clients stamp each
+request separately, and interactive requests clear the occurrence fields. Buffered inputs
+retain their own occurrence (or explicit absence) through queue drains and sign-in
+retries. Telemetry does not change live steering or SDK queue coalescing. An
+interactive correction can still steer an active automation turn. Ordinary execution
+logs retain the initiating turn's context. A batch combining different input
+contexts has no single turn occurrence. These logs do not divide model output or
+execution cost among inputs.
+Session-wide relays and prompt/sign-in watchers clear occurrence context. Host
+exit watchers retain launch attribution only for confirmed pre-connect failures. No
+process-wide run ID is installed: continued sessions can serve multiple runs and
+interactive turns. Unrelated host heartbeats and process-lifecycle logs still
+join by host, runner, or session ID. Legacy timers and saved inputs created before this instrumentation do
+not have the new delivery correlation.
 
 | Event | Logged when | Extra attributes |
 | --- | --- | --- |
-| `scheduled_run_claimed` | This server claimed a due occurrence or a Run now request. | `target`, `host_id`, `claim_delay_seconds` |
-| `scheduled_run_claim_skipped` | The claim did not apply: the occurrence was already claimed, or the task was edited, paused, or deleted after it was listed. | `target` |
-| `scheduled_run_session_attached` | The executor attached the session with `lease.attach_session()`, or replaced it. | `target`, `session_delay_seconds` |
-| `scheduled_run_startup_ended` | Startup ended on the server doing it. | `target`, `outcome`, `error_code`, `prompt_delay_seconds` |
+| `scheduled_run_occurrence_observed` | A replica reads a due occurrence, before schedule validation or host ownership lookup. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat across replicas, restarts, or cache eviction. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
+| `scheduled_run_claim_attempted` | The owning replica tries a due schedule occurrence, before the DB claim. May repeat on later polls. | `target` |
+| `scheduled_run_claimed` | A due occurrence or Run now request was claimed. | `target`, `host_id`, `claim_delay_seconds` |
+| `scheduled_run_claim_skipped` | The occurrence was already claimed, or the task changed, paused, or was deleted. | `target` |
+| `scheduled_run_session_created` | A new session was created, before owner grants and host/sandbox startup. Continued-session sends do not emit this event. | `session_id`, `session_delay_seconds` |
+| `scheduled_run_session_attached` | The executor attached or replaced its session. | `target`, `session_delay_seconds` |
+| `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds` |
+| `scheduled_run_prompt_dispatch_started` | The server begins a direct send or processes a saved input through normal dispatch. A competing saved-input worker may lose the claim and send nothing. | `session_id`, `dispatch_id`, saved `input_id` when applicable |
+| `scheduled_run_prompt_sent` | Dispatch returned explicit runner acceptance, before saved-input housekeeping. Failures inside dispatch after acceptance can suppress this event (see below). Handled native startup refusals do not count. | `session_id`, `dispatch_id`, `input_id` when saved, `prompt_delay_seconds`, `target`, `session_mode` |
+| `scheduled_run_prompt_not_accepted` | Direct dispatch returns a handled refusal. Logs the non-delivery without raising or changing the existing run-status flow. | `session_id`, `dispatch_id`, `failure_stage=prompt_send`, `outcome=not_sent` |
+| `scheduled_run_stage_started` | A fire enters a new stage, before potentially blocking/failing work. Consecutive nested entries into the same stage are suppressed per run. Gives the last observed boundary when a process dies. | `fire_stage` |
+| `scheduled_run_stage_failed` | Runner startup, prompt dispatch, managed launch, or post-delivery bookkeeping failed. | `failure_stage`, `exception_type` or `error_code`; saved-input failures also include `input_id`, `dispatch_id`, `outcome` |
+| `scheduled_run_stage_interrupted` | A direct runner startup or prompt send was cancelled. | `failure_stage`, `outcome=uncertain` |
+| `scheduled_run_prompt_dispatch_interrupted` | A saved-input delivery was cancelled. | `input_id`, `dispatch_id`, `outcome` |
 | `scheduled_run_recovered` | Recovery inspected an expired startup. | `outcome` |
-| `scheduled_task_operation_failed` | An operation failed and will be retried. | `operation` |
+| `scheduled_task_operation_failed` | An operation failed and will be retried. | `operation`; a single-occurrence claim failure also includes occurrence identity and `failure_stage=claim` |
 
-Values:
+`session_id` is a top-level log field; other dimensions are attributes. Attribute
+values in the sink are strings; cast delays before computing percentiles.
 
-- **`startup_ended` outcome:** `running`, `failed`, or `skipped` from the executor;
-  or `lease_lost`, `interrupted`, `unfinished`, or `cancelled` when startup ended
-  without a result.
-- **`recovered` outcome:** `running`, `succeeded`, `failed`, `uncertain`,
-  `superseded` (the run had already changed when recovery tried to save its
-  result), `timeout`, or `error`.
-- **`operation`:** `poll`, `initialize`, `claim`, `recovery`, `cleanup`, or
-  `lease_renewal`. `claim` failures and single-task `initialize` failures include
-  `task_id` and `task_workspace_id`; a failed scan or ownership lookup has neither.
-- **Delays** are seconds from the scheduled time to when the scheduler was asked to
-  record the step, so they leave out database write time.
+`prompt_sent` observes a successful dispatch return, which includes work after
+runner acceptance. If that work fails (for example, publishing input consumption
+or writing a smart-routing label), the prompt may already be running without a
+`prompt_sent` event. Direct delivery records a `prompt_send` stage failure;
+saved-input delivery reports `outcome=uncertain`. Existing exception propagation,
+run statuses, and retry behavior remain unchanged. Thus accepted-delivery counts
+are a lower bound, and missing sent events cannot establish non-delivery or zero
+duplicates. Delivery latency also includes dispatch bookkeeping time. Correlate
+`turn_dispatched` or `native_input_forward_finished` and runner records when
+investigating these cases; they do not replace a durable delivery ledger.
 
-Things to know when reading the events:
+`startup_ended` outcomes are `running`, `succeeded` (continued-session delivery),
+`failed`, or `skipped`; unresolved startup paths report `lease_lost`,
+`interrupted`, `unfinished`, or `cancelled`. `recovered` outcomes are `running`,
+`succeeded`, `failed`, `uncertain`, `superseded`, `timeout`, or `error`.
 
-- Results are logged when the database write commits, so a write that finishes
-  after its caller was cancelled or timed out still logs its real result. A run can
-  log `timeout` and later `running` or `error`.
-- Recovery logs `uncertain` on every pass that cannot decide, so expect several per
-  run.
-- During shutdown, the scheduler does not wait for writes in progress. A run whose
-  `running` write committed then may never log `running`, which slightly
-  understates fire success.
-- A startup cancelled before its first step logs no `startup_ended`; recovery logs
-  it later.
-- The sink stores attribute values as strings, so cast delays before computing
-  percentiles. Attributes whose value is `None`, such as `error_code` or
-  `prompt_delay_seconds` on a result other than `running`, are left out.
+`scheduled_task_operation_failed.operation` is `poll`, `initialize`, `claim`,
+`recovery`, `cleanup`, or `lease_renewal`. Claim failures and single-task
+initialization failures include `task_id` and `task_workspace_id`; failed scans
+and ownership lookups have neither.
 
-The design's success metrics come from these events:
+Scheduler claim, session-attachment, and startup delays measure from the scheduled
+time to when recording the step was requested, excluding the corresponding
+database write time. The newer prompt-delivery delay measures the successful
+dispatch return described above. A startup cancelled before its first step emits
+no `startup_ended`; recovery records its outcome later.
 
-| Success metric | How to calculate it |
+Startup and delivery are separate boundaries. A managed startup ends when the
+sandbox binds, before its prompt is sent. The older `prompt_delay_seconds` field
+on `startup_ended` remains for compatibility; it measures that startup boundary.
+Use **only `scheduled_run_prompt_sent.prompt_delay_seconds`** for time to prompt.
+A sent prompt can still fail during agent execution; native runner acceptance
+also precedes the harness's transcript receipt.
+
+Saved-input failure/interruption outcomes distinguish `not_sent` (no dispatch
+claim), `uncertain` (claimed but dispatch did not return success), and `sent`
+(dispatch succeeded, subsequent bookkeeping failed or was interrupted). A claim
+alone is never reported as successful delivery. Interrupted work is not retried
+by this telemetry.
+
+Known startup error codes identify owner identity/grant, session creation/record,
+sandbox creation/registration, and runner startup failures. Direct runner-start
+and prompt-send exceptions have separate stage events even though the persisted
+run still uses `launch_failed`. Saved-input failures distinguish `owner_authorization`, `input_validation`,
+`input_policy`, `runner_start`, `prompt_prepare`, `input_claim`, `prompt_send`, and
+`post_delivery`. Startup failures also identify host/session/budget validation.
+For a crash, inspect the last `stage_started` (or `sandbox_launch_stage`) for the
+run. It is the last observed boundary, not proof of the exact crash location;
+`startup_expired` remains explicitly unknown when recovery has no such evidence.
+
+| Metric | How to calculate it |
 | --- | --- |
-| Fire success rate | Distinct `run_id`s whose `startup_ended` outcome is `running`, or whose `recovered` outcome is `running` or `succeeded`, divided by distinct claimed `run_id`s, leaving out runs the executor `skipped`. Occurrences missed during downtime are never claimed, so they are not counted. For a managed sandbox, `running` means the sandbox connected, so a saved prompt that later fails to deliver still counts as a successful fire. |
-| Duplicate fires | Claimed `run_id`s per `(task_workspace_id, task_id, scheduled_at)`. A unique key in the database keeps this at one, so the query only confirms it. `claim_skipped` also counts edited, paused, and deleted tasks, so it is not a duplicate count. |
-| Fire delay | p90 of `session_delay_seconds`. An executor must call `lease.attach_session()`; a session passed only to `finish()` logs no fire-delay event. To leave out sandbox boot time, it must attach the session before waiting for the sandbox, as the built-in executor does. |
-| Time to prompt | `prompt_delay_seconds` on `running` results, by `target`. For a connected host this is when the prompt was sent. For a managed sandbox it is when the sandbox connected, before the saved prompt is delivered. |
-| Fires per day, Arclet vs. pinned host | Claimed runs by `target`. Active tasks and owners come from `scheduled_tasks`. |
+| Observed fire success | Distinct occurrence keys with `prompt_sent` divided by distinct observed schedule keys from `occurrence_observed`/`claim_attempted`/`claimed`, excluding intentionally skipped occurrences. Due observations retain visibility of ownership and validation failures; claim attempts retain DB claim failures that created no run. Filter `trigger_key` to `schedule:` for scheduled-only metrics, after stripping a `retry:<attempt>:` prefix so an occurrence that succeeded on a retry counts as a success; report manual runs separately. |
+| Duplicate fires | Occurrences with more than one distinct `run_id` in `prompt_sent`. Failed attempts with no accepted prompt do not count as duplicate fires. |
+| Duplicate sends | Occurrences with more than one distinct `dispatch_id` in `prompt_sent`, after deduplicating ingested rows by `log_id`. This also detects repeated delivery within one run; duplicate claims remain separately protected by the DB constraint. |
+| Session creation count | Count distinct `session_id` values on `session_created`, grouped by occurrence or run. Useful for diagnosing repeated creation; a created session does not prove a prompt was sent. |
+| Fire delay | p90 of `session_created.session_delay_seconds`, before owner grants or sandbox boot. The older `session_attached` delay remains for compatibility. Continued-session runs do not create another session. |
+| Time to prompt | p90 of `prompt_sent.prompt_delay_seconds`, split by `target` and optionally `session_mode`. Includes sandbox boot and runner readiness. |
+| Fires per day and target split | Distinct delivered run IDs by `target`; use `claimed` for attempted fires. Active tasks and distinct active owners come from `scheduled_tasks`. |
 
-Failure stages come from the executor's `error_code`.
+The due-observation schedule snapshot can reconstruct recurrence times between
+`scheduled_at` and `observed_at`, including intervals the scheduler skips during
+delay. Deduplicate by occurrence and exclude known outage windows from separate
+availability telemetry. This remains a best-effort observation stream, not a
+durable ledger: no logs can count an occurrence whose schedule was never
+observed, or recover records dropped by the sink.
+Recovery evidence and transcripts can help investigate missing delivery events,
+but `recovered=running` alone is not a replacement for a prompt-sent event.
+
+Startup results are emitted after the DB write commits, including writes whose
+callers were cancelled. Recovery can log `timeout` and later a committed result,
+and can log `uncertain` on multiple passes. Shutdown can drop pending log writes.
+
+To verify in a deployment with INFO capture, trigger a pinned-host automation and
+a sandbox automation, then filter the debug table by `attributes['run_id']`.
+Check that the sandbox's `startup_ended` can precede `prompt_sent`, and that only
+`prompt_sent` reports delivery latency. Repeat with a continued-session automation,
+then a refused input: continuation should emit a sent event; refusal should emit
+a stage failure (raised errors) or `prompt_not_accepted` (handled direct refusal),
+with no sent event for that dispatch. Handled native refusals preserve the
+existing normal-return path and session failure persistence; telemetry does not
+force a new scheduled-run status. The automated restart and
+competing-worker scenarios live in `test_managed_startup_inputs.py`.
+
+### Adoption and creation funnel
+
+`scheduled_task_created` is an INFO server event emitted after task persistence,
+for UI, API, and agent-tool creates. Its top-level `user_id` is the authenticated
+owner (`local` for auth-disabled servers); attributes are `task_id`,
+`task_workspace_id`, `creation_source` (`ui`, `agent`, or `api`), `template_id`,
+`kind` (`automation` or `reminder`), `target`, `session_mode`, and `mcp_services`
+(the sorted, comma-joined registry service IDs every run starts with; empty for
+none, and `other` for a value outside the registry ID format). `template_id` is `none` for agent and API creates, which have no
+template, and `unknown` for an unrecognized or missing UI template. Rejected creates emit no creation event. As with
+run logs, delivery is best-effort; reconcile current inventory against the store.
+
+Requests without a recognized source header are classified as `api`, including
+older web and agent clients. During a mixed-version rollout, `creation_source`
+therefore does not precisely distinguish direct API usage from those clients.
+
+UI events use the host-provided `OmnigentHostConfig.analytics` sink:
+
+| Metric | Measurement |
+| --- | --- |
+| Feature visitors | Distinct host-identified users on `page_view` with `pageId=tasks`, `tasks.templates`, or `tasks.detail`. |
+| Users creating automations | Distinct `(task_workspace_id, user_id)` on `scheduled_task_created` with `kind=automation` in the reporting window; `sys_reminder_set` reminders log `kind=reminder`. |
+| Automations created per person | Distinct `task_id` per owner on `scheduled_task_created`, including tasks later deleted while events remain retained. |
+| Active tasks and active owners | Use `scheduled_tasks` filtered to `state=active`; group by workspace and owner. This is a current snapshot, not historical daily activity. |
+| Template selections | `click` with `componentId=tasks.template.<id>`, from both the empty-state preview and Templates tab. |
+| Successful template use | `scheduled_task_created` grouped by `template_id`; distinct owners gives template users. |
+| UI creation attempts, successes, failures, latency | `interactionKind=create_scheduled_task`: `phase=start`, then `phase=complete` with `status=success` or `failure` and duration. `name` is the template ID. |
+| UI / agent / API share | `scheduled_task_created` grouped by `creation_source`. |
+
+Template IDs are bounded: `custom`, `jira`, `slack`, `github`, `linear`, `pagerduty`,
+`google_calendar`,
+`follow-up-monitor`, `pr-sweep`, `news-digest`, or server-side `unknown` for
+unattributed/older clients. The current gallery offers Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar;
+the three retired suggestion IDs remain accepted for older clients. Attribution records the selected template even if
+its prompt is edited. No task name, prompt, Jira query, channel, or repository
+text is recorded in these events. Attribution headers are diagnostic client claims;
+they never determine ownership or authorization.
+
+The host sink supplies user/workspace identity for UI analytics. Without that
+sink (for example standalone web), UI events are no-ops; server creation logging
+still works when INFO capture is enabled. A browser failure can follow a
+committed server creation if the response is lost: use server task IDs for
+creation counts, and UI outcomes for the browser funnel. Do not add both streams
+together. Page visits, creators, and owners of active tasks answer different
+questions; report them separately. Existing owners are not retroactively
+counted as new creators.
+
+To verify, configure a host analytics capture, visit Automations and its Templates
+tab, create one custom task and one template task, then cancel another form.
+Expect page views, one template click per selection, successful creation
+interactions and one server creation event per saved task, and no creation event
+for the cancelled form. Check task ID and owner against the store; delete the
+probe tasks afterward. Run `tests/server/integration/test_scheduled_tasks_routes.py`
+and `web/src/lib/scheduledTasksApi.test.ts` for rejected-create and attribution
+coverage.
 
 ## Code
 

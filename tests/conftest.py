@@ -7,11 +7,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import pytest
+from sqlalchemy import Engine, event
+from sqlalchemy.engine import Connection
 
 try:
     import resource as _resource  # POSIX-only; absent on Windows.
@@ -180,19 +184,86 @@ def _process_peak_rss_kb() -> int | None:
 
 _TEST_RSS_RECORDS: list[tuple[str, int]] = []
 
+# Keep diagnostics independent of process-wide clock and file mocks in tests.
+_PROGRESS_CLOCK = time.time
+_PROGRESS_OPEN = open
 
-def _write_progress_event(event: str, nodeid: str, rss_kb: int | None = None) -> None:
+
+def _progress_worker_id(worker: str) -> str:
+    """Keep worker metadata to xdist's bounded local-worker identifiers."""
+    if worker == "main":
+        return worker
+    if (
+        worker.startswith("gw")
+        and 2 < len(worker) <= 32
+        and worker[2:].isascii()
+        and worker[2:].isdigit()
+    ):
+        return worker
+    return "unknown"
+
+
+def _write_progress_event(
+    event: str,
+    nodeid: str,
+    rss_kb: int | None = None,
+    *,
+    phase: str | None = None,
+    error_present: bool | None = None,
+) -> None:
     """Append ``<timestamp>\\t<event>\\t<nodeid>[\\t<rss_kb>]\\n`` and fsync."""
     if _PROGRESS_LOG_PATH is None:
         return
-    line = f"{time.time():.3f}\t{event}\t{nodeid}"
+    line = f"{_PROGRESS_CLOCK():.3f}\t{event}\t{nodeid}"
     if rss_kb is not None:
         line += f"\t{rss_kb}"
+    if phase is not None:
+        worker = _progress_worker_id(os.environ.get("PYTEST_XDIST_WORKER", "main"))
+        line += f"\tphase={phase}\tworker={worker}\tpid={os.getpid()}"
+    if error_present is not None:
+        line += f"\terror_present={int(error_present)}"
     line += "\n"
-    with open(_PROGRESS_LOG_PATH, "a") as f:
+    with _PROGRESS_OPEN(_PROGRESS_LOG_PATH, "a") as f:
         f.write(line)
         f.flush()
         os.fsync(f.fileno())
+
+
+@contextlib.contextmanager
+def _record_test_phase(nodeid: str, phase: str) -> Generator[None, None, None]:
+    with contextlib.suppress(OSError):
+        _write_progress_event("PHASE_START", nodeid, phase=phase)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            _write_progress_event("PHASE_END", nodeid, phase=phase)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True, specname="pytest_runtest_setup")
+def pytest_runtest_setup_progress(item) -> Generator[None, None, None]:
+    with _record_test_phase(item.nodeid, "setup"):
+        yield
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_call(item) -> Generator[None, None, None]:
+    with _record_test_phase(item.nodeid, "call"):
+        yield
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item) -> Generator[None, None, None]:
+    with _record_test_phase(item.nodeid, "teardown"):
+        yield
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error: object | None) -> None:
+    # This callback has no OS exit status; never render its error object.
+    worker = _progress_worker_id(node.gateway.id)
+    with contextlib.suppress(OSError):
+        _write_progress_event("WORKER_DOWN", worker, error_present=error is not None)
 
 
 def pytest_runtest_logstart(nodeid: str, location: tuple[str, int | None, str]) -> None:
@@ -324,16 +395,37 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _forget_space_grants() -> Generator[None, None, None]:
+    """Forget the in-memory space grants after each test that used them.
+
+    They are kept per database URI, and a shared test database keeps its URI while its
+    tables are emptied between tests.
+    """
+    yield
+    grant_store = sys.modules.get("tests.spaces.grant_store")
+    if grant_store is not None:
+        grant_store.reset_space_grants()
+
+
+@pytest.fixture
+def restore_recursion_limit() -> Generator[None, None, None]:
+    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    limit = sys.getrecursionlimit()
+    yield
+    sys.setrecursionlimit(limit)
+
+
 @pytest.fixture
 def frozen_recurrence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a runner stall from tripping the RRULE search's elapsed-time limit.
+    """Keep a slow runner from tripping the RRULE search's CPU-time limit.
 
     Searches then end only on the deterministic work budget. Tests of the time
     limit patch this clock themselves, which overrides the frozen one.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     """
-    monkeypatch.setattr("omnigent.server.scheduled._bounded_rrule.monotonic", lambda: 0.0)
+    monkeypatch.setattr("omnigent.server.scheduled._bounded_rrule.thread_time", lambda: 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -377,6 +469,22 @@ def _reset_databricks_auth_memory() -> None:
     if executor is not None:
         with contextlib.suppress(FileNotFoundError):
             os.remove(_TEST_OMNIGENT_DATA_DIR / executor._REMEMBERED_PROFILES_FILE)
+
+
+@pytest.fixture(autouse=True)
+def _forget_live_claude_discovery() -> Generator[None, None, None]:
+    """
+    Forget remembered live Claude model discoveries after every test.
+
+    They are process-global and keyed by profile and workspace URL, which tests
+    share, so one test's stubbed discovery would answer another test's resolve.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.harnesses.claude_native.main")
+    if module is not None:
+        module._live_claude_discovery.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -490,6 +598,8 @@ def _isolate_claude_managed_settings(
     would otherwise add a phantom Claude credential to every detection assertion.
     ``claude_native`` resolves this same tuple at call time, so neutralizing it
     here covers its Smart-Routing gateway check and managed model overrides too.
+    MDM plist discovery is isolated as well, so containment tests never inspect
+    the host's real managed credentials.
 
     ``autouse=True`` because the alternative leaves us one missed test away from
     host-dependent failures that reproduce only on configured machines. Tests
@@ -504,6 +614,38 @@ def _isolate_claude_managed_settings(
     if "claude_managed_settings" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
+    monkeypatch.setattr(
+        "omnigent.inner.claude_model_access._claude_managed_preferences_paths", lambda: ()
+    )
+
+
+@pytest.fixture()
+def pi_host_mcp_servers() -> None:
+    """Opt back in to adding the host's MCP inventory to managed Pi agent dirs.
+
+    :returns: None.
+    """
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pi_host_mcp_servers(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the machine's Claude, Codex, and Cursor MCP servers out of managed Pi dirs.
+
+    Every managed Pi launch reads the host MCP inventory from the real ``$HOME``,
+    so without this a developer's configured servers would change which
+    ``mcp.json`` a test sees. Tests of that behavior request
+    :func:`pi_host_mcp_servers` and point the inventory at a temporary home.
+
+    :param request: Pytest request, inspected for the opt-in fixture.
+    :param monkeypatch: Pytest monkeypatch fixture; restores the reader at teardown.
+    :returns: None.
+    """
+    if "pi_host_mcp_servers" in request.fixturenames:
+        return
+    monkeypatch.setattr("omnigent.inner.pi_mcp._host_mcp_servers", list)
 
 
 @pytest.fixture()
@@ -635,6 +777,142 @@ def cleanup_snapshot_failures(pytestconfig: pytest.Config) -> Generator[None, No
     yield
 
 
+# Modules that cache one store per database URL; each has ``clear_store_cache``.
+_DATABASE_STORE_CACHE_MODULES = (
+    "omnigent.server.session_pull_requests",
+    "omnigent.server.session_journal",
+    "omnigent.server.workflows",
+    "omnigent.stores.user_settings_store",
+)
+
+
+def _clear_cached_database_stores(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Release store references before the test database's engine is disposed."""
+    for name in _DATABASE_STORE_CACHE_MODULES:
+        module = sys.modules.get(name)
+        if module is not None:
+            module.clear_store_cache(database_uri, predicate=predicate)
+
+
+def _cached_database_uris() -> set[str]:
+    """Return every database URL that the engine cache or a store cache still holds.
+
+    A test that calls ``clear_engine_cache()`` empties only the engine cache, so the
+    store caches can still hold an engine that the engine cache no longer lists.
+    """
+    with _engine_lock:
+        database_uris = set(_engine_cache)
+    for name in _DATABASE_STORE_CACHE_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        database_uris.update(module.cached_database_urls())
+    return database_uris
+
+
+_relative_sqlite_paths: WeakKeyDictionary[Engine, Path] = WeakKeyDictionary()
+_relative_sqlite_paths_lock = threading.Lock()
+
+
+@event.listens_for(Engine, "engine_connect")
+def _record_relative_sqlite_path(connection: Connection) -> None:
+    """Remember the opened file when a test uses a relative SQLite URL."""
+    engine = connection.engine
+    database = engine.url.database
+    if (
+        engine.dialect.name != "sqlite"
+        or not database
+        or database == ":memory:"
+        or Path(database).is_absolute()
+    ):
+        return
+    with _relative_sqlite_paths_lock:
+        if engine in _relative_sqlite_paths:
+            return
+        # The driver knows the file's absolute path even if the test has changed directory.
+        with contextlib.closing(connection.connection.cursor()) as cursor:
+            cursor.execute("PRAGMA database_list")
+            for _, name, filename in cursor.fetchall():
+                if name == "main" and filename:
+                    _relative_sqlite_paths[engine] = Path(filename).resolve()
+
+
+def _release_test_databases(test_dir: Path) -> None:
+    """Close the cached engines and stores for SQLite files inside ``test_dir``.
+
+    The engine cache and the store caches are module-level and keyed by database
+    URL, so without this they keep every database a test opened until the worker
+    exits. Each engine's compiled-statement cache also holds a copy of the schema
+    from its migration run, so a long run builds up millions of live objects, and
+    every full garbage collection then pauses the worker for seconds.
+
+    :param test_dir: The test's own ``tmp_path``; no other test uses files in it.
+    """
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    root = test_dir.resolve()
+    with _relative_sqlite_paths_lock:
+        relative_paths = dict(_relative_sqlite_paths)
+
+    def in_test_dir(database_uri: str, engines: list[Engine]) -> bool:
+        try:
+            url = make_url(database_uri)
+        except ArgumentError:
+            return False
+        database = url.database
+        if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
+            return False
+        if Path(database).is_absolute():
+            return Path(database).resolve().is_relative_to(root)
+        matching_engines = [engine for engine in engines if engine.url == url]
+        if matching_engines:
+            return all(
+                (path := relative_paths.get(engine)) is not None and path.is_relative_to(root)
+                for engine in matching_engines
+            )
+        paths = {path for engine, path in relative_paths.items() if engine.url == url}
+        if len(paths) > 1:
+            return False
+        path = next(iter(paths), Path(database).resolve())
+        return path.is_relative_to(root)
+
+    def store_engines(store: object) -> list[Engine]:
+        candidates = [getattr(store, "engine", None), getattr(store, "_engine", None)]
+        for name in ("_session", "_label_session"):
+            candidates.append(getattr(getattr(store, name, None), "engine", None))
+        return [engine for engine in candidates if isinstance(engine, Engine)]
+
+    for database_uri in sorted(_cached_database_uris()):
+        _clear_cached_database_stores(
+            database_uri,
+            predicate=lambda store, uri=database_uri: in_test_dir(uri, store_engines(store)),
+        )
+        with _engine_lock:
+            engine = _engine_cache.get(database_uri)
+            if engine is None or not in_test_dir(database_uri, [engine]):
+                continue
+            _engine_cache.pop(database_uri)
+        engine.dispose()
+
+
+@pytest.hookimpl(wrapper=True, specname="pytest_runtest_teardown")
+def pytest_runtest_teardown_release_databases(item: pytest.Item) -> Generator[None, None, None]:
+    """After a test's fixtures are torn down, release the databases in its ``tmp_path``.
+
+    The ``db_uri`` fixture releases its own database. This also covers tests that
+    open a database file in ``tmp_path`` directly, for example by building an app.
+    """
+    try:
+        return (yield)
+    finally:
+        test_dir = (getattr(item, "funcargs", None) or {}).get("tmp_path")
+        if isinstance(test_dir, Path):
+            _release_test_databases(test_dir)
+
+
 @pytest.fixture(scope="session")
 def _worker_db_uri() -> Generator[str, None, None]:
     """
@@ -682,6 +960,7 @@ def _worker_db_uri() -> Generator[str, None, None]:
     engine = get_or_create_engine(uri)
     yield uri
 
+    _clear_cached_database_stores(uri)
     with _engine_lock:
         _engine_cache.pop(uri, None)
     engine.dispose()
@@ -726,6 +1005,7 @@ def db_uri(
         uri = f"sqlite:///{db_path}"
         engine = get_or_create_engine(uri)
         yield uri
+        _clear_cached_database_stores(uri)
         with _engine_lock:
             _engine_cache.pop(uri, None)
         engine.dispose()
@@ -736,13 +1016,25 @@ def db_uri(
     tables = [t for t in _sa.inspect(engine).get_table_names() if t != "alembic_version"]
     # No FK constraints exist (dropped in p1a2b3c4d5e6) so no need to toggle
     # FOREIGN_KEY_CHECKS — one less round-trip per test on MySQL.
-    operation = "DELETE FROM" if dialect == "cockroachdb" else "TRUNCATE TABLE"
-    with engine.begin() as conn:
-        for table in tables:
-            q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
-            # CockroachDB implements TRUNCATE as a schema change. DELETE keeps
-            # per-test cleanup transactional and avoids seconds of DDL work.
-            conn.execute(_sa.text(f"{operation} {q}"))
+    if dialect == "cockroachdb":
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
+
+        def clear_tables(session: Session) -> None:
+            # DELETE avoids schema changes; replay all deletes if the transaction aborts.
+            for table in tables:
+                session.execute(_sa.text(f'DELETE FROM "{table}"'))
+
+        session_maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.test_database", reuse_shared_reads=False
+        )
+        run_write_transaction(session_maker, "clear_tables", clear_tables)
+    else:
+        with engine.begin() as conn:
+            for table in tables:
+                q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
+                conn.execute(_sa.text(f"TRUNCATE TABLE {q}"))
     yield _worker_db_uri
 
 

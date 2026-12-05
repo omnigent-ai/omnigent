@@ -16,12 +16,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import _proc
 
 logger = logging.getLogger(__name__)
+
+
+async def subprocess_exited(proc: asyncio.subprocess.Process, *, timeout: float = 0.25) -> bool:
+    """Allow child-exit notification to catch up with EOF, with a bounded wait."""
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+    return proc.returncode is not None
 
 
 async def terminate_subprocess(
@@ -141,10 +149,32 @@ async def await_cleanup_task(task: asyncio.Task[Any]) -> None:  # type: ignore[e
     task.result()
 
 
+async def await_joined[T](awaitable: Awaitable[T]) -> T:
+    """Await *awaitable*; if the caller is cancelled first, let it finish.
+
+    A cancelled await leaves a thread, or a multi-write store operation, running, so
+    work that undoes the caller's effects must not start until it has finished.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await await_cleanup_task(task)
+        raise
+
+
+async def to_thread_joined[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run *func* in a thread through :func:`await_joined`."""
+    return await await_joined(asyncio.to_thread(func, *args, **kwargs))
+
+
 __all__ = [
     "await_cleanup_task",
+    "await_joined",
     "close_anyio_subprocess_transport",
     "close_subprocess_transport",
     "terminate_direct_subprocess",
     "terminate_subprocess",
+    "to_thread_joined",
 ]

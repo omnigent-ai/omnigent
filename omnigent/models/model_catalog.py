@@ -1537,8 +1537,10 @@ def _cli_login_probe_listing(
         if cli == "codex":
             return _codex_login_probe_listing(spec)
         from omnigent.harnesses.claude_native.main import (
+            ClaudeNativeUcodeConfig,
             claude_ambient_transport,
             claude_catalog_fingerprint,
+            managed_claude_gateway_signal,
         )
         from omnigent.onboarding.harness_readiness import _claude_token_env_configured
 
@@ -1562,8 +1564,13 @@ def _cli_login_probe_listing(
         # Such routes share the CLI-login catalog key but not its model ids.
         if claude_ambient_transport().leaves_login() or not _claude_probe_runs_sdk_cli():
             return None
+        launch_config = (
+            ClaudeNativeUcodeConfig(env={}, subscription_auth=True)
+            if provider.kind == SUBSCRIPTION_KIND and not managed_claude_gateway_signal()[1]
+            else None
+        )
         return _probe_catalog_listing(
-            "claude-native", claude_catalog_fingerprint(None), "Claude Code"
+            "claude-native", claude_catalog_fingerprint(launch_config), "Claude Code"
         )
     except Exception:  # an unresolvable launch keeps the existing row
         _logger.debug(
@@ -1824,6 +1831,7 @@ def fetch_databricks_model_service_entries(
     token: str,
     *,
     transport: httpx.BaseTransport | None = None,
+    include_gemini_native: bool = False,
 ) -> tuple[ModelEntry, ...]:
     """Fetch normalized Unity Catalog model-service metadata.
 
@@ -1834,6 +1842,7 @@ def fetch_databricks_model_service_entries(
     :param workspace_url: Databricks workspace base URL.
     :param token: Workspace bearer token.
     :param transport: Optional httpx transport override for tests.
+    :param include_gemini_native: Include Gemini native wire support and native-only models.
     :returns: LLM model-service entries with normalized wire metadata.
     :raises httpx.HTTPError: On transport or HTTP failures.
     """
@@ -1906,7 +1915,7 @@ def fetch_databricks_model_service_entries(
             continue
         api_types = service.get("supported_api_types")
         normalized_api_types = {
-            api_type.lower()
+            api_type.strip().lower()
             for api_type in (api_types if isinstance(api_types, list) else [])
             if isinstance(api_type, str)
         }
@@ -1921,6 +1930,15 @@ def fetch_databricks_model_service_entries(
             "anthropic" in api_type and "messages" in api_type for api_type in normalized_api_types
         ):
             wire_apis.add(ModelWireAPI.ANTHROPIC_MESSAGES)
+        if (
+            include_gemini_native
+            and name.lower().startswith("system.ai.gemini-")
+            and any(
+                api_type == "gemini" or api_type.startswith("gemini/")
+                for api_type in normalized_api_types
+            )
+        ):
+            wire_apis.add(ModelWireAPI.GEMINI_GENERATE_CONTENT)
         if not wire_apis:
             continue
         models.append(

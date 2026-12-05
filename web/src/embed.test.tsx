@@ -89,6 +89,9 @@ describe("macOS Electron embed", () => {
     const scope = container.querySelector(".omnigent-app")!;
     expect(scope.getAttribute("data-electron-mac")).toBe(expected ? "true" : null);
     expect(document.documentElement).not.toHaveAttribute("data-electron-mac");
+    // Every desktop app keeps the desktop layout, so the marker isn't macOS-only.
+    expect(scope.getAttribute("data-desktop-app")).toBe(electron ? "true" : null);
+    expect(document.documentElement).not.toHaveAttribute("data-desktop-app");
 
     const keyboardScope = getEmbedRoot()!;
     expect(keyboardScope.getAttribute("tabindex")).toBe(electron ? null : "-1");
@@ -108,6 +111,13 @@ describe("macOS Electron embed", () => {
       expect(selector).not.toContain(":has(");
       expect(scope.querySelector(`.${className}`)!.matches(selector), className).toBe(expected);
     }
+
+    let smoothingSelector = "";
+    css.walkDecls("-webkit-font-smoothing", (declaration) => {
+      smoothingSelector = (declaration.parent as Rule).selector;
+    });
+    expect(smoothingSelector).not.toBe("");
+    expect(scope.matches(smoothingSelector)).toBe(true);
 
     const controlsSelector = selectorFor(":is(");
     expect(controlsSelector).not.toContain(":has(");
@@ -255,4 +265,31 @@ describe("mobile app embed target scope", () => {
       expect(document.documentElement).not.toHaveAttribute("data-mobile-app");
     },
   );
+});
+
+describe("scopeCss highlight selectors", () => {
+  function scopedSelectors(selector: string): string[] {
+    return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
+  }
+
+  it("leaves every highlight rule in index.css unscoped", () => {
+    // A highlight added to index.css without updating the allowlist would be scoped again.
+    const highlights = new Set<string>();
+    css.walkRules((rule) => {
+      for (const selector of rule.selectors)
+        if (selector.includes("::highlight(")) highlights.add(selector);
+    });
+    expect([...highlights].sort()).toEqual([
+      "::highlight(diff-review-find-current)",
+      "::highlight(md-preview-search)",
+      "::highlight(md-preview-search-current)",
+    ]);
+  });
+
+  it("keeps other highlight names and ::selection scoped to the embed", () => {
+    expect(scopedSelectors("::highlight(host-search)")).toEqual([
+      ".omnigent-app ::highlight(host-search)",
+    ]);
+    expect(scopedSelectors("::selection")).toEqual([".omnigent-app ::selection"]);
+  });
 });

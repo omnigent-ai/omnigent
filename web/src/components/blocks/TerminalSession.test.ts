@@ -21,6 +21,7 @@ import {
   parseTerminalClipboardMessage,
   resolveTerminalWorkspaceFileLink,
   sgrWheelReports,
+  terminalFitReserveWidth,
   terminalTheme,
   terminalKeyEventPayload,
   touchScrollPayload,
@@ -29,6 +30,8 @@ import {
   type WheelMouseState,
   type WheelScreenMetrics,
 } from "./TerminalSession";
+import { terminalSurfaceColors } from "@/lib/terminalPalette";
+import { PALETTES } from "@/lib/themePalette";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -63,6 +66,13 @@ describe("openTerminalLink", () => {
     expect(preventSpy).toHaveBeenCalledOnce();
     expect(openSpy).not.toHaveBeenCalled();
     expect(pushSpy).toHaveBeenCalledWith(null, "", "/c/conv_next");
+  });
+
+  it("keeps the router's history index on the entry it pushes", () => {
+    window.history.replaceState({ usr: null, key: "start", idx: 3 }, "", "/c/conv_a");
+    openTerminalLink(new MouseEvent("click"), `${window.location.origin}/c/conv_b`);
+    expect(window.history.state).toEqual({ usr: null, key: expect.any(String), idx: 4 });
+    expect(window.location.pathname).toBe("/c/conv_b");
   });
 
   it("does not reopen the current same-origin session link", () => {
@@ -295,6 +305,65 @@ describe("terminalTheme", () => {
     expect(theme.background).toBe("#0a0a0a");
     expect(theme.foreground).toBe("#e4e4e7");
     expect(theme.brightBlack).toBe("#71717a");
+  });
+
+  it("keeps the fixed colors whatever theme is on screen, and each selected cell's own color", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      expect(terminalTheme(false)).toMatchObject({
+        background: "#ffffff",
+        foreground: "#18181b",
+        cursor: "#0891b2",
+        cursorAccent: "#ffffff",
+        selectionBackground: "#0891b233",
+      });
+      expect(terminalTheme(true)).toMatchObject({
+        background: "#0a0a0a",
+        foreground: "#e4e4e7",
+        cursor: "#22d3ee",
+        cursorAccent: "#0a0a0a",
+        selectionBackground: "#22d3ee33",
+      });
+      for (const isDark of [false, true]) {
+        expect(terminalTheme(isDark)).not.toHaveProperty("selectionForeground");
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("draws selected text as the app's own selection does, given the theme's colors", () => {
+    document.documentElement.setAttribute("data-theme", "solarized");
+    try {
+      const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
+      for (const isDark of [false, true]) {
+        const tokens = solarized.tokens[isDark ? "dark" : "light"];
+        expect(terminalTheme(isDark, terminalSurfaceColors(isDark))).toMatchObject({
+          selectionBackground: tokens.selectionBackground,
+          selectionForeground: tokens.selectionForeground,
+        });
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("takes its background and text from the theme's colors it's given", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      const nord = PALETTES.find((palette) => palette.id === "nord")!;
+      expect(terminalTheme(false, terminalSurfaceColors(false))).toMatchObject({
+        background: nord.tokens.light.background,
+        foreground: nord.tokens.light.foreground,
+        cursorAccent: nord.tokens.light.background,
+        selectionBackground: nord.tokens.light.selectionBackground,
+      });
+      expect(terminalTheme(true, terminalSurfaceColors(true)).background).toBe(
+        nord.tokens.dark.background,
+      );
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
   });
 });
 
@@ -699,6 +768,18 @@ class FakeResizeObserver {
   }
 }
 
+describe("terminalFitReserveWidth", () => {
+  it("holds back the scrollbar's width as the fit does, or nothing without scrollback", () => {
+    expect(terminalFitReserveWidth({ options: { scrollback: 1000 } })).toBe(14);
+    expect(
+      terminalFitReserveWidth({ options: { scrollback: 1000, overviewRuler: { width: 20 } } }),
+    ).toBe(20);
+    expect(
+      terminalFitReserveWidth({ options: { scrollback: 0, overviewRuler: { width: 20 } } }),
+    ).toBe(0);
+  });
+});
+
 describe("TerminalSession", () => {
   beforeEach(() => {
     FakeWebSocket.instances = [];
@@ -742,15 +823,52 @@ describe("TerminalSession", () => {
     // WHY: the open handler must push a resize frame before the user sees the
     // default 80x24, then surface kind:"connected" to React. readyState is
     // OPEN by the time sendResize runs, so a JSON resize control frame is sent.
-    const { states, socket, session } = makeSession();
+    // The container says the same size in cells, for layouts that measure in cells.
+    const { states, container, socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const resizes = () =>
+      socket.sent
+        .filter((m): m is string => typeof m === "string" && m.includes('"type":"resize"'))
+        .map((m) => JSON.parse(m) as { cols: number; rows: number });
+    const saidSize = () => ({
+      cols: Number(container.dataset.terminalCols),
+      rows: Number(container.dataset.terminalRows),
+    });
+    expect(container.dataset.terminalCols).toBeUndefined();
 
     socket.open();
 
     expect(states.at(-1)).toEqual({ kind: "connected" });
-    const resizeFrame = socket.sent.find(
-      (m) => typeof m === "string" && m.includes('"type":"resize"'),
-    );
-    expect(resizeFrame).toBeDefined();
+    expect(resizes()).toHaveLength(1);
+    // Both carry xterm's own fitted size, not just the same size as each other.
+    expect(resizes()[0]).toMatchObject({ cols: term.cols, rows: term.rows });
+    expect(saidSize()).toEqual({ cols: term.cols, rows: term.rows });
+    expect(container.dataset.terminalFitReserveWidth).toBe(String(terminalFitReserveWidth(term)));
+
+    // A later refit to another size sends it and says it on the container too.
+    (session as unknown as { fit: { fit: () => void } }).fit.fit = () => term.resize(97, 31);
+    FakeResizeObserver.instances[0]!.cb();
+    expect(resizes().at(-1)).toMatchObject({ cols: 97, rows: 31 });
+    expect(saidSize()).toEqual({ cols: 97, rows: 31 });
+    session.dispose();
+  });
+
+  it.each([
+    [
+      "its socket closes",
+      (socket: FakeWebSocket) => socket.emit("close", { code: 1006, reason: "" }),
+    ],
+    ["it's disposed", (_socket: FakeWebSocket, session: TerminalSession) => session.dispose()],
+  ])("stops saying a fitted size once %s", (_case, end) => {
+    const { container, socket, session } = makeSession();
+    socket.open();
+    expect(container.dataset.terminalCols).toBeDefined();
+
+    end(socket, session);
+
+    expect(container.dataset.terminalCols).toBeUndefined();
+    expect(container.dataset.terminalRows).toBeUndefined();
+    expect(container.dataset.terminalFitReserveWidth).toBeUndefined();
     session.dispose();
   });
 
@@ -761,6 +879,126 @@ describe("TerminalSession", () => {
     expect(term.options.linkHandler?.allowNonHttpProtocols).toBe(true);
     expect(term.options.linkHandler?.activate).toBeTypeOf("function");
     session.dispose();
+  });
+
+  it("reads screen rows with faint text blanked and stamps input and output", async () => {
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    socket.open();
+    await new Promise<void>((resolve) => {
+      term.write("❯ 漢字 typed \x1b[2mhint\x1b[22m", resolve);
+    });
+
+    const { rows, typedRows } = session.readScreen();
+    expect(rows[0].trimEnd()).toBe("❯ 漢字 typed hint");
+    expect(typedRows[0].trimEnd()).toBe("❯ 漢字 typed");
+    const { inputAt, outputAt } = session.lastActivity();
+    expect(inputAt).toBe(0);
+    expect(outputAt).toBeGreaterThan(0);
+    term.input("x");
+    expect(session.lastActivity().inputAt).toBeGreaterThanOrEqual(outputAt);
+    session.dispose();
+  });
+
+  describe("pasteCommand", () => {
+    function inputFrames(socket: FakeWebSocket) {
+      return socket.sent.flatMap((frame) =>
+        typeof frame === "string" ? [] : [new TextDecoder().decode(frame)],
+      );
+    }
+
+    it("pastes one line without Enter and refuses a disconnected socket", () => {
+      const { socket, session } = makeSession();
+      const onResult = vi.fn();
+      session.pasteCommand("pwd", onResult);
+      expect(onResult).toHaveBeenCalledExactlyOnceWith(
+        "The shell is not connected. Nothing was sent.",
+      );
+      expect(inputFrames(socket)).toEqual([]);
+      onResult.mockClear();
+      socket.open();
+      const cancel = session.pasteCommand("printf 'hello λ'\n", onResult);
+      expect(inputFrames(socket)).toEqual(["printf 'hello λ'"]);
+      expect(onResult).toHaveBeenCalledExactlyOnceWith(null);
+      cancel();
+      socket.close();
+      session.pasteCommand("pwd", onResult);
+      expect(inputFrames(socket)).toHaveLength(1);
+      session.dispose();
+    });
+
+    it.each(["printf hello\npwd\n", "printf hello\r\npwd\r\n", "printf\t'hello'\n"])(
+      "waits for bracketed paste and sends %j once without Enter",
+      async (command) => {
+        const { socket, session } = makeSession();
+        const term = (session as unknown as { term: Terminal }).term;
+        const onResult = vi.fn();
+        socket.open();
+        session.pasteCommand(command, onResult);
+        expect(inputFrames(socket)).toEqual([]);
+        expect(onResult).not.toHaveBeenCalled();
+        await new Promise<void>((resolve) => {
+          term.write("\x1b[?2004h", resolve);
+        });
+        const pasted = command.replace(/\r\n/g, "\n").replace(/\n$/, "").replaceAll("\n", "\r");
+        expect(inputFrames(socket)).toEqual([`\x1b[200~${pasted}\x1b[201~`]);
+        expect(onResult).toHaveBeenCalledExactlyOnceWith(null);
+        await new Promise<void>((resolve) => {
+          term.write("\x1b[?2004l\x1b[?2004h", resolve);
+        });
+        expect(inputFrames(socket)).toHaveLength(1);
+        expect(onResult).toHaveBeenCalledOnce();
+        session.dispose();
+      },
+    );
+
+    it.each(["timeout", "cancel", "dispose"])(
+      "cleans up pending input after %s without sending or replaying",
+      async (outcome) => {
+        vi.useFakeTimers();
+        const { socket, session } = makeSession();
+        const term = (session as unknown as { term: Terminal }).term;
+        const onResult = vi.fn();
+        try {
+          socket.open();
+          const cancel = session.pasteCommand("printf hello\npwd", onResult);
+          if (outcome === "cancel") cancel();
+          if (outcome === "dispose") session.dispose();
+          await vi.advanceTimersByTimeAsync(4999);
+          expect(onResult).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          if (outcome === "timeout")
+            expect(onResult).toHaveBeenCalledExactlyOnceWith(
+              "The shell is not ready to safely paste this command. Nothing was sent.",
+            );
+          else expect(onResult).not.toHaveBeenCalled();
+          if (outcome !== "dispose") {
+            term.write("\x1b[?2004h");
+            await vi.advanceTimersByTimeAsync(20);
+          }
+          expect(inputFrames(socket)).toEqual([]);
+          expect(onResult).toHaveBeenCalledTimes(outcome === "timeout" ? 1 : 0);
+        } finally {
+          session.dispose();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(["echo \x1b[201~\npwd", "pwd\r", "echo \x7f", "echo \x85"])(
+      "rejects control characters in %j without sending",
+      (command) => {
+        const { socket, session } = makeSession();
+        const onResult = vi.fn();
+        socket.open();
+        session.pasteCommand(command, onResult)();
+        expect(onResult).toHaveBeenCalledExactlyOnceWith(
+          "This command contains terminal control characters.",
+        );
+        expect(inputFrames(socket)).toEqual([]);
+        session.dispose();
+      },
+    );
   });
 
   it("grabs keyboard focus on open when focusOnConnect is set", () => {
@@ -1188,6 +1426,22 @@ describe("TerminalSession", () => {
     session.setTheme(true);
     expect(socket).toBe(before);
     expect(socket.closed).toBe(false);
+    session.dispose();
+  });
+
+  it("draws in the colors it's given, and in the fixed colors without them", () => {
+    const { session } = makeSession();
+    const { term } = session as unknown as { term: Terminal };
+    expect(term.options.theme).toEqual(terminalTheme(false));
+    // The default palette's dark colors, which differ from the fixed ones.
+    const colors = terminalSurfaceColors(true);
+    session.setTheme(true, colors);
+    expect(term.options.theme).toMatchObject({
+      background: "#0e0b19",
+      selectionForeground: colors.selectionForeground,
+    });
+    session.setTheme(true);
+    expect(term.options.theme).toEqual(terminalTheme(true));
     session.dispose();
   });
 
