@@ -1066,10 +1066,10 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     made = await client.post(use, json={}, headers=_as(BOB))
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
-    # The owner's blank space from the setup, then the template use.
+    assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
+    # The owner's blank space from the setup, then the template use; the denied use adds none.
     created_events = [event for event in events if type(event).__name__ == "SpaceCreatedEvent"]
     assert [event.source for event in created_events] == ["blank", "template"]
-    assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
 
 
 async def test_template_routes_are_off_where_spaces_cant_be_shared(
@@ -1586,6 +1586,12 @@ async def test_rpc_and_action_progress_polls_log_only_their_failures(
         headers=_as(ALICE),
     )
     assert undeclared.status_code == 400, undeclared.text
+    unknown_revision = await client.post(
+        f"{base}/rpc",
+        json=_rpc(space, "changes", revision="0" * 32),
+        headers=_as(ALICE),
+    )
+    assert unknown_revision.status_code == 409, unknown_revision.text
     progress = await client.get(f"{base}/actions/progress", headers=_as(ALICE))
     assert progress.status_code == 200, progress.text
     too_many = await client.get(
@@ -1600,12 +1606,16 @@ async def test_rpc_and_action_progress_polls_log_only_their_failures(
     assert _starts(rows, "rpc") == []
     assert _starts(rows, "action_progress") == []
     rpc_ends = _ends(rows, "rpc")
-    assert [row["attributes"]["status"] for row in rpc_ends] == ["200", "400"]
+    assert [row["attributes"]["status"] for row in rpc_ends] == ["200", "400", "409"]
     assert rpc_ends[0]["attributes"]["space_rpc_method"] == "data.v1.list"
     assert rpc_ends[0]["attributes"]["space_rpc_scope"] == "shared"
     assert rpc_ends[0]["attributes"]["space_rpc_result"] == "ok"
     assert rpc_ends[1]["attributes"]["space_rpc_result"] == "error"
     assert rpc_ends[1]["attributes"]["space_error_code"] == "INVALID_ARGUMENT"
+    # A failed change poll is logged too: only successful ones are suppressed.
+    assert rpc_ends[2]["attributes"]["space_rpc_method"] == "data.v1.changes"
+    assert rpc_ends[2]["attributes"]["space_rpc_result"] == "error"
+    assert rpc_ends[2]["attributes"]["space_error_code"] == "CONFLICT"
     assert [row["attributes"]["status"] for row in _ends(rows, "action_progress")] == ["400"]
 
 
@@ -1682,16 +1692,12 @@ async def test_a_blank_space_is_told_apart_from_a_drafted_one(
     assert [event.source for event in events] == ["blank", "blank", "draft"]
 
 
-async def test_a_telemetry_failure_never_fails_the_request(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_an_emitter_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken_emitter(event: object) -> None:
         raise RuntimeError("telemetry is down")
 
     monkeypatch.setattr(spaces_routes, "_tel_emit", broken_emitter)
-    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
-
-    assert created.status_code == 201, created.text
+    spaces_routes._emit_space_event(lambda installation_id, anon: object())
 
 
 async def test_sharing_and_comment_routes_record_their_space(
@@ -1723,3 +1729,35 @@ async def test_sharing_and_comment_routes_record_their_space(
     assert created["attributes"]["space_id"] == space["id"]
     [updated] = _ends(rows, "update_comment")
     assert updated["attributes"]["space_comment_status"] == "addressed"
+
+
+@pytest.mark.parametrize(
+    ("header", "recorded"),
+    [
+        ("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"),
+        ("01234567-89ab-cdef-0123-456789abcdef", "0123456789abcdef0123456789abcdef"),
+        ("0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef"),
+        ("conv_abc", None),
+        ("x" * 40, None),
+        ("bad session", None),
+        ("", None),
+    ],
+)
+def test_only_a_uuid_source_header_becomes_the_audit_session(
+    header: str, recorded: str | None
+) -> None:
+    """The header names the session in the audit row only when it is a UUID."""
+    from starlette.requests import Request
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(ORCHESTRATION_SOURCE_HEADER.lower().encode(), header.encode())],
+        }
+    )
+    token = dl._audit_attrs_var.set({})
+    try:
+        spaces_routes._bind_agent_source_session(request)
+        assert dl.current_request_audit_attrs().get("session_id") == recorded
+    finally:
+        dl._audit_attrs_var.reset(token)

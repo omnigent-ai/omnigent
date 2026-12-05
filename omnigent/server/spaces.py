@@ -73,7 +73,7 @@ from omnigent.telemetry.events import (
     SpaceRevisionPublishedEvent as _TelSpaceRevisionPublishedEvent,
 )
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
-from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_RPC_BYTES = 64 * 1024
@@ -285,12 +285,12 @@ def _bind_agent_source_session(request: Request) -> None:
     raw = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
     if raw is None:
         return
+    # Only a UUID is recorded: the header is untrusted text in single-user mode.
     try:
-        session_id = normalize_uuid(raw.strip())
-    except (TypeError, ValueError):
+        session_id = uuid_to_bytes(raw.strip()).hex()
+    except InvalidUuidError:
         return
-    if session_id:
-        add_audit_attrs(session_id=session_id)
+    add_audit_attrs(session_id=session_id)
 
 
 def _limit(request: Request, default: int) -> int:
