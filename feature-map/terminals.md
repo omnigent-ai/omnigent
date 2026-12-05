@@ -225,9 +225,9 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
   tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
   opens beside them.
-- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes an
-  image, pastes a file with its name as text, pastes cells beside an image, and
-  drops a file on a real shell with
+- **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
+  file with its name as text, pastes cells beside an image, and drops a file on a
+  real shell with
   the flag on and off, and reads what the shell received. Unit tests cover the drop
   on the agent terminal not reaching the chat composer. A real OS drag isn't
   automated: with the flag on, drag a file from the file manager onto a shell and

@@ -8,18 +8,33 @@ export interface TerminalFilesNotice {
   description: string;
 }
 
+// A file URL in any letter case, and Windows drive-letter or UNC absolute paths.
+const FILE_URL = /^file:\/\//i;
+const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
 /** Whether one line of a file copy's text is `name`, or an absolute path or file URL to it. */
 function lineNamesFile(line: string, name: string): boolean {
   if (line === name) return true;
   let path = line;
-  if (path.startsWith("file://")) {
+  if (FILE_URL.test(path)) {
     try {
       path = decodeURIComponent(new URL(path).pathname);
     } catch {
       return false;
     }
   }
-  return path.startsWith("/") && path.slice(path.lastIndexOf("/") + 1) === name;
+  if (path.startsWith("/")) return path.slice(path.lastIndexOf("/") + 1) === name;
+  if (!WINDOWS_ABSOLUTE.test(path)) return false;
+  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1) === name;
+}
+
+/** Whether `text` is exactly the names, one per line, as written; names may hold spaces or newlines. */
+function textIsLiteralNames(text: string, names: readonly string[]): boolean {
+  if (names.length === 0) return false;
+  return ["\n", "\r\n"].some((separator) => {
+    const joined = names.join(separator);
+    return text === joined || text === `${joined}${separator}`;
+  });
 }
 
 /**
@@ -30,12 +45,14 @@ function lineNamesFile(line: string, name: string): boolean {
 export function terminalPastedFiles(data: DataTransfer | null | undefined): File[] {
   const files = clipboardFiles(data);
   if (files.length === 0) return [];
-  const lines = (data?.getData("text/plain") ?? "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const text = data?.getData("text/plain") ?? "";
   const names = files.map((file) => file.name).filter(Boolean);
-  const onlyNames = lines.every((line) => names.some((name) => lineNamesFile(line, name)));
+  // Literal names first: trimming or splitting would change a name with spaces or a newline.
+  if (text.trim() === "" || textIsLiteralNames(text, names)) return files;
+  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
+  const onlyNames = lines.every((line) =>
+    names.some((name) => lineNamesFile(line, name) || lineNamesFile(line.trim(), name)),
+  );
   return onlyNames ? files : [];
 }
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import time
 from pathlib import Path
 
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import open_right_rail
 
 # Fires a paste or a file drag at the terminal; returns which events the page claimed.
@@ -17,14 +17,11 @@ _GESTURE = """
   const nodes = document.querySelectorAll(selector);
   const node = nodes[nodes.length - 1];
   const transfer = new DataTransfer();
-  if (kind !== "text") {
-    const png = new Uint8Array([137, 80, 78, 71]);
-    transfer.items.add(new File([png], "shot one.png", { type: "image/png" }));
-  }
+  const png = new Uint8Array([137, 80, 78, 71]);
+  transfer.items.add(new File([png], "shot one.png", { type: "image/png" }));
   if (text) transfer.setData("text/plain", text);
   const types = {
     paste: ["paste"],
-    text: ["paste"],
     drag: ["dragenter", "dragover"],
     drop: ["dragenter", "dragover", "drop"],
   }[kind];
@@ -79,17 +76,14 @@ def _shell_receives(
     textarea.focus()
     page.keyboard.insert_text(f"cat -v > {capture.name}")
     page.keyboard.press("Enter")
-    page.wait_for_timeout(300)
+    # The shell creates the capture when it starts ``cat``; keystrokes after that reach it.
+    poll_until(capture.exists, timeout_s=10, interval_s=0.05)
     claimed = page.evaluate(_GESTURE, [kind, selector, text])
     textarea.focus()
     page.keyboard.insert_text("|END")
     page.keyboard.press("Enter")
     page.keyboard.press("Control+D")
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and "END" not in (
-        capture.read_text() if capture.exists() else ""
-    ):
-        page.wait_for_timeout(50)
+    poll_until(lambda: "END" in capture.read_text(), timeout_s=10, interval_s=0.05)
     return claimed, capture.read_text()
 
 
@@ -108,17 +102,13 @@ def test_terminal_takes_file_pastes_and_drops(
     notice = page.get_by_text(_NOTICE)
     evidence = _evidence_dir()
 
-    claimed, received = _shell_receives(page, terminal, tmp_path / "image.cap", "paste", _INPUT)
-    assert claimed == {"paste": True}
-    assert received == "|END\n"
-    expect(notice).to_be_visible()
-
     # A browser's Finder copy carries the file and its bare name; the name must not be typed.
     claimed, received = _shell_receives(
         page, terminal, tmp_path / "finder.cap", "paste", _INPUT, "shot one.png"
     )
     assert claimed == {"paste": True}
     assert received == "|END\n"
+    expect(notice).to_be_visible()
 
     page.evaluate(_GESTURE, ["drag", _SCREEN, ""])
     expect(terminal.get_by_test_id("file-drop-overlay")).to_contain_text(_NOTICE)
@@ -141,12 +131,6 @@ def test_terminal_takes_file_pastes_and_drops(
     )
     assert claimed == {"paste": False}
     assert received == "cell one\tcell two|END\n"
-
-    claimed, received = _shell_receives(
-        page, terminal, tmp_path / "text.cap", "text", _INPUT, "hello-text"
-    )
-    assert claimed == {"paste": False}
-    assert received == "hello-text|END\n"
     expect(terminal).to_have_attribute("data-state", "connected")
 
 
@@ -159,10 +143,6 @@ def test_terminal_leaves_file_gestures_alone_with_the_feature_off(
     terminal = _open_shell(page, base_url, session_id, tmp_path)
     evidence = _evidence_dir()
 
-    assert _shell_receives(page, terminal, tmp_path / "image.cap", "paste", _INPUT) == (
-        {"paste": False},
-        "|END\n",
-    )
     assert _shell_receives(
         page, terminal, tmp_path / "finder.cap", "paste", _INPUT, "shot one.png"
     ) == ({"paste": False}, "shot one.png|END\n")

@@ -500,7 +500,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.TERMINAL_FILE_UPLOAD,
-        description="Take files pasted or dropped on a terminal and add them to its input",
+        description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
     ),

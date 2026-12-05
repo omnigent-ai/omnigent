@@ -61,6 +61,9 @@ function clipboard(files: File[], text: string): DataTransfer {
 describe("terminalPastedFiles", () => {
   const shot = file("shot one.png");
   const notes = file("notes.txt");
+  const leading = file(" notes.txt");
+  const trailing = file("notes.txt ");
+  const twoLines = file("a\nb.txt");
 
   it.each([
     ["no text", [shot], ""],
@@ -69,6 +72,15 @@ describe("terminalPastedFiles", () => {
     ["each file's name on its own line", [shot, notes], "shot one.png\r\nnotes.txt\n"],
     ["an absolute path", [shot], "/home/example/Pictures/shot one.png"],
     ["a file URL", [shot], "file:///home/example/Pictures/shot%20one.png"],
+    ["a file URL in capitals", [shot], "FILE:///home/example/Pictures/shot%20one.png"],
+    ["a name with a leading space, as written", [leading], " notes.txt"],
+    ["a name with a trailing space, as written", [trailing], "notes.txt "],
+    ["a name holding a newline, as written", [twoLines], "a\nb.txt"],
+    ["a name holding a newline, with a line ending", [twoLines], "a\nb.txt\r\n"],
+    ["names with spaces and newlines, one per line", [leading, twoLines], " notes.txt\na\nb.txt"],
+    ["a path to a name with a trailing space", [trailing], "/home/example/notes.txt "],
+    ["a Windows drive path", [shot], "C:\\Users\\example\\shot one.png"],
+    ["a Windows share path", [shot], "\\\\server\\share\\shot one.png"],
   ])("claims files whose text is %s", (_case, files, text) => {
     expect(terminalPastedFiles(clipboard(files, text))).toEqual(files);
   });
@@ -82,6 +94,9 @@ describe("terminalPastedFiles", () => {
     ["another file's path", [shot], "/home/example/other.png"],
     ["a name plus other text", [shot], "shot one.png\nmore text"],
     ["a broken file URL", [shot], "file://%E0%A4%A"],
+    ["a name with spaces plus other text", [leading], " notes.txt is attached"],
+    ["half of a name that holds a newline", [twoLines], "a"],
+    ["a drive-relative Windows path", [shot], "C:shot one.png"],
   ])("leaves %s to the terminal", (_case, files, text) => {
     expect(terminalPastedFiles(clipboard(files, text))).toEqual([]);
   });
