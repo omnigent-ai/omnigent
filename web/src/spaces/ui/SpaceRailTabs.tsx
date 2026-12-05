@@ -210,8 +210,11 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     const abandoned = unfinished.current;
     unfinished.current = null;
     if (abandoned && !abandoned.maybeDelivered) {
-      failBuildSpace(abandoned.space.id);
-      void deleteSpace(abandoned.space.id).catch(() => undefined);
+      // The build has failed once its draft is gone, not when its deletion is merely asked for.
+      void deleteSpace(abandoned.space.id).then(
+        () => failBuildSpace(abandoned.space.id),
+        () => undefined,
+      );
     }
   };
   const build = async (description: string) => {

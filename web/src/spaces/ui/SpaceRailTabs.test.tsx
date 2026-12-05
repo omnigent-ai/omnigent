@@ -1019,6 +1019,54 @@ describe("New space tab", () => {
   });
 
   it.each([
+    ["is deleted", () => vi.mocked(deleteSpace).mockResolvedValue(undefined), true],
+    [
+      "fails to delete",
+      () => vi.mocked(deleteSpace).mockRejectedValue(new Error("Delete failed")),
+      false,
+    ],
+  ])(
+    "reports its build failed only once its draft %s when the build is cancelled",
+    async (_label, setDelete, failed) => {
+      const events: OmnigentAnalyticsEvent[] = [];
+      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+      try {
+        const created = spaceFixture({
+          id: "3",
+          name: "Incident tracker",
+          published_revision: null,
+        });
+        vi.mocked(createSpace).mockResolvedValue(created);
+        setDelete();
+        vi.mocked(linkSpaceToSession).mockRejectedValueOnce(new Error("Link failed"));
+        renderWithSpaces(<Rail conversationId="conv_1" />);
+        fireEvent.click(await screen.findByRole("button", { name: "Space" }));
+        const content = await screen.findByRole("region", { name: "content" });
+        fireEvent.change(within(content).getByRole("textbox", { name: "Describe the space" }), {
+          target: { value: "An incident tracker for my team" },
+        });
+        fireEvent.click(within(content).getByRole("button", { name: "Build" }));
+        expect(await within(content).findByText("Link failed")).toBeVisible();
+        fireEvent.click(within(content).getByRole("button", { name: "Cancel" }));
+        await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
+        await act(async () => {});
+
+        const buildEnds = events.filter(
+          (event) =>
+            event.type === "interaction_phase" &&
+            event.interactionKind === "build_space" &&
+            event.phase === "complete",
+        );
+        expect(
+          buildEnds.map((event) => event.type === "interaction_phase" && event.status),
+        ).toEqual(failed ? ["failure"] : []);
+      } finally {
+        setOmnigentHostConfig({});
+      }
+    },
+  );
+
+  it.each([
     ["Cancel", "cancel"],
     ["a build with a changed description", "rebuild"],
   ])(
