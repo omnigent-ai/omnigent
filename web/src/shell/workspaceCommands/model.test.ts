@@ -337,6 +337,23 @@ describe("workspace history commands", () => {
 });
 
 describe("workspaceTabActionCommands", () => {
+  it("names every action in sentence case, in the menu and in ⌘K", () => {
+    const commands = workspaceTabActionCommands({
+      canReopen: true,
+      selectedIndex: 0,
+      tabCount: 2,
+      groupCloseCounts: {
+        "close-merged-pull-requests": 1,
+        "close-pull-request-tabs": 1,
+        "close-file-tabs": 1,
+        "close-page-tabs": 1,
+      },
+    });
+    for (const label of commands.flatMap((command) => [command.label, command.menuLabel])) {
+      expect(label.slice(1)).toBe(label.slice(1).toLowerCase());
+    }
+  });
+
   it("keeps New tab and Reopen available with the sidebar closed and says why the others wait", () => {
     const commands = workspaceTabActionCommands({
       canReopen: true,
@@ -379,7 +396,7 @@ describe("workspaceTabActionCommands", () => {
       unavailableBecause(LAST_TAB_REASON),
       AVAILABLE,
       AVAILABLE,
-      // Open as Pane
+      // Open as pane
       AVAILABLE,
     ]);
   });
@@ -395,7 +412,7 @@ describe("workspaceTabActionCommands", () => {
         }),
         "open-as-pane",
       );
-    expect(openAsPane({}).menuLabel).toBe("Open as Pane");
+    expect(openAsPane({}).menuLabel).toBe("Open as pane");
     expect(openAsPane({}).availability).toEqual(AVAILABLE);
     expect(openAsPane({ sidebarOpen: false }).availability).toEqual(AVAILABLE);
     expect(openAsPane({ selectedPaneRefusal: "No room for another pane." }).availability).toEqual(

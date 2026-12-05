@@ -263,7 +263,7 @@ export function SplitPanesLayout({
   };
   const paneDrag = usePaneMoveDrag({
     panesRef,
-    // Where ⌘K's Move Pane… is offered too: not while a pane is maximized.
+    // Where ⌘K's Move pane… is offered too: not while a pane is maximized.
     layout: movable ? paneMoveLayout(split?.layout, zoomed) : null,
     destinations: (key) =>
       split

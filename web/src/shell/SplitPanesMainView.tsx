@@ -407,7 +407,7 @@ function MainSplitPanes({
         ...(title?.tooltip ? { tooltip: title.tooltip } : {}),
         focus: () => focusAppPane(conversationId, appTabId),
       });
-      // Close closes the tab, as the sidebar's would; Move to Sidebar keeps it.
+      // Close closes the tab, as the sidebar's would; Move to sidebar keeps it.
       const tabActions = appPaneTabActions(conversationId);
       return {
         ...row,
@@ -643,7 +643,7 @@ function useReconcileMainSplit(
   ]);
 }
 
-/** ⌘K's Move Pane to Sidebar, for the split's focused workspace tab or shell. */
+/** ⌘K's Move pane to sidebar, for the split's focused workspace tab or shell. */
 function useMoveToSidebarCommand(
   conversationId: string,
   split: TerminalSplitState | undefined,
@@ -674,7 +674,7 @@ function useMoveToSidebarCommand(
       return [
         {
           id: `pane-to-sidebar:${conversationId}:${moved}`,
-          label: "Move Pane to Sidebar",
+          label: "Move pane to sidebar",
           icon: PanelRightIcon,
           keywords: ["pane", "sidebar", "tab", "shell", "move", "dock", "workspace"],
           // The sidebar's tab takes the keyboard once the palette has closed.

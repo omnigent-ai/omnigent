@@ -1,7 +1,7 @@
 """E2E: a workspace sidebar tab shown as a pane beside the chat, behind ``workspace_sidebar_v2``.
 
 In the panes view, a shell opened in a sidebar tab can leave the sidebar for a pane of the
-session's split: from Open as Pane in its tab menu, or by dragging its tab out of the strip
+session's split: from Open as pane in its tab menu, or by dragging its tab out of the strip
 onto the panes, which previews the spot it takes. The tab then leaves the strip. The session,
 flag and page setup are the panes view's own (``test_panes_view.py``). The previews here are
 checked only to sit over the pane or chat they split; their exact areas, and the other tab
@@ -78,7 +78,7 @@ def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
 def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """A sidebar shell's tab menu offers Open as Pane, which opens the same shell beside the
+    """A sidebar shell's tab menu offers Open as pane, which opens the same shell beside the
     agent's terminal and takes its tab out of the strip, without dragging."""
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
@@ -90,7 +90,7 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     shell_id = _sidebar_shell_id(sidebar)
 
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as Pane").click()
+    page.get_by_role("menuitem", name="Open as pane").click()
 
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(shell_pane).to_have_count(1, timeout=30_000)
@@ -269,7 +269,7 @@ def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maxi
     sidebar.get_by_role("option", name=re.compile(r"^Browser", re.IGNORECASE)).click()
     tab = sidebar.get_by_role("tab", selected=True)
     tab.click(button="right")
-    page.get_by_role("menuitem", name="Open as Pane").click()
+    page.get_by_role("menuitem", name="Open as pane").click()
 
     browser_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(browser_pane).to_have_count(1, timeout=30_000)
