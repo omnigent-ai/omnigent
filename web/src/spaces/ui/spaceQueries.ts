@@ -17,6 +17,7 @@ import {
   getSessionSpaceChoices,
   getSessionSpaces,
   getSpace,
+  getSpaceContent,
   getSpaceShelf,
   linkSpaceToSession,
   listSharedSpaces,
@@ -47,6 +48,31 @@ export function sessionSpacesKey(sessionId: string) {
 // Its own prefix: the session's shown list is updated in place by prefix, which this list isn't.
 export function sessionSpaceChoicesKey(sessionId: string) {
   return [...SPACES_KEY, "choices", sessionId] as const;
+}
+
+// A space's frame is recreated when the viewer leaves and returns, so its published content
+// stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
+const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;
+
+export function permissionsKey({ permissions }: Space): string {
+  return [permissions.read, permissions.write_data, permissions.publish, permissions.manage]
+    .map(Number)
+    .join("");
+}
+
+// The content's capabilities are the viewer's, so access that changes loads it again.
+export function spaceContentKey(space: Space, revision: string) {
+  return [...SPACES_KEY, "content", space.id, revision, permissionsKey(space)] as const;
+}
+
+/** A space revision's published content, as its page loads it. */
+export function spaceContentQuery(space: Space, revision: string) {
+  return {
+    queryKey: spaceContentKey(space, revision),
+    queryFn: ({ signal }: { signal: AbortSignal }) => getSpaceContent(space.id, signal),
+    staleTime: Infinity,
+    gcTime: SPACE_CONTENT_GC_TIME_MS,
+  };
 }
 
 // An agent can add a space to its session while the side panel is open.
