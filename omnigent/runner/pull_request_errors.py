@@ -42,6 +42,12 @@ class SignedOutAccountError(PullRequestError):
     reason = "account_signed_out"
 
 
+class UnresolvedWorkspaceHostError(PullRequestError):
+    """The workspace has a chosen account, but its GitHub host couldn't be resolved."""
+
+    reason = "workspace_host_unresolved"
+
+
 class PullRequestChangedError(PullRequestError):
     """The pull request's head moved since the user saw it; nothing was written."""
 

@@ -30,7 +30,7 @@ from omnigent.runner.git_providers import (
     with_offered_capabilities,
 )
 from omnigent.runner.pr_resource import ProviderResolution
-from omnigent.runner.pull_request_errors import PullRequestError, SignedOutAccountError
+from omnigent.runner.pull_request_errors import PullRequestError, UnresolvedWorkspaceHostError
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 from tests.budgets import budget
 from tests.runner.git_provider_fixtures import register_provider
@@ -544,11 +544,19 @@ def test_reads_and_preferences_for_an_ssh_alias_origin_reach_github(
     assert ("repo", "set-default", "--", "upstream") in calls
 
 
+SshAnswer = tuple[int | None, str, str]
+
+
 def _alias_workspace_with_two_accounts(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, *, ssh_hostname: str
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ssh_hostname: str = "github.com",
+    ssh_answer: SshAnswer | None = None,
 ) -> list[tuple[tuple[str, ...], str | None]]:
     """An alias origin; gh signed in as `work` (saved for the workspace) and `personal`; ssh
-    connecting the alias to ``ssh_hostname``. Returns each gh call with its token."""
+    connecting the alias to ``ssh_hostname``, or answering ``ssh_answer`` (``None`` for a
+    timeout). Returns each gh call with its token."""
     _git(repo, "remote", "add", "origin", ALIAS_ORIGIN)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(repo / ".config"))
     monkeypatch.delenv("IS_SANDBOX", raising=False)
@@ -588,6 +596,8 @@ def _alias_workspace_with_two_accounts(
         # ssh's own resolution of the alias, as `ssh -G` prints it.
         if argv[:2] == ["ssh", "-G"]:
             assert argv[2:] == ["--", "github.com-work"]
+            if ssh_answer is not None:
+                return ssh_answer
             return 0, f"user git\nhostname {ssh_hostname}\nport 22\n", ""
         return real_run(argv, **kwargs)  # type: ignore[arg-type]
 
@@ -620,11 +630,66 @@ def test_an_ssh_alias_to_a_host_not_set_up_for_github_never_falls_back_to_github
 ) -> None:
     calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="git.example.net")
 
-    with pytest.raises(SignedOutAccountError):
+    with pytest.raises(UnresolvedWorkspaceHostError, match="Couldn't tell which GitHub host"):
         pr_resource.pr_changed_files(str(repo))
     with pytest.raises(PullRequestError, match="which GitHub host"):
         pr_resource.set_pr_preference(str(repo), account="personal")
     assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
+
+
+@pytest.mark.parametrize(
+    "ssh_answer",
+    [(255, "", "Bad configuration option"), (None, "", ""), (0, "user git\nport 22\n", "")],
+    ids=["fails", "times-out", "names-no-hostname"],
+)
+def test_an_ssh_alias_ssh_can_t_resolve_refuses_reads_with_no_token_lookup(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, ssh_answer: SshAnswer
+) -> None:
+    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_answer=ssh_answer)
+
+    with pytest.raises(UnresolvedWorkspaceHostError):
+        pr_resource.pr_diff(str(repo))
+    assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
+    assert not [argv for argv, _token in calls if argv[:2] == ("auth", "token")]
+
+
+def test_an_unresolved_workspace_host_is_reported_without_a_signed_out_recovery(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It says why instead of offering accounts, since no host could be checked for them."""
+    _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="git.example.net")
+
+    report = github_resource._workspace_github_info(str(repo))
+    info = pr_resource.pr_info(str(repo))
+
+    assert report["warnings"] == [github_resource._UNRESOLVED_WORKSPACE_HOST]
+    assert (report["pr"], report["authenticated"]) == (None, False)
+    for fields in (report, info):
+        assert "selected_account_signed_in" not in fields
+        assert not fields.get("selected_account")
+        assert not fields.get("accounts")
+    # The alias isn't a GitHub host, so the panel names it as an unsupported remote.
+    assert (info["reason"], info["remote_host"], info["auth"]) == (
+        "unsupported_remote",
+        "github.com-work",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["-oProxyCommand=touch /tmp/owned", "-G", "a=b", "host%h", "host name", "", "a" * 254],
+)
+def test_an_alias_that_could_read_as_an_ssh_option_never_reaches_ssh(
+    alias: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[list[str]] = []
+    monkeypatch.setattr(
+        github_resource, "_run", lambda argv, **_kwargs: ran.append(argv) or (0, "", "")
+    )
+
+    assert github_resource._ssh_alias_host(alias) is None
+    assert ran == []
 
 
 @pytest.mark.parametrize("url", ["ssh://git@github.com:22/o/r.git", "https://github.com:443/o/r"])

@@ -94,6 +94,7 @@ from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
     PullRequestError,
     SignedOutAccountError,
+    UnresolvedWorkspaceHostError,
 )
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
@@ -504,6 +505,10 @@ _SIGN_IN_UNREADABLE_FOR_CHOICE = (
 _UNKNOWN_WORKSPACE_HOST = (
     "Couldn't tell which GitHub host this workspace's repository is on, so no account was chosen."
 )
+_UNRESOLVED_WORKSPACE_HOST = (
+    "Couldn't tell which GitHub host this workspace's repository is on, so nothing ran as its "
+    "chosen account. Check the workspace's remote, and its host alias in your ssh config."
+)
 _ACCOUNT_LOOKUP_TIMED_OUT = (
     "The host's GitHub sign-in didn't answer in time. Nothing was sent; try again."
 )
@@ -536,15 +541,23 @@ class ChosenAccount:
     :ivar login: The login saved for the scope, or ``None`` for gh's active account.
     :ivar token: The saved login's token, or ``None`` with no login, in a sandbox, or when
         gh has no token for it on the host.
+    :ivar host_known: False when the scope's GitHub host couldn't be resolved, so the
+        login's token was never looked up.
     """
 
     login: str | None
     token: str | None = field(default=None, repr=False)
+    host_known: bool = True
 
     @property
     def signed_out(self) -> bool:
         """A login is saved, but gh can't run as it on the host."""
-        return self.login is not None and self.token is None
+        return self.login is not None and self.token is None and self.host_known
+
+    @property
+    def host_unresolved(self) -> bool:
+        """A login is saved, but which host it's for couldn't be resolved."""
+        return self.login is not None and not self.host_known
 
 
 def _repository_scope(reference: PullRequestRef) -> AccountScope:
@@ -589,7 +602,11 @@ _SSH_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 def _ssh_alias_host(alias: str) -> str | None:
     """The host ssh connects to for ``alias``, by ``ssh -G``, as gh resolves remotes.
 
-    ``None`` unless it's a GitHub host set up here; never a guess such as github.com.
+    ``None`` unless it's a GitHub host set up here; never a guess such as github.com, and
+    ``None`` when ssh fails or takes over 3 seconds. ``ssh -G`` connects to nothing and runs
+    no ProxyCommand, LocalCommand or KnownHostsCommand, but it does run ``Match exec``
+    commands from the user's ssh config and may look the alias up in DNS. The alias pattern
+    and ``--`` keep it from reading as an option or a ``%`` token.
     """
     if not _SSH_ALIAS.fullmatch(alias):
         return None
@@ -622,15 +639,19 @@ def _chosen_account(root: str, scope: AccountScope) -> ChosenAccount:
     if not login:
         return ChosenAccount(login=None)
     host = scope.account_host()
-    return ChosenAccount(login=login, token=_gh_auth_token(root, login, host) if host else None)
+    if not host:
+        return ChosenAccount(login=login, host_known=False)
+    return ChosenAccount(login=login, token=_gh_auth_token(root, login, host))
 
 
 def _token_or_refuse(chosen: ChosenAccount) -> str | None:
     """``chosen``'s token, ``None`` for gh's active account; refuses a signed-out choice.
 
-    :raises PullRequestError: When the lookup timed out, or the chosen login is signed out;
-        a call never runs as another account instead.
+    :raises PullRequestError: When the lookup timed out, the chosen login's host couldn't be
+        resolved, or the login is signed out; a call never runs as another account instead.
     """
+    if chosen.host_unresolved:
+        raise UnresolvedWorkspaceHostError(_UNRESOLVED_WORKSPACE_HOST)
     if chosen.signed_out:
         if _gh_timed_out.get():
             raise PullRequestError(_ACCOUNT_LOOKUP_TIMED_OUT)
@@ -1441,6 +1462,10 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     workspace_scope = _workspace_scope(root)
     try:
         token = _account_token_for(root)
+    except UnresolvedWorkspaceHostError as error:
+        # No host to list accounts for, so there's nothing to recover with; say why instead.
+        payload.update(authenticated=False, warnings=[str(error)])
+        return payload
     except SignedOutAccountError:
         # Nothing reads as another account; the payload keeps the accounts to choose from.
         assert workspace_scope is not None
@@ -1776,7 +1801,7 @@ def _adopt_workspace_account(root: str, reference: PullRequestRef) -> None:
     if workspace_scope is None or _saved_login(_repository_scope(reference)):
         return
     chosen = _chosen_account(root, workspace_scope)
-    if chosen.login is None or chosen.signed_out:
+    if chosen.login is None or chosen.token is None:
         return
     with suppress(PullRequestError):
         _set_preference(root, reference, account=chosen.login, remote=None)
