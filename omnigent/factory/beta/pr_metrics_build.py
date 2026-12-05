@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import time
@@ -67,7 +68,7 @@ class BuildState(BaseModel):
     served_at_start: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     phase: _Phase = "sessions"
     session_after: str | None = None
-    pr_index: int = Field(default=0, ge=0)
+    pr_after: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     ticket_after: str | None = None
     ticket: dict[str, Any] | None = None
     event_after: str | None = None
@@ -336,26 +337,41 @@ class Builder:
             if consumed >= BATCH:
                 flush()
                 return
-            if self.state.pr_index == 0:
+            if self.state.pr_after is None:
                 self.state.sessions_read += 1
                 if self.state.sessions_read > metrics.SOURCE_MAX:
                     raise BetaCapError("PR source sessions per refresh", metrics.SOURCE_MAX)
             source = sources.get(session_id)
-            entries = source.entries if source is not None else []
-            while self.state.pr_index < len(entries):
+            # Display order changes when reports update recency or unlink PRs.
+            # Resume and replay by the stored membership's stable URL identity.
+            entries = (
+                sorted(
+                    (
+                        (
+                            hashlib.sha256(pr.url.encode(errors="surrogatepass")).hexdigest()[:32],
+                            pr,
+                        )
+                        for pr in source.entries
+                    ),
+                    key=lambda item: item[0],
+                )
+                if source is not None
+                else []
+            )
+            for identity, pr in entries:
+                if self.state.pr_after is not None and identity <= self.state.pr_after:
+                    continue
                 if consumed >= BATCH:
                     flush()
                     return
-                index = self.state.pr_index
-                self.state.pr_index += 1
+                self.state.pr_after = identity
                 consumed += 1
-                pr = entries[index]
                 if pr.state != "MERGED":
                     continue
                 url = self.url(pr.url)
                 if url is None:
                     continue
-                position = f"{session_id}:{index:08d}"
+                position = f"{session_id}:{identity}"
                 key, row = self.row(url, "s:" + position)
                 if row["applied_through"].get("sessions", "") >= position:
                     continue
@@ -365,7 +381,7 @@ class Builder:
                     row["item"]["session_id"] = session_id
                 row["applied_through"]["sessions"] = position
                 pending[key] = row
-            self.state.session_after, self.state.pr_index = session_id, 0
+            self.state.session_after, self.state.pr_after = session_id, None
         flush()
         if len(ids) < page_size:
             self.state.phase = "tickets"
