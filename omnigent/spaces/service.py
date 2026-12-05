@@ -72,12 +72,12 @@ from omnigent.spaces.documents import (
     CapacityExceeded,
     Conflict,
     CorruptData,
-    CreateOutcome,
     Document,
     ImmutableDocumentStore,
     InvalidInput,
     NotFound,
     StoreLimits,
+    WriteOutcome,
 )
 from omnigent.spaces.progress import (
     OPEN_STATUSES,
@@ -2075,11 +2075,13 @@ class SpaceService:
             "collection_defaults": {name: len(records) for name, records in defaults.items()},
         }
 
-    def publish(self, app_id: str, body: dict) -> dict:
+    def publish(self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None) -> dict:
+        """Publish a revision. With *outcome*, its ``created`` says whether this call published
+        it; a replay of an earlier identical publish does not."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         with self._lifecycle(space):
-            return self._publish(space, permissions, body)
+            return self._publish(space, permissions, body, outcome=outcome)
 
     def _promote_draft(self, space: Space, revision: dict) -> None:
         """Copy the viewer's draft into ``code/revisions/``, where those who use the space,
@@ -2096,7 +2098,9 @@ class SpaceService:
         with contextlib.suppress(Conflict):  # A retry of this publish copied it first.
             files.create_json(f"code/revisions/{name}", draft)
 
-    def _publish(self, space: Space, permissions: Any, body: dict) -> dict:
+    def _publish(
+        self, space: Space, permissions: Any, body: dict, outcome: WriteOutcome | None = None
+    ) -> dict:
         revision = self._frontend(space, body.get("revision_id"))
         expected = body.get("if_version")
         if expected is not None and (not isinstance(expected, str) or len(expected) > 2048):
@@ -2165,7 +2169,14 @@ class SpaceService:
             self._promote_draft(space, revision)
         if expected is None:
             try:
-                store.create("publication", "current", value, operation_id, self.viewer.user_id)
+                store.create(
+                    "publication",
+                    "current",
+                    value,
+                    operation_id,
+                    self.viewer.user_id,
+                    outcome=outcome,
+                )
             except Conflict as exc:
                 if exc.reason != "already_exists":
                     raise
@@ -2177,7 +2188,13 @@ class SpaceService:
                 ) from exc
         else:
             store.replace(
-                "publication", "current", value, expected, operation_id, self.viewer.user_id
+                "publication",
+                "current",
+                value,
+                expected,
+                operation_id,
+                self.viewer.user_id,
+                outcome=outcome,
             )
         return self._app(space, permissions)
 
@@ -2501,7 +2518,7 @@ class SpaceService:
         }
 
     def request_action(
-        self, app_id: str, body: dict, *, outcome: CreateOutcome | None = None
+        self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None
     ) -> dict:
         """Request an action. With *outcome*, its ``created`` says whether this call made
         the action; a retry or a join does not."""

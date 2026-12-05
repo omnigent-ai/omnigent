@@ -260,8 +260,11 @@ DEFAULT_LIMITS: Final = StoreLimits()
 
 
 @dataclass
-class CreateOutcome:
-    """Set by :meth:`ImmutableDocumentStore.create` when that call wrote the document."""
+class WriteOutcome:
+    """Set by a document write (``create`` or ``replace``) that wrote its revision.
+
+    A replay of an earlier identical request leaves it unset.
+    """
 
     created: bool = False
 
@@ -701,7 +704,7 @@ class ImmutableDocumentStore:
         operation_id: str,
         actor: str,
         *,
-        outcome: CreateOutcome | None = None,
+        outcome: WriteOutcome | None = None,
     ) -> Document:
         """Create a document, or answer an identical earlier create.
 
@@ -777,6 +780,8 @@ class ImmutableDocumentStore:
         if_version: str,
         operation_id: str,
         actor: str,
+        *,
+        outcome: WriteOutcome | None = None,
     ) -> Document:
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -792,7 +797,9 @@ class ImmutableDocumentStore:
             has_value=True,
         )
         return _expect_document(
-            self._mutate_existing(ref, _REPLACE, clean, if_version, operation_id, actor, digest)
+            self._mutate_existing(
+                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome
+            )
         )
 
     def delete(
@@ -929,6 +936,7 @@ class ImmutableDocumentStore:
         operation_id: str,
         actor: str,
         digest: str,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
@@ -947,7 +955,7 @@ class ImmutableDocumentStore:
                 reason="version_mismatch",
                 current_version=current,
             )
-        return self._append(ref, head, kind, value, operation_id, actor, digest)
+        return self._append(ref, head, kind, value, operation_id, actor, digest, outcome=outcome)
 
     def _append(
         self,
@@ -960,7 +968,7 @@ class ImmutableDocumentStore:
         digest: str,
         *,
         claim: str | None = None,
-        outcome: CreateOutcome | None = None,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         """Write the revision after *head* (the first one when ``None``).
 
@@ -988,7 +996,7 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
         claim: str | None,
-        outcome: CreateOutcome | None = None,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         now = self._now()
         if head is None:

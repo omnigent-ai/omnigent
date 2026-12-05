@@ -841,8 +841,7 @@ _DEBBY_AGENT_NAME = "debby"
 _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
-# Space RPC calls (reads and writes) and action progress polls. Their ``start`` row is
-# skipped, so a call that never finishes leaves only its end row; failures still log.
+# Start rows are skipped for Space RPC calls and action progress polls; failures still log.
 _POLLED_ROUTE_TEMPLATES = frozenset(
     {"/v1/spaces/{app_id}/rpc", "/v1/spaces/{app_id}/actions/progress"}
 )

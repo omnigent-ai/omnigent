@@ -47,7 +47,7 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
-from omnigent.spaces.documents import CreateOutcome
+from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
@@ -658,14 +658,17 @@ def create_spaces_router(
     async def publish(app_id: str, request: Request) -> Response:
         """Publish ``{"revision_id", "if_version"}``; answers the space."""
         body = await _body(request)
-        result = await run(request, lambda service: service.publish(app_id, body))
-        kind = "first" if body.get("if_version") is None else "republish"
-        note(space_publish_kind=kind)
-        _emit_space_event(
-            lambda installation_id, anon: _TelSpaceRevisionPublishedEvent(
-                installation_id=installation_id, anon_user_id=anon, kind=kind
+        outcome = WriteOutcome()
+        result = await run(request, lambda service: service.publish(app_id, body, outcome=outcome))
+        # A replay of an earlier identical publish publishes nothing new.
+        if outcome.created:
+            kind = "first" if body.get("if_version") is None else "republish"
+            note(space_publish_kind=kind)
+            _emit_space_event(
+                lambda installation_id, anon: _TelSpaceRevisionPublishedEvent(
+                    installation_id=installation_id, anon_user_id=anon, kind=kind
+                )
             )
-        )
         return _json(result)
 
     @router.get(
@@ -764,7 +767,7 @@ def create_spaces_router(
         """Queue ``{"action", "params", "operation_id"}``; 201, or 200 when it joined an
         open request for the same action (``"merged": true``)."""
         body = await _body(request, MAX_RPC_BYTES)
-        outcome = CreateOutcome()
+        outcome = WriteOutcome()
         result = await run(
             request, lambda service: service.request_action(app_id, body, outcome=outcome)
         )

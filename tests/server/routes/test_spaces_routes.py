@@ -41,6 +41,7 @@ from omnigent.stores.space_store.local import LocalSpaceStore
 from omnigent.telemetry.anon import anon_user_id
 from omnigent.telemetry.installation_id import get_installation_id
 from omnigent.util.uuid import normalize_uuid
+from tests._helpers.polling import poll_until_async
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -1279,13 +1280,8 @@ class _AuditRows:
         The middleware writes an end row after the response is sent, so a read straight
         after the request can miss it.
         """
-        rows = self.collected()
-        for _ in range(300):
-            if len(_ends(rows, operation)) >= ends:
-                break
-            await asyncio.sleep(0.01)
-            rows = self.collected()
-        return rows
+        await poll_until_async(lambda: len(_ends(self.collected(), operation)) >= ends)
+        return self.collected()
 
 
 @pytest.fixture()
@@ -1514,6 +1510,14 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     # A retry of the same request is not a new action.
     retried = await client.post(f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE))
     assert retried.status_code == 201, retried.text
+    # Another request for the same open action joins it: merged, and not counted.
+    joined = await client.post(
+        f"/v1/spaces/{space['id']}/actions",
+        json={**body, "operation_id": "action-2"},
+        headers=_as(ALICE),
+    )
+    assert joined.status_code == 200, joined.text
+    assert joined.json()["merged"] is True
     updated = await client.patch(
         f"/v1/spaces/{space['id']}/actions/{action['id']}",
         json={"if_version": action["version"], "operation_id": "update-1", "state": "running"},
@@ -1522,11 +1526,13 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     assert updated.status_code == 200, updated.text
 
     rows = await audit.settled("update_action")
-    first, second = _ends(rows, "request_action")
+    first, second, join = _ends(rows, "request_action")
     assert first["attributes"]["space_action_created"] == "true"
     assert first["attributes"]["space_action_id"] == action["id"]
     assert first["attributes"]["space_merged"] == "false"
     assert second["attributes"]["space_action_created"] == "false"
+    assert join["attributes"]["space_merged"] == "true"
+    assert join["attributes"]["space_action_created"] == "false"
     [update] = _ends(rows, "update_action")
     assert update["attributes"]["space_action_prior_state"] == "queued"
     assert update["attributes"]["space_action_state"] == "running"
@@ -1534,6 +1540,32 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
 
     requested_events = [e for e in events if type(e).__name__ == "SpaceActionRequestedEvent"]
     assert [event.caller for event in requested_events] == ["viewer"]
+
+
+async def test_an_agent_requested_action_is_attributed_to_the_agent(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    events: list[object],
+) -> None:
+    space = await _published(client, actions=[_ACTION])
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    requested = await client.post(
+        f"/v1/spaces/{space['id']}/actions",
+        json={"action": "run_card", "params": {"cardId": "card-2"}, "operation_id": "agent-1"},
+        headers=agent,
+    )
+    assert requested.status_code == 201, requested.text
+
+    [row] = _ends(await audit.settled("request_action"), "request_action")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["attributes"]["space_action_created"] == "true"
+    requested_events = [e for e in events if type(e).__name__ == "SpaceActionRequestedEvent"]
+    assert [event.caller for event in requested_events] == ["agent"]
 
 
 async def test_rpc_and_action_progress_polls_log_only_their_failures(
@@ -1588,24 +1620,45 @@ async def test_space_events_are_anonymous_and_use_enum_values(
         json={"html": "<main>Board</main>", "sdk_version": 1, "capabilities": []},
         headers=_as(ALICE),
     )
-    await client.post(
-        f"/v1/spaces/{space['id']}/publish",
-        json={"revision_id": revision.json()["id"], "if_version": None},
+    publish_url = f"/v1/spaces/{space['id']}/publish"
+    first_body = {"revision_id": revision.json()["id"], "if_version": None}
+    first = await client.post(publish_url, json=first_body, headers=_as(ALICE))
+    assert first.status_code == 200, first.text
+    # Replaying the same publish answers the same version and publishes nothing new.
+    replayed = await client.post(publish_url, json=first_body, headers=_as(ALICE))
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["version"] == first.json()["version"]
+
+    second_revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Again</main>", "sdk_version": 1, "capabilities": []},
         headers=_as(ALICE),
     )
+    republish_body = {
+        "revision_id": second_revision.json()["id"],
+        "if_version": first.json()["version"],
+    }
+    republished = await client.post(publish_url, json=republish_body, headers=_as(ALICE))
+    assert republished.status_code == 200, republished.text
+    republish_replayed = await client.post(publish_url, json=republish_body, headers=_as(ALICE))
+    assert republish_replayed.status_code == 200, republish_replayed.text
+    assert republish_replayed.json()["version"] == republished.json()["version"]
+
     await client.post(f"/v1/spaces/{space['id']}/copy", json={"name": "Copy"}, headers=_as(ALICE))
 
     expected_user = anon_user_id(ALICE, get_installation_id())
     assert [type(event).__name__ for event in events] == [
         "SpaceCreatedEvent",
         "SpaceRevisionPublishedEvent",
+        "SpaceRevisionPublishedEvent",
         "SpaceCreatedEvent",
     ]
-    draft_created, first_publish, copied = events
+    draft_created, first_publish, republish, copied = events
     assert draft_created.source == "draft"
     assert draft_created.anon_user_id == expected_user
     assert first_publish.kind == "first"
     assert first_publish.anon_user_id == expected_user
+    assert republish.kind == "republish"
     assert copied.source == "copy"
 
 

@@ -15,7 +15,7 @@ from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
-from omnigent.spaces.documents import CreateOutcome, StoreLimits
+from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     CapacityExceeded,
@@ -4778,7 +4778,7 @@ def test_only_the_request_that_creates_an_action_reports_it(
     service = spaces.service()
     app = publish_actions_board(service)
     request = {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "req-race"}
-    creator, replayer = CreateOutcome(), CreateOutcome()
+    creator, replayer = WriteOutcome(), WriteOutcome()
 
     first = service.request_action(app["id"], request, outcome=creator)
     monkeypatch.setattr(
