@@ -142,11 +142,14 @@ def test_gh_keeps_a_callers_timeout_and_starts_nothing_past_its_deadline(
 
 def test_a_gh_invocation_never_shows_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    # The environment it copies is synthetic, so a failure can't print real credentials.
+    monkeypatch.setattr(os, "environ", dict(SYNTHETIC_ENVIRONMENT))
     invocation = github_resource._gh_invocation(["api", "user"], token="gho_secret", host=None)
 
     assert invocation.env is not None and invocation.env["GH_TOKEN"] == "gho_secret"
-    assert "gho_secret" not in repr(invocation)
-    assert "api" in repr(invocation)
+    shown = repr(invocation)
+    assert [value for value in invocation.env.values() if value in shown] == []
+    assert "api" in shown
 
 
 def test_concurrent_steps_keep_their_own_target_host(
