@@ -190,22 +190,66 @@ export async function fetchLastAssistantText(
  * :returns: The full assistant text, or ``undefined``.
  */
 export async function fetchLastAssistantMessage(sessionId: string): Promise<string | undefined> {
+  const items = await fetchSessionItems(
+    sessionId,
+    new URLSearchParams({ limit: String(SCAN_ITEMS), order: "desc" }),
+  );
+  return firstAssistantText(items);
+}
+
+/**
+ * How many trailing message items the board's response preview scans. The
+ * server filters to `message` items, so tool calls and outputs never consume
+ * the window and this spans many turns of tool-heavy activity.
+ */
+const PREVIEW_SCAN_MESSAGES = 50;
+
+/**
+ * The session's most recent assistant message, even mid-turn. A running turn
+ * keeps showing its previous response on the project board, so the scan must
+ * reach past tool activity; unlike {@link fetchLastAssistantMessage} this does
+ * not require the reply to be trailing.
+ *
+ * :param sessionId: Session/conversation id, e.g. ``"conv_abc123"``.
+ * :returns: The full assistant text, or ``undefined``.
+ */
+export async function fetchPreviousAssistantMessage(
+  sessionId: string,
+): Promise<string | undefined> {
+  const items = await fetchSessionItems(
+    sessionId,
+    new URLSearchParams({ limit: String(PREVIEW_SCAN_MESSAGES), order: "desc", type: "message" }),
+  );
+  return firstAssistantText(items);
+}
+
+/**
+ * One bounded page of a session's newest items, or ``[]`` on any failure —
+ * same defensive contract as the fetches above.
+ */
+async function fetchSessionItems(
+  sessionId: string,
+  params: URLSearchParams,
+): Promise<readonly unknown[]> {
   try {
-    const params = new URLSearchParams({ limit: String(SCAN_ITEMS), order: "desc" });
     // Session-scoped, so it carries the session's host key (see `authenticatedFetch`).
     const res = await authenticatedFetch(
       `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
     );
-    if (!res.ok) return undefined;
+    if (!res.ok) return [];
     const json = (await res.json()) as { data?: unknown };
-    const items = Array.isArray(json.data) ? json.data : [];
-    for (const item of items) {
-      const text = extractAssistantText(item);
-      if (text !== undefined) return text;
-    }
-    return undefined;
+    return Array.isArray(json.data) ? json.data : [];
   } catch {
-    // Network error, non-JSON body, etc. — fall back to the generic message.
-    return undefined;
+    // Network error, non-JSON body, etc. — the caller falls back.
+    return [];
   }
+}
+
+/** The newest assistant text in the page, or ``undefined`` when none. */
+function firstAssistantText(items: readonly unknown[]): string | undefined {
+  for (const item of items) {
+    const text = extractAssistantText(item);
+    if (text !== undefined) return text;
+  }
+  return undefined;
 }
