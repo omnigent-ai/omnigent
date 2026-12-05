@@ -1,7 +1,7 @@
 """Read immutable spend groups through their completed generation's head.
 
-The snapshot builder owns source scans. These reads use one exact head lookup and
-one primary-key range page, including the first page.
+The snapshot builder owns source scans. Each page uses one primary-key range
+between two exact head lookups, including the first page.
 """
 
 import base64
@@ -158,8 +158,8 @@ def read_snapshot(
 ) -> dict[str, Any]:
     """Read one completed generation without reconstructing its sources.
 
-    A build can replace the head between calls; an old-generation cursor is then
-    refused. Midnight alone does not change a completed snapshot's fixed window.
+    A replaced or missing head refuses a page, including replacement during its
+    group read. Midnight does not change a completed snapshot's fixed window.
     """
     if (
         dimension not in {"role", "ticket"}
@@ -191,6 +191,13 @@ def read_snapshot(
         limit=limit,
         require_enabled=True,
     )
+    try:
+        latest = runtime.beta.get_doc(project, HEAD_KIND, str(days), require_readable=True)
+        latest_head = _finished_head(latest.payload, days) if latest is not None else None
+    except BetaUnreadableDocumentError as exc:
+        raise SnapshotUnavailable("The attribution snapshot changed; restart from page 1") from exc
+    if latest_head is None or latest_head.generation != head.generation:
+        raise SnapshotUnavailable("The attribution snapshot changed; restart from page 1")
     if page.unreadable:
         raise SnapshotUnavailable(
             "The attribution snapshot cannot be read; an Editor can refresh it"
@@ -229,7 +236,10 @@ class _StepFull(Exception):
 
 
 class StepBudget:
-    """Reserve the worst case before starting a source item."""
+    """Reserve reads and logical document writes before starting a source item.
+
+    Document writes can also mutate accounting or queue rows in the same transaction.
+    """
 
     def __init__(self) -> None:
         self.reads = 0

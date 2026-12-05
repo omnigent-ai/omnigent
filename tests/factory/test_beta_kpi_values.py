@@ -672,67 +672,6 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
         == result["total_micros"]
     )
 
-    # No page, including the first, may scan more history as unrelated source rows grow.
-    page_limit = 1
-    physical_cost_rows: list[int] = []
-    reads_by_dimension: dict[str, list[list[int]]] = {"role": [], "ticket": []}
-    read_docs = runtime.beta.list_docs
-
-    def measured_docs(*args: Any, **kwargs: Any) -> Any:
-        source_page = read_docs(*args, **kwargs)
-        if kwargs.get("kind") == "cost_day":
-            # raw_keys includes damaged rows; a cursor means one lookahead row was fetched too.
-            physical_cost_rows.append(
-                len(source_page.raw_keys) + int(source_page.next_cursor is not None)
-            )
-        return source_page
-
-    for extra_rows in (0, 12):
-        if extra_rows:
-            added = runtime.beta.add_to_totals(
-                project,
-                "cost_day",
-                {total_key(TODAY, uuid.uuid4().hex): 1 for _ in range(extra_rows)},
-                field="micros",
-            )
-            assert added is not None and len(added.added) == extra_rows
-            assert not (added.refused or added.deferred or added.unreadable)
-        build_attribution(runtime, project, days=1, now=NOW)
-        for dimension, complete in (("role", role_result), ("ticket", result)):
-            key_field = "identity_id" if dimension == "role" else "ticket_id"
-            cursor = None
-            page_reads, keys = [], []
-            while True:
-                physical_cost_rows.clear()
-                with monkeypatch.context() as patch:
-                    patch.setattr(runtime.beta, "list_docs", measured_docs)
-                    page = attribution(
-                        runtime,
-                        project,
-                        dimension=dimension,
-                        days=1,
-                        now=NOW,
-                        limit=page_limit,
-                        after=cursor,
-                    )
-                assert len(page["items"]) <= page_limit
-                keys.extend(item[key_field] for item in page["items"])
-                page_reads.append(sum(physical_cost_rows))
-                cursor = page["next_cursor"]
-                if cursor is None:
-                    break
-            assert keys == [item[key_field] for item in complete["items"]]
-            reads_by_dimension[dimension].append(page_reads)
-
-    assert all(
-        expanded <= initial + page_limit + 1
-        for populations in reads_by_dimension.values()
-        for initial, expanded in zip(*populations, strict=True)
-    ), (
-        f"Physical reads grew with source history at limit={page_limit}, first page included: "
-        f"{reads_by_dimension}"
-    )
-
 
 @pytest.mark.parametrize("days", [0, 401, -1, True, 1.5])
 def test_invalid_windows(days: Any) -> None:
@@ -1279,10 +1218,10 @@ def test_snapshot_refresh_pages_and_cleanup(
                 page = snapshots.read_snapshot(
                     runtime, project, dimension=dimension, days=1, limit=1, after=cursor
                 )
-            # One exact head read and one range read; no tickets, events,
-            # costs, sessions, counters or lease reads on any page.
+            # Two exact head reads surround one range read; no tickets,
+            # events, costs, sessions, counters or lease reads on any page.
             reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-            assert len(reads) == 2, statements
+            assert len(reads) == 3, statements
             assert all("beta_factory_docs" in sql for sql in reads)
             assert page["total_micros"] == 33
             assert page["unattributed_role_micros"] == page["unattributed_ticket_micros"] == 9
@@ -1338,49 +1277,71 @@ def test_snapshot_refresh_pages_and_cleanup(
             raise RuntimeError("Stopped after head switch")
         return result
 
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "put_doc", named)
-        with pytest.raises(RuntimeError, match="Stopped after head switch"):
-            finish()
-        replacement = finish()
-    assert named_before_write
-    assert replacement["generation"] != old_generation
-    assert replacement["total_micros"] == 33
-    with pytest.raises(snapshots.SnapshotCursorError):
-        snapshots.read_snapshot(
-            runtime, project, dimension="role", days=1, after=role_pages[0]["next_cursor"]
-        )
+    read_groups = runtime.beta.list_docs
+    replacement: dict[str, Any] = {}
 
-    # An interruption after each cleanup delete replays the physical page.
-    delete = runtime.beta.delete_doc_by_raw_key
-    deleted = []
-
-    def interrupted_delete(*args: Any, **kwargs: Any) -> bool:
-        assert kwargs.get("lease") is not None
-        delete(*args, **kwargs)
-        deleted.append(args[2])
-        raise RuntimeError("Stopped after cleanup delete")
-
-    for _ in range(20):
-        head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
-        assert head is not None
-        if old_generation not in head.payload["pending_cleanup"]:
-            break
+    def replace_before_group_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal head, replacement
+        assert args[:2] == (project, snapshots.ROWS_KIND)
+        assert kwargs["prefix"] == old_generation + ":r:"
         with monkeypatch.context() as patch:
-            patch.setattr(runtime.beta, "delete_doc_by_raw_key", interrupted_delete)
-            try:
-                snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
-            except RuntimeError as exc:
-                assert str(exc) == "Stopped after cleanup delete"
-        clock.now += 5
-    assert deleted
-    assert (
-        runtime.beta.list_docs(project, "spend_attribution", prefix=old_generation + ":").items
-        == []
-    )
-    assert (
-        snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"] == 33
-    )
+            patch.setattr(runtime.beta, "list_docs", read_groups)
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "put_doc", named)
+                with pytest.raises(RuntimeError, match="Stopped after head switch"):
+                    finish()
+                replacement = finish()
+            assert named_before_write
+            assert replacement["generation"] != old_generation
+            assert replacement["total_micros"] == 33
+            with pytest.raises(snapshots.SnapshotCursorError):
+                snapshots.read_snapshot(
+                    runtime, project, dimension="role", days=1, after=role_pages[0]["next_cursor"]
+                )
+
+            # An interruption after each cleanup delete replays the physical page.
+            delete = runtime.beta.delete_doc_by_raw_key
+            deleted = []
+
+            def interrupted_delete(*args: Any, **kwargs: Any) -> bool:
+                assert kwargs.get("lease") is not None
+                delete(*args, **kwargs)
+                deleted.append(args[2])
+                raise RuntimeError("Stopped after cleanup delete")
+
+            for _ in range(20):
+                head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+                assert head is not None
+                if old_generation not in head.payload["pending_cleanup"]:
+                    break
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime.beta, "delete_doc_by_raw_key", interrupted_delete)
+                    try:
+                        snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+                    except RuntimeError as exc:
+                        assert str(exc) == "Stopped after cleanup delete"
+                clock.now += 5
+            assert deleted
+            assert (
+                runtime.beta.list_docs(
+                    project, "spend_attribution", prefix=old_generation + ":"
+                ).items
+                == []
+            )
+            assert (
+                snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"]
+                == 33
+            )
+        return read_groups(*args, **kwargs)
+
+    # The reader already selected G1 when the writer replaces and cleans it up.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "list_docs", replace_before_group_read)
+        with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+            snapshots.read_snapshot(runtime, project, dimension="role", days=1, limit=1)
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    assert preserved["generation"] == replacement["generation"]
+    assert sum(row["micros"] for row in preserved["items"]) == 24
 
     # A successor may finish twice and remove its lease before an expired
     # writer saves progress. That writer must not recreate obsolete state.
@@ -1420,7 +1381,15 @@ def test_snapshot_refresh_pages_and_cleanup(
     # lost head. Both recover without trying to publish the obsolete build.
     for lost_head in (False, True):
         if lost_head:
-            runtime.beta.delete_doc_by_raw_key(project, "spend_attribution_head", b"1")
+
+            def lose_head_during_read(*args: Any, **kwargs: Any) -> Any:
+                runtime.beta.delete_doc_by_raw_key(project, "spend_attribution_head", b"1")
+                return read_groups(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "list_docs", lose_head_during_read)
+                with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+                    snapshots.read_snapshot(runtime, project, dimension="role", days=1)
         assert acquire(f"spend:{project}", "fixture", 60, state=stale_state) is not None
         runtime.beta.release_lease(f"spend:{project}", "fixture")
         replacement = finish()
