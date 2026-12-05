@@ -27,6 +27,7 @@ vi.mock("@/lib/identity", () => ({
 }));
 
 vi.mock("@/lib/host", () => ({
+  getOmnigentPollIntervals: vi.fn(() => undefined),
   getOmnigentServerIdentity: vi.fn(() => "server-a"),
 }));
 
@@ -76,6 +77,7 @@ function resolveViewer(viewerId = "me"): void {
 }
 
 beforeEach(() => {
+  vi.mocked(host.getOmnigentPollIntervals).mockReset().mockReturnValue(undefined);
   vi.mocked(host.getOmnigentServerIdentity).mockReset().mockReturnValue("server-a");
   vi.mocked(identity.authenticatedFetch).mockReset();
   vi.mocked(identity.getCurrentUserId).mockReset().mockReturnValue(null);
@@ -559,6 +561,23 @@ describe("useCanvasSessions", () => {
       await vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS + 50);
     });
     expect(identity.authenticatedFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses the host-provided Canvas session poll interval", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(host.getOmnigentPollIntervals).mockReturnValue({ canvasSessions: 2 });
+    vi.mocked(identity.authenticatedFetch).mockImplementation(async () =>
+      jsonResponse(page([], null, false)),
+    );
+    const { result } = renderHook(() => useCanvasSessions(), {
+      wrapper: wrapper(new QueryClient()),
+    });
+    await waitFor(() => expect(result.current.complete).toBe(true));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_050);
+    });
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
   });
 
   it("polls at the slower connected cadence, still reconciling cold cards", async () => {

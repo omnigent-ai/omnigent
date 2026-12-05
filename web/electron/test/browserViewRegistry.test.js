@@ -22,6 +22,8 @@ function makeRegistry() {
   const sent = []; // { channel, payload }
   const attached = [];
   const detached = [];
+  const visibilityAtAttach = [];
+  const visibilityAtDetach = [];
   const visibility = []; // booleans passed to any view's setVisible, in order
   const makeStubView = () => ({
     setBounds() {},
@@ -39,12 +41,18 @@ function makeRegistry() {
   const registry = createBrowserViewRegistry({
     WebContentsViewCtor: () => makeStubView(),
     createBoundsController: createBrowserViewBoundsController,
-    attachToHost: (view) => attached.push(view),
-    detachFromHost: (view) => detached.push(view),
+    attachToHost: (view) => {
+      visibilityAtAttach.push(visibility.at(-1));
+      attached.push(view);
+    },
+    detachFromHost: (view) => {
+      visibilityAtDetach.push(visibility.at(-1));
+      detached.push(view);
+    },
     sendToRenderer: (channel, payload) => sent.push({ channel, payload }),
     getHostZoomFactor: () => 1,
   });
-  return { registry, sent, attached, detached, visibility };
+  return { registry, sent, attached, detached, visibility, visibilityAtAttach, visibilityAtDetach };
 }
 
 describe("browserViewRegistry — view cap", () => {
@@ -131,6 +139,25 @@ describe("browserViewRegistry — first-navigate activation signal", () => {
       (s) => s.channel === "browser-host-active-changed" && s.payload.conversationId === "conv_1",
     );
     assert.equal(active.length, 1);
+  });
+
+  it("hides before removing and restores retained views before attaching", () => {
+    for (const target of [null, "browser-tab:conv_1:docs", "missing"]) {
+      ctx = makeRegistry();
+      ctx.registry.openOrNavigate("conv_1", "https://example.com");
+      ctx.registry.openOrNavigate("browser-tab:conv_1:docs", "https://docs.example.com");
+      ctx.registry.setActive("conv_1");
+      ctx.registry.setActive(target);
+      assert.deepEqual(ctx.visibilityAtDetach, [false]);
+      ctx.registry.setActive("conv_1");
+      assert.ok(ctx.visibilityAtAttach.every((visible) => visible === true));
+    }
+    ctx.registry.get("conv_1").view.setVisible = () => {
+      throw new Error("destroyed");
+    };
+    const removed = ctx.detached.length;
+    ctx.registry.setActive(null);
+    assert.equal(ctx.detached.length, removed + 1);
   });
 
   it("has() reports view existence for the re-mount probe", () => {
@@ -1652,6 +1679,7 @@ describe("browserViewRegistry — overlay suppression (#3980)", () => {
     ctx.registry.setSuppressed(true);
     ctx.visibility.length = 0;
     ctx.registry.setActive("conv_1");
+    assert.deepEqual(ctx.visibilityAtAttach, [false]);
     assert.ok(
       ctx.visibility.includes(false) && !ctx.visibility.includes(true),
       "a view attaching under active suppression stays hidden",

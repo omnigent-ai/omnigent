@@ -2,16 +2,17 @@
 // through the workspace API when a route serves the method; otherwise files and
 // searches use the REST routes, and Git reads say they aren't available on this host.
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import { fetchFileContentViaRest, type FileContentResponse } from "@/hooks/useFileContent";
 import {
   browseLocationBase,
   browseLocationSegment,
-  isRunnerUnavailable503,
+  isRunnerNotConnected,
   RunnerOfflineError,
 } from "@/hooks/useWorkspaceChangedFiles";
 import type { RevisionSpec } from "@/lib/customComparison";
 import { authenticatedFetch } from "@/lib/identity";
-import type { ListedEntry } from "@/lib/workspaceApi";
+import type { ComparisonPatchPage, ListedEntry } from "@/lib/workspaceApi";
 import {
   type ComparisonInit,
   ComparisonKind,
@@ -75,30 +76,55 @@ export interface WorkspaceSidebarSource {
   ) => Promise<ContentSearchResult>;
   /** Whether the session's host serves Git comparisons; false until a route serves them. */
   servesGitComparisons: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
+  /** Whether the host lists the working copy from snapshot commits; false when unsure. */
+  servesWorkingCopySnapshots: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
   resolveWorkingCopyBase: (
     sessionId: string,
     comparison: ComparisonInit,
     signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
   ) => Promise<WorkingCopyBase>;
   listWorkingCopyChanges: (
     sessionId: string,
     comparison: ComparisonInit,
     signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling,
   ) => Promise<ListWorkingCopyChangesResponse>;
   readBaseFile: (
     sessionId: string,
     file: { commit: string; path: string; object: string },
     signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
   ) => Promise<FileContentResponse>;
+  /**
+   * One page of a comparison's patch, or null where no route serves it or the host refused
+   * it; a source without it has every file read whole.
+   */
+  readComparisonPatch?: (
+    sessionId: string,
+    request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+    signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
+  ) => Promise<ComparisonPatchPage | null>;
   readLinkText: (sessionId: string, path: string, signal?: AbortSignal) => Promise<Uint8Array>;
   listRepositoryRefs: (
     sessionId: string,
     signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
   ) => Promise<ListRepositoryRefsResponse>;
   listBranchCommits: (
     sessionId: string,
     range: RevisionSpec,
     signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
   ) => Promise<ListBranchCommitsResponse>;
   resolveRepositoryContext: (
     sessionId: string,
@@ -145,7 +171,7 @@ function hostOnly<Value>(
 
 /** A REST failure, keeping the classes the panels already tell apart. */
 async function restFailure(response: Response): Promise<Error> {
-  if (await isRunnerUnavailable503(response)) return new RunnerOfflineError();
+  if (await isRunnerNotConnected(response)) return new RunnerOfflineError();
   return new Error(`${response.status} ${response.statusText}`);
 }
 
@@ -298,29 +324,47 @@ export const DEFAULT_WORKSPACE_SIDEBAR_SOURCE: WorkspaceSidebarSource = {
       throw error;
     }
   },
-  resolveWorkingCopyBase: (sessionId, comparison, signal) =>
+  servesWorkingCopySnapshots: async (sessionId, signal) => {
+    try {
+      return await workspaceSidebarApi().servesWorkingCopySnapshots(sessionId, signal);
+    } catch (error) {
+      rethrowIfAborted(signal);
+      // Without an answer the runner keeps listing the working copy, as before.
+      if (error instanceof Error) return false;
+      throw error;
+    }
+  },
+  resolveWorkingCopyBase: (sessionId, comparison, signal, repository) =>
     hostOnly("resolveWorkingCopyBase", signal, () =>
-      workspaceSidebarApi().resolveWorkingCopyBase(sessionId, comparison, signal),
+      workspaceSidebarApi().resolveWorkingCopyBase(sessionId, comparison, signal, repository),
     ),
-  listWorkingCopyChanges: (sessionId, comparison, signal) =>
+  listWorkingCopyChanges: (sessionId, comparison, signal, repository, nestedRepositories) =>
     hostOnly("listWorkingCopyChanges", signal, () =>
-      workspaceSidebarApi().listWorkingCopyChanges(sessionId, comparison, signal),
+      workspaceSidebarApi().listWorkingCopyChanges(
+        sessionId,
+        comparison,
+        signal,
+        repository,
+        nestedRepositories,
+      ),
     ),
-  readBaseFile: (sessionId, file, signal) =>
+  readComparisonPatch: (sessionId, request, signal, repository) =>
+    workspaceSidebarApi().readComparisonPatch(sessionId, request, signal, repository),
+  readBaseFile: (sessionId, file, signal, repository) =>
     hostOnly("readBaseFile", signal, () =>
-      workspaceSidebarApi().readBaseFile(sessionId, file, signal),
+      workspaceSidebarApi().readBaseFile(sessionId, file, signal, repository),
     ),
   readLinkText: (sessionId, path, signal) =>
     hostOnly("readLinkText", signal, () =>
       workspaceSidebarApi().readLinkText(sessionId, path, signal),
     ),
-  listRepositoryRefs: (sessionId, signal) =>
+  listRepositoryRefs: (sessionId, signal, repository) =>
     hostOnly("listRepositoryRefs", signal, () =>
-      workspaceSidebarApi().listRepositoryRefs(sessionId, signal),
+      workspaceSidebarApi().listRepositoryRefs(sessionId, signal, repository),
     ),
-  listBranchCommits: (sessionId, range, signal) =>
+  listBranchCommits: (sessionId, range, signal, repository) =>
     hostOnly("listBranchCommits", signal, () =>
-      workspaceSidebarApi().listBranchCommits(sessionId, range, signal),
+      workspaceSidebarApi().listBranchCommits(sessionId, range, signal, repository),
     ),
   resolveRepositoryContext: (sessionId, signal) =>
     hostOnly("resolveRepositoryContext", signal, () =>

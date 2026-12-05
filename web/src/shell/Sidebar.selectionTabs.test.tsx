@@ -1,6 +1,11 @@
 import { renderSidebar } from "@/test/sidebarTestHelpers";
-import { conversation as conv, conversationPage } from "@/test/sidebarMockHelpers";
+import {
+  chooseSidebarOwners,
+  conversation as conv,
+  conversationPage,
+} from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useLocation } from "react-router-dom";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 
@@ -45,14 +50,14 @@ function mockConversations(conversations: Conversation[]) {
 }
 
 /** Pick a scope from the Sessions heading's filter menu. */
-function switchTo(testId: "sidebar-tab-mine" | "sidebar-tab-shared") {
-  const value = testId === "sidebar-tab-mine" ? "mine" : "shared";
+function switchTo(value: "mine" | "shared" | "all") {
   fireEvent.pointerDown(screen.getByTestId("session-filter"), {
     button: 0,
     ctrlKey: false,
     pointerType: "mouse",
   });
-  fireEvent.click(screen.getByTestId(`session-filter-${value}`));
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  chooseSidebarOwners(value);
 }
 
 beforeEach(() => {
@@ -84,7 +89,7 @@ describe("scope filter during selection mode", () => {
 
     // Switching to the Shared tab drops selection mode entirely (rather than
     // carrying the owned selection into a disjoint scope with a stale count).
-    switchTo("sidebar-tab-shared");
+    switchTo("shared");
     expect(screen.queryByRole("button", { name: "Exit selection mode" })).toBeNull();
     expect(screen.queryByText(/\d+ selected/)).toBeNull();
 
@@ -97,33 +102,43 @@ describe("scope filter during selection mode", () => {
     renderSidebar();
 
     // Select on the Shared tab first.
-    switchTo("sidebar-tab-shared");
+    switchTo("shared");
     fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
     fireEvent.click(screen.getByRole("link", { name: /conv_shared/ }));
     expect(screen.getByText("1 selected")).toBeInTheDocument();
 
     // Back to My sessions: selection mode is gone. Re-entering shows a clean
     // zero count — the shared row's selection did not bleed across.
-    switchTo("sidebar-tab-mine");
+    switchTo("mine");
     expect(screen.queryByText("1 selected")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
     expect(screen.getByText("0 selected")).toBeInTheDocument();
   });
 
-  it("exits selection mode when 'New session' snaps the tab back to mine", () => {
-    renderSidebar();
+  it.each(["mine", "all", "shared"] as const)(
+    "exits selection mode when 'New session' snaps the tab back to mine from %s",
+    (scope) => {
+      function LocationProbe() {
+        return <output data-testid="location">{useLocation().pathname}</output>;
+      }
+      renderSidebar({ children: <LocationProbe /> });
 
-    // Enter selection mode on the Shared tab and pick the shared session.
-    switchTo("sidebar-tab-shared");
-    fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
-    fireEvent.click(screen.getByRole("link", { name: /conv_shared/ }));
-    expect(screen.getByText("1 selected")).toBeInTheDocument();
+      switchTo(scope);
+      fireEvent.click(screen.getByRole("button", { name: "Select sessions" }));
+      const session = scope === "shared" ? /conv_shared/ : /conv_mine/;
+      fireEvent.click(screen.getByRole("link", { name: session }));
+      expect(screen.getByText("1 selected")).toBeInTheDocument();
 
-    // "New session" snaps the tab back to "mine" outside the Tabs
-    // onValueChange path; it must still drop selection mode (not strand a
-    // stale shared-scope count under the My-sessions header).
-    fireEvent.click(screen.getByTestId("new-chat-button"));
-    expect(screen.queryByRole("button", { name: "Exit selection mode" })).toBeNull();
-    expect(screen.queryByText("1 selected")).toBeNull();
-  });
+      // New session clears selection even when the owner filter stays the same.
+      fireEvent.click(screen.getByTestId("new-chat-button"));
+      expect.soft(screen.queryByRole("button", { name: "Exit selection mode" })).toBeNull();
+      expect.soft(screen.queryByText(/\d+ selected/)).toBeNull();
+
+      fireEvent.click(screen.getByRole("link", { name: /conv_mine/ }));
+      expect.soft(screen.getByTestId("location").textContent).toBe("/c/conv_mine");
+
+      fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+      expect.soft(screen.queryByText("0 selected")).toBeInTheDocument();
+    },
+  );
 });

@@ -32,7 +32,7 @@ PROMPTS: dict[str, str] = json.loads(
     (Path(__file__).parent / "fixtures" / "workflow_trigger_prompts.json").read_text()
 )
 WORKFLOW_RUN = '/workflow Run the saved workflow "Triage" (ID 0123456789abcdef0123456789abcdef).'
-SOURCES = ["jira", "slack", "github", "linear", "pagerduty"]
+SOURCES = ["jira", "slack", "github", "linear", "pagerduty", "google_calendar"]
 
 
 def _header(**state: object) -> str:

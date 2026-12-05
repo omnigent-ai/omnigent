@@ -295,3 +295,46 @@ async def test_launch_survives_env_provider_key_hand_off_failure(
         )
 
     assert resolve_calls == ["reached"]
+
+
+@pytest.mark.parametrize(
+    "instructions", [None, "Project guidance."], ids=["no-provider", "provider"]
+)
+async def test_cold_boot_agents_md_ends_with_the_session_instructions(
+    launch_env: dict[str, Any],
+    latest_instructions: dict[str, str],
+    tmp_path: Path,
+    instructions: str | None,
+) -> None:
+    """A turn that launches opencode writes the session's latest text into AGENTS.md."""
+    from omnigent.runner.native import NativeLaunchContext, _launch_native_terminal
+
+    async def _ensure_relay(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    if instructions is not None:
+        latest_instructions["conv_launch"] = instructions
+    spec = AgentSpec(spec_version=1, name="rules", instructions="Agent rules.")
+    with pytest.raises(_StopBeforeBoot):
+        # Launch the way a turn does when the session has no terminal yet.
+        await _launch_native_terminal(
+            "opencode-native",
+            NativeLaunchContext(
+                session_id="conv_launch",
+                agent_spec=spec,
+                resource_registry=SessionResourceRegistry(),
+                publish_event=lambda *_args: None,
+                server_client=object(),  # type: ignore[arg-type]
+                ensure_comment_relay=_ensure_relay,
+            ),
+            ensure_locks={},
+            reraise=True,
+        )
+
+    agents_md = bridge.bridge_dir_for_bridge_id("conv_launch") / "xdg-config/opencode/AGENTS.md"
+    plain = orchestration._opencode_session_instructions_from_spec(spec)
+    expected = provider.write_opencode_instructions(
+        tmp_path / "expected", f"{plain}\n\n{instructions}" if instructions else plain
+    )
+    assert expected is not None
+    assert agents_md.read_bytes() == expected.read_bytes()

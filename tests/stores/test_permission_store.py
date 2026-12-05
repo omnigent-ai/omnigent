@@ -30,6 +30,10 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
 )
+from omnigent.server.sharing_settings import (
+    PublicSharingMaxLevel,
+    public_sharing_policy_scope,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -45,6 +49,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -1067,6 +1072,24 @@ def test_resolve_access_public_grant_only(store: SqlAlchemyPermissionStore, db_u
     )
 
 
+def test_session_grant_rejects_aliases_of_the_public_key(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    grantee = "__públic__"
+    _ensure_user(store, grantee)
+    conversation_id = _create_conversation(db_uri)
+
+    if store._engine.dialect.name == "mysql":
+        with pytest.raises(OmnigentError) as rejected:
+            store.grant(grantee, conversation_id, LEVEL_READ)
+        assert rejected.value.code == ErrorCode.INVALID_INPUT
+        assert store.list_for_session(conversation_id)[0] == []
+    else:
+        store.grant(grantee, conversation_id, LEVEL_READ)
+        assert store.get(grantee, conversation_id) is not None
+    assert store.get(RESERVED_USER_PUBLIC, conversation_id) is None
+
+
 def test_resolve_access_admin_flag(store: SqlAlchemyPermissionStore, db_uri: str) -> None:
     """``resolve_access`` reflects the admin flag with no grants present.
 
@@ -1246,6 +1269,56 @@ def test_get_permission_level_no_grants(store: SqlAlchemyPermissionStore, db_uri
     _ensure_user(store, "alice")
     conv = _create_conversation(db_uri)
     assert store.get_permission_level("alice", conv) is None
+
+
+@pytest.mark.parametrize(
+    ("direct", "public"),
+    [(None, None), (LEVEL_EDIT, None), (None, LEVEL_MANAGE), (LEVEL_READ, LEVEL_EDIT)],
+)
+@pytest.mark.parametrize("ceiling", list(PublicSharingMaxLevel))
+def test_get_permission_level_reads_grants_together(
+    store: SqlAlchemyPermissionStore,
+    db_uri: str,
+    direct: int | None,
+    public: int | None,
+    ceiling: PublicSharingMaxLevel,
+) -> None:
+    user = "viewer@example.test"
+    _ensure_user(store, user)
+    conversation_id = _create_conversation(db_uri)
+    if direct is not None:
+        store.grant(user, conversation_id, direct)
+    if public is not None:
+        store.grant(RESERVED_USER_PUBLIC, conversation_id, public)
+    levels = [value for value in (direct, min(public, ceiling.level) if public else None) if value]
+
+    with public_sharing_policy_scope(lambda: ceiling), recorded_statements(db_uri) as statements:
+        assert store.get_permission_level(user, conversation_id) == (
+            max(levels) if levels else None
+        )
+
+    reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    assert len(reads) == 2, reads
+    assert all("password_hash" not in statement for statement in reads)
+    store.revoke(user, conversation_id)
+    store.revoke(RESERVED_USER_PUBLIC, conversation_id)
+    assert store.get_permission_level(user, conversation_id) is None
+
+
+def test_get_permission_level_preserves_custom_grant_lookup(db_uri: str) -> None:
+    conversation_id = _create_conversation(db_uri)
+
+    class MappedPermissions(SqlAlchemyPermissionStore):
+        def get(self, user_id: str, session_id: str) -> SessionPermission | None:
+            return super().get(
+                user_id, conversation_id if session_id == "session-alias" else session_id
+            )
+
+    store = MappedPermissions(db_uri)
+    store.grant("viewer@example.test", conversation_id, LEVEL_EDIT)
+    assert store.get_permission_level("viewer@example.test", "session-alias") == LEVEL_EDIT
+    store.revoke("viewer@example.test", conversation_id)
+    assert store.get_permission_level("viewer@example.test", "session-alias") is None
 
 
 # ── set_admin ─────────────────────────────────────────────────────────────────
@@ -1554,7 +1627,20 @@ def test_scheduled_task_grant_upserts_and_revoke_removes(
     _ensure_user(store, "alice@example.com")
 
     assert store.supports_scheduled_task_grants is True
-    granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    from tests._helpers.statements import recorded_statements
+
+    # Ordinary grant admission keeps the same bounded statements when privacy checks change.
+    with recorded_statements(db_uri) as statements:
+        granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    assert [
+        next(
+            table
+            for table in ("scheduled_task_shares", "scheduled_tasks", "users")
+            if table in sql
+        )
+        for sql in statements
+        if sql.startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ] == ["users", "scheduled_tasks", "scheduled_task_shares", "scheduled_task_shares"]
     assert granted == ScheduledTaskPermission("alice@example.com", task_id, LEVEL_READ)
     store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_EDIT)
     assert store.list_for_scheduled_task(task_id)[0][0].level == LEVEL_EDIT

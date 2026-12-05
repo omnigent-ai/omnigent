@@ -1,7 +1,8 @@
 // Pure helpers for the pull request Changes tab's review navigation.
 
 import type { FileDiffMetadata } from "@pierre/diffs";
-import type { PullRequestChangedFile } from "@/hooks/usePullRequests";
+import type { PullRequest, PullRequestChangedFile, PullRequestRepo } from "@/hooks/usePullRequests";
+import { sourceRepository } from "@/shell/fileCommands/codeHostFileLink";
 
 /** Files whose path or previous path contains `query`, ignoring case and slash direction. */
 export function filterChangedPaths(
@@ -195,6 +196,98 @@ export function pullRequestRepoUrl(provider: string | null, prUrl: string): stri
   const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`^(https?://.+)${escaped}\\d+(?:[/?#].*)?$`).exec(prUrl);
   return match ? match[1] : null;
+}
+
+const pathSegments = (branch: string) => branch.split("/").map(encodeURIComponent).join("/");
+const BRANCH_PAGES: Record<string, (branch: string) => string> = {
+  github: (branch) => `/tree/${pathSegments(branch)}`,
+  gitlab: (branch) => `/-/tree/${pathSegments(branch)}`,
+  azure_devops: (branch) => `?version=GB${encodeURIComponent(branch)}`,
+};
+
+/** The web page of `branch` in the repository at `repoUrl`, or null for an unknown provider. */
+export function repositoryBranchUrl(
+  provider: string | null,
+  repoUrl: string,
+  branch: string,
+): string | null {
+  const page = provider && Object.hasOwn(BRANCH_PAGES, provider) ? BRANCH_PAGES[provider] : null;
+  return page ? `${repoUrl}${page(branch)}` : null;
+}
+
+/** `url` on the PR's own `host` as a repository's web URL: GitHub's a bare `owner/repo`. */
+function sourceRepositoryUrl(provider: string | null, url: string, host: string): string | null {
+  if (provider === "github") {
+    const source = sourceRepository(url, host);
+    return typeof source === "object" ? `https://${host}/${source.owner}/${source.repo}` : null;
+  }
+  // GitLab subgroups and Azure DevOps (`org/project/_git/repo`) take more segments.
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.port ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.hostname.toLowerCase() !== host
+  ) {
+    return null;
+  }
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return path.split("/").length > 2 ? `${parsed.origin}${path}` : null;
+}
+
+function hostnameOf(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where a session's repository and branch open on the code host, or null where that's unknown.
+ * The repository is its PR's, else the checkout's GitHub repository. The branch links only where
+ * its host confirms it under the name shown: an open PR's head, in the source repository the host
+ * names on the PR's own host (a fork's for a fork PR). A local branch with no PR may never have
+ * been pushed, and a merged or closed PR's branch is usually deleted, so those stay unlinked.
+ */
+export function sessionCodeHostLinks({
+  provider,
+  pullRequestUrl,
+  pullRequest,
+  checkoutRepository,
+  branch,
+}: {
+  provider: string | null;
+  /** The session's PR, read or not. */
+  pullRequestUrl: string | null;
+  /** That PR as its code host reported it, with the state the card shows; null until read. */
+  pullRequest: Pick<PullRequest, "state" | "head_ref" | "head_repository_url"> | null;
+  checkoutRepository: PullRequestRepo | null | undefined;
+  branch: string | null;
+}): { repoUrl: string | null; branchUrl: string | null } {
+  const repoUrl =
+    (pullRequestUrl ? pullRequestRepoUrl(provider, pullRequestUrl) : null) ??
+    (provider === "github" && checkoutRepository?.name_with_owner
+      ? `https://${checkoutRepository.host ?? "github.com"}/${checkoutRepository.name_with_owner}`
+      : null);
+  const host = pullRequestUrl ? hostnameOf(pullRequestUrl) : null;
+  const openHead = pullRequest?.state.toUpperCase() === "OPEN" && pullRequest.head_ref === branch;
+  // `head_repository_url` is undefined when the host didn't report it (its main PR read doesn't)
+  // and null when the fork is gone; either way the branch's repository isn't known.
+  const sourceUrl =
+    openHead && host && typeof pullRequest.head_repository_url === "string"
+      ? sourceRepositoryUrl(provider, pullRequest.head_repository_url, host)
+      : null;
+  const branchUrl = sourceUrl && branch ? repositoryBranchUrl(provider, sourceUrl, branch) : null;
+  return { repoUrl, branchUrl };
 }
 
 function patchFileStatus(

@@ -73,6 +73,25 @@ describe("repeated words in Markdown", () => {
     expect(rawFrom).toBe(raw.lastIndexOf("word") + 4);
   });
 
+  it("restores a Preview-created emoji shortcode comment", () => {
+    const raw = "Ship it :rocket: now\n";
+    editor = new Editor({
+      extensions: createMarkdownDocumentExtensions("conversation", "doc.md"),
+      content: raw,
+      contentType: "markdown",
+    });
+    const start = raw.indexOf(":rocket:");
+    const range = findPmRangeForComment(
+      editor.state.doc,
+      makeComment(":rocket:", start),
+      raw,
+      editor.markdown,
+    );
+    expect(range).not.toBeNull();
+    if (!range) return;
+    expect(editor.state.doc.textBetween(range.from, range.to, "\n")).toBe(":rocket:");
+  });
+
   it("keeps the legacy fallback without a Markdown manager when hidden text changes occurrence counts", () => {
     const raw = "word [Details](word) word";
     const doc = makeDoc("word Details word");

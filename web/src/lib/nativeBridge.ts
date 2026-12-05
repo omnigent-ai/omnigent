@@ -20,6 +20,8 @@
 //   * This module never throws: a broken/old shell must not take down
 //     notifications in the browser path.
 
+import type { CodeHostDesktopApi, CodeHostDesktopFeatures } from "./nativeBridgeCodeHost";
+
 /**
  * Phase of a native sidebar-drag gesture (see `onSidebarDrag`). `begin` and
  * `move` are live drag frames carrying an open fraction; `open` and `close`
@@ -204,6 +206,7 @@ interface NativeShellApi {
 }
 
 export type ThemeSource = "light" | "dark" | "system";
+export type NativeNotificationMode = "when-away" | "always";
 
 /** Footprints (CSS px) of the native floating bars, reported by the shell. */
 export interface NativeInsets {
@@ -231,10 +234,18 @@ export interface NativeViewModeParams {
  * server-served and may be newer than the installed shell, whose preload then
  * lacks these methods.
  */
-interface ElectronDesktopApi extends NativeShellApi {
+interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   kind: "electron";
   /** The runner picked during onboarding for this server, returned once. */
   takeOnboardingRunner?: () => Promise<OnboardingRunner | null>;
+  getNotificationMode?: () => Promise<NativeNotificationMode>;
+  getNotificationSettings?: () => Promise<NativeNotificationSettings | null>;
+  setNotificationSettings?: (
+    settings: NativeNotificationSettingsPatch,
+  ) => Promise<NativeNotificationSettings>;
+  previewNotificationSound?: (name: string) => Promise<void>;
+  openNotificationSettings?: () => Promise<void>;
+  onNotificationModeChanged?: (callback: (mode: NativeNotificationMode) => void) => () => void;
   /**
    * Desktop auto-update bridge — CONFIG ONLY on current shells. Update
    * notifications are shell-owned (native corner overlay + Server menu); this
@@ -250,6 +261,10 @@ interface ElectronDesktopApi extends NativeShellApi {
   chooseDirectory?: (defaultPath?: string) => Promise<string | null>;
   /** This machine's path for a dropped File; "" if none or off the pinned server. */
   getPathForFile?: (file: File) => Promise<string>;
+  /** Own paths of Files dropped on a terminal whose session runs on this machine. */
+  terminalLocalPaths?: (request: TerminalLocalPathsRequest) => Promise<unknown>;
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths?: (requestId: string) => void;
   /** This machine's identity (CLI installed + host id) — fast, no subprocess. */
   getHostIdentity?: () => Promise<HostIdentity | null>;
   /** Start / stop / restart this machine's host daemon for the window's server. */
@@ -350,6 +365,8 @@ interface ElectronDesktopApi extends NativeShellApi {
   ) => () => void;
   /** Report which menu commands this page can run now (fire-and-forget). */
   setDesktopCommandState?: (state: DesktopCommandState) => void;
+  /** The menu commands this shell routes to the page; absent on shells from before the list. */
+  desktopCommands?: readonly string[];
   /** Report the conversation this page has loaded, or null for none (fire-and-forget). */
   reportConversationShown?: (conversationId: string | null) => void;
   /** Close this window once the page has confirmed. Resolves whether it closed. */
@@ -400,18 +417,19 @@ export interface RightSidebarWindowBridge {
 /** Why the shell didn't open a path from the floating panel in a main window. */
 export type FloatingComposerOpenError = "not-composer" | "bad-path" | "window-loading";
 
-/** A panel launch's first message, handed to a main window that sends it. */
-export interface FloatingLaunchMessage {
+/** A panel launch's first message, shown in the main window it opens while the panel posts it. */
+export interface FloatingLaunchNote {
+  sessionId: string;
+  /** The id the panel posts the message under; the server's copy carries it. */
+  stableId: string;
   text: string;
-  skill: { name: string; args: string } | null;
   files: { name: string; type: string; bytes: Uint8Array<ArrayBuffer> }[];
 }
 
-/** A launch's first message the shell offers a main window to send itself. */
-export interface FloatingLaunchOffer {
-  offerId: number;
-  sessionId: string;
-}
+/** What the shell tells a main window about a launch's note: show it, or withdraw it. */
+export type FloatingLaunchNoteEvent =
+  | { kind: "show"; note: FloatingLaunchNote }
+  | { kind: "withdraw"; sessionId: string; stableId: string };
 
 /** The desktop shell's floating New Agent panel. */
 export interface FloatingComposerBridge {
@@ -419,27 +437,28 @@ export interface FloatingComposerBridge {
   announceSupport: (version: number) => void;
   /** From the panel: hide it, keeping its draft. */
   dismiss: () => void;
-  /** From the panel: show `/c/<id>` or an app page in a main window, then hide. */
+  /**
+   * From the panel: show `/c/<id>` or an app page in a main window, then hide. The second
+   * argument is always null; a shell that still reads it would offer the message to a window.
+   * A launch's `note` is shown in that window while the panel posts the message itself.
+   */
   openInMainWindow: (
     path: string,
-    message?: FloatingLaunchMessage | null,
-  ) => Promise<{ ok: true; delivery?: "page" } | { ok: false; error: FloatingComposerOpenError }>;
+    message?: null,
+    note?: FloatingLaunchNote | null,
+  ) => Promise<{ ok: true } | { ok: false; error: FloatingComposerOpenError }>;
   /** From the panel: its native file picker opened or closed. */
   filePicker: (state: "open" | "closed") => void;
   /** From the panel: its composer rendered, so the shell shows it without a loading state. Newer shells only. */
   ready?: () => void;
   /** To the panel: it came on screen or took the keyboard again. Returns an unsubscribe. Newer shells only. */
   onShown?: (callback: () => void) => () => void;
-  /** From the panel: whether a launch's message can go to a main window that sends it. Newer shells only. */
-  canHandOffLaunch?: () => Promise<boolean>;
-  /** From a main window: takes launches' first messages offered to it; returns an unsubscribe. Newer shells only. */
-  onLaunchOffer?: (callback: (offer: FloatingLaunchOffer) => void) => () => void;
-  /** From a main window: the offered message, once; null when it isn't ours. Newer shells only. */
-  takeLaunchOffer?: (offerId: number) => Promise<FloatingLaunchMessage | null>;
-  /** From a main window: whether the taken offer is still ours, so it may be sent. Newer shells only. */
-  confirmLaunchOffer?: (offerId: number) => Promise<boolean>;
-  /** From a main window: won't send the offer, so the panel delivers it now. Newer shells only. */
-  declineLaunchOffer?: (offerId: number) => Promise<boolean>;
+  /** From a main window: subscribes to launch notes and their withdrawals; returns an unsubscribe. Newer shells only. */
+  onLaunchNote?: (callback: (event: FloatingLaunchNoteEvent) => void) => () => void;
+  /** From the panel: its message was posted, so the copy takes the note's place. Newer shells only. */
+  settleLaunchNote?: (sessionId: string, stableId: string) => void;
+  /** From the panel: the launch gave up on its message, so its note leaves the window. Newer shells only. */
+  withdrawLaunchNote?: (sessionId: string, stableId: string) => void;
 }
 
 /** Native menu commands the desktop shell hands to the page (see lib/desktopCommands). */
@@ -491,6 +510,8 @@ export interface DesktopCommandState {
   commands: DesktopCommand[];
   sessionPinned: boolean;
   sessionArchived: boolean;
+  /** An open pick list has the keyboard and steps on Ctrl-N / Ctrl-P, which the menu then leaves. */
+  pickListFocused?: boolean;
 }
 
 /** One importable site tree and how many cookies a profile holds for it. */
@@ -627,7 +648,7 @@ export function workspaceSocketBridge():
  * Desktop-shell feature gates the server can't know about. All fields
  * optional: an older shell reports fewer.
  */
-export interface DesktopFeatures {
+export interface DesktopFeatures extends CodeHostDesktopFeatures {
   /**
    * Managed features (e.g. the Arca host option) are enabled.
    * Already scoped by the shell: true only when the flag is set AND the
@@ -650,6 +671,8 @@ export interface DesktopFeatures {
   floatingComposer?: boolean;
   /** This shell's shortcut calls take the "floatingComposer" id (macOS). */
   floatingComposerShortcut?: boolean;
+  /** This shell answers the own paths of items dropped on a terminal on this machine. */
+  terminalLocalPaths?: { version: number };
 }
 
 /** Status of the local `omni` CLI, from the desktop shell. */
@@ -889,7 +912,7 @@ export function serverManifestOf(info: ServerPickerInfo | null): ServerManifest 
 }
 
 /** The Electron preload bridge, or undefined outside the Electron shell. */
-function electronApi(): ElectronDesktopApi | undefined {
+export function electronApi(): ElectronDesktopApi | undefined {
   if (typeof window === "undefined") return undefined;
   const api = (window as unknown as { omnigentDesktop?: ElectronDesktopApi }).omnigentDesktop;
   return api?.kind === "electron" ? api : undefined;
@@ -1025,6 +1048,16 @@ export function supportsDesktopCommands(): boolean {
     typeof electron?.onDesktopCommand === "function" &&
     typeof electron.setDesktopCommandState === "function"
   );
+}
+
+/**
+ * True when the shell's menu routes every one of `commands` to this page, by the list it
+ * advertises. A shell from before that list may still route some, so it answers false.
+ */
+export function shellRoutesDesktopCommands(commands: readonly DesktopCommand[]): boolean {
+  if (!supportsDesktopCommands()) return false;
+  const routed = electronApi()?.desktopCommands;
+  return Array.isArray(routed) && commands.every((command) => routed.includes(command));
 }
 
 /** Subscribe to native menu commands; a no-op outside a supporting shell. */
@@ -1332,6 +1365,61 @@ export function isAndroidShell(): boolean {
  */
 export function isNativeShell(): boolean {
   return nativeApi() !== undefined;
+}
+
+export async function getNativeNotificationMode(): Promise<NativeNotificationMode> {
+  const getMode = electronApi()?.getNotificationMode;
+  if (!getMode) return "when-away";
+  try {
+    return (await getMode()) === "always" ? "always" : "when-away";
+  } catch (err) {
+    console.warn("[nativeBridge] getNotificationMode failed:", err);
+    return "when-away";
+  }
+}
+
+export interface NativeNotificationSettings {
+  mode: NativeNotificationMode;
+  soundEnabled: boolean;
+  soundName: string;
+  sounds: string[];
+}
+
+export type NativeNotificationSettingsPatch = Partial<
+  Pick<NativeNotificationSettings, "mode" | "soundEnabled" | "soundName">
+>;
+
+export async function getNativeNotificationSettings(): Promise<NativeNotificationSettings | null> {
+  return electronApi()?.getNotificationSettings?.() ?? null;
+}
+
+export async function setNativeNotificationSettings(
+  settings: NativeNotificationSettingsPatch,
+): Promise<NativeNotificationSettings> {
+  const save = electronApi()?.setNotificationSettings;
+  if (!save) throw new Error("Update the desktop app to change notification settings.");
+  return save(settings);
+}
+
+export async function previewNativeNotificationSound(name: string): Promise<void> {
+  await electronApi()?.previewNotificationSound?.(name);
+}
+
+export async function openNativeNotificationSettings(): Promise<void> {
+  await electronApi()?.openNotificationSettings?.();
+}
+
+export function onNativeNotificationModeChanged(
+  callback: (mode: NativeNotificationMode) => void,
+): () => void {
+  const subscribe = electronApi()?.onNotificationModeChanged;
+  if (!subscribe) return () => {};
+  try {
+    return subscribe((mode) => callback(mode === "always" ? "always" : "when-away"));
+  } catch (err) {
+    console.warn("[nativeBridge] onNotificationModeChanged failed:", err);
+    return () => {};
+  }
 }
 
 export interface NativeNotifyParams {
@@ -1970,3 +2058,59 @@ export async function droppedFilePath(file: File): Promise<string | null> {
     return null;
   }
 }
+
+export interface TerminalLocalPathsRequest {
+  /** Names the request, so the page can cancel it. */
+  requestId: string;
+  /** The host the gesture's session runs on; the shell checks it is this machine. */
+  sessionHostId: string;
+  /** The dropped Files, in drop order. */
+  files: File[];
+}
+
+/** The shell's answer: every item's own path in drop order, or why none. */
+export type TerminalLocalPathsOutcome =
+  { ok: true; paths: string[] } | { ok: false; refused: string };
+
+/** Whether this shell has both terminal local-path methods; also check the desktop feature. */
+export function hasTerminalLocalPathsBridge(): boolean {
+  const electron = electronApi();
+  return (
+    typeof electron?.terminalLocalPaths === "function" &&
+    typeof electron?.cancelTerminalLocalPaths === "function"
+  );
+}
+
+/** Ask the shell for dropped Files' own paths; a malformed or failed answer reads as a refusal. */
+export async function terminalLocalPaths(
+  request: TerminalLocalPathsRequest,
+): Promise<TerminalLocalPathsOutcome> {
+  const ask = electronApi()?.terminalLocalPaths;
+  if (!ask) return { ok: false, refused: "missing_handler" };
+  let answer: unknown;
+  try {
+    answer = await ask(request);
+  } catch (err) {
+    console.warn("[nativeBridge] electron terminalLocalPaths failed:", err);
+    return { ok: false, refused: "failed" };
+  }
+  if (typeof answer !== "object" || answer === null) return { ok: false, refused: "failed" };
+  const { ok, paths, refused } = answer as { ok?: unknown; paths?: unknown; refused?: unknown };
+  if (ok === true && Array.isArray(paths) && paths.every((item) => typeof item === "string")) {
+    return paths.length === request.files.length
+      ? { ok: true, paths }
+      : { ok: false, refused: "failed" };
+  }
+  return { ok: false, refused: typeof refused === "string" ? refused : "failed" };
+}
+
+/** Stop a terminal local-paths request; a no-op where the shell has no such method. */
+export function cancelTerminalLocalPaths(requestId: string): void {
+  try {
+    electronApi()?.cancelTerminalLocalPaths?.(requestId);
+  } catch (err) {
+    console.warn("[nativeBridge] electron cancelTerminalLocalPaths failed:", err);
+  }
+}
+
+export * from "./nativeBridgeCodeHost";

@@ -74,7 +74,9 @@ let sandboxStarting = false;
 vi.mock("@/hooks/useSessionReconnect", () => ({
   useSandboxStarting: () => sandboxStarting,
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
 }));
 
@@ -511,6 +513,37 @@ describe("FilesPanel on an asleep sandbox", () => {
 
     expect(screen.getByText("README.md")).toBeInTheDocument();
     expect(screen.queryByText("Sandbox is offline")).not.toBeInTheDocument();
+  });
+});
+
+describe("FilesPanel while its sandbox launches", () => {
+  afterEach(() => {
+    sandboxStarting = false;
+  });
+
+  it.each([true, false])(
+    "says the sandbox is starting instead of the failed environment read (flatView=%s)",
+    (flatView) => {
+      sandboxStarting = true;
+      renderPanel({
+        conversationId: "conv_launching",
+        flatView,
+        files: [],
+        listsLoaded: false,
+        environment: { data: undefined, isLoading: false, isError: true, error: new Error("409 ") },
+      });
+
+      expect(screen.getByRole("status")).toHaveTextContent("Starting sandbox…");
+      expect(screen.queryByText(/Failed to load/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps showing a list that loaded while the sandbox starts", () => {
+    sandboxStarting = true;
+    renderPanel({ conversationId: "conv_launching", files: [file("README.md")] });
+
+    expect(screen.getByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("Starting sandbox…")).not.toBeInTheDocument();
   });
 });
 

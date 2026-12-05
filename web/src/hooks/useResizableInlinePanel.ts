@@ -5,7 +5,15 @@
 // ExecutionLogsPanel / FilesPanelDrawer — those open at ~50 % by default
 // while the inline panel starts at a compact sidebar width.
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import {
   arrowResizeDelta,
   createResizableWidthStore,
@@ -261,9 +269,10 @@ export function useResizableInlinePanel(
     enabled: resizeEnabled,
     overlay: true,
     onStart: useCallback(() => {
+      loadSession(sessionId);
       widthStore.beginDrag();
       setIsDragging(true);
-    }, []),
+    }, [sessionId]),
     onCancel: () => {
       cancelPendingMove();
       widthStore.rollbackDrag();
@@ -289,16 +298,20 @@ export function useResizableInlinePanel(
   // A session switch removes the old panel identity even when the next
   // session also renders a rail. Abort before re-seeding so a late pointerup
   // cannot persist the old drag into the new conversation.
-  useEffect(() => {
+  // A drag cannot cross a session switch or a tentative width key.
+  useLayoutEffect(() => {
     cancelResizeDrag();
+  }, [cancelResizeDrag, sessionId, persistEnabled]);
+  useEffect(() => {
     loadSession(sessionId);
-  }, [cancelResizeDrag, sessionId]);
+  }, [sessionId]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (!resizeEnabled) return;
       const delta = arrowResizeDelta(e, "ArrowLeft");
       if (delta === null) return;
+      loadSession(sessionId);
       widthStore.set(
         (prev) =>
           clamp(
@@ -311,7 +324,7 @@ export function useResizableInlinePanel(
         true,
       );
     },
-    [resizeEnabled, resolvedWidth],
+    [resizeEnabled, resolvedWidth, sessionId],
   );
   // Recomputed every render: a viewport resize moves the ceiling even when the
   // resolved width stays put, and `bumpViewport` only forces the render.
