@@ -310,12 +310,12 @@ export function derivePullRequestPanelState(info: {
   }
   // Git repo present; the provider CLI layers PR/repo metadata on top of it.
   const { auth, repo, pr, branch } = normalizePullRequestInfo(data);
+  // No remote means no repository to resolve, whatever the CLI or sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
   }
-  // No remote means no repository to resolve, whatever the sign-in.
-  if (data.reason === "no_remote") return { kind: "no-remote" };
   // Not signed in, or signed in but the upstream repo can't be resolved —
   // both point the user at the provider's sign-in check.
   if (!auth.authenticated) return { kind: "repo-unresolved" };

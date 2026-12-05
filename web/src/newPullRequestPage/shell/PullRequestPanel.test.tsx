@@ -4853,6 +4853,21 @@ describe("derivePullRequestPanelState", () => {
         q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
       ).kind,
     ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });
