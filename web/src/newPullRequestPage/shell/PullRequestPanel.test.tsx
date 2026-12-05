@@ -5864,7 +5864,7 @@ describe("pull request list", () => {
     ).toBeUndefined();
   });
 
-  it("opens a sub-agent's PR in a parent with no PRs of its own, with its details", async () => {
+  it("opens a sub-agent's PR in a parent with no PRs of its own to which sub-agent linked it", async () => {
     pageV2.set(true);
     const { prs, livePrFor } = linkThree();
     state.stored.conv_1 = [];
@@ -5882,9 +5882,12 @@ describe("pull request list", () => {
         truncated: false,
       });
     });
-    // The new page's details, with their sections, rather than the not-linked or empty state.
-    expect(await screen.findByRole("tab", { name: "Overview" })).toBeVisible();
-    expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+    // This session's host won't read a PR it doesn't link: the panel names the sub-agent instead
+    // of the details, the not-linked state or the empty state.
+    const pointer = await screen.findByText("Child linked this pull request.");
+    expect(pointer.closest("[role='status']")).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+    expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Link it" })).toBeNull();
   });
@@ -6021,7 +6024,7 @@ describe("pull request list", () => {
       return release;
     }
 
-    it("shows the loading state, then the details, when a sub-agent links it", async () => {
+    it("shows the loading state, then which sub-agent linked it, when only a sub-agent does", async () => {
       pageV2.set(true);
       const { prs, livePrFor } = linkThree();
       state.stored.conv_1 = prs.filter((pr) => pr.url !== OPEN);
@@ -6038,7 +6041,15 @@ describe("pull request list", () => {
         expect(screen.queryByText("Loading pull requests…")).not.toBeInTheDocument(),
       );
       expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
-      expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+      // This session's host won't read a PR it doesn't link, so the panel points to the sub-agent.
+      const pointer = screen.getByRole("status");
+      expect(pointer).toHaveTextContent("auth linked this pull request.");
+      expect(within(pointer).getByRole("button", { name: "Open auth" })).toBeInTheDocument();
+      expect(within(pointer).getByRole("link", { name: "Open on GitHub" })).toHaveAttribute(
+        "href",
+        OPEN,
+      );
+      expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     });
 
     it("shows loading, then not linked, once the tree is known and no sub-agent links it", async () => {

@@ -195,6 +195,59 @@ def unlinked_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[P
         yield session
 
 
+_SUB_AGENT_NAME = "parser-fix"
+
+
+@dataclass
+class SubAgentPullRequestSession:
+    parent: PullRequestSession
+    sub_agent_id: str
+
+
+@pytest.fixture
+def sub_agent_pull_request_session(
+    built_spa: None, tmp_path: Path
+) -> Iterator[SubAgentPullRequestSession]:
+    """A session in a folder with no PR, whose sub-agent works in the PR's checkout and
+    links it."""
+    with (
+        _pull_request_stack(tmp_path, linked=False) as session,
+        httpx.Client(base_url=session.base_url, timeout=60.0, trust_env=False) as client,
+    ):
+        checkout = client.get(f"/v1/sessions/{session.session_id}")
+        checkout.raise_for_status()
+        agent_id, host_id = checkout.json()["agent_id"], checkout.json()["host_id"]
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        parent = client.post(
+            "/v1/sessions",
+            json={"agent_id": agent_id, "host_id": host_id, "workspace": str(folder)},
+        )
+        parent.raise_for_status()
+        parent_id = parent.json()["id"]
+        sub_agent = client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent_id,
+                "host_id": host_id,
+                "workspace": str(tmp_path / "workspace"),
+                "parent_session_id": parent_id,
+                # The list names a spawned sub-agent by its title's suffix.
+                "title": f"claude_code:{_SUB_AGENT_NAME}",
+            },
+        )
+        sub_agent.raise_for_status()
+        sub_agent_id = sub_agent.json()["id"]
+        client.post(
+            f"/v1/sessions/{sub_agent_id}/resources/github/prs",
+            json={"url": _PR_URL, "action": "attach"},
+        ).raise_for_status()
+        yield SubAgentPullRequestSession(
+            PullRequestSession(session.base_url, parent_id, session.gh_binary, session.agent_name),
+            sub_agent_id,
+        )
+
+
 def _open_pull_requests_app(page: Page) -> Locator:
     """Open the Pull Requests app in a new tab of the session's sidebar; return the sidebar."""
     open_right_rail(page)
@@ -630,6 +683,27 @@ def test_the_header_names_a_managed_users_account_and_offers_the_other(
     ).to_be_visible()
     page.keyboard.press("Escape")
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_sub_agents_pr_points_to_the_sub_agent_that_linked_it(
+    page: Page, sub_agent_pull_request_session: SubAgentPullRequestSession
+) -> None:
+    """A PR only a sub-agent links says so in its parent's panel, with a way to open that
+    sub-agent's session and the PR on GitHub, instead of an error."""
+    session = sub_agent_pull_request_session
+    sidebar = _open_pull_request_list(page, session.parent)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    state = sidebar.get_by_role("status").filter(
+        has_text=f"{_SUB_AGENT_NAME} linked this pull request."
+    )
+    expect(state).to_be_visible(timeout=60_000)
+    expect(state.get_by_role("link", name="Open on GitHub")).to_have_attribute("href", _PR_URL)
+    not_linked = page.get_by_text("This pull request is not associated with the session")
+    expect(not_linked).to_have_count(0)
+    state.get_by_role("button", name=f"Open {_SUB_AGENT_NAME}").click()
+    expect(page).to_have_url(re.compile(rf"/c/{session.sub_agent_id}(?:[/?#]|$)"), timeout=30_000)
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(
