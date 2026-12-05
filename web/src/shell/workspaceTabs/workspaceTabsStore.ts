@@ -1032,17 +1032,19 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (tab.role === "files" && knownTabs().some((existing) => existing.role === "files")) {
       delete tab.role;
     }
-    // Switch app's New tab, still empty, gives the tab its spot back; otherwise reopening after
-    // the last tab closed takes the empty sidebar's place. Either way the strip is as it was.
-    const replacement = emptyReplacementOf(entry);
-    if (replacement) {
+    // The tab goes back where Switch app's New tab is now, in its place while it's still empty.
+    const replacement = replacementOf(entry);
+    const anchor =
+      replacement && !isShownElsewhere(replacement.id) ? indexOf(replacement.id) : entry.index;
+    if (replacement && isConsumableReplacement(replacement)) {
       tabs = tabs.filter((each) => each.id !== replacement.id);
       recentlySelected = recentlySelected.filter((id) => id !== replacement.id);
       history.removeTab(replacement.id);
-    } else {
+    } else if (!replacement) {
+      // Reopening after the last tab closed takes the empty sidebar's place.
       takeEmptyNewTabsPlace();
     }
-    const at = Math.min(entry.index, tabs.length);
+    const at = Math.min(anchor, tabs.length);
     tabs = [...tabs.slice(0, at), tab, ...tabs.slice(at)];
     markSelected(tab.id);
     history.recordStep(visitOf(tab));
@@ -1055,19 +1057,30 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       if (closedEntryRefusal(closed[index], isLive) !== null) continue;
       // A full strip has room only where Switch app's New tab gives the tab its spot back.
-      if (tabs.length >= MAX_WORKSPACE_TABS && !emptyReplacementOf(closed[index])) return null;
+      const replacement = replacementOf(closed[index]);
+      const consumes = replacement !== undefined && isConsumableReplacement(replacement);
+      if (tabs.length >= MAX_WORKSPACE_TABS && !consumes) return null;
       return reopenClosedEntry(index);
     }
     return null;
   }
 
-  /** The New tab Switch app put in `entry`'s spot, while it's still empty and unpinned. */
-  function emptyReplacementOf(entry: ClosedTab): WorkspaceTab | undefined {
-    const replacement = entry.replacedBy === undefined ? undefined : findTab(entry.replacedBy);
-    if (!replacement || isPinnedTab(replacement)) return undefined;
-    return replacement.place.kind === "new" && replacement.place.app === undefined
-      ? replacement
-      : undefined;
+  /** The New tab Switch app put in `entry`'s spot, while it's still open in any form. */
+  function replacementOf(entry: ClosedTab): WorkspaceTab | undefined {
+    return entry.replacedBy === undefined ? undefined : findTab(entry.replacedBy);
+  }
+
+  /**
+   * Whether Reopen may take `replacement`'s place: it's still an empty New tab in the sidebar.
+   * A pinned one, or one shown as a pane, is the user's to keep.
+   */
+  function isConsumableReplacement(replacement: WorkspaceTab): boolean {
+    return (
+      replacement.place.kind === "new" &&
+      replacement.place.app === undefined &&
+      !isPinnedTab(replacement) &&
+      !isShownElsewhere(replacement.id)
+    );
   }
 
   /**
