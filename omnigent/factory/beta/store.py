@@ -103,6 +103,7 @@ from omnigent.factory.beta.kinds import (
     EVENT_STREAMS,
     ID,
     LEASE_QUEUE_CODE,
+    PROJECT_DOC_CAP,
     DocKind,
     EventStream,
     HeldBy,
@@ -129,8 +130,6 @@ APPEND_MAX = 50
 ADD_MAX = 100
 #: Most days one event read covers.
 DAY_RANGE_MAX = 31
-#: Most documents one project keeps across its kinds.
-PROJECT_DOC_CAP = 50_000
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
 #: The beta pool's connections per pod, and how long a checkout waits.
@@ -2705,7 +2704,15 @@ class SqlAlchemyBetaFactoryStore:
         """
         kind_key = spec.code.to_bytes(2, "big")
         self._move_counter(session, workspace, project, kind_key, delta, spec.cap, now)
-        self._move_counter(session, workspace, project, _TOTAL_KEY, delta, PROJECT_DOC_CAP, now)
+        self._move_counter(
+            session,
+            workspace,
+            project,
+            _TOTAL_KEY,
+            delta,
+            min(PROJECT_DOC_CAP, spec.project_total_cap),
+            now,
+        )
 
     def _room(self, session: Session, workspace: int, project: str, spec: DocKind) -> int:
         """How many more documents of *spec* both caps allow, read under the counters' locks.
@@ -2713,7 +2720,10 @@ class SqlAlchemyBetaFactoryStore:
         It locks the kind's counter before the total, the order :meth:`_count` uses.
         """
         left = []
-        for key, cap in ((spec.code.to_bytes(2, "big"), spec.cap), (_TOTAL_KEY, PROJECT_DOC_CAP)):
+        for key, cap in (
+            (spec.code.to_bytes(2, "big"), spec.cap),
+            (_TOTAL_KEY, min(PROJECT_DOC_CAP, spec.project_total_cap)),
+        ):
             stored = session.execute(
                 select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
                 .where(*_doc_pk(workspace, project, COUNTER_KIND_CODE, key))
