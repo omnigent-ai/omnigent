@@ -182,12 +182,15 @@ def _split_from(page: Page, panes: Locator, keyboard: Locator) -> Locator:
 def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """⌘D splits, ⌘⌥← and ⌘⌥→ move between panes, ⌘K lists Panes, and a strip's menu closes one."""
+    """⌘D splits, ⌘⌥← and ⌘⌥→ move between panes, ⌘K lists Panes, and a strip's menu closes one.
+    With the classic view's header splits on too, only the panes offer splits, not the header."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id)
+    _open(page, base_url, session_id, header_splits=True)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    expect(panes.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
+    expect(_header_splits(page)).to_have_count(0)
 
     shell = _split_from(page, panes, agent)
     expect(shell).to_be_focused(timeout=30_000)
@@ -496,19 +499,6 @@ def test_flag_off_keeps_the_classic_terminal_view(
     expect(page.get_by_test_id("split-panes-main-view")).to_have_count(0)
     expect(page.locator("[data-pane-strip]")).to_have_count(0)
     expect(_header_splits(page)).to_have_count(2, timeout=30_000)
-
-
-def test_the_panes_view_splits_from_its_panes_not_the_session_header(
-    page: Page, panes_session: tuple[str, str]
-) -> None:
-    """With the classic view's header splits on too, the panes view splits from its panes alone:
-    the pane's row offers Split right, and the session header offers none."""
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, header_splits=True)
-    _select_view(page, "terminal")
-    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
-    expect(_header_splits(page)).to_have_count(0)
 
 
 def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
