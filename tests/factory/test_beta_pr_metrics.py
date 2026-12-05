@@ -2427,6 +2427,12 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
         "ticket_count": 0,
     }
     engines = [runtime.beta._engine, get_or_create_engine(conversations.storage_location)]
+    with runtime.beta._engine.connect() as connection:
+        connection.execute(sa.select(SqlBetaFactoryDoc).limit(101)).all()
+        for limit in (2, 101):
+            with recorded_build_budget(engines) as cached_query:
+                connection.execute(sa.select(SqlBetaFactoryDoc).limit(limit)).all()
+            assert cached_query["reads"] == limit
     with recorded_build_budget(engines) as calibration:
         assert len(original(prs, sorted(sessions)[:3], strict=True)) == 3
         assert runtime.beta.acquire_lease("budget-calibration", "reader", 60) is not None

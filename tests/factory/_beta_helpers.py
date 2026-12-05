@@ -237,8 +237,12 @@ def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
         return bound
 
     def read_bound(statement: Any, context: Any) -> int:
-        limit = getattr(getattr(statement, "_limit_clause", None), "value", None)
-        if type(limit) is int:
+        limit_clause = getattr(statement, "_limit_clause", None)
+        if isinstance(limit_clause, sa.sql.elements.BindParameter):
+            # Cached statements keep the first LIMIT value; count this execution's bind.
+            name = context.compiled.bind_names[limit_clause]
+            limit = context.compiled_parameters[0][name]
+            assert type(limit) is int and limit >= 0, "Unknown LIMIT parameter shape"
             return limit
         tables = statement.get_final_froms()
         if not tables:
