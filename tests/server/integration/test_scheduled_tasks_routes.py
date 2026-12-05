@@ -478,8 +478,9 @@ async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, m
     assert result.status_code == 200, result.text
 
 
+@pytest.mark.parametrize("save_fails", [False, True])
 async def test_cancelled_create_settles_before_releasing_its_id(
-    auth_client, auth_app, monkeypatch
+    auth_client, auth_app, monkeypatch, save_fails
 ):
     store = auth_app.state.scheduled_task_store
     original = store.create
@@ -489,6 +490,8 @@ async def test_cancelled_create_settles_before_releasing_its_id(
     def blocked_create(**fields):
         entered.set()
         assert release.wait(5)
+        if save_fails:
+            raise RuntimeError("save failed")
         saved = original(**fields)
         saved_ids.append(saved.id)
         return saved
@@ -503,10 +506,19 @@ async def test_cancelled_create_settles_before_releasing_its_id(
         pending.cancel()
         await asyncio.wait([pending], timeout=0.1)
         assert not pending.done()
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+        assert released_ids == []
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await pending
+    if save_fails:
+        assert saved_ids == []
+        assert len(released_ids) == 1
+        assert store.get(released_ids[0]) is None
+        return
     assert len(saved_ids) == 1
     assert store.get(saved_ids[0]) is not None
     assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is not None
@@ -9886,16 +9898,25 @@ async def test_the_automations_gate_does_not_hide_timers(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("committed", [False, True, "domain-error"])
+@pytest.mark.parametrize("cancel_save", [False, True])
 async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     committed: bool | str,
+    cancel_save: bool,
 ) -> None:
     session_id = _owned_session(db_uri)
     url = f"/v1/sessions/{session_id}/timers"
     update = SqlAlchemyScheduledTaskStore.update
+    create = SqlAlchemyScheduledTaskStore.create
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_create(self: Any, **fields: Any) -> Any:
+        entered.set()
+        assert release.wait(5)
+        return create(self, **fields)
 
     def unavailable(self: Any, timer_id: str, **kwargs: Any) -> Any:
         if kwargs.get("state") == "active":
@@ -9910,14 +9931,32 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
 
     with monkeypatch.context() as failure:
         failure.setattr(SqlAlchemyScheduledTaskStore, "update", unavailable)
-        response = await auth_client.post(
-            url,
-            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
-            headers=_headers(),
+        if cancel_save:
+            failure.setattr(SqlAlchemyScheduledTaskStore, "create", blocked_create)
+        pending = asyncio.create_task(
+            auth_client.post(
+                url,
+                json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+                headers=_headers(),
+            )
         )
-    if committed == "domain-error":
-        assert response.status_code == 400, response.text
-        assert "Activation refused" in response.text
+        if cancel_save:
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                pending.cancel()
+                await asyncio.wait([pending], timeout=0.1)
+                assert not pending.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await pending
+            assert cancelled.value.__cause__ is None
+        else:
+            response = await pending
+    if cancel_save or committed == "domain-error":
+        if not cancel_save:
+            assert response.status_code == 400, response.text
+            assert "Activation refused" in response.text
         timer_id = SqlAlchemyConversationStore(db_uri).get_labels(
             session_id, (LOOP_TIMER_LABEL_KEY,)
         )[LOOP_TIMER_LABEL_KEY]

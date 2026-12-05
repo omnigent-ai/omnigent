@@ -42,7 +42,7 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -1450,7 +1450,10 @@ def create_scheduled_tasks_router(
         try:
             return await asyncio.shield(saving), None
         except asyncio.CancelledError as cancelled:
-            await await_cleanup_task(saving)
+            try:
+                await await_cleanup_task(saving)
+            except Exception as exc:
+                raise cancelled from exc
             return saving.result(), cancelled
 
     async def _require_mode_fits_session(request: Request, task: ScheduledTask) -> None:
@@ -1837,7 +1840,7 @@ def create_scheduled_tasks_router(
                     # clone keeps the original's to run on the same days.
                     schedule_anchor=cloned_from.created_at if cloned_from is not None else None,
                 )
-            except Exception as exc:
+            except BaseException as exc:
                 if source_copy is not None:
                     await _delete_session_quietly(source_copy.id)
                 if bound.id != agent.id:
@@ -1863,24 +1866,26 @@ def create_scheduled_tasks_router(
                         code=ErrorCode.INVALID_INPUT,
                     ) from exc
                 raise
-        if source_copy is not None:
-            from omnigent.server.routes._sessions.helpers import _announce_session_added
+        try:
+            if source_copy is not None:
+                from omnigent.server.routes._sessions.helpers import _announce_session_added
 
-            # Surface the copy in the owner's open sidebars, keyed as they subscribe.
-            _announce_session_added(require_user(request, auth_provider), source_copy.id)
-        log_task_created(
-            task,
-            owner=owner,
-            source=request.headers.get("x-omnigent-automation-source"),
-            template=request.headers.get("x-omnigent-automation-template"),
-        )
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.add(task)
-        if cancellation is not None:
-            raise cancellation
+                # Surface the copy in the owner's open sidebars, keyed as they subscribe.
+                _announce_session_added(require_user(request, auth_provider), source_copy.id)
+            log_task_created(
+                task,
+                owner=owner,
+                source=request.headers.get("x-omnigent-automation-source"),
+                template=request.headers.get("x-omnigent-automation-template"),
+            )
+            scheduler = _scheduler(request)
+            if scheduler is not None and not getattr(
+                request.app.state, "scheduled_task_dispatch_enabled", False
+            ):
+                scheduler.add(task)
+        finally:
+            if cancellation is not None:
+                raise cancellation
         # A freshly created task has no runs (last_run_status is None); its
         # next_run_at comes from the legacy timer or the persisted schedule.
         return _to_response(
@@ -3096,52 +3101,68 @@ def create_scheduled_tasks_router(
 
         replaced: ScheduledTask | None = None
         task, cancellation = await save()
-        if origin is not None:
-            # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
-            def record() -> str | None:
-                try:
-                    return conversation_store.arm_loop(conv.id, task.id)
-                except LoopSessionSupersededError as exc:
-                    store.delete(task.id)
-                    raise OmnigentError(_LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT) from exc
-                except Exception:
-                    # A lost commit acknowledgement leaves the outcome unknown. Only delete
-                    # an unreferenced task. If the read fails too, leave the candidate paused.
-                    key = LOOP_TIMER_LABEL_KEY
-                    if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
-                        return None
-                    store.delete(task.id)
-                    raise
 
-            previous_id = await asyncio.to_thread(record)
-            try:
-                active = await asyncio.to_thread(store.update, task.id, state="active")
-            except OmnigentError:
-                # Domain validation rejects before writing, so the result is definite.
-                raise
-            except Exception:
-                _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
-                return JSONResponse({"status": "unknown", "timer_id": task.id}, status_code=202)
-            if active is None:
-                raise OmnigentError("This loop was stopped or replaced", code=ErrorCode.CONFLICT)
-            task = active
-            # The label names the new loop, so it is armed whatever happens next. Retiring
-            # the loop it replaced is best-effort: one the label no longer names retires
-            # itself at its next firing, which never sends.
-            try:
-                replaced = await _running_loop(conv, previous_id)
-                if replaced is not None:
-                    await asyncio.to_thread(store.delete, replaced.id)
-            except Exception:
-                _logger.warning(
-                    "loop %s replaced %s in session %s, which its next firing retires instead",
-                    task.id,
-                    previous_id,
-                    conv.id,
-                    exc_info=True,
-                )
-        if cancellation is not None:
-            raise cancellation
+        async def activate() -> JSONResponse | None:
+            nonlocal task, replaced
+            if origin is not None:
+                # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
+                def record() -> str | None:
+                    try:
+                        return conversation_store.arm_loop(conv.id, task.id)
+                    except LoopSessionSupersededError as exc:
+                        store.delete(task.id)
+                        raise OmnigentError(
+                            _LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT
+                        ) from exc
+                    except Exception:
+                        # A lost commit acknowledgement leaves the outcome unknown. Only delete
+                        # an unreferenced task. If the read fails too, leave the candidate paused.
+                        key = LOOP_TIMER_LABEL_KEY
+                        if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
+                            return None
+                        store.delete(task.id)
+                        raise
+
+                previous_id = await asyncio.to_thread(record)
+                try:
+                    active = await asyncio.to_thread(store.update, task.id, state="active")
+                except OmnigentError:
+                    # Domain validation rejects before writing, so the result is definite.
+                    raise
+                except Exception:
+                    _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
+                    return JSONResponse(
+                        {"status": "unknown", "timer_id": task.id}, status_code=202
+                    )
+                if active is None:
+                    raise OmnigentError(
+                        "This loop was stopped or replaced", code=ErrorCode.CONFLICT
+                    )
+                task = active
+                # The label names the new loop, so it is armed whatever happens next. Retiring
+                # the loop it replaced is best-effort: one the label no longer names retires
+                # itself at its next firing, which never sends.
+                try:
+                    replaced = await _running_loop(conv, previous_id)
+                    if replaced is not None:
+                        await asyncio.to_thread(store.delete, replaced.id)
+                except Exception:
+                    _logger.warning(
+                        "loop %s replaced %s in session %s, which its next firing retires instead",
+                        task.id,
+                        previous_id,
+                        conv.id,
+                        exc_info=True,
+                    )
+            return None
+
+        try:
+            activation_response = await await_joined(activate())
+        finally:
+            if cancellation is not None:
+                raise cancellation
+        if activation_response is not None:
+            return activation_response
         return {
             "durable": True,
             "timer_id": task.id,

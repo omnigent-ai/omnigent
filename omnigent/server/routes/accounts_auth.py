@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from omnigent.db.account_authority import bind_account_authority, target_account_scope
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.admin_list import AdminList, promote_if_listed
 from omnigent.server.auth import (
@@ -267,6 +268,8 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    # Keep first-admin claims and name checks/invite redemption single-flight.
+    registration_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -482,7 +485,8 @@ def create_accounts_auth_router(
         is consumed in that case — the user was genuinely racing
         another registrant for the same token, which is fine.
         """
-        return await asyncio.to_thread(_register, body)
+        async with registration_lock:
+            return await to_thread_joined(_register, body)
 
     def _register(body: RegisterRequest) -> Response:
         err = _validate_username(body.username)
@@ -569,7 +573,8 @@ def create_accounts_auth_router(
         that pre-seeds ``OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`` also
         won't (the admin exists at boot, so this 409s).
         """
-        return await asyncio.to_thread(_setup, body)
+        async with registration_lock:
+            return await to_thread_joined(_setup, body)
 
     def _setup(body: SetupRequest) -> Response:
         # Gate: only while no account has been claimed yet. Checked

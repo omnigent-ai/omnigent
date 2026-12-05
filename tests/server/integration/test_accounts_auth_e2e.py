@@ -14,6 +14,7 @@ and magic-link mint + redeem.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import threading
 from collections.abc import AsyncIterator
@@ -254,6 +255,52 @@ async def test_setup_409_after_first_admin(
     assert second.status_code == 409
 
 
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_concurrent_setup_claims_only_one_admin(
+    setup_client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_first: bool,
+) -> None:
+    store = SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/test.db")
+    original = SqlAlchemyAccountStore.create_user_with_password
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_create(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "create_user_with_password", blocked_create)
+    first = asyncio.create_task(
+        setup_client.post("/auth/setup", json={"username": "alice", "password": "alice-pw-12345"})
+    )
+    second = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        if cancel_first:
+            first.cancel()
+        second = asyncio.create_task(
+            setup_client.post("/auth/setup", json={"username": "bob", "password": "bob-pw-123456"})
+        )
+        await asyncio.wait([first, second], timeout=0.1)
+        assert not first.done()
+        assert not second.done()
+    finally:
+        release.set()
+        results = await asyncio.gather(
+            first, *([second] if second is not None else []), return_exceptions=True
+        )
+    if cancel_first:
+        assert isinstance(results[0], asyncio.CancelledError)
+    else:
+        assert results[0].status_code == 200
+    assert results[1].status_code == 409
+    assert results[1].json() == {"error": "setup already completed"}
+    users = [user for user in store.list_users() if user.has_password]
+    assert [(user.id, user.is_admin) for user in users] == [("alice", True)]
+
+
 # ── 2. Login (success) ───────────────────────────────────
 
 
@@ -356,6 +403,7 @@ async def test_invite_and_register_flow(
     assert "register_url" in invite_body
 
     # Register a new user with the invite token.
+    off_loop_account_calls.clear()
     reg_resp = await client.post(
         "/auth/register",
         json={
