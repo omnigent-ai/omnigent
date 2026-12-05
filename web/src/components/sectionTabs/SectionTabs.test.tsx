@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FileDiffIcon, GitCommitHorizontalIcon, MessagesSquareIcon } from "lucide-react";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -132,6 +132,20 @@ describe("FoldingSectionTabs' focus ring", () => {
     fireEvent.pointerDown(changes);
     fireEvent.keyDown(changes, { key: "Escape" });
     expect(pointerFocused(navigation)).toBe(true);
+  });
+
+  it("hands the picker to the keyboard once Enter opens its list, through Escape back", async () => {
+    const { navigation } = renderNavigation(true);
+    const picker = screen.getByRole("combobox", { name: "Pull request section" });
+    clickFocus(picker);
+    expect(pointerFocused(navigation)).toBe(true);
+    // Enter moves focus into the portalled list, as keys that move focus do.
+    fireEvent.keyDown(picker, { key: "Enter" });
+    const option = await screen.findByRole("option", { name: /Changes/ });
+    await waitFor(() => expect(document.activeElement).toBe(option));
+    fireEvent.keyDown(option, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(picker));
+    expect(pointerFocused(navigation)).toBe(false);
   });
 
   it("forgets the pointer once focus leaves the sections", () => {

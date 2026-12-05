@@ -61,6 +61,7 @@ import {
   reactRouterRouting,
 } from "./lib/routing";
 import { initChatStore } from "./store/chatStore";
+import { trackFocusOrigin } from "./lib/focusOrigin";
 import { cn } from "./lib/utils";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
@@ -171,6 +172,9 @@ function OmnigentProviders({
   const hostQueryClient = useQueryClient();
   useState(() => {
     initChatStore(hostQueryClient);
+    // As the main app does at boot, so a click that opens a view, such as a pull request's
+    // sections, counts as the pointer's when the view mounts after it.
+    trackFocusOrigin();
     // Resolve a session's routing host on demand (a hostless sub-agent child
     // walks up to its host-bound ancestor) before host-scoped requests key.
     setSessionHostResolver((sessionId, options) =>

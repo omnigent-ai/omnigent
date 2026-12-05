@@ -9,6 +9,7 @@ import { parse, type Rule } from "postcss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
+import { focusFromPointer, resetFocusOriginForTests } from "./lib/focusOrigin";
 import { getEmbedRoot } from "./lib/host";
 
 // Exercise the embed's real providers and native detection without loading
@@ -265,6 +266,22 @@ describe("mobile app embed target scope", () => {
       expect(document.documentElement).not.toHaveAttribute("data-mobile-app");
     },
   );
+});
+
+describe("focus origin in the embed", () => {
+  it("follows pointer and key presses once the embedded app mounts", () => {
+    resetFocusOriginForTests();
+    render(
+      <MemoryRouter>
+        <OmnigentApp fetcher={fetcher} />
+      </MemoryRouter>,
+    );
+    // As the click on a pull request row that opens its sections.
+    fireEvent.pointerDown(document.body);
+    expect(focusFromPointer()).toBe(true);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(focusFromPointer()).toBe(false);
+  });
 });
 
 describe("scopeCss highlight selectors", () => {

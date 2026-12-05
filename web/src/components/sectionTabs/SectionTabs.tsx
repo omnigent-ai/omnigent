@@ -249,6 +249,8 @@ export function FoldingSectionTabs<Id extends string>({
         markFocusOrigin(entering ? focusFromPointer() : marked || focusFromPointer());
       }}
       onBlur={(event) => {
+        // The picker's portalled list sits outside, so focus a key moves into it, as Enter does,
+        // comes back as the keyboard's; a click that opens it marks it again on the way in.
         const next = event.relatedTarget;
         ownsFocus.current = next instanceof Node && !!containerRef.current?.contains(next);
         if (!ownsFocus.current) markFocusOrigin(false);
