@@ -2807,10 +2807,12 @@ def create_scheduled_tasks_router(
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         except Exception as exc:
             # The task never bound the copy, so nothing else uses it.
-            if new_copy is not None:
-                await asyncio.to_thread(agent_store.delete, new_copy.id)
-            if cancellation is not None:
-                raise cancellation from exc
+            try:
+                if new_copy is not None:
+                    await await_joined(asyncio.to_thread(agent_store.delete, new_copy.id))
+            finally:
+                if cancellation is not None:
+                    raise cancellation from exc
             if isinstance(exc, RRuleSearchError):
                 raise OmnigentError(
                     "Could not calculate the next run time for this schedule. "

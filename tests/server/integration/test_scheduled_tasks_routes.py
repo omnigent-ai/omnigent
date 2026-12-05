@@ -2746,13 +2746,19 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
 
     copy_id = uuid.uuid4().hex
     deleted_agents: list[str] = []
+    deleting, finish_delete = threading.Event(), threading.Event()
+
+    def delete_copy(self, agent_id):
+        if cancelled:
+            deleting.set()
+            assert finish_delete.wait(15)
+        deleted_agents.append(agent_id)
+
     # Stands in for another user's agent, which binding copies for the task.
     monkeypatch.setattr(
         scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
     )
-    monkeypatch.setattr(
-        SqlAlchemyAgentStore, "delete", lambda self, agent_id: deleted_agents.append(agent_id)
-    )
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
     monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", slow_update)
     pending = asyncio.ensure_future(
         auth_client.patch(
@@ -2771,6 +2777,14 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
     finally:
         release.set()
     if cancelled:
+        try:
+            if task_deleted:
+                assert await asyncio.to_thread(deleting.wait, 15)
+                pending.cancel()
+                await asyncio.wait([pending], timeout=0.1)
+                assert not pending.done()
+        finally:
+            finish_delete.set()
         with pytest.raises(asyncio.CancelledError):
             await pending
     else:
