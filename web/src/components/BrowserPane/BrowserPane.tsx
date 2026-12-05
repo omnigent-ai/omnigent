@@ -432,7 +432,8 @@ export function BrowserPane({
       .then((result) => {
         if (!result || sequence !== submitSequenceRef.current) return;
         if (result.ok) setCurrentUrl(navUrl);
-        else setNavigationError(result.error ?? "Unable to open this page.");
+        // Declining the shell's own confirmation, such as a local file prompt, is not an error.
+        else if (!result.cancelled) setNavigationError(result.error ?? "Unable to open this page.");
       })
       .catch(() => {
         if (sequence === submitSequenceRef.current) setNavigationError("Unable to open this page.");

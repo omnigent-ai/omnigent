@@ -26,6 +26,7 @@ const path = require("node:path");
 const v8 = require("node:v8");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
+const { pathToFileURL } = require("node:url");
 
 const { createRequire } = moduleLoader;
 const electronStub = {
@@ -364,6 +365,7 @@ function loadNavigationHarness({
   }
 
   const electron = {
+    protocol: { registerSchemesAsPrivileged: () => {} },
     app: {
       isPackaged,
       getPath: () => userData,
@@ -2654,6 +2656,7 @@ describe("browser permission wiring", () => {
             const ses = {
               setPermissionRequestHandler: (handler) => (ses.request = handler),
               setPermissionCheckHandler: (handler) => (ses.check = handler),
+              protocol: { handle() {} },
               webRequest: {
                 onBeforeRequest() {},
                 onBeforeSendHeaders() {},
@@ -2733,6 +2736,7 @@ describe("browser permission wiring", () => {
       h.electron.session.fromPartition = () => ({
         setPermissionRequestHandler() {},
         setPermissionCheckHandler() {},
+        protocol: { handle() {} },
         webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
       });
       const preloads = [];
@@ -2754,6 +2758,69 @@ describe("browser permission wiring", () => {
     }
   });
 
+  it("serves approved local files through one handler per partition", async () => {
+    const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
+    const site = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "main-local-")));
+    try {
+      fs.writeFileSync(path.join(site, "index.html"), "<p>local</p>");
+      const handlers = new Map();
+      const sessions = new Map();
+      // Like Electron, one session object per partition.
+      h.electron.session.fromPartition = (partition) => {
+        if (!sessions.has(partition)) {
+          handlers.set(partition, []);
+          sessions.set(partition, {
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            protocol: { handle: (scheme, fn) => handlers.get(partition).push([scheme, fn]) },
+            webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
+          });
+        }
+        return sessions.get(partition);
+      };
+      const fetched = [];
+      h.electron.net.fetch = async (url, init) => {
+        fetched.push([url, init.bypassCustomProtocolHandlers]);
+        return new Response("<p>local</p>");
+      };
+      h.electron.createWebContentsView = () => ({
+        webContents: Object.assign(new EventEmitter(), {
+          ipc: new EventEmitter(),
+          setWindowOpenHandler() {},
+          loadURL() {},
+        }),
+        setVisible() {},
+        setBounds() {},
+        getBounds: () => ({}),
+      });
+      const registry = h.api.createBrowserRegistryForWindow(h.win);
+      registry.openOrNavigate("conv", "https://example.com/");
+      registry.openOrNavigate("browser-tab:conv:t1", "https://example.com/");
+      registry.openOrNavigate("other", "https://example.com/");
+      const [[partition, installed], [otherPartition, otherInstalled]] = [...handlers];
+      assert.deepEqual(
+        installed.map(([scheme]) => scheme),
+        ["omnigent-local"],
+        "a session's tabs share one handler",
+      );
+      assert.equal(otherInstalled.length, 1);
+      const opened = await registry.openLocalFile(
+        "conv",
+        pathToFileURL(path.join(site, "index.html")).href,
+        async () => true,
+      );
+      const serve = (handlerList) => handlerList[0][1](new Request(opened.url));
+      const response = await serve(installed);
+      assert.equal(response.status, 200);
+      assert.deepEqual(fetched, [[pathToFileURL(path.join(site, "index.html")).href, true]]);
+      assert.notEqual(otherPartition, partition);
+      assert.equal((await serve(otherInstalled)).status, 404, "grants stay in their partition");
+    } finally {
+      fs.rmSync(site, { recursive: true, force: true });
+      h.cleanup();
+    }
+  });
+
   it("guards each agent partition's network requests through its own Chromium session", async () => {
     const h = loadNavigationHarness({ registerFallbacks: false, realBrowserRegistry: true });
     try {
@@ -2767,6 +2834,7 @@ describe("browser permission wiring", () => {
             dns: { ...dns },
             setPermissionRequestHandler() {},
             setPermissionCheckHandler() {},
+            protocol: { handle() {} },
             webRequest: {
               onBeforeRequest: (filter, fn) => ses.installs.push(["request", filter, fn]),
               onBeforeSendHeaders: (filter, fn) => ses.installs.push(["sendHeaders", filter, fn]),
@@ -3826,6 +3894,7 @@ describe("browser view detach on main-frame navigation (src/main.js)", () => {
         h.electron.session.fromPartition = () => ({
           setPermissionRequestHandler() {},
           setPermissionCheckHandler() {},
+          protocol: { handle() {} },
           webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onHeadersReceived() {} },
         });
         h.electron.createWebContentsView = () => {

@@ -165,6 +165,7 @@ function loadMainHarness({
     },
     nativeTheme: { shouldUseDarkColors: false, on: () => {} },
     screen: {},
+    protocol: { registerSchemesAsPrivileged: () => {} },
     session: {
       defaultSession: {
         cookies: {

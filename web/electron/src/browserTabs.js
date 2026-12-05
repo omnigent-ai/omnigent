@@ -385,7 +385,7 @@ function viewElsewhere(gate, viewId) {
   return {
     exists: false,
     elsewhere: true,
-    url: webContents.getURL(),
+    url: gate.registry.displayUrl?.(viewId, webContents.getURL()) ?? webContents.getURL(),
     title: viewTitle(webContents),
   };
 }

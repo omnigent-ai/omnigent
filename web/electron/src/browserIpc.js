@@ -7,7 +7,7 @@
 
 "use strict";
 
-const { hasHostLocalAccess } = require("./hostIdentity");
+const { hasHostLocalAccess, hasThisMachineFileAccess } = require("./hostIdentity");
 
 const crypto = require("node:crypto");
 const { buildBrowserActionScript } = require("./browserActionScript.mjs");
@@ -24,6 +24,7 @@ const {
 const { routedGate, viewElsewhere } = require("./browserTabs");
 const { buildDesignModeScript } = require("./designModeScript");
 const { isBrowserViewFocused, registerDesignToolsIpc } = require("./designTools");
+const { buildLocalFilePrompt, isFileUrl, isLocalPageUrl } = require("./browserLocalFiles");
 
 const {
   SESSION_HOST_PROTOCOL,
@@ -121,6 +122,39 @@ async function askToImportChromeCookies({ host, scope, profileName, cookieCount,
   // desktop.
   let parent = null;
   if (parentWindow && !parentWindow.isDestroyed?.()) parent = parentWindow;
+  const { response } = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options);
+  return response === 1;
+}
+
+const AGENT_LOCAL_FILE_ERROR = "The local file couldn't be opened in the Browser pane.";
+const LOCAL_PAGE_AGENT_ERROR = "The local page isn't available to this session's agent.";
+
+/**
+ * Ask, in a native dialog the page can't draw over, before a local file opens in a pane.
+ * A dialog closed through its signal counts as no answer.
+ *
+ * @param {{ filePath: string, root: string, scope: "folder" | "file",
+ *           requestedBy?: "user" | "agent", parentWindow?: object | null,
+ *           signal?: AbortSignal }} request
+ * @returns {Promise<boolean>}
+ */
+async function askToOpenLocalFile({ parentWindow, signal, ...grant }) {
+  const { dialog } = require("electron");
+  if (!dialog || typeof dialog.showMessageBox !== "function") return false;
+  if (signal?.aborted) return false;
+  // Cancel is the safe default (Enter and Esc both decline), as on the other consent prompts.
+  const options = {
+    type: "warning",
+    buttons: ["Cancel", "Open"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    ...buildLocalFilePrompt(grant),
+    ...(signal && { signal }),
+  };
+  const parent = parentWindow && !parentWindow.isDestroyed?.() ? parentWindow : null;
   const { response } = parent
     ? await dialog.showMessageBox(parent, options)
     : await dialog.showMessageBox(options);
@@ -232,9 +266,9 @@ function goForward(wc) {
  * @param {Electron.WebContents} params.webContents
  * @param {(channel: string, payload: unknown) => void} params.send  window-scoped sender
  */
-function attachNavListeners({ conversationId, webContents, send }) {
+function attachNavListeners({ conversationId, webContents, send, displayUrl = (url) => url }) {
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
-    send("browser-url-changed", { conversationId, url, title });
+    send("browser-url-changed", { conversationId, url: displayUrl(url), title });
   };
   const emitUrl = (url) => {
     emitPageMetadata(url);
@@ -421,6 +455,7 @@ function registerBrowserIpc({
   platform = process.platform,
   // Injected so the native confirmation is testable without Electron dialogs.
   confirmCookieImport = askToImportChromeCookies,
+  confirmLocalFile = askToOpenLocalFile,
 }) {
   /**
    * Resolve the sender's registry after the privileged-origin gate. Returns
@@ -461,6 +496,13 @@ function registerBrowserIpc({
     if (gated.error) return gated;
     const entry = gated.registry.get(args?.conversationId);
     if (!entry) return { error: "No browser view" };
+    // A local page is this computer's file, so a session elsewhere can't read or act on it.
+    const onLocalPage = [entry.lastRequestedUrl, entry.view?.webContents?.getURL?.()].some(
+      isLocalPageUrl,
+    );
+    if (onLocalPage && !hasThisMachineFileAccess(getAgentContextForEvent(event, args?.opts))) {
+      return { error: LOCAL_PAGE_AGENT_ERROR };
+    }
     const context = entry.agentContext;
     if (context?.revoked) return { error: "The previous browser page is no longer available" };
     if (hasHostLocalAccess(context)) {
@@ -493,7 +535,8 @@ function registerBrowserIpc({
     const purpose = args?.opts?.agent === true ? "agent" : "user";
     const g = viewGate(event, args?.conversationId, purpose);
     if (g.error) return { ok: false, error: g.error, ...(g.elsewhere ? { elsewhere: true } : {}) };
-    const { conversationId, url, bounds, opts } = args ?? {};
+    const { conversationId, bounds, opts } = args ?? {};
+    let url = args?.url;
     if (typeof conversationId !== "string" || !conversationId) {
       return { ok: false, error: "conversationId is required" };
     }
@@ -513,10 +556,45 @@ function registerBrowserIpc({
         return !isCurrentNavigation();
       },
     };
+    const isUnsuperseded = () => isCurrentNavigation() && isPinnedOriginSender(event);
     // A forwarded agent navigation also ends at its caller's deadline.
-    const isCurrent = () =>
-      isCurrentNavigation() && isPinnedOriginSender(event) && !pastAgentDeadline(opts);
+    const isCurrent = () => isUnsuperseded() && !pastAgentDeadline(opts);
     if (!isCurrent()) return cancelled;
+    if (isFileUrl(url)) {
+      // A file path resolves on this computer, so only a session on this machine reaches one.
+      // Tunneled localhost (SSH or trusted remote) doesn't extend to this disk.
+      if (purpose === "agent" && !hasThisMachineFileAccess(getAgentContextForEvent(event, opts))) {
+        return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
+      }
+      // Main asks the user; a renderer's request alone never opens a file. The
+      // user's answer is kept even when it outlasts the agent's deadline.
+      const local = await g.registry.openLocalFile(
+        conversationId,
+        url,
+        (grant) =>
+          confirmLocalFile({
+            ...grant,
+            requestedBy: purpose,
+            parentWindow: getWindowForEvent(event),
+          }),
+        { isCurrent: isUnsuperseded, requestedBy: purpose },
+      );
+      if (!isUnsuperseded()) return cancelled;
+      // The agent gets one error for every failure, so the message names no file
+      // state. A late approval stays granted, so a retry opens without asking.
+      if (purpose === "agent" && (!local.ok || pastAgentDeadline(opts))) {
+        return { ok: false, created: false, error: AGENT_LOCAL_FILE_ERROR };
+      }
+      if (!local.ok) {
+        return {
+          ok: false,
+          created: false,
+          error: local.error,
+          ...(local.cancelled && { cancelled: true }),
+        };
+      }
+      url = local.url;
+    }
     const navigate = async (registry) => {
       // Main validates the renderer-supplied host; opts only route.
       const agentContext = getAgentContextForEvent(event, opts);
@@ -527,7 +605,9 @@ function registerBrowserIpc({
         if (!cleared.ok) return cleared;
       }
       if (url) {
-        const verdict = await registry.checkAgentNavigation(conversationId, url, agentContext);
+        const verdict = await registry.checkAgentNavigation(conversationId, url, agentContext, {
+          requestedBy: purpose,
+        });
         if (!isCurrent()) return cancelled;
         if (!verdict.ok) return verdict;
       }
@@ -608,10 +688,12 @@ function registerBrowserIpc({
     // On first creation, wire nav listeners here (not in the registry factory,
     // which stays Electron-free) so the URL bar can live-track the real url.
     if (r.ok && r.created && r.entry) {
+      const registry = g.registry;
       attachNavListeners({
         conversationId,
         webContents: r.entry.view.webContents,
         send: g.send,
+        displayUrl: (pageUrl) => registry.displayUrl?.(conversationId, pageUrl) ?? pageUrl,
       });
     }
     // Strip the non-serializable `entry` before it crosses the IPC boundary.
@@ -793,12 +875,13 @@ function registerBrowserIpc({
     const entry = typeof conversationId === "string" ? g.registry.get(conversationId) : null;
     if (!entry) return viewElsewhere(viewGate(event, conversationId, "close"), conversationId);
     const webContents = entry.view.webContents;
-    const url = webContents.getURL();
+    const shown = (pageUrl) => g.registry.displayUrl?.(conversationId, pageUrl) ?? pageUrl;
+    const url = shown(webContents.getURL());
     // A new view has no committed URL while its first navigation is loading.
     const pendingUrl =
       (url === "" || url === "about:blank") &&
       (webContents.isLoadingMainFrame?.() ?? webContents.isLoading?.() ?? false)
-        ? entry.lastRequestedUrl
+        ? shown(entry.lastRequestedUrl)
         : undefined;
     return {
       exists: true,
@@ -1137,6 +1220,7 @@ module.exports = {
   // Exported for unit tests (prompt wording + dialog parenting without Electron).
   buildCookieImportPrompt,
   askToImportChromeCookies,
+  askToOpenLocalFile,
   // Exported for unit tests (drive nav-state / listener logic without Electron).
   attachNavListeners,
   readNavState,

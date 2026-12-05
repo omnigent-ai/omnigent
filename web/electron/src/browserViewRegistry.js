@@ -28,8 +28,9 @@ const {
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
+const { createLocalFileGrants, isLocalPageUrl, localFilePrompt } = require("./browserLocalFiles");
 const { createAgentNavigation } = require("./agentNavigation");
-const { hasHostLocalAccess } = require("./hostIdentity");
+const { hasHostLocalAccess, hasThisMachineFileAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
 const {
   forwardedKeydown,
@@ -39,6 +40,19 @@ const {
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// Chromium's built-in PDF viewer renders a PDF in subframes of this extension.
+const PDF_VIEWER_ORIGIN = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai";
+
+const LOCAL_FILE_NOT_OPEN_ERROR =
+  "navigation blocked: this local file was not opened in this session's browser tabs";
+const LOCAL_FILE_HOST_ERROR =
+  "navigation blocked: this session's host can't show files from this computer";
+// After the user declines an agent's local-file prompt, that session's agent gets no prompt for
+// this long. The user's own requests are not held back.
+const AGENT_PROMPT_COOLDOWN_MS = 60_000;
+const AGENT_COOLDOWN_ERROR = "Local files can't be opened for the agent right now.";
+const ANOTHER_LOCAL_FILE_ERROR = "Another local file is waiting for your answer.";
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -113,6 +127,10 @@ function createBrowserViewRegistry({
   // Partition namespace for this registry's views — see agentPartition.
   // Injectable so tests can pin it; defaults to a per-instance unique value.
   partitionScope = `w${++registrySeq}`,
+  // Local files the user approved, per partition (browserLocalFiles.js).
+  localFiles = createLocalFileGrants(),
+  // The clock for the agent prompt cooldown; injectable so tests can move it.
+  now = () => Date.now(),
 } = {}) {
   function detachFromHost(view) {
     // A native surface can outlive removal from the host tree.
@@ -133,11 +151,168 @@ function createBrowserViewRegistry({
     }
     const generation = randomUUID();
     pendingNavigations.set(conversationId, generation);
+    // Closes a prompt no request still wants, once this turn's requests have joined it.
+    const partition = partitionOf(conversationId);
+    queueMicrotask(() => releaseLocalFilePrompt(partition));
     return Object.assign(() => pendingNavigations.get(conversationId) === generation, {
       retryToken: generation,
     });
   }
   const allowsLocalhost = (context) => !context?.revoked && contextAllowsLocalhost(context);
+  const partitionOf = (conversationId) => agentPartition(partitionScope, conversationId);
+
+  // The URL rules, plus local pages: those open only under a grant in the view's partition.
+  function navigationVerdict(conversationId, url, { allowLocalhost }) {
+    if (isLocalPageUrl(url)) {
+      return localFiles.allows(partitionOf(conversationId), url)
+        ? { ok: true }
+        : { ok: false, error: LOCAL_FILE_NOT_OPEN_ERROR };
+    }
+    return isAgentNavigationAllowed(url, { allowLocalhost });
+  }
+
+  const LOCAL_FILE_CANCELLED = Object.freeze({
+    ok: false,
+    cancelled: true,
+    error: "Opening the local file was cancelled.",
+  });
+
+  // One confirmation per window (this registry), so a page or agent can't stack prompts.
+  // Its waiters are the requests for the file, each as { isCurrent } until it has an answer.
+  let pendingLocalFile = null;
+  // When an agent's prompt was last declined, per partition (see AGENT_PROMPT_COOLDOWN_MS).
+  const agentCooldownUntil = new Map();
+
+  function agentCooldownActive(partition) {
+    return (agentCooldownUntil.get(partition) ?? 0) > now();
+  }
+
+  const samePrompt = (prompt, partition, requested) =>
+    prompt.partition === partition && prompt.requested === requested;
+
+  function addWaiter(prompt, isCurrent) {
+    const waiter = { isCurrent };
+    prompt.waiters.add(waiter);
+    return waiter;
+  }
+
+  // Shows the window's one prompt for a request and holds it until the user answers. The
+  // dialog's signal closes it when releaseLocalFilePrompt finds that nobody still wants it.
+  function askLocalFile(partition, parsed, found, confirm, requestedBy) {
+    const prompt = {
+      partition,
+      requested: parsed.requested,
+      controller: new AbortController(),
+      aborted: false,
+      answer: null,
+      waiters: new Set(),
+    };
+    pendingLocalFile = prompt;
+    prompt.answer = (async () => {
+      let answered = null; // null when the dialog failed, which counts as no answer
+      try {
+        const shown = { ...localFilePrompt(parsed, found), signal: prompt.controller.signal };
+        answered = (await confirm(shown)) === true;
+      } catch {
+        answered = null;
+      } finally {
+        if (pendingLocalFile === prompt) pendingLocalFile = null;
+      }
+      // Only the user's own decline starts the agent's cooldown, not a dialog that was closed.
+      if (answered === false && !prompt.aborted && requestedBy === "agent") {
+        agentCooldownUntil.set(partition, now() + AGENT_PROMPT_COOLDOWN_MS);
+      }
+      return answered === true && !prompt.aborted;
+    })();
+    return prompt;
+  }
+
+  // Closes the pending prompt once no request still wants it. Without a partition any prompt
+  // counts; `force` closes it even while a request waits, as when its view is gone.
+  function releaseLocalFilePrompt(partition, { force = false } = {}) {
+    const prompt = pendingLocalFile;
+    if (!prompt || prompt.aborted) return;
+    if (partition !== undefined && prompt.partition !== partition) return;
+    if (!force && [...prompt.waiters].some((waiter) => waiter.isCurrent())) return;
+    prompt.aborted = true;
+    pendingLocalFile = null;
+    prompt.controller.abort();
+  }
+
+  /**
+   * Turn a typed `file:` URL into the view's local page URL. A file no grant covers
+   * opens only if `confirm` (a main-owned prompt) approves it.
+   *
+   * An agent's request never waits on the disk for its answer: a file that can't open still
+   * gets the prompt, and every outcome that doesn't open is the same error to the caller.
+   *
+   * @param {string} conversationId
+   * @param {string} fileUrl
+   * @param {(grant: { filePath: string, root: string, scope: string, signal: AbortSignal }) =>
+   *   Promise<boolean>} confirm
+   * @param {{ isCurrent?: () => boolean, requestedBy?: "user" | "agent" }} [opts] whether the
+   *   request still wants the file once the user answers, and who asked. An approval is kept
+   *   only while some request for the file still wants it.
+   * @returns {Promise<{ ok: true, url: string } | { ok: false, error: string, cancelled?: true }>}
+   */
+  async function openLocalFile(
+    conversationId,
+    fileUrl,
+    confirm,
+    { isCurrent = () => true, requestedBy = "user" } = {},
+  ) {
+    const parsed = localFiles.parseFileUrl(fileUrl);
+    if (!parsed.ok) return parsed;
+    const partition = partitionOf(conversationId);
+    const agent = requestedBy === "agent";
+    if (agent && agentCooldownActive(partition)) return { ok: false, error: AGENT_COOLDOWN_ERROR };
+    // An agent joins a pending prompt for its path before any await. A retry that supersedes
+    // the prompt registers in the same turn, so releaseLocalFilePrompt keeps the prompt open.
+    let waiting = null; // { prompt, waiter }, removed again when this request returns
+    if (agent && pendingLocalFile) {
+      if (!samePrompt(pendingLocalFile, partition, parsed.requested)) {
+        return { ok: false, error: ANOTHER_LOCAL_FILE_ERROR };
+      }
+      const prompt = pendingLocalFile;
+      waiting = { prompt, waiter: addWaiter(prompt, isCurrent) };
+    }
+    try {
+      const found = await localFiles.inspect(fileUrl);
+      if (!agent && !found.ok) return found;
+      // A grant already covers the file, so it opens for an agent without a prompt. That shows the
+      // file exists only inside a folder the user approved.
+      let grant = found.ok ? localFiles.find(partition, found.filePath) : null;
+      if (!grant) {
+        if (!waiting) {
+          const current = pendingLocalFile;
+          if (current && !samePrompt(current, partition, parsed.requested)) {
+            return { ok: false, error: ANOTHER_LOCAL_FILE_ERROR };
+          }
+          if (!current && !isCurrent()) return LOCAL_FILE_CANCELLED;
+          const prompt = current ?? askLocalFile(partition, parsed, found, confirm, requestedBy);
+          waiting = { prompt, waiter: addWaiter(prompt, isCurrent) };
+        }
+        if (!(await waiting.prompt.answer)) return LOCAL_FILE_CANCELLED;
+        // An approval is kept only while a request for the file still wants it.
+        if (![...waiting.prompt.waiters].some((waiter) => waiter.isCurrent())) {
+          return LOCAL_FILE_CANCELLED;
+        }
+        // A file that can't open is never granted.
+        if (!found.ok) return found;
+        grant = localFiles.find(partition, found.filePath) ?? localFiles.add(partition, found);
+      }
+      if (!isCurrent()) return LOCAL_FILE_CANCELLED;
+      const { search, hash } = new URL(fileUrl.trim());
+      return { ok: true, url: localFiles.pageUrl(grant, found.filePath, { search, hash }) };
+    } finally {
+      if (waiting) waiting.prompt.waiters.delete(waiting.waiter);
+    }
+  }
+
+  /** The address the user sees for a view's URL: a local page's `file:` URL, else unchanged. */
+  function displayUrl(conversationId, url) {
+    return localFiles.displayUrl(partitionOf(conversationId), url) ?? url;
+  }
 
   function needsAgentViewRevocation(entry, nextContext) {
     const context = entry?.agentContext;
@@ -276,11 +451,12 @@ function createBrowserViewRegistry({
       } catch {
         return { action: "deny" }; // unparseable URL — nothing safe to open
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      const localPage = isLocalPageUrl(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && !localPage) {
         return { action: "deny" };
       }
-      if (entry.navigationPolicyEnforced) {
-        const verdict = isAgentNavigationAllowed(url, {
+      if (entry.navigationPolicyEnforced || localPage) {
+        const verdict = navigationVerdict(entry.conversationId, url, {
           allowLocalhost: allowsLocalhost(entry.agentContext),
         });
         if (!verdict.ok) {
@@ -344,8 +520,17 @@ function createBrowserViewRegistry({
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
-      if (!entry.navigationPolicyEnforced) return;
-      const verdict = isAgentNavigationAllowed(targetUrl, {
+      const localPage = isLocalPageUrl(targetUrl);
+      if (!entry.navigationPolicyEnforced && !localPage) return;
+      // The PDF viewer renders in its own extension subframes; Chromium limits who can load them.
+      if (
+        event?.isMainFrame === false &&
+        typeof targetUrl === "string" &&
+        targetUrl.startsWith(`${PDF_VIEWER_ORIGIN}/`)
+      ) {
+        return;
+      }
+      const verdict = navigationVerdict(conversationId, targetUrl, {
         allowLocalhost: allowsLocalhost(entry.agentContext),
       });
       if (!verdict.ok) {
@@ -503,8 +688,25 @@ function createBrowserViewRegistry({
     });
   }
 
-  // The IPC first hop uses the same partition resolver as network preflight.
-  function checkAgentNavigationFor(conversationId, url, agentContext) {
+  // The IPC first hop uses the same partition resolver as network preflight. A grant
+  // outlives the session's host, and its file resolves on this computer, so an agent's
+  // local page needs a session on this machine; tunneled localhost doesn't count. The
+  // user's own tabs keep their grants.
+  async function checkAgentNavigationFor(
+    conversationId,
+    url,
+    agentContext,
+    { requestedBy = "agent" } = {},
+  ) {
+    if (isLocalPageUrl(url)) {
+      if (
+        requestedBy === "agent" &&
+        (agentContext?.revoked || !hasThisMachineFileAccess(agentContext))
+      ) {
+        return { ok: false, error: LOCAL_FILE_HOST_ERROR };
+      }
+      return navigationVerdict(conversationId, url, { allowLocalhost: false });
+    }
     return checkAgentNavigationWithPolicy(url, {
       allowLocalhost: allowsLocalhost(agentContext),
       partition: agentPartition(partitionScope, conversationId),
@@ -518,6 +720,7 @@ function createBrowserViewRegistry({
     checkAgentNavigationFor,
     historyLoadTimeoutMs,
     beginAgentNavigation,
+    displayUrl,
   });
 
   function entryForWebContents(webContentsId) {
@@ -676,7 +879,7 @@ function createBrowserViewRegistry({
     }
     // Validate before creating a view.
     if (opts && opts.agent && url) {
-      const verdict = isAgentNavigationAllowed(url, {
+      const verdict = navigationVerdict(conversationId, url, {
         allowLocalhost: allowsLocalhost(opts.agentContext),
       });
       if (!verdict.ok) {
@@ -792,6 +995,7 @@ function createBrowserViewRegistry({
   }
 
   function close(conversationId, reason) {
+    releaseLocalFilePrompt(partitionOf(conversationId), { force: true });
     pendingNavigations.delete(conversationId);
     const entry = entries.get(conversationId);
     if (!entry) return { ok: true, removed: false };
@@ -837,6 +1041,7 @@ function createBrowserViewRegistry({
   }
 
   function closeAll(reason) {
+    releaseLocalFilePrompt(undefined, { force: true });
     pendingNavigations.clear();
     for (const conversationId of [...entries.keys()]) {
       close(conversationId, reason);
@@ -852,6 +1057,9 @@ function createBrowserViewRegistry({
     needsAgentViewRevocation,
     revokeAgentView,
     checkAgentNavigation: checkAgentNavigationFor,
+    openLocalFile,
+    displayUrl,
+    resolveLocalFileRequest: (partition, url) => localFiles.resolveRequest(partition, url),
     ...agentNavigation,
     shouldCancelAgentRequest,
     agentRequestHeaders,

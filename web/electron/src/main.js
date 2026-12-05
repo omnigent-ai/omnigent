@@ -27,6 +27,7 @@ const {
   nativeTheme,
   net,
   powerMonitor,
+  protocol,
   screen,
   session,
   shell,
@@ -85,6 +86,11 @@ const { registerServerAwayWatch, AWAY_BANNER_DELAY_MS } = require("./away_banner
 const { createReturnBanner } = require("./return_banner");
 const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
+const {
+  LOCAL_FILE_SCHEME,
+  LOCAL_FILE_SCHEME_PRIVILEGES,
+  createLocalFileHandler,
+} = require("./browserLocalFiles");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, composerFindScript } = require("./findShortcut");
@@ -4790,6 +4796,29 @@ function guardAgentPartitionRequests(partition, registry) {
   );
 }
 
+// Privileged schemes must be registered before the app is ready.
+protocol.registerSchemesAsPrivileged([
+  { scheme: LOCAL_FILE_SCHEME, privileges: LOCAL_FILE_SCHEME_PRIVILEGES },
+]);
+
+const localFileSessions = new WeakSet();
+
+/** Serve the local files the user approved for this partition, and nothing else. */
+function serveApprovedLocalFiles(partition, registry) {
+  const ses = session.fromPartition(partition);
+  if (localFileSessions.has(ses)) return;
+  localFileSessions.add(ses);
+  ses.protocol.handle(
+    LOCAL_FILE_SCHEME,
+    createLocalFileHandler({
+      resolveRequest: (url) => registry.resolveLocalFileRequest(partition, url),
+      fetchFile: (fileUrl, init) =>
+        net.fetch(fileUrl, { ...init, bypassCustomProtocolHandlers: true }),
+      warn: (message) => console.warn(`[omnigent] ${message}`),
+    }),
+  );
+}
+
 /**
  * Main-owned recovery scope for a loopback preview request, excluding the
  * renderer-supplied host match that decides whether this session may ask.
@@ -4902,6 +4931,7 @@ function createBrowserRegistryForWindow(win) {
         });
       }
       guardAgentPartitionRequests(opts.webPreferences.partition, registry);
+      serveApprovedLocalFiles(opts.webPreferences.partition, registry);
       return view;
     },
     // Resolve and look up proxies through the view's own Chromium session, so
