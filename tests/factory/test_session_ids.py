@@ -50,7 +50,9 @@ def _project(db_uri: str, *, enabled: bool = True) -> str:
     return project_id
 
 
-def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri: str) -> None:
+def test_a_deployments_session_ids_round_trip_through_every_factory_store(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project_id = _project(db_uri)
     tickets = SqlAlchemyProjectTicketStore(db_uri, session_ids=DECIMAL)
     settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=DECIMAL)
@@ -170,8 +172,17 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
         project_id=project_id,
         labels={PROJECT_IDENTITY_LABEL_KEY: made.id},
     )
+    family = {root.id: root}
+    family.update(
+        {
+            key: SimpleNamespace(
+                id=key, root_conversation_id=root.id, project_id=project_id, labels={}
+            )
+            for key in ("3", "17")
+        }
+    )
     conversations = SimpleNamespace(
-        get_conversations=lambda ids, **kwargs: {key: root for key in ids if key == root.id}
+        get_conversations=lambda ids, **kwargs: {key: family[key] for key in ids if key in family}
     )
     runtime = FactoryRuntime(
         db_uri,
@@ -182,22 +193,41 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     )
     try:
         now = time.time()
+        yesterday = (day_of(now) - 1) * 86_400 + 3600
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: yesterday)
+        fallback = tickets.create_ticket(
+            project_id,
+            title="Fallback attribution",
+            description="",
+            stage_id="open",
+            actor=EventActor(user_id=OWNER),
+        )
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: int(now))
+        tickets.link_session(project_id, fallback.id, "3")
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: yesterday + 60)
+        tickets.link_session(project_id, fallback.id, "17")
+        runtime.beta.add_to_totals(
+            project_id, "cost_day", {total_key(day_of(yesterday), root.id): 11}, field="micros"
+        )
         runtime.beta.add_to_totals(
             project_id, "cost_day", {total_key(day_of(now), root.id): 17}, field="micros"
         )
         for _ in range(100):
-            result = attribution_snapshot.refresh_snapshot(runtime, project_id, days=1, now=now)
+            result = attribution_snapshot.refresh_snapshot(runtime, project_id, days=2, now=now)
             if result["complete"]:
                 break
         else:
             pytest.fail("The decimal-id attribution build did not finish")
-        assert result["total_micros"] == 17
-        roles = attribution_snapshot.read_snapshot(runtime, project_id, dimension="role", days=1)
-        assert roles["items"] == [{"identity_id": made.id, "micros": 17}]
+        assert result["total_micros"] == 28
+        roles = attribution_snapshot.read_snapshot(runtime, project_id, dimension="role", days=2)
+        assert roles["items"] == [{"identity_id": made.id, "micros": 28}]
         groups = attribution_snapshot.read_snapshot(
-            runtime, project_id, dimension="ticket", days=1
+            runtime, project_id, dimension="ticket", days=2
         )
-        assert groups["items"] == [{"ticket_id": ticket.id, "micros": 17}]
+        assert {row["ticket_id"]: row["micros"] for row in groups["items"]} == {
+            ticket.id: 17,
+            fallback.id: 11,
+        }
         assert groups["unattributed_role_micros"] == groups["unattributed_ticket_micros"] == 0
     finally:
         runtime.close()

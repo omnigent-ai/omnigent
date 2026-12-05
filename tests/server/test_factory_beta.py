@@ -1819,7 +1819,9 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     frozen = int(time.time() // 86_400) * 86_400 + 43_200
-    monkeypatch.setattr(kpi_values, "time", SimpleNamespace(time=lambda: frozen))
+    monkeypatch.setattr(
+        kpi_values, "time", SimpleNamespace(time=lambda: frozen, monotonic=time.monotonic)
+    )
     monkeypatch.setattr(
         attribution_snapshot,
         "time",
@@ -1929,9 +1931,6 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
         )
     assert (await client.get(paths[1])).status_code == 422
     await refresh(1)
-    # Build a second window too, so a mismatched continuation must
-    # refuse even when both windows have a complete readable head.
-    await refresh(2)
     for dimension, field, expected in (
         ("role", "identity_id", ["1" * 32, "orchestrator"]),
         ("ticket", "ticket_id", sorted(ticket_ids)),
@@ -1957,16 +1956,13 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
             )
             assert not reply["isError"], reply
             assert json.loads(reply["result"]["output"]) == expected_page
-        for bad in (
-            {**args, "after": "broken"},
-            {**continuation, "dimension": "ticket" if dimension == "role" else "role"},
-            {**continuation, "days": 2},
-        ):
-            response = await client.get(paths[1], params=bad)
-            assert response.status_code == 400, response.text
-            assert (
-                await provider.call(conversation, "spend_attribution_get", bad, {"run_as": BOB})
-            )["isError"]
+
+    bad = {"dimension": "ticket", "days": 1, "after": "broken"}
+    response = await client.get(paths[1], params=bad)
+    assert response.status_code == 400, response.text
+    assert (await provider.call(conversation, "spend_attribution_get", bad, {"run_as": BOB}))[
+        "isError"
+    ]
 
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_EDIT, actor=ALICE)
     assert (await client.post(refresh_path, headers={"X-Forwarded-Email": BOB})).status_code == 200

@@ -292,6 +292,23 @@ class BuildState(BaseModel):
             self.reasons.append(reason)
 
 
+def _valid_staging(payload: dict[str, Any], kind: str) -> bool:
+    if type(payload.get("v")) is not int or payload["v"] != 1:
+        return False
+    applied = payload.get("applied")
+    if not isinstance(applied, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in applied.items()
+    ):
+        return False
+    if kind == "a":
+        return type(payload.get("n")) is int and payload["n"] > 0
+    return (
+        type(payload.get("at")) is int
+        and payload["at"] >= 0
+        and (kind == "l" or type(payload.get("complete")) is bool)
+    )
+
+
 class BuildStep:
     """Accumulate a bounded phase, then write each affected row once.
 
@@ -324,7 +341,17 @@ class BuildStep:
     ) -> None:
         key = f"{self.state.generation}:{suffix}"
         if key not in self.pending:
-            found = self.runtime.beta.get_docs(self.project, ROWS_KIND, [key]).get(key)
+            try:
+                found = self.runtime.beta.get_doc(
+                    self.project, ROWS_KIND, key, require_readable=True
+                )
+            except BetaUnreadableDocumentError:
+                if suffix.startswith(("a:", "c:")):
+                    return
+                raise SnapshotUnavailable("The building snapshot cannot be read safely") from None
+            if found is not None and suffix.startswith(("a:", "c:")):
+                if not _valid_staging(found.payload, suffix[0]):
+                    return
             payload = dict(found.payload) if found is not None else {"v": 1, "applied": {}}
             if (
                 type(payload.get("v")) is not int
@@ -464,17 +491,29 @@ class BuildStep:
                 found = self.sessions({link.session_id})
                 session = found.get(link.session_id)
                 if session is not None:
-                    suffix = f"l:{session.root_conversation_id}:{self.state.ticket}"
-                    key = f"{self.state.generation}:{suffix}"
-                    saved = self.pending.get(key)
-                    if saved is None:
-                        row = self.runtime.beta.get_docs(self.project, ROWS_KIND, [key]).get(key)
-                        saved = row.payload if row else {}
-                    self.apply(
-                        suffix,
-                        link.session_id,
-                        values={"at": min(saved.get("at", link.created_at), link.created_at)},
+                    key = (
+                        f"{self.state.generation}:l:"
+                        f"{session.root_conversation_id}:{self.state.ticket}"
                     )
+                    saved: dict[str, Any] | None = self.pending.get(key)
+                    if saved is None:
+                        try:
+                            row = self.runtime.beta.get_doc(
+                                self.project, ROWS_KIND, key, require_readable=True
+                            )
+                        except BetaUnreadableDocumentError:
+                            continue
+                        if row is not None and not _valid_staging(row.payload, "l"):
+                            continue
+                        saved = (
+                            dict(row.payload)
+                            if row
+                            else {"v": 1, "applied": {}, "at": link.created_at}
+                        )
+                        self.pending[key] = saved
+                    # Minimum is replay-safe regardless of the deployment's stored ID order.
+                    saved["at"] = min(saved["at"], link.created_at)
+                    self.dirty.add(key)
                 self.state.sources_read += 1
             self.state.source_after = page.next_cursor
             if page.next_cursor is None:
@@ -488,6 +527,10 @@ class BuildStep:
         self.state.skip("spend_attribution", page.unreadable)
         if page.next_cursor is not None:
             self.state.reason("weights_capped")
+        invalid = sum(not _valid_staging(row.payload, "a") for row in page.items)
+        self.state.skip("spend_attribution", invalid)
+        if page.unreadable or invalid:
+            return {}
         if page.items:
             return {row.key.removeprefix(prefix): row.payload["n"] for row in page.items}
         prefix = f"{self.state.generation}:l:{root}:"
@@ -497,13 +540,27 @@ class BuildStep:
         self.state.skip("spend_attribution", page.unreadable)
         if page.next_cursor is not None:
             self.state.reason("weights_capped")
-        tickets = [row.key.removeprefix(prefix) for row in page.items]
-        completed = self.runtime.beta.get_docs(
-            self.project, ROWS_KIND, [f"{self.state.generation}:c:{key}" for key in tickets]
-        )
+        invalid = sum(not _valid_staging(row.payload, "l") for row in page.items)
+        self.state.skip("spend_attribution", invalid)
+        if page.unreadable or invalid:
+            return {}
         result = {}
-        for ticket, row in zip(tickets, page.items, strict=True):
-            completion = completed.get(f"{self.state.generation}:c:{ticket}")
+        invalid = 0
+        for row in page.items:
+            ticket = row.key.removeprefix(prefix)
+            try:
+                completion = self.runtime.beta.get_doc(
+                    self.project,
+                    ROWS_KIND,
+                    f"{self.state.generation}:c:{ticket}",
+                    require_readable=True,
+                )
+            except BetaUnreadableDocumentError:
+                invalid += 1
+                continue
+            if completion is not None and not _valid_staging(completion.payload, "c"):
+                invalid += 1
+                continue
             at = (
                 completion.payload["at"]
                 if completion is not None and completion.payload["complete"]
@@ -511,7 +568,8 @@ class BuildStep:
             )
             if row.payload["at"] < (day + 1) * 86_400 and at >= day * 86_400:
                 result[ticket] = 1
-        return result
+        self.state.skip("spend_attribution", invalid)
+        return {} if invalid else result
 
     def cost(self) -> None:
         while True:
@@ -932,10 +990,12 @@ def _abandon(
 def refresh_snapshot(
     runtime: "FactoryRuntime", project: str, *, days: int = 30, now: float | None = None
 ) -> dict[str, Any]:
-    """Advance one bounded phase. An Editor gate belongs at the caller boundary.
+    """Advance one phase with an 8s soft / 10s hard phase clock.
 
     A project lease also serializes eviction across its three window heads.
     Cleanup runs before headroom checks and never reconstructs any source data.
+    Lease/head/recovery setup and final checkpoint/release are outside the clock;
+    a single database call can overrun it. The caller owns the Editor gate.
     """
     if type(days) is not int or not 1 <= days <= SPEND_DAYS_MAX:
         raise SnapshotCursorError("Invalid attribution days")
@@ -963,7 +1023,10 @@ def refresh_snapshot(
         except ValidationError:
             state = None
         if state is not None and state.days != days:
-            raise SnapshotRefreshConflict("A refresh is already running")
+            raise SnapshotRefreshConflict(
+                f"A saved refresh for days={state.days} is unfinished; resume with "
+                f"days={state.days} until complete, then refresh days={days}"
+            )
         if state is not None and (
             (
                 finished is not None
