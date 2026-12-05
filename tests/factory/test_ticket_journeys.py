@@ -1,5 +1,6 @@
 """Ticket journeys through HTTP, project access, the service and the database."""
 
+import uuid
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from omnigent.factory import ticket_store, tickets
+from omnigent.factory import ticket_routes, ticket_store, tickets
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
@@ -22,9 +23,10 @@ from tests.server.routes.test_factory_routes import (
     _from_agent,
     _project,
     _share,
+    _token_only,
 )
 from tests.server.routes.test_factory_routes import server as server
-from tests.server.test_project_access_provider import ALICE
+from tests.server.test_project_access_provider import ALICE, BOB
 
 FINAL = (
     "The login page now works for people on slow connections. The fix preserves their "
@@ -58,9 +60,39 @@ async def board(server: Any, db_uri: str) -> Any:
     )
 
 
-async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri: str) -> None:
+async def test_shared_roles_hold_their_levels_and_owner_gates(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     call = board.request
     ticket = "/" + (await call("POST", title="Shared work"))["id"]
+    await call("POST", title="Missing source", user=_token_only(ALICE), status=403)
+    output = {"type": "pull_request", "url": "https://github.com/example/repo/pull/1"}
+    for method, suffix, body in (
+        ("POST", "", {"title": "Refused", "unknown": True}),
+        ("PATCH", ticket, {"final": "false"}),
+        ("POST", ticket + "/comments", {"text": ""}),
+        ("PATCH", ticket, {"outputs": [{**output, "type": "link"}]}),
+        ("PATCH", ticket, {"outputs": [output] * 11}),
+    ):
+        await call(method, suffix, status=422, **body)
+    for suffix in (
+        "?limit=101",
+        ticket + "/events?since_position=-1",
+        "/lanes?group=other",
+        "/counts?group=owner&" + "&".join(f"value=lane{number}" for number in range(9)),
+    ):
+        await call("GET", suffix, status=422)
+    missing = "/" + uuid.uuid4().hex
+    for method, suffix, body in (
+        ("GET", missing, {}),
+        ("PATCH", missing, {"title": "Missing"}),
+        ("POST", missing + "/comments", {"text": "Missing"}),
+        ("GET", missing + "/events", {}),
+        ("GET", missing + "/sessions", {}),
+        ("GET", missing + "/related", {}),
+        ("GET", missing + "/pull-requests", {}),
+    ):
+        await call(method, suffix, status=404, **body)
     await call("GET", ticket, user=AS_BOB, status=404)
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, board.project, level)
@@ -81,6 +113,31 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     await call("POST", ticket + "/seen", user=_from_agent(db_uri, ALICE), position=0, status=403)
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
     await call("GET", ticket, status=404)
+    _share(db_uri, board.project, LEVEL_READ)
+    await call("POST", ":delete-all?dry_run=true", user=AS_BOB, status=403)
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    before = board.factory.tickets.count_project_tickets(board.project)
+    preview = await call("POST", ":delete-all?dry_run=true", user=AS_BOB)
+    assert preview == {"deleted": 0, "removed_rows": 0, "remaining": before}
+    assert board.factory.tickets.count_project_tickets(board.project) == before
+    await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
+    for step, expected in ((0, 25), (0.125, 16)):
+        calls = []
+        ticks = iter(number * step for number in range(100))
+
+        def batch(project: str, calls: list[str] = calls) -> dict[str, int]:
+            calls.append(project)
+            return {"deleted": 1, "removed_rows": 1, "remaining": 1}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ticket_routes, "time", SimpleNamespace(monotonic=lambda ticks=ticks: next(ticks))
+            )
+            patch.setattr(board.factory.tickets, "delete_project_ticket_batch", batch)
+            result = await call("POST", ":delete-all", user=AS_BOB)
+        assert len(calls) == result["deleted"] == result["removed_rows"] == expected
+        assert result["remaining"] == 1
+    assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
 
 
 async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:
@@ -90,10 +147,13 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
     assert created.status_code == 200
     role = created.json()["id"]
     labels = [{"key": "assignee", "value": "Builder"}, {"key": "area", "value": "UI"}]
-    filed = await call("POST", title="Ship the fix", stage_id="review", labels=labels)
+    filed = await call("POST", title="  Ship the fix  ", stage_id="review", labels=labels)
     ticket = "/" + filed["id"]
+    assert filed["title"] == "Ship the fix"
     assert filed["stage_id"] == "review" and filed["labels"][0]["identity_id"] == role
     await call("POST", title="Invalid stage", stage_id="missing", status=400)
+    await call("PATCH", ticket, final=True, status=400)
+    await call("PATCH", ticket, comment=FINAL, final=True, status=400)
     await call("PATCH", ticket, add_labels=[{"key": "kind", "value": "fix"}])
     edited = await call("PATCH", ticket, remove_labels=["area"])
     assert [label["key"] for label in edited["labels"]] == ["assignee", "kind"]
@@ -102,12 +162,25 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
     )
     assert renamed.status_code == 200
     assert (await call("GET", ticket))["labels"][0]["value"] == "Maintainer"
+    for changes in (
+        {"add_labels": [{"key": f"key{number}"} for number in range(19)]},
+        {"add_labels": [{"key": "kind"}], "remove_labels": ["kind"]},
+        {"add_labels": [{"key": "duplicate"}, {"key": "duplicate"}]},
+    ):
+        await call("PATCH", ticket, status=400, **changes)
     await call("POST", ticket + "/comments", text=FINAL, final=True, status=400)
     done = await call("PATCH", ticket, stage_id="done", comment=FINAL, final=True)
     assert done["stage_id"] == "done"
+    await call("POST", ticket + "/comments", text="Too short", final=True, status=400)
     events = (await call("GET", ticket + "/events"))["data"]
     assert events[-1]["payload"]["final"] is True
     assert events[-1]["payload"]["audience"] == "human"
+    moves = [
+        event
+        for event in events
+        if event["kind"] == "updated" and "stage_id" in event["payload"]["changes"]
+    ]
+    assert moves[-1]["payload"]["changes"] == {"stage_id": "done"}
     assert (await call("PATCH", ticket, stage_id="open"))["stage_id"] == "open"
     retired = await board.client.post(
         identity_path + "/" + role + "/retire", headers=AS_ALICE, json={"reason": "Finished"}
@@ -123,19 +196,74 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
 
 
 async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
-    board: Any, db_uri: str
+    board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("INFO", logger=tickets.__name__)
     call = board.request
     agent = _from_agent(db_uri, ALICE)
-    filed = await call("POST", user=agent, title="Rotate " + SECRET, description=SECRET)
+    filed = await call(
+        "POST",
+        user=agent,
+        title="Rotate " + SECRET,
+        description=SECRET,
+        labels=[{"key": "source", "value": SECRET}, {"key": "needs-human", "value": SECRET}],
+    )
     ticket = "/" + filed["id"]
     assert SECRET not in repr(filed) and "[REDACTED]" in filed["title"]
-    posted = await call("POST", ticket + "/comments", user=agent, text="Replaced " + SECRET)
+    posted = await call(
+        "POST", ticket + "/comments", user=agent, text="Replaced " + SECRET, audience="human"
+    )
     assert SECRET not in repr(posted) and posted["comment"]["payload"]["redacted"]
+    assert any(label["key"] == "needs-human" for label in posted["ticket"]["labels"])
+    for key in ("product-ok", "risk-ok", "push-ok", "owner-ok", "approved"):
+        value = "a" * 40 if key in ("owner-ok", "approved") else ""
+        await call(
+            "PATCH", ticket, user=agent, add_labels=[{"key": key, "value": value}], status=403
+        )
     edited = await call("PATCH", ticket, user=agent, add_labels=[{"key": "note", "value": SECRET}])
     assert SECRET not in repr(edited)
+    changed = await call("PATCH", ticket, user=agent, title=SECRET, description=SECRET)
+    assert SECRET not in repr(changed)
+    _share(db_uri, board.project, LEVEL_EDIT)
+    refreshed = await call(
+        "PATCH",
+        ticket,
+        user=agent,
+        add_labels=[{"key": "needs-human", "value": SECRET + "?"}],
+        comment=f"@{BOB} please review.",
+    )
+    assert refreshed["ask"]["responders"] == [BOB]
+    assert refreshed["ask"] == (await call("GET", ticket))["ask"]
     events = (await call("GET", ticket + "/events"))["data"]
     assert SECRET not in repr(events) and events[0]["payload"]["redacted"]
+    updates = [event for event in events if event["kind"] == "updated"]
+    assert updates and all(event["payload"].get("redacted") for event in updates)
+    session = uuid.uuid4().hex
+    await call("PUT", ticket + "/sessions/" + session, involvement="x" * 501, status=422)
+    await call("PUT", ticket + "/sessions/" + session, user=agent, involvement="Used " + SECRET)
+    links = (await call("GET", ticket + "/sessions"))["data"]
+    assert links[0]["involvement"] == "Used [REDACTED]"
+    assert "Stored redacted ticket involvement" in caplog.text and SECRET not in caplog.text
+    committed = caplog.text.count("Stored redacted ticket involvement")
+    await call(
+        "PUT",
+        "/" + uuid.uuid4().hex + "/sessions/" + session,
+        user=agent,
+        involvement=SECRET,
+        status=404,
+    )
+    assert caplog.text.count("Stored redacted ticket involvement") == committed
+    mixed = "Ab" * 12 + "0123456789"
+    for secret in (SECRET, mixed):
+        output = [
+            {"type": "pull_request", "url": f"https://git.example.com/group/{secret}/pull/7"}
+        ]
+        for method, suffix, body in (
+            ("PATCH", ticket, {"outputs": output}),
+            ("POST", ticket + "/comments", {"text": "Opened", "outputs": output}),
+        ):
+            await call(method, suffix, user=agent, status=400, **body)
+    assert mixed.lower() not in repr((await call("GET", ticket + "/events"))["data"])
     human = await call("POST", ticket + "/comments", text=SECRET)
     assert human["comment"]["payload"]["text"] == SECRET
 
@@ -144,6 +272,8 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     call = board.request
     for index in range(101):
         await call("POST", title=f"Login fix {index}", description="Slow connections")
+    one = await call("GET", "?limit=1")
+    assert len(one["data"]) == 1 and one["next_cursor"]
     page = await call("GET", "?limit=100")
     assert len(page["data"]) == 100 and page["next_cursor"]
     last = await call("GET", "?limit=100&after=" + page["next_cursor"])
@@ -151,10 +281,17 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     assert page["data"][0]["id"] != last["data"][0]["id"]
     assert len((await call("GET", "/search?q=login+connections&limit=100"))["data"]) == 100
     assert (await call("GET", "/search?q=login+missing"))["data"] == []
+    described = "/" + (await call("POST", title="Different", description="UPPERCASE clue"))["id"]
+    assert (await call("GET", "/search?q=UPPERCASE"))["data"][0]["id"] == described[1:]
+    await call("GET", "/search?q=%20%20", status=400)
+    narrow = await call("GET", "/search?q=login&limit=1")
+    assert len(narrow["data"]) == 1 and narrow["next_cursor"]
     owner = await call("GET", "?owner=" + ALICE + "&limit=100")
     assert len(owner["data"]) == 100 and owner["next_cursor"]
     assert (await call("GET", "?owner=missing"))["data"] == []
     await call("GET", "?owner=missing&after=" + owner["next_cursor"], status=400)
+    await call("GET", "/search?q=login&after=x:y", status=400)
+    await call("GET", "/lanes?group=owner&after=" + "x" * 1401, status=422)
 
 
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(
@@ -208,6 +345,19 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     links = await call("GET", ticket + "/pull-requests")
     assert links["next_cursor"]
     assert (await call("GET", ticket + "/pull-requests?after=" + links["next_cursor"]))["data"]
+    children = [(await call("POST", title=f"Related {index}"))["id"] for index in range(2)]
+    await call("PATCH", ticket, related_ids=[*children, uuid.uuid4().hex])
+    await call("GET", ticket + "/related?after=bad", status=400)
+    cursor, found = None, []
+    for _ in range(3):
+        suffix = ticket + "/related?limit=1" + ("&after=" + cursor if cursor else "")
+        page = await call("GET", suffix)
+        assert len(page["data"]) <= 1
+        found += [item["id"] for item in page["data"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(found) == sorted(children) and cursor is None
 
 
 @pytest.mark.parametrize("unavailable", [False, True])

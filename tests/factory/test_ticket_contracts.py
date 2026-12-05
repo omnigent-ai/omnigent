@@ -4,6 +4,7 @@ import contextlib
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -13,10 +14,11 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import mysql
 from starlette.websockets import WebSocket
 
-from omnigent.db.db_models import SqlProjectTicketEvent, workspace_scope
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.assignees import Roles
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.factory.ticket_store import (
@@ -27,7 +29,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.ticket_updates import SocketTickets, socket_tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -57,8 +59,8 @@ def queries(store: Any) -> Any:
     def capture(
         _conn: Any, _cursor: Any, _sql: Any, _params: Any, context: Any, _many: Any
     ) -> None:
-        if context.compiled is not None and isinstance(context.compiled.statement, sa.sql.Select):
-            captured.append(context.compiled.statement)
+        if isinstance(context.invoked_statement, sa.sql.Select):
+            captured.append(context.invoked_statement)
 
     sa.event.listen(store._engine, "before_cursor_execute", capture)
     try:
@@ -67,7 +69,48 @@ def queries(store: Any) -> Any:
         sa.event.remove(store._engine, "before_cursor_execute", capture)
 
 
-def test_service_writes_require_an_editor_without_an_http_gate(db_uri: str) -> None:
+def _filter_columns(store: Any, ticket: Any, *columns: str) -> tuple[Any, ...]:
+    with store._session("read_test_filter_columns") as session:
+        return tuple(
+            session.execute(
+                sa.select(*(getattr(SqlProjectTicket, name) for name in columns)).where(
+                    SqlProjectTicket.workspace_id == 0,
+                    SqlProjectTicket.project_id == ticket.project_id,
+                    SqlProjectTicket.id == ticket.id,
+                )
+            ).one()
+        )
+
+
+def _seed_events(store: Any, ticket: Any, count: int, **columns: Any) -> None:
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(SqlProjectTicketEvent.__table__)
+                .where(SqlProjectTicketEvent.ticket_id == ticket.id)
+                .limit(1)
+            )
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlProjectTicketEvent.__table__),
+            [
+                {
+                    **template,
+                    "id": uuid.uuid4().hex,
+                    "position": index,
+                    **{
+                        name: value(index) if callable(value) else value
+                        for name, value in columns.items()
+                    },
+                }
+                for index in range(1, count + 1)
+            ],
+        )
+
+
+def test_service_permissions(db_uri: str) -> None:
     """Service permission checks remain effective when no router checks the caller."""
     factory = FactoryRuntime(
         db_uri,
@@ -81,13 +124,40 @@ def test_service_writes_require_an_editor_without_an_http_gate(db_uri: str) -> N
         owned = factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
         owner = FactoryCaller(ALICE, owned, LEVEL_MANAGE)
         filed = tickets.create_ticket(factory, owner, title="Owned")
-        for user in ("viewer@example.test", None):
-            reader = FactoryCaller(user, owned, LEVEL_MANAGE if user is None else LEVEL_READ)
-            for action, args in (
-                (tickets.create_ticket, {"title": "Refused"}),
-                (tickets.comment_on_ticket, {"ticket_id": filed["id"], "text": "Refused"}),
-                (tickets.update_ticket, {"ticket_id": filed["id"]}),
-            ):
+        actions = [
+            (LEVEL_EDIT, tickets.create_ticket, {"title": "Refused"}),
+            (LEVEL_EDIT, tickets.comment_on_ticket, {"ticket_id": filed["id"], "text": "Refused"}),
+            (LEVEL_EDIT, tickets.update_ticket, {"ticket_id": filed["id"]}),
+            (
+                LEVEL_EDIT,
+                tickets.link_session,
+                {"ticket_id": filed["id"], "session_id": uuid.uuid4().hex},
+            ),
+            (
+                LEVEL_EDIT,
+                tickets.unlink_session,
+                {"ticket_id": filed["id"], "session_id": uuid.uuid4().hex},
+            ),
+            (LEVEL_READ, tickets.get_ticket, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.list_tickets, {}),
+            (LEVEL_READ, tickets.list_events, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.list_sessions, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.related_tickets, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.pull_requests, {"ticket_id": filed["id"]}),
+            (LEVEL_READ, tickets.search_tickets, {"query": "Owned"}),
+            (LEVEL_READ, tickets.ticket_summary, {}),
+            (LEVEL_READ, tickets.ticket_lanes, {"field": "owner"}),
+            (LEVEL_READ, tickets.ticket_counts, {"field": "owner", "values": [""]}),
+        ]
+        for user, level in (
+            ("viewer@example.test", LEVEL_READ),
+            (None, LEVEL_MANAGE),
+            ("visitor@example.test", 0),
+        ):
+            reader = FactoryCaller(user, owned, level)
+            for required, action, args in actions:
+                if user is not None and level >= required:
+                    continue
                 with pytest.raises(OmnigentError) as error:
                     action(factory, reader, **args)
                 assert error.value.code == ErrorCode.FORBIDDEN
@@ -105,16 +175,16 @@ def test_service_writes_require_an_editor_without_an_http_gate(db_uri: str) -> N
         factory.close()
 
 
-def test_final_updates_require_both_length_and_prose() -> None:
+def test_final_update_prose() -> None:
     """A final update needs at least 160 characters and at least 25 words of prose."""
     assert tickets.final_update_problem("we " * 25) is not None
     assert tickets.final_update_problem("x" * 160) is not None
+    assert tickets.final_update_problem("abcdef1234567 " * 25) is not None
+    assert tickets.final_update_problem("https://example.test/part " * 25) is not None
     assert tickets.final_update_problem("people can read this update " * 10) is None
 
 
-def test_scanner_failure_redacts_the_whole_agent_field(
-    monkeypatch: pytest.MonkeyPatch, caplog: Any
-) -> None:
+def test_scanner_failure_redacts(monkeypatch: pytest.MonkeyPatch, caplog: Any) -> None:
     """A broken secret scanner stores no original agent text and records its failure."""
 
     caplog.set_level("INFO")
@@ -130,10 +200,13 @@ def test_scanner_failure_redacts_the_whole_agent_field(
     assert tickets._scanned(caller, "comment", "Private text", 2000, found) == "[REDACTED]"
     assert found == [{"field": "comment", "rules": [tickets.SCAN_FAILED_RULE]}]
     assert "private" not in caplog.text
+    assert tickets._scanned(caller, "title", "Private text", 3, []) == "[RE"
+    with pytest.raises(OmnigentError):
+        tickets._scanned_labels(caller, [{"key": "assignee", "value": "role"}], [])
 
 
 @pytest.mark.asyncio
-async def test_watch_accepts_ten_tickets_and_retries_unsent_frames_without_idle_duplicates(
+async def test_watch_retries_unsent_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Ten watches survive failed sends and reads, and idle scans emit no duplicates."""
@@ -166,25 +239,7 @@ async def test_watch_accepts_ten_tickets_and_retries_unsent_frames_without_idle_
     assert listener == []
 
 
-def test_watermarks_and_ticket_lists_are_bounded_and_workspace_scoped(
-    store: Any, project: str, ticket: Any
-) -> None:
-    """Counter reads stay bounded and payload-free, and neither read crosses workspaces."""
-    with queries(store) as captured:
-        assert store.newest_positions(project, [ticket.id]) == {ticket.id: 0}
-    sql = str(captured[0])
-    assert "next_event_position" in sql and "project_ticket_events" not in sql
-    assert "project_tickets.title" not in sql and "project_tickets.description" not in sql
-    with pytest.raises(ValueError):
-        store.newest_positions(project, [ticket.id] * 101)
-    with workspace_scope(99):
-        assert store.newest_positions(project, [ticket.id]) == {}
-        assert store.list_tickets(project).items == []
-
-
-def test_appends_lock_the_parent_and_listings_bound_their_sql(
-    store: Any, project: str, ticket: Any
-) -> None:
+def test_parent_locks_and_query_bounds(store: Any, project: str, ticket: Any) -> None:
     """Appends lock counters, and ticket/activity SQL has limits and its MySQL range hint."""
     with queries(store) as captured:
         store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
@@ -201,9 +256,7 @@ def test_appends_lock_the_parent_and_listings_bound_their_sql(
     )
 
 
-def test_concurrent_appends_keep_positions_and_count_only_comments(
-    store: Any, project: str, ticket: Any
-) -> None:
+def test_concurrent_event_positions(store: Any, project: str, ticket: Any) -> None:
     """Concurrent writers keep consecutive positions and count only comment events."""
     started = threading.Barrier(2, timeout=10)
 
@@ -228,7 +281,7 @@ def test_concurrent_appends_keep_positions_and_count_only_comments(
     assert (current.comment_count, current.next_event_position) == (4, 9)
 
 
-def test_child_deletes_are_bounded_and_cleanup_keeps_other_workspaces(
+def test_bounded_scoped_cleanup(
     store: Any, project: str, ticket: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each child delete obeys its row limit and project cleanup preserves other workspaces."""
@@ -283,6 +336,29 @@ def test_child_deletes_are_bounded_and_cleanup_keeps_other_workspaces(
             lambda s, t: s.list_events(t.project_id, t.id, after=f"{2**31}:" + "a" * 32),
             TicketStoreError,
         ),
+        (lambda s, t: s.link_session(t.project_id, t.id, "bad"), TicketStoreError),
+        (lambda s, t: s.filter_lanes(t.project_id, "unknown"), TicketStoreError),
+        (
+            lambda s, t: s.filter_counts(
+                t.project_id, "owner", [""], [str(n) for n in range(21)], cap=1
+            ),
+            TicketStoreError,
+        ),
+        (
+            lambda s, t: s.filter_counts(
+                t.project_id, "owner", [str(n) for n in range(9)], ["open"], cap=1
+            ),
+            TicketStoreError,
+        ),
+        (lambda s, t: ticket_store.ticket_filter(owner="a\x00b"), TicketStoreError),
+        (lambda s, t: ticket_store.ticket_filter(owner="x" * 257), TicketStoreError),
+        (lambda s, t: ticket_store._cursor_int("bad"), TicketStoreError),
+        (lambda s, t: ticket_store._split_cursor("x", 2), TicketStoreError),
+        (lambda s, t: ticket_store._require_state(99), TicketStoreError),
+        (
+            lambda s, t: ticket_store._pack_related([uuid.uuid4().hex for _ in range(33)]),
+            TicketStoreError,
+        ),
         (lambda s, t: ticket_store._page_limit(0, 100), TicketStoreError),
         (lambda s, t: ticket_store._page_limit(101, 100), 100),
         (lambda s, t: ticket_store._cursor_int(str(2**31 - 1), bits=32), 2**31 - 1),
@@ -300,9 +376,7 @@ def test_child_deletes_are_bounded_and_cleanup_keeps_other_workspaces(
         ),
     ],
 )
-def test_store_input_validation_preserves_ids_and_numeric_bounds(
-    store: Any, ticket: Any, call: Any, expected: Any
-) -> None:
+def test_store_input_validation(store: Any, ticket: Any, call: Any, expected: Any) -> None:
     """Malformed or oversized inputs fail before writes; valid bounds and canonical IDs survive."""
     if isinstance(expected, type):
         with pytest.raises(expected):
@@ -312,30 +386,11 @@ def test_store_input_validation_preserves_ids_and_numeric_bounds(
 
 
 @pytest.mark.parametrize("outbox", [False, True])
-def test_mysql_activity_and_outbox_plans_use_their_range_indexes(
-    store: Any, project: str, ticket: Any, outbox: bool
-) -> None:
+def test_mysql_range_plans(store: Any, project: str, ticket: Any, outbox: bool) -> None:
     """MySQL executes sparse activity and outbox pages without a scan or filesort."""
     if store._dialect != "mysql":
         pytest.skip("MySQL execution plans")
-    with store._engine.begin() as connection:
-        template = dict(
-            connection.execute(sa.select(SqlProjectTicketEvent.__table__).limit(1))
-            .mappings()
-            .one()
-        )
-        connection.execute(
-            sa.insert(SqlProjectTicketEvent.__table__),
-            [
-                dict(
-                    template,
-                    id=uuid.uuid4().hex,
-                    position=index,
-                    notification_state=0 if index >= 999 else 1,
-                )
-                for index in range(1, 1001)
-            ],
-        )
+    _seed_events(store, ticket, 1000, notification_state=lambda index: 0 if index >= 999 else 1)
     plans = []
 
     def explain(conn: Any, _cursor: Any, sql: str, args: Any, *_rest: Any) -> None:
@@ -379,7 +434,7 @@ def _create(store: Any, project: str, title: str = "Contract", **fields: Any) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER])
-async def test_agent_sockets_do_not_start_a_ticket_watch(header: str) -> None:
+async def test_agent_sockets_cannot_watch(header: str) -> None:
     """Agent websockets cannot register browser ticket watches."""
     runtime = SimpleNamespace(may_be_enabled=lambda: True, on_ticket_events=Mock())
     socket = WebSocket(
@@ -396,7 +451,7 @@ async def test_agent_sockets_do_not_start_a_ticket_watch(header: str) -> None:
     runtime.on_ticket_events.assert_not_called()
 
 
-def test_writes_racing_a_delete_leave_nothing_behind(
+def test_writes_racing_a_delete(
     store: Any,
     project: str,
     ticket: Any,
@@ -420,9 +475,7 @@ def test_writes_racing_a_delete_leave_nothing_behind(
     assert store.link_session(project, ticket.id, uuid.uuid4().hex) is None
 
 
-def test_project_cleanup_sees_children_committed_before_the_ticket_lock(
-    store: Any, project: str, db_uri: str
-) -> None:
+def test_cleanup_sees_committed_children(store: Any, project: str, db_uri: str) -> None:
     """Cleanup sees child rows committed after the unlocked candidate read."""
     if store._engine.dialect.name == "sqlite":
         pytest.skip("SQLite serializes writers before candidate selection.")
@@ -473,36 +526,25 @@ def test_project_cleanup_sees_children_committed_before_the_ticket_lock(
     assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}
 
 
-def test_project_cleanup_locks_only_the_ticket_it_works_on(
-    store: Any, project: str, db_uri: str
-) -> None:
+def test_cleanup_locks_one_ticket(store: Any, project: str, db_uri: str) -> None:
     """Cleanup locks the project and one ticket after an unlocked, bounded candidate read."""
     tickets = sorted(
         [_create(store, project, "Large history"), _create(store, project, "Later ticket")],
         key=lambda ticket: ticket.id,
     )
-    with store._session("seed_large_history") as session:
-        session.execute(
-            sa.insert(SqlProjectTicketEvent),
-            [
-                {
-                    "workspace_id": 0,
-                    "project_id": project,
-                    "ticket_id": tickets[0].id,
-                    "id": uuid.uuid4().hex,
-                    "position": index + 1,
-                    "kind": 2,
-                    "payload": {},
-                    "created_at": 0,
-                    "notification_state": 0,
-                }
-                for index in range(ticket_store.DELETE_BATCH + 1)
-            ],
-        )
+    _seed_events(
+        store,
+        tickets[0],
+        ticket_store.DELETE_BATCH + 1,
+        kind=2,
+        payload={},
+        created_at=0,
+        notification_state=0,
+    )
     with recorded_statements(engines=[store._engine]) as statements:
         assert store.delete_project_ticket_batch(project) == {
             "deleted": 0,
-            "removed_rows": ticket_store.DELETE_BATCH,
+            "removed_rows": 200,
             "remaining": 2,
         }
     ticket_reads = [
@@ -539,7 +581,7 @@ def _digest_event(store: Any, project: str, ticket: Any, **fields: Any) -> Any:
     )
 
 
-def test_digest_reservations_freeze_overlapping_claims_and_settle_surviving_members(
+def test_overlapping_digest_reservations(
     store: Any,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -584,6 +626,17 @@ def test_digest_reservations_freeze_overlapping_claims_and_settle_surviving_memb
     survivor = next(item for item in pending if item.ticket_id == keeper.id)
     opened = store.notification_event(survivor)
     assert ticket_store.notification_batch(opened) == batch
+    private = replace(
+        opened,
+        payload={**opened.payload, ticket_store.HANDOFF_PAYLOAD_KEY: {"private": "delivery"}},
+    )
+    public = {
+        key: value
+        for key, value in opened.payload.items()
+        if key != ticket_store.BATCH_PAYLOAD_KEY
+    }
+    assert ticket_store.public_event_payload(private) == public
+    assert tickets.event_view(private, Roles())["payload"] == public
     assert "deleted member" in opened.payload[ticket_store.BATCH_PAYLOAD_KEY]["text"]
     assert store.settle_notification_batch(batch, ticket_store.NOTIFICATION_QUEUED)
     assert not store.settle_notification_batch(batch, ticket_store.NOTIFICATION_SKIPPED)
@@ -605,7 +658,7 @@ def test_digest_reservations_freeze_overlapping_claims_and_settle_surviving_memb
     assert store.pending_notifications([ticket_store.NOTIFICATION_BATCH_PENDING]).items == []
 
 
-def test_digest_reservations_reject_scope_and_size_errors_without_partial_writes(
+def test_digest_validation_and_rollback(
     store: Any,
     project: str,
     ticket: Any,
@@ -613,7 +666,6 @@ def test_digest_reservations_reject_scope_and_size_errors_without_partial_writes
     """Batch guards run before SQL, and a failed seal rolls back every member."""
     import base64
     import random
-    from dataclasses import replace
 
     event = _digest_event(store, project, ticket)
     other = _digest_event(store, project, ticket, actor=EventActor(user_id="other@example.test"))
@@ -649,12 +701,8 @@ def test_digest_reservations_reject_scope_and_size_errors_without_partial_writes
         assert ticket_store.BATCH_PAYLOAD_KEY not in opened.payload
 
 
-def test_singleton_retry_keeps_its_original_recipient(
-    store: Any, project: str, ticket: Any
-) -> None:
+def test_singleton_recipient_on_retry(store: Any, project: str, ticket: Any) -> None:
     """Singleton retries preserve the recipient and enforce workspace and author checks."""
-    from dataclasses import replace
-
     event = _digest_event(store, project, ticket)
     recipient = uuid.uuid4().hex
     first = store.reserve_notification_singleton(event, session_id=recipient)
@@ -667,7 +715,7 @@ def test_singleton_retry_keeps_its_original_recipient(
     assert store.reserve_notification_singleton(forged, session_id=recipient) is None
 
 
-def test_rollback_cleanup_is_scoped_bounded_and_requires_fenced_settled_writers(
+def test_fenced_rollback_cleanup(
     store: Any,
     project: str,
 ) -> None:
@@ -739,7 +787,7 @@ def test_rollback_cleanup_is_scoped_bounded_and_requires_fenced_settled_writers(
         ("none", ["none"], "none"),
     ],
 )
-def test_each_writer_rebuilds_safe_filter_columns_without_changing_labels(
+def test_safe_filter_projections(
     store: Any,
     project: str,
     writer: str,
@@ -800,17 +848,11 @@ def test_each_writer_rebuilds_safe_filter_columns_without_changing_labels(
     assert len(writes) == 1 and all(
         column in writes[0] for column in ("owner_id", "assignee_id", "kind")
     )
-    with store._session("read_test_filters") as session:
-        row = session.execute(
-            sa.select(
-                SqlProjectTicket.owner_id, SqlProjectTicket.assignee_id, SqlProjectTicket.kind
-            ).where(
-                SqlProjectTicket.workspace_id == 0,
-                SqlProjectTicket.project_id == project,
-                SqlProjectTicket.id == ticket.id,
-            )
-        ).one()
-        assert tuple(row) == ("BuildBot", role, expected)
+    assert _filter_columns(store, ticket, "owner_id", "assignee_id", "kind") == (
+        "BuildBot",
+        role,
+        expected,
+    )
     assert store.get_ticket(project, ticket.id).labels == labels
 
 
@@ -818,15 +860,13 @@ def test_each_writer_rebuilds_safe_filter_columns_without_changing_labels(
     "assignee",
     [None, "", "Role name", "person@example.test", "a" * 32, "identity:" + "Z" * 32],
 )
-def test_removed_labels_and_non_role_assignees_clear_plain_columns(
+def test_removed_filter_projections(
     store: Any,
     project: str,
     ticket: Any,
     assignee: Any,
 ) -> None:
     """Removing tags clears projections, and person names or emails never become plain role IDs."""
-    from omnigent.db.db_models import SqlProjectTicket
-
     store.update_ticket(
         project,
         ticket.id,
@@ -838,13 +878,615 @@ def test_removed_labels_and_non_role_assignees_clear_plain_columns(
     )
     labels = [] if assignee is None else [{"key": "assignee", "value": assignee}]
     store.update_ticket(project, ticket.id, actor=ACTOR, labels=labels)
-    with store._session("read_cleared_projections") as session:
-        row = session.execute(
-            sa.select(SqlProjectTicket.assignee_id, SqlProjectTicket.kind).where(
-                SqlProjectTicket.workspace_id == 0,
-                SqlProjectTicket.project_id == project,
-                SqlProjectTicket.id == ticket.id,
-            )
-        ).one()
-        assert tuple(row) == (None, None)
+    assert _filter_columns(store, ticket, "assignee_id", "kind") == (None, None)
     assert store.get_ticket(project, ticket.id).labels == labels
+
+
+def test_bounded_summary_counts(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Summary and lane counts read at most cap plus one row in each scoped stage cell."""
+    for _ in range(4):
+        _create(store, project)
+    with queries(store) as captured:
+        assert store.stage_counts(project, ["open"], cap=1) == {"open": 2}
+        assert store.filter_counts(project, "owner", [""], ["open"], cap=1) == {("", "open"): 2}
+    runtime = SimpleNamespace(tickets=store)
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, config={}), LEVEL_MANAGE)
+    monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 1)
+    monkeypatch.setattr(tickets, "FILTER_COUNT_MAX", 1)
+    summary = tickets.ticket_summary(runtime, caller)
+    assert summary["stages"][0]["count"] == 1 and summary["stages"][0]["more"]
+    counted = tickets.ticket_counts(runtime, caller, "owner", [""])
+    assert counted["lanes"][0]["stages"][0] == {"id": "open", "count": 1, "more": True}
+    for query in captured:
+        subqueries = [
+            node
+            for node in sa.sql.visitors.iterate(query)
+            if isinstance(node, sa.sql.Select) and "project_tickets" in str(node)
+        ]
+        assert any(
+            node._limit_clause is not None and node._limit_clause.value == 2 for node in subqueries
+        )
+
+
+def test_search_scan_budget(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Search windows stop at SCAN_MAX, bound SQL pages and resume from the cursor."""
+    for _ in range(4):
+        _create(store, project)
+    runtime = SimpleNamespace(tickets=store)
+    caller = SimpleNamespace(project=SimpleNamespace(id=project))
+    monkeypatch.setattr(tickets, "SCAN_MAX", 2)
+
+    def hit(ticket: Any) -> Any:
+        return tickets._match(ticket, ["missing"])
+
+    with queries(store) as captured:
+        first, cursor = tickets._scan(runtime, caller, hit, stage_id=None, after=None, limit=10)
+        rest, end = tickets._scan(runtime, caller, hit, stage_id=None, after=cursor, limit=10)
+    assert first == rest == [] and cursor and end is None
+    assert len(captured) == 2 and all(query._limit_clause.value == 3 for query in captured)
+
+
+@pytest.mark.parametrize("bound", ["related", "lanes"])
+def test_related_and_lane_limits(bound: str) -> None:
+    """Related ticket IDs and distinct lane values are bounded before any store call."""
+    with pytest.raises(OmnigentError) as error:
+        if bound == "related":
+            tickets._related(None, [uuid.uuid4().hex for _ in range(33)])
+        else:
+            caller = FactoryCaller(ALICE, SimpleNamespace(id=uuid.uuid4().hex), LEVEL_MANAGE)
+            runtime = SimpleNamespace(tickets=SimpleNamespace(filter_groups=lambda: ("owner",)))
+            tickets.ticket_counts(runtime, caller, "owner", [str(n) for n in range(9)])
+    assert error.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: tickets._text(" ", "title", 160),
+        lambda: tickets._text("x" * 161, "title", 160),
+        lambda: tickets._description("x" * 3001),
+        lambda: tickets._label({"key": " "}),
+        lambda: tickets._label({"key": 1}),
+        lambda: tickets._label({"key": "x" * 65}),
+        lambda: tickets._label({"key": "area", "value": 1}),
+        lambda: tickets._label({"key": "area", "value": "x" * 257}),
+        lambda: tickets._labels(None, None, [{"key": "same"}, {"key": "same"}]),
+        lambda: tickets._labels(None, None, [{"key": str(n)} for n in range(21)]),
+        lambda: tickets.labels_after([], [{"key": str(n)} for n in range(21)], []),
+        lambda: tickets._related(None, ["invalid"]),
+        lambda: tickets._related("a" * 32, ["a" * 32]),
+        lambda: tickets._audience(None, "other", final=False),
+        lambda: tickets._audience(None, "agents", final=True),
+        lambda: tickets._page(0),
+        lambda: tickets._store_cursor("wrong", "fingerprint"),
+        lambda: tickets._lane_after("owner", "bad"),
+        lambda: tickets._lane_after("owner", tickets._lane_cursor("owner", "a") + "!!!!"),
+        lambda: tickets._output_position("١"),
+    ],
+)
+def test_service_input_validation(call: Any) -> None:
+    """Service validation rejects malformed input even when no request model runs first."""
+    with pytest.raises(OmnigentError) as error:
+        call()
+    assert error.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_card_summary_redaction(early: bool) -> None:
+    """Card summaries stay within 300 characters and audit only secrets in that visible prefix."""
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    original = secret + "word " * 60 if early else "word " * 60 + secret
+    caller = FactoryCaller(
+        ALICE, SimpleNamespace(id=uuid.uuid4().hex), LEVEL_MANAGE, uuid.uuid4().hex
+    )
+    posted = tickets._comment(caller, original, "human", False)
+    summary = tickets._summary(posted, original)
+    assert len(summary) == 300 and secret not in summary
+    audits = {entry["field"]: entry["rules"] for entry in posted["redacted"]}
+    assert audits == (
+        {"comment": ["github_token"], "latest_update": ["github_token"]}
+        if early
+        else {"comment": ["github_token"]}
+    )
+
+
+def test_encrypted_view_damage(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Encrypted views reject damaged asks and role names only when the view needs them."""
+    from omnigent.db.envelope import EnvelopeDecodeError
+
+    error = EnvelopeDecodeError("Private stored content")
+    owner = SimpleNamespace(id=project, user_id=ALICE, config={})
+    caller = FactoryCaller(ALICE, owner, LEVEL_MANAGE)
+    runtime = SimpleNamespace(
+        tickets=SimpleNamespace(get_ticket_with_context=lambda *_args: (ticket, {}, error))
+    )
+    monkeypatch.setattr(tickets, "get_envelope_cipher", lambda **_kwargs: object())
+    assert tickets.get_ticket(runtime, caller, ticket.id)["ask"] is None
+    ticket = replace(ticket, labels=[{"key": "needs-human", "value": "Please decide"}])
+    with pytest.raises(EnvelopeDecodeError) as caught:
+        tickets.get_ticket(runtime, caller, ticket.id)
+    assert caught.value is error
+    identity = uuid.uuid4().hex
+    assert tickets._view_roles(owner, {identity: error}, [[]]).names == {}
+    with pytest.raises(EnvelopeDecodeError) as caught:
+        tickets._view_roles(
+            owner, {identity: error}, [[{"key": "assignee", "value": "identity:" + identity}]]
+        )
+    assert caught.value is error
+
+
+def test_exact_owner_filters(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lists, lanes and counts refuse owner comparisons that the database cannot make exactly."""
+    runtime = SimpleNamespace(tickets=store)
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, config={}), LEVEL_MANAGE)
+    monkeypatch.setattr(store, "filter_groups", lambda: ())
+    for action in (
+        lambda: tickets.list_tickets(runtime, caller, owner=ALICE),
+        lambda: tickets.ticket_lanes(runtime, caller, "owner"),
+        lambda: tickets.ticket_counts(runtime, caller, "owner", [ALICE]),
+    ):
+        with pytest.raises(OmnigentError) as error:
+            action()
+        assert error.value.code == ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError) as error:
+        tickets._require_exact(runtime, "unknown")
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    with pytest.raises(OmnigentError) as error:
+        tickets.list_tickets(runtime, caller, owner=ALICE, completed_since=0)
+    assert error.value.code == ErrorCode.INVALID_INPUT
+
+
+def test_completion_scan_budget(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completion scans use a ten-event first page and stop at their activity budget."""
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: 1)
+    snapshot = {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}
+    for _ in range(3):
+        ticket = store.create_ticket(
+            project, title="Done", description="", stage_id="done", actor=ACTOR
+        )
+        store.append_event(
+            project, ticket.id, kind="updated", payload={"stage": snapshot}, actor=ACTOR
+        )
+    runtime = SimpleNamespace(tickets=store)
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, config={}), LEVEL_MANAGE)
+    monkeypatch.setattr(tickets, "COMPLETED_SINCE_EVENT_BUDGET", 1)
+    cursor, found = None, []
+    while True:
+        with queries(store) as captured:
+            page = tickets._finished_since(
+                runtime, caller, 0, stage_id=None, after=cursor, limit=10
+            )
+        assert len(page["data"]) == 1
+        assert page["data"][0]["id"] not in found
+        history = [query for query in captured if "FROM project_ticket_events" in str(query)]
+        assert len(history) == 1 and history[0]._limit_clause.value == 10
+        found += [item["id"] for item in page["data"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert len(set(found)) == 3
+
+
+def test_lane_cursor_group() -> None:
+    """A cursor from another group is refused with advice to restart that group's listing."""
+    with pytest.raises(OmnigentError, match="different group"):
+        tickets._lane_after("owner", tickets._lane_cursor("other", "a"))
+
+
+def test_bounded_owner_lanes(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lane pages stop at their value cap and every value/empty-lane probe reads one row."""
+    for owner in (ALICE, "other@example.test", None):
+        _create(store, project, requested_by=owner)
+    monkeypatch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+    with queries(store) as captured:
+        first = store.filter_lanes(project, "owner")
+        last = store.filter_lanes(project, "owner", after=first.values[-1])
+    assert first.values == [ALICE] and first.has_more and not first.has_none
+    assert last.values == ["other@example.test"] and last.has_none and not last.has_more
+    assert captured and all(
+        query._limit_clause is not None and query._limit_clause.value == 1 for query in captured
+    )
+
+
+def test_encrypted_involvement_limit(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session involvement keeps its 500-character cap independently of encryption overhead."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _OverheadCipher
+
+    runtime = SimpleNamespace(tickets=store, require_coordination=lambda *_args: None)
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, user_id=ALICE), LEVEL_MANAGE)
+    session = uuid.uuid4().hex
+    monkeypatch.setitem(envelope._ciphers, "factory", _OverheadCipher())
+    tickets.link_session(runtime, caller, ticket.id, session, involvement="x" * 500)
+    with pytest.raises(OmnigentError) as error:
+        tickets.link_session(runtime, caller, ticket.id, session, involvement="x" * 501)
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert tickets.list_sessions(runtime, caller, ticket.id)["data"][0]["involvement"] == "x" * 500
+
+
+def test_duplicate_pull_request_pages(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Duplicate-only output pages keep a cursor, and each history read obeys its event limit."""
+    url = "https://github.com/example/repo/pull/1"
+    for _ in range(3):
+        store.append_event(
+            project,
+            ticket.id,
+            kind="output",
+            payload={"type": "pull_request", "url": url},
+            actor=ACTOR,
+        )
+    monkeypatch.setattr(tickets, "EVENT_PAGE_MAX", 2)
+    runtime = SimpleNamespace(tickets=store)
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, user_id=ALICE), LEVEL_MANAGE)
+    with queries(store) as captured:
+        first = tickets.pull_requests(runtime, caller, ticket.id)
+        last = tickets.pull_requests(runtime, caller, ticket.id, after=first["next_cursor"])
+    history = [query for query in captured if "FROM project_ticket_events" in str(query)]
+    assert len(history) == 2 and all(query._limit_clause.value == 2 for query in history)
+    assert first["data"] == last["data"] == [{"url": url}]
+    assert first["next_cursor"] and last["next_cursor"] is None
+
+
+@pytest.mark.parametrize("method", ["list_tickets", "list_events", "ticket_sessions"])
+def test_store_page_limits(store: Any, project: str, ticket: Any, method: str) -> None:
+    """Ticket, activity and session reads cap oversized requests at 100 rows plus one lookahead."""
+    args = (project,) if method == "list_tickets" else (project, ticket.id)
+    with queries(store) as captured:
+        getattr(store, method)(*args, limit=1000)
+    assert captured and all(
+        query._limit_clause is not None and query._limit_clause.value == 101 for query in captured
+    )
+
+
+@pytest.mark.parametrize(
+    "changes,problem",
+    [
+        ({}, "give stage_id or choose_stage"),
+        (
+            {"stage_id": "open", "choose_stage": lambda _project: ("open", {})},
+            "give stage_id or choose_stage",
+        ),
+        ({"stage_id": "open", "actor": EventActor(agent_id="bad")}, "agent is not an id"),
+    ],
+)
+def test_store_creation_guards(
+    store: Any, project: str, changes: dict[str, Any], problem: str
+) -> None:
+    """Creation requires one stage source and validates actor IDs before writing."""
+    arguments = {"title": "Refused", "description": "", "actor": ACTOR, **changes}
+    with pytest.raises(TicketStoreError, match=problem):
+        store.create_ticket(project, **arguments)
+    assert store.list_tickets(project).items == []
+
+
+def test_store_keys_and_owner_comparisons(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counter and view reads keep their keys; owner lanes require exact comparisons."""
+    with queries(store) as captured:
+        assert store.newest_positions(project, [ticket.id]) == {ticket.id: 0}
+    sql = str(captured[0])
+    assert "next_event_position" in sql and "project_ticket_events" not in sql
+    assert "project_tickets.title" not in sql and "project_tickets.description" not in sql
+    with pytest.raises(ValueError):
+        store.newest_positions(project, [ticket.id] * 101)
+    with workspace_scope(99):
+        assert store.newest_positions(project, [ticket.id]) == {}
+        assert store.list_tickets(project).items == []
+    other = _create(store, project, "Another ticket")
+    assert store.newest_positions(project, [ticket.id]) == {ticket.id: 0}
+    assert store.newest_positions(uuid.uuid4().hex, [ticket.id]) == {}
+    for expected in (ticket, other):
+        assert store.get_ticket_with_context(project, expected.id)[0] == expected
+    other = store.update_ticket(project, other.id, actor=ACTOR, stage_id="done")
+    outside = _create(store, uuid.uuid4().hex, "Other project", requested_by=ALICE)
+    assert [row.id for row in store.list_tickets(project, stage_id="open").items] == [ticket.id]
+    assert not store.filter_lanes(outside.project_id, "owner").has_none
+    assert store.stage_counts(project, ["open", "done"], cap=10) == {"open": 1, "done": 1}
+    page, _names = store.list_tickets_with_roles(project, limit=1)
+    assert len(page.items) == 1 and page.next_cursor
+    session = uuid.uuid4().hex
+    store.link_session(project, ticket.id, session)
+    readers = [
+        lambda scope: store.get_ticket(scope, ticket.id),
+        lambda scope: store.get_ticket_with_context(scope, ticket.id)[0],
+        lambda scope: store.list_tickets(scope).items,
+        lambda scope: store.list_tickets_with_roles(scope)[0].items,
+        lambda scope: store.list_events(scope, ticket.id).items,
+        lambda scope: store.list_events_of_kind(scope, ticket.id, "created").items,
+        lambda scope: store.latest_event(scope, ticket.id, "created"),
+        lambda scope: store.recent_events(scope, ticket.id, "created", before=10),
+        lambda scope: store.ticket_sessions(scope, ticket.id).items,
+    ]
+    for workspace, scope in ((99, project), (0, uuid.uuid4().hex)):
+        with workspace_scope(workspace):
+            assert all(not read(scope) for read in readers)
+    assert store.get_ticket(project, ticket.id) == ticket
+    monkeypatch.setattr(store, "owner_comparisons_exact", lambda: False)
+    assert store.filter_groups() == ()
+
+
+@pytest.mark.parametrize(
+    "method", ["create_ticket", "update_ticket", "edit_ticket", "append_event"]
+)
+def test_actor_ids_are_validated_before_writes(
+    store: Any, project: str, ticket: Any, method: str
+) -> None:
+    """Every writer refuses malformed actor IDs without changing the ticket or its history."""
+    arguments = {
+        "create_ticket": {"title": "Refused", "description": "", "stage_id": "open"},
+        "update_ticket": {"title": "Refused"},
+        "edit_ticket": {"edit": lambda *_: ticket_store.TicketChange(title="Refused")},
+        "append_event": {"kind": "comment", "payload": {}},
+    }[method]
+    ids = (project,) if method == "create_ticket" else (project, ticket.id)
+    with pytest.raises(TicketStoreError, match="agent is not an id"):
+        getattr(store, method)(*ids, actor=EventActor(agent_id="bad"), **arguments)
+    assert store.get_ticket(project, ticket.id) == ticket
+    assert len(store.list_events(project, ticket.id).items) == 1
+
+
+def _collected_pages(fetch: Any, key: Any, limit: int) -> list[Any]:
+    rows, seen, cursor = [], set(), None
+    for _ in range(10):
+        page = fetch(cursor)
+        keys = [key(row) for row in page.items]
+        assert len(keys) <= limit and not seen.intersection(keys)
+        rows.extend(page.items)
+        seen.update(keys)
+        cursor = page.next_cursor
+        if cursor is None:
+            return rows
+    pytest.fail("The listing did not finish within its bounded pages.")
+
+
+def test_event_and_session_pages(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Event and session pages keep their ticket, cursor, row cap and candidate boundaries."""
+    other = _create(store, project, "Another ticket")
+    for _ in range(4):
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
+    assert [row.position for row in store.list_events(project, ticket.id).items] == [0, 1, 2, 3, 4]
+    with queries(store) as captured:
+        for selected in (ticket, other):
+            assert store.latest_event(project, selected.id, "created").ticket_id == selected.id
+    assert len(captured) == 2 and all(
+        query._limit_clause is not None and query._limit_clause.value == 1 for query in captured
+    )
+    events = _collected_pages(
+        lambda after: store.list_events_of_kind(
+            project, ticket.id, "comment", after=after, limit=2
+        ),
+        lambda row: row.id,
+        2,
+    )
+    assert [row.position for row in events] == [4, 3, 2, 1]
+    with recorded_statements(engines=[store._engine]) as statements:
+        with pytest.raises(TicketStoreError):
+            store.append_event(project, ticket.id, kind="unknown", payload={}, actor=ACTOR)
+    assert not statements
+    sessions = sorted(uuid.uuid4().hex for _ in range(5))
+    for index, session in enumerate(sessions):
+        monkeypatch.setattr(ticket_store, "now_epoch", lambda index=index: 100 + index // 2)
+        store.link_session(project, ticket.id, session)
+    store.link_session(project, other.id, "f" * 32)
+    for newest in (False, True):
+        linked = _collected_pages(
+            lambda after, newest=newest: store.ticket_sessions(
+                project, ticket.id, after=after, limit=2, newest_first=newest
+            ),
+            lambda row: row.session_id,
+            2,
+        )
+        assert sorted(row.session_id for row in linked) == sessions
+        assert [row.session_id for row in linked] == (
+            list(reversed(sessions)) if newest else sessions
+        )
+    assert store.linked_ticket_sessions(project, ticket.id, [sessions[0], "f" * 32]) == {
+        sessions[0]
+    }
+    with pytest.raises(ValueError):
+        store.linked_ticket_sessions(project, ticket.id, sessions * 21)
+
+
+def test_outbox_pages_and_state_guards(store: Any) -> None:
+    """Outbox pages stay bounded; state changes enforce their scope and expected state."""
+    pending, queued, skipped = (
+        ticket_store.NOTIFICATION_PENDING,
+        ticket_store.NOTIFICATION_QUEUED,
+        ticket_store.NOTIFICATION_SKIPPED,
+    )
+    digest = ticket_store.NOTIFICATION_DIGEST_PENDING
+    awaiting = ticket_store.NOTIFICATION_AWAITING_WORKER
+    handoff = ticket_store.NOTIFICATION_HANDOFF_PENDING
+    expected = []
+    for workspace in (2, 1):
+        with workspace_scope(workspace):
+            project = uuid.uuid4().hex
+            ticket = _create(store, project)
+            expected.extend(store.list_events(project, ticket.id).items)
+            for state in (queued, digest, skipped):
+                event = store.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={},
+                    actor=ACTOR,
+                    notification_state=state,
+                )
+                if state != skipped:
+                    expected.append(event)
+    expected.sort(
+        key=lambda row: (row.workspace_id, row.project_id, row.ticket_id, row.position, row.id)
+    )
+    with queries(store) as captured:
+        rows = _collected_pages(
+            lambda after: store.pending_notifications(
+                (pending, queued, digest), after=after, limit=3
+            ),
+            lambda row: row.id,
+            3,
+        )
+    assert [row.id for row in rows] == [row.id for row in expected]
+    assert captured and all(
+        query._limit_clause is not None and query._limit_clause.value == 4 for query in captured
+    )
+    last = expected[-1]
+    maximum = f"{last.workspace_id}:{last.project_id}:{last.ticket_id}:{2**31 - 1}:" + "f" * 32
+    assert store.pending_notifications((pending, queued, digest), after=maximum).items == []
+    first = expected[0]
+    assert store.set_notification_state(first, queued, expected=pending)
+    assert not store.set_notification_state(first, skipped, expected=pending)
+    with workspace_scope(first.workspace_id):
+        assert store.set_notification_state(first, awaiting, expected=queued)
+        assert store.set_notification_state(
+            first, handoff, expected=awaiting, worker_session_ids=[]
+        )
+        assert not store.set_notification_state(first, awaiting, expected=skipped)
+        assert store.set_notification_state(first, awaiting, expected=handoff)
+        assert store.notification_event(first).notification_state == queued
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.notification_events([]) == {}
+            with pytest.raises(TicketStoreError):
+                store.notification_events([rows[0]] * 101)
+            with pytest.raises(ticket_store.EnvelopeWorkspaceError):
+                store.notification_events([rows[0], replace(rows[0], workspace_id=3)])
+        assert not statements
+    with pytest.raises(TicketStoreError, match="workspace"):
+        store.set_notification_state(first, awaiting)
+    with recorded_statements(engines=[store._engine]) as statements:
+        for action in (
+            lambda: store.pending_notifications((pending, 99)),
+            lambda: store.set_notification_state(first, 99),
+            lambda: store.set_notification_state(first, queued, expected=-1),
+            lambda: store.append_event(
+                first.project_id,
+                first.ticket_id,
+                kind="comment",
+                payload={},
+                actor=ACTOR,
+                notification_state=99,
+            ),
+        ):
+            with pytest.raises(TicketStoreError, match="unknown notification state"):
+                action()
+    assert not statements
+
+
+@pytest.mark.parametrize("operation", ["manifests", "cleanup", "delete"])
+def test_bulk_reads_keep_their_project_scope(store: Any, project: str, operation: str) -> None:
+    """Bulk cleanup reads retain both scope predicates, and bounded deletion keeps its budget."""
+    for _ in range(3):
+        _create(store, project)
+    outside = _create(store, uuid.uuid4().hex)
+    with queries(store) as captured:
+        if operation == "manifests":
+            store.cleanup_notification_batches(project, writers_fenced=True, dry_run=True, limit=1)
+        elif operation == "cleanup":
+            store.delete_project_ticket_batch(project)
+        else:
+            progress = store.delete_project_tickets(project, max_tickets=1)
+            assert progress.deleted == 1 and progress.has_more
+    assert store.get_ticket(outside.project_id, outside.id) == outside
+    names = {"project_tickets", "project_ticket_events", "project_ticket_sessions"}
+    scoped = []
+    for query in captured:
+        for select in sa.sql.visitors.iterate(query):
+            if isinstance(select, sa.sql.Select) and any(
+                getattr(table, "name", None) in names for table in select.get_final_froms()
+            ):
+                scoped.append(" AND ".join(map(str, select._where_criteria)))
+    assert scoped and all("workspace_id" in where and "project_id" in where for where in scoped)
+
+
+def test_owner_cells_counts_and_stage_locks(store: Any, project: str) -> None:
+    """Counts keep their cap and owner-stage cells; stage locks select only the requested stage."""
+    rows = [_create(store, project) for _ in range(3)]
+    _create(store, project, requested_by=ALICE)
+    store.update_ticket(project, rows[0].id, actor=ACTOR, stage_id="done")
+    assert store.count_project_tickets(project, limit=1) == 1
+    assert store.count_project_tickets(project, limit=2) == 2
+    assert store.count_project_tickets(project) == 4
+    for invalid in (0, 5001):
+        with pytest.raises(ValueError):
+            store.count_project_tickets(project, limit=invalid)
+    with workspace_scope(7):
+        _create(store, project)
+        assert store.count_project_tickets(project) == 1
+    assert store.filter_counts(project, "owner", ["", ALICE], ["open", "done"], cap=10) == {
+        ("", "open"): 2,
+        ("", "done"): 1,
+        (ALICE, "open"): 1,
+        (ALICE, "done"): 0,
+    }
+    orphan = _create(store, uuid.uuid4().hex, labels=[{"key": "kind", "value": "bug"}])
+    assert orphan.labels == [{"key": "kind", "value": "bug"}]
+    with store._session_immediate("check_stage_lock") as session:
+        assert ticket_store._lock_project(session, project)
+        locked = ticket_store.lock_stage_tickets(session, project, "done", limit=2)
+        assert [row.id for row in locked] == [rows[0].id]
+
+
+def test_handoff_reads_bound_each_state(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handoff reads take one bounded page in each delivery state without mixing the states."""
+    states = (ticket_store.NOTIFICATION_AWAITING_WORKER, ticket_store.NOTIFICATION_HANDOFF_PENDING)
+    for state in states:
+        for _ in range(3):
+            store.append_event(
+                project,
+                ticket.id,
+                kind="comment",
+                payload={},
+                actor=ACTOR,
+                notification_state=state,
+            )
+    monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
+    with store._session_immediate("check_handoff_pages") as session, queries(store) as captured:
+        rows = ticket_store._awaiting_events(session, (0, project, ticket.id), lock=True)
+        assert [sum(row.notification_state == state for row in rows) for state in states] == [2, 2]
+    assert len(captured) == 2 and all(
+        query._limit_clause is not None and query._limit_clause.value == 2 for query in captured
+    )
+
+
+@pytest.mark.asyncio
+async def test_watch_input_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Watch input is sanitized, deduplicated and capped before it reaches the database."""
+    runtime = SimpleNamespace(on_ticket_events=lambda _callback: lambda: None)
+    watcher = SocketTickets(runtime, ALICE)
+    monkeypatch.setattr(watcher, "_read_positions", lambda _project, keys: dict.fromkeys(keys, 0))
+    projects = [uuid.uuid4().hex, uuid.uuid4().hex]
+    keys = [uuid.uuid4().hex for _ in range(12)]
+    inputs = [
+        {"project_id": projects[int(index >= 7)], "ticket_id": key}
+        for index, key in enumerate(keys)
+    ]
+    try:
+        assert not watcher.watch({})
+        watcher.watch(
+            {"tickets": [None, {}, {"project_id": [], "ticket_id": 3}] + inputs[:1] * 3 + inputs}
+        )
+        frames = [frame async for frame in watcher.frames()]
+        assert [frame["ticket_id"] for frame in frames] == keys[:10]
+        watcher.watch({"tickets": []})
+        assert [frame async for frame in watcher.frames()] == []
+    finally:
+        watcher.close()
+
+
+def test_pull_request_link_path() -> None:
+    """A pull-request link needs a pull-request path."""
+    from omnigent.factory.ticket_outputs import pull_request_url
+
+    with pytest.raises(OmnigentError) as error:
+        pull_request_url("https://git.example.com/team/repo")
+    assert error.value.code == ErrorCode.INVALID_INPUT
