@@ -24,6 +24,7 @@ password hash, not an IdP authorization code exchange.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -303,6 +304,9 @@ def create_accounts_auth_router(
         missing so timing comparison is constant). This matches
         OWASP authentication cheat-sheet guidance.
         """
+        return await asyncio.to_thread(_login, body)
+
+    def _login(body: LoginRequest) -> Response:
         username = body.username.strip().lower()
         password_hash, generation = account_store.login_snapshot(username)
         if generation is not None:
@@ -478,6 +482,9 @@ def create_accounts_auth_router(
         is consumed in that case — the user was genuinely racing
         another registrant for the same token, which is fine.
         """
+        return await asyncio.to_thread(_register, body)
+
+    def _register(body: RegisterRequest) -> Response:
         err = _validate_username(body.username)
         if err is not None:
             return JSONResponse(status_code=400, content={"error": err})
@@ -562,6 +569,9 @@ def create_accounts_auth_router(
         that pre-seeds ``OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`` also
         won't (the admin exists at boot, so this 409s).
         """
+        return await asyncio.to_thread(_setup, body)
+
+    def _setup(body: SetupRequest) -> Response:
         # Gate: only while no account has been claimed yet. Checked
         # against the same "any password-having user" predicate the
         # bootstrap uses, so the two agree on what "set up" means.
