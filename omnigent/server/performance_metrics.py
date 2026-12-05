@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover - exercised only on Windows
     resource = None  # type: ignore[assignment]
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Protocol
 
@@ -41,6 +41,46 @@ _REQUEST_USER_AGENT_CONTEXT: contextvars.ContextVar[str | None] = contextvars.Co
 )
 _REQUEST_SESSION_ID_CONTEXT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "omnigent_request_session_id",
+    default=None,
+)
+_SLOW_REQUEST_SECONDS = 1.0
+_SLOW_REQUEST_DB_QUERIES = 25
+_logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RequestCost:
+    """
+    Resources one HTTP request consumed, accumulated while it runs.
+
+    One shared mutable instance per request: the route handler runs in a
+    child context and DB work in thread-pool copies of it, so updates must
+    mutate this object rather than rebind the context variable.
+
+    :param db_queries: SQL statements executed for the request.
+    :param db_seconds: Wall time spent executing those statements.
+    :param response_bytes: Response body size from ``Content-Length``;
+        ``0`` for streamed responses without one.
+    """
+
+    db_queries: int = 0
+    db_seconds: float = 0.0
+    response_bytes: int = 0
+    _lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+
+    def record_db_query(self, duration_seconds: float) -> None:
+        """
+        Add one executed SQL statement.
+
+        :param duration_seconds: Statement execution time in seconds.
+        """
+        with self._lock:
+            self.db_queries += 1
+            self.db_seconds += duration_seconds
+
+
+_REQUEST_COST_CONTEXT: contextvars.ContextVar[RequestCost | None] = contextvars.ContextVar(
+    "omnigent_request_cost",
     default=None,
 )
 
@@ -308,6 +348,8 @@ class _RequestOtelInstruments:
     :param completed: Monotonic counter for completed HTTP requests.
     :param failed: Monotonic counter for failed HTTP requests.
     :param duration: Histogram for completed HTTP request durations.
+    :param db_queries: Histogram for SQL statements per HTTP request.
+    :param db_duration: Histogram for SQL time per HTTP request.
     :param in_flight: Gauge for currently processing HTTP requests.
     :param last_1s: Gauge for requests started in the last second.
     :param last_10s: Gauge for requests started in the last ten
@@ -322,6 +364,8 @@ class _RequestOtelInstruments:
     completed: CounterInstrument
     failed: CounterInstrument
     duration: HistogramInstrument
+    db_queries: HistogramInstrument
+    db_duration: HistogramInstrument
     in_flight: GaugeInstrument
     last_1s: GaugeInstrument
     last_10s: GaugeInstrument
@@ -824,6 +868,16 @@ def _create_request_otel_instruments(meter: MeterLike) -> _RequestOtelInstrument
             unit="s",
             description="HTTP request processing duration.",
         ),
+        db_queries=meter.create_histogram(
+            "omnigent.server.http.request.db_queries",
+            unit="{query}",
+            description="SQL statements executed per HTTP request.",
+        ),
+        db_duration=meter.create_histogram(
+            "omnigent.server.http.request.db_duration",
+            unit="s",
+            description="Time spent executing SQL per HTTP request.",
+        ),
         in_flight=meter.create_gauge(
             "omnigent.server.http.requests.in_flight",
             unit="{request}",
@@ -992,6 +1046,18 @@ class ServerMetricsOtelPublisher:
             attributes=attributes,
         )
 
+    def record_request_cost(self, cost: RequestCost, *, route: str) -> None:
+        """
+        Record one completed HTTP request's database cost.
+
+        :param cost: The request's accumulated cost.
+        :param route: FastAPI route template, e.g.
+            ``"/v1/sessions/{session_id}"``.
+        """
+        attributes = {"http.route": route}
+        self._request.db_queries.record(cost.db_queries, attributes=attributes)
+        self._request.db_duration.record(cost.db_seconds, attributes=attributes)
+
     def publish(self, snapshot: ServerMetricsSnapshot) -> None:
         """
         Publish one server metrics snapshot through OTEL instruments.
@@ -1092,6 +1158,65 @@ def set_request_session_id_for_access_log(session_id: str | None) -> None:
         session.
     """
     _REQUEST_SESSION_ID_CONTEXT.set(session_id)
+
+
+def bind_request_cost() -> RequestCost:
+    """
+    Start a fresh cost accumulator for the current request.
+
+    :returns: The bound accumulator; the middleware reads it after the
+        handler finishes.
+    """
+    cost = RequestCost()
+    _REQUEST_COST_CONTEXT.set(cost)
+    return cost
+
+
+def current_request_cost() -> RequestCost | None:
+    """
+    Return the current request's cost accumulator.
+
+    :returns: The accumulator, or ``None`` outside an HTTP request.
+    """
+    return _REQUEST_COST_CONTEXT.get()
+
+
+def log_slow_request(
+    cost: RequestCost,
+    *,
+    duration_seconds: float,
+    route: str,
+    method: str,
+    status_code: int | None,
+    request_id: str,
+    session_id: str | None,
+) -> None:
+    """
+    Log one warning for a request that was slow or ran many SQL statements.
+
+    :param cost: The request's accumulated cost.
+    :param duration_seconds: Request processing duration in seconds.
+    :param route: FastAPI route template, e.g. ``"/v1/sessions"``.
+    :param method: HTTP request method, e.g. ``"GET"``.
+    :param status_code: Response status, or ``None`` when none was sent.
+    :param request_id: Request correlation ID.
+    :param session_id: Session targeted by the request, if any.
+    """
+    if duration_seconds <= _SLOW_REQUEST_SECONDS and cost.db_queries <= _SLOW_REQUEST_DB_QUERIES:
+        return
+    _logger.warning(
+        "slow_request route=%s method=%s status=%s ms=%d db_queries=%d db_ms=%d "
+        "bytes=%d rid=%s sid=%s",
+        route,
+        method,
+        status_code if status_code is not None else "none",
+        round(duration_seconds * 1000),
+        cost.db_queries,
+        round(cost.db_seconds * 1000),
+        cost.response_bytes,
+        request_id,
+        session_id or "-",
+    )
 
 
 async def publish_server_metrics_periodically(

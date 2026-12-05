@@ -141,6 +141,8 @@ from omnigent.server.openapi_stream_events import install_stream_event_schemas
 from omnigent.server.performance_metrics import (
     ServerMetricsOtelPublisher,
     ServerPerformanceMetrics,
+    bind_request_cost,
+    log_slow_request,
     publish_server_metrics_periodically,
     set_request_duration_for_access_log,
     set_request_id_for_access_log,
@@ -3507,9 +3509,13 @@ def create_app(
         failed = False
         status_code: int | None = None
         started_at = server_metrics.request_started()
+        # Bound before call_next so the handler's child context and its
+        # thread-pool workers share this accumulator.
+        request_cost = bind_request_cost()
         try:
             response = await call_next(request)
             status_code = response.status_code
+            request_cost.response_bytes = int(response.headers.get("content-length", 0))
             response.headers["X-Request-Id"] = request_id
             return response
         except RuntimeError as exc:
@@ -3627,6 +3633,16 @@ def create_app(
                 method=request.method,
                 route=route,
                 status_code=metrics_status_code,
+            )
+            server_metrics_otel.record_request_cost(request_cost, route=route)
+            log_slow_request(
+                request_cost,
+                duration_seconds=duration_seconds,
+                route=route,
+                method=request.method,
+                status_code=status_code,
+                request_id=request_id,
+                session_id=_bag.get("session_id") or audit_session_id,
             )
 
     @app.exception_handler(OmnigentError)
