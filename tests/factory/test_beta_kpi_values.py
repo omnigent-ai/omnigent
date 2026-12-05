@@ -336,9 +336,28 @@ def test_spend_ratio_windows_and_target_trends(
     define(runtime, project, "tickets_shipped", target=2)
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
 
+    other_root = uuid.uuid4().hex
+    define(runtime, project, "spend_usd", "spend_per_finished_ticket_usd")
+    previous = (9_000_000, 0)
+    for amounts in ((4, 4_996), (15_000, 0)):
+        runtime.beta.add_to_totals(
+            project,
+            "cost_day",
+            {
+                total_key(TODAY - 1, key): amount - prior
+                for key, amount, prior in zip((root, other_root), amounts, previous, strict=True)
+            },
+            field="micros",
+        )
+        # Sum integer micros before conversion; retain spend_usd's binary rounding at 0.015.
+        for row in values(runtime, project, days=1, now=NOW)["kpis"]:
+            assert row["value"] == row["trend"]["value"] == 0.01
+            assert row["by_day"] == [{"day": TODAY - 1, "value": 0.01}]
+        previous = amounts
+
     ticket(runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)])
     runtime.beta.add_to_totals(
-        project, "cost_day", {total_key(TODAY - 1, root): 9_999 - 9_000_000}, field="micros"
+        project, "cost_day", {total_key(TODAY - 1, root): 9_999 - 15_000}, field="micros"
     )
     define(runtime, project, "spend_per_finished_ticket_usd", target=0, direction="at_most")
     ratio = values(runtime, project, days=1, now=NOW)["kpis"][0]
