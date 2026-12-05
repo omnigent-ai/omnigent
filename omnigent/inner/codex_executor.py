@@ -50,6 +50,7 @@ from omnigent.databricks_ai_gateway import (
     with_gateway_attribution,
 )
 from omnigent.errors import HarnessTransportClosedError
+from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_FAILURE_CODE,
     CERTIFICATE_FAILURE_TITLE,
@@ -603,8 +604,8 @@ _CODEX_PATH_ENV = "OMNIGENT_CODEX_PATH"
 
 
 def _find_codex_cli() -> str | None:
-    """Resolve the ``codex`` CLI binary (override → ``PATH`` → global dirs)."""
-    return resolve_cli_binary("codex", env_var=_CODEX_PATH_ENV)
+    """Resolve the selected Codex CLI without substituting another installation."""
+    return resolve_cli_binary(resolve_harness_path("codex") or "codex")
 
 
 async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | None:

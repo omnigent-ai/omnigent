@@ -6425,22 +6425,65 @@ def test_declared_passthrough_reads_sandbox_env_passthrough():
     assert _declared_passthrough(OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none"))) == ()
 
 
-def test_find_codex_cli_delegates_to_shared_resolver(monkeypatch):
-    """``_find_codex_cli`` resolves codex via the shared resolver with the
-    OMNIGENT_CODEX_PATH override. (The resolver's own PATH/override/fallback
-    behavior is covered in tests/inner/test_proc_and_platform.py.)"""
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    ("canonical_selection", "legacy_selection", "search_location", "expected"),
+    [
+        ("canonical", "legacy", "path", "canonical"),
+        (None, "legacy", "absent", "legacy"),
+        ("missing", None, "path", None),
+        ("missing", "legacy", "path", None),
+        (None, "missing", "path", None),
+        (None, None, "path", "path"),
+        (None, None, "fallback", "fallback"),
+        (None, None, "absent", None),
+    ],
+    ids=[
+        "canonical-precedes-legacy-and-path",
+        "legacy-only",
+        "invalid-canonical-with-path-decoy",
+        "invalid-canonical-precedes-valid-legacy",
+        "invalid-legacy-with-path-decoy",
+        "unselected-path",
+        "unselected-fallback",
+        "unselected-absent",
+    ],
+)
+def test_find_codex_cli_uses_selected_executable(
+    monkeypatch, tmp_path, canonical_selection, legacy_selection, search_location, expected
+):
+    """The inner consumer keeps the selected executable, including a missing selection."""
+    from omnigent import _platform, harness_startup_config
     from omnigent.inner import codex_executor as ce
 
-    captured = {}
+    binaries = {}
+    for location in ("canonical", "legacy", "path", "fallback"):
+        directory = tmp_path / f"{location} bin"
+        directory.mkdir()
+        binary = directory / "codex"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o700)
+        assert os.access(binary, os.X_OK), "Fixture files must allow executable metadata"
+        binaries[location] = binary
+    binaries["missing"] = tmp_path / "missing" / "codex"
+    for variable, selection in (
+        ("OMNIGENT_CODEX_PATH", canonical_selection),
+        ("HARNESS_CODEX_PATH", legacy_selection),
+    ):
+        if selection is None:
+            monkeypatch.delenv(variable, raising=False)
+        else:
+            monkeypatch.setenv(variable, str(binaries[selection]))
+    path_directory = binaries["path"].parent if search_location == "path" else tmp_path / "empty"
+    monkeypatch.setenv("PATH", str(path_directory))
+    monkeypatch.setattr(
+        _platform,
+        "_cli_fallback_dirs",
+        lambda: (binaries["fallback"].parent,) if search_location == "fallback" else (),
+    )
+    monkeypatch.setattr(harness_startup_config, "_LEGACY_PATH_WARNED", set())
 
-    def fake_resolve(name, *, env_var=None):
-        captured["name"] = name
-        captured["env_var"] = env_var
-        return "/opt/homebrew/bin/codex"
-
-    monkeypatch.setattr(ce, "resolve_cli_binary", fake_resolve)
-    assert ce._find_codex_cli() == "/opt/homebrew/bin/codex"
-    assert captured == {"name": "codex", "env_var": "OMNIGENT_CODEX_PATH"}
+    assert ce._find_codex_cli() == (str(binaries[expected]) if expected else None)
 
 
 class TestCodexAppServerSessionHomeStaging(unittest.TestCase):
