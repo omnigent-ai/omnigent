@@ -781,6 +781,13 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         "normalization_version",
         "provider_apply",
         "provider_count",
+        "staging_version",
+        "staging_url",
+        "staging_envelope",
+        "building_version",
+        "building_envelope",
+        "count_version",
+        "count_envelope",
     ],
 )
 def test_refresh_refuses_gate_interruptions_and_retries(
@@ -793,6 +800,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
 ) -> None:
     entity = _project(runtime, project)
     provider_change = gate_phase.startswith("provider_")
+    intermediate = gate_phase.startswith(("staging_", "building_", "count_"))
     retained_url = (
         "https://forge.example.test/Team/Repo/-/merge_requests/7" if provider_change else URL
     )
@@ -849,28 +857,74 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 actor=EventActor(),
                 payload={"type": "pull_request", "url": retained_url + f"/files?page={index}"},
             )
-    method = {
-        "inventory": "list_docs",
-        "deletion": "delete_doc_by_raw_key",
-        "initial_checkpoint": "get_doc",
-        "event_checkpoint": "list_events",
-        "after_row": "put_doc",
-        "after_staging": "put_doc",
-        "after_delete": "delete_doc_by_raw_key",
-        "checkpoint": "checkpoint_lease",
-        "damaged_state": "put_doc",
-        "legacy_partial": "put_doc",
-        "legacy_normalization": "put_doc",
-        "normalization_version": "put_doc",
-        "provider_apply": "checkpoint_lease",
-        "provider_count": "checkpoint_lease",
-    }[gate_phase]
+    method = (
+        ("put_doc" if gate_phase.startswith("building_") else "checkpoint_lease")
+        if intermediate
+        else {
+            "inventory": "list_docs",
+            "deletion": "delete_doc_by_raw_key",
+            "initial_checkpoint": "get_doc",
+            "event_checkpoint": "list_events",
+            "after_row": "put_doc",
+            "after_staging": "put_doc",
+            "after_delete": "delete_doc_by_raw_key",
+            "checkpoint": "checkpoint_lease",
+            "damaged_state": "put_doc",
+            "legacy_partial": "put_doc",
+            "legacy_normalization": "put_doc",
+            "normalization_version": "put_doc",
+            "provider_apply": "checkpoint_lease",
+            "provider_count": "checkpoint_lease",
+        }[gate_phase]
+    )
     target = runtime.tickets if gate_phase == "event_checkpoint" else store
     original = getattr(target, method)
     interrupted: list[bool] = []
     closed_at: list[int] = []
 
     def interrupt(*args: Any, **kwargs: Any) -> Any:
+        if intermediate:
+            result = original(*args, **kwargs)
+            phase = "apply" if gate_phase.startswith("staging_") else "count"
+            if not interrupted and (
+                (
+                    gate_phase.startswith("building_")
+                    and args[1] == "merged_prs"
+                    and args[3]["item"]["url"] == retained_url
+                )
+                or (
+                    not gate_phase.startswith("building_")
+                    and kwargs.get("state", {}).get("phase") == phase
+                )
+            ):
+                interrupted.append(True)
+                head = store.get_doc(project, "merged_prs_refresh", "refresh")
+                kind = "merged_prs_staging" if phase == "apply" else "merged_prs"
+                staged = store.list_docs(
+                    project, kind, prefix=head.payload["building_generation"] + ":"
+                ).items
+                assert staged
+                doc = staged[0]
+                if gate_phase.endswith("envelope"):
+                    with get_or_create_engine(db_uri).begin() as connection:
+                        connection.execute(
+                            sa.update(SqlBetaFactoryDoc)
+                            .where(
+                                SqlBetaFactoryDoc.workspace_id == 0,
+                                SqlBetaFactoryDoc.project_id == project,
+                                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[kind].code,
+                                SqlBetaFactoryDoc.doc_key == doc.key.encode(),
+                            )
+                            .values(payload=sa.type_coerce(b"unreadable envelope", sa.LargeBinary))
+                        )
+                else:
+                    changes = {"url": "not a URL"} if gate_phase.endswith("url") else {"v": 2}
+                    # Use the real store outside the spy to alter only intermediate data.
+                    type(store).put_doc(store, project, kind, doc.key, {**doc.payload, **changes})
+                raise BetaRateLimitError(
+                    "Interrupted step with damaged intermediate data", retry_after_seconds=1
+                )
+            return result
         if gate_phase in {"initial_checkpoint", "event_checkpoint"}:
             result = original(*args, **kwargs)
             if not interrupted and (
@@ -990,6 +1044,20 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     )
     assert marker.payload["generation"] == marker_before.payload["generation"]
     assert len(snapshot_page(store, project).items) == 2
+    if intermediate:
+        abandoned = marker.payload["building_generation"]
+        served_rows = snapshot_page(store, project).items
+        with pytest.raises(BetaStoreError, match=r"staged PR|building PR|completed PR"):
+            refresh(runtime, entity)
+        refused = store.get_doc(project, "merged_prs_refresh", "refresh")
+        assert refused.payload["generation"] == marker_before.payload["generation"]
+        assert refused.payload["building"] is False
+        assert refused.payload["building_generation"] is None
+        assert {"generation": abandoned, "rows": True} in refused.payload["cleanup"]
+        assert snapshot_page(store, project).items == served_rows
+        # An unsupported staged URL must never reach attribution before abandonment.
+        if gate_phase.startswith("staging_"):
+            assert not store.list_docs(project, "merged_prs", prefix=abandoned + ":").raw_keys
     if gate_phase == "after_staging":
         staged = store.list_docs(project, "merged_prs_staging").items
         assert len(staged) == 1 and staged[0].payload["url"] == canonical_pr_url(retained_url)
@@ -999,6 +1067,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         gate_phase
         in {"damaged_state", "legacy_partial", "legacy_normalization", "normalization_version"}
         or provider_change
+        or intermediate
     ):
         abandoned = marker.payload["building_generation"]
         assert all(
@@ -1659,6 +1728,8 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         patch.setattr(runtime.beta, "get_docs", lambda *_args, **_kwargs: {})
         assert record(runtime, project, {"stats": [{**COUNTS, "added": 4}]}) == 0
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
+    if interruption != "rate":
+        return
     before = runtime.beta.list_docs(project, "line_stats").items
     with pytest.raises(BetaStoreError):
         record(
@@ -1738,6 +1809,7 @@ def test_line_stats_reject_invalid_shas_counts_and_fields(
     ("change", "key"),
     [
         ({"v": 2}, pr_key(URL)),
+        pytest.param({"outer_v": 2}, pr_key(URL), id="unsupported-outer-version"),
         pytest.param({"session_id": "not-a-uuid"}, pr_key(URL), id="invalid-session-id"),
         pytest.param(
             {"ticket_ids": ["not-a-uuid"], "ticket_count": 1},
@@ -1777,7 +1849,10 @@ def test_merged_pr_reader_rejects_invalid_payloads(
     if change is None:
         payload = {"v": 1, "merged_at": None}
     else:
-        payload.update(change)
+        if "outer_v" in change:
+            payload = {"v": change["outer_v"], "item": payload}
+        else:
+            payload.update(change)
     doc = Doc(
         project_id="a" * 32,
         kind="merged_prs",
@@ -1839,12 +1914,17 @@ def test_merged_pr_token_rejects_invalid_shapes(token: str) -> None:
         pr_metrics._parse_cursor(token)
 
 
-def test_line_stats_reader_rejects_a_payload_sha() -> None:
+@pytest.mark.parametrize("change", [{"sha": SHA}, {"v": 2}, {"added": "3"}])
+def test_line_stats_reader_rejects_a_payload_sha(change: dict[str, Any]) -> None:
     doc = Doc(
         project_id="a" * 32,
         kind="line_stats",
         key=SHA,
-        payload={"v": 1, **COUNTS},
+        payload={
+            "v": 1,
+            **{key: value for key, value in COUNTS.items() if key != "sha"},
+            **change,
+        },
         updated_at=1,
         expires_day=None,
     )

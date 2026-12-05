@@ -158,6 +158,10 @@ def _queue(head: dict[str, Any]) -> list[dict[str, Any]]:
     return result[:3]
 
 
+class _IntermediateBuildError(BetaStoreError):
+    """A disposable generation must be rebuilt from authoritative sources."""
+
+
 class Builder:
     def __init__(
         self,
@@ -271,14 +275,22 @@ class Builder:
 
     def row(self, url: str, position: str) -> tuple[str, dict[str, Any]]:
         key = f"{self.state.generation}:{metrics.pr_key(url)}"
-        saved = (
-            self.store.get_doc(self.project.id, "merged_prs", key)
-            if key not in self.row_cache
-            else None
-        )
         if key in self.row_cache:
             row = self.row_cache[key]
-        elif saved is None:
+        else:
+            page = self.store.list_docs(
+                self.project.id, "merged_prs", prefix=key, limit=1, require_enabled=True
+            )
+            if page.unreadable:
+                raise _IntermediateBuildError("The building PR row cannot be read safely")
+            saved = page.items[0] if page.items else None
+            if saved is not None and (
+                metrics._merged_pr(saved) is None
+                or not isinstance(saved.payload.get("applied_through"), dict)
+            ):
+                raise _IntermediateBuildError("The building PR row cannot be read safely")
+            row = copy.deepcopy(saved.payload) if saved else {}
+        if not row:
             row = {
                 "v": 1,
                 "item": {
@@ -294,12 +306,6 @@ class Builder:
                 "applied_through": {},
                 "created_by": position,
             }
-        else:
-            row = copy.deepcopy(saved.payload)
-            if not isinstance(row.get("item"), dict) or not isinstance(
-                row.get("applied_through"), dict
-            ):
-                raise BetaStoreError("The building PR row cannot be read safely")
         # Recompute checkpoint totals even if this row committed before a stopped step.
         if row.get("created_by") == position:
             if self.state.count >= URL_MAX:
@@ -486,12 +492,20 @@ class Builder:
         )
         self.remaining -= max(1, len(page.raw_keys))
         if page.unreadable:
-            raise BetaStoreError("The staged PR sources cannot be read")
+            raise _IntermediateBuildError("The staged PR sources cannot be read")
         position = [ticket["created_at"], ticket["id"]]
         for doc in page.items:
             url = doc.payload.get("url")
-            if not isinstance(url, str) or metrics.canonical_pr_url(url) != url:
-                raise BetaStoreError("The staged PR URL cannot be read")
+            try:
+                if (
+                    type(doc.payload.get("v")) is not int
+                    or doc.payload["v"] != 1
+                    or not isinstance(url, str)
+                    or metrics.canonical_pr_url(url) != url
+                ):
+                    raise BetaStoreError("Unsupported staged PR payload")
+            except (BetaStoreError, UnicodeError) as exc:
+                raise _IntermediateBuildError("The staged PR URL cannot be read") from exc
             key, row = self.row(url, "t:" + ticket["id"])
             previous = row["applied_through"].get("tickets")
             # Tickets descend by (created_at, id); equal or newer positions are replays.
@@ -548,7 +562,7 @@ class Builder:
             require_enabled=True,
         )
         if page.unreadable or any(metrics._merged_pr(doc) is None for doc in page.items):
-            raise BetaStoreError("The completed PR generation cannot be read")
+            raise _IntermediateBuildError("The completed PR generation cannot be read")
         self.state.finished_count += len(page.raw_keys)
         if self.state.finished_count > URL_MAX:
             raise BetaCapError("merged_prs", URL_MAX)
@@ -736,8 +750,8 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
         with workspace_scope(DEFAULT_WORKSPACE_ID):
             store.checkpoint_lease(name, holder, 60, state=state.model_dump())
         return result
-    except BetaCapError:
-        # Cap refusals keep the served generation, but retain every abandoned id for cleanup.
+    except (BetaCapError, _IntermediateBuildError):
+        # Discard incomplete work while preserving served rows and bounded cleanup.
         if builder is not None:
             queue = copy.deepcopy(builder.state.cleanup)
             if builder.head.get("building_generation") == builder.state.generation:

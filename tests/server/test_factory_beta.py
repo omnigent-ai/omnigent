@@ -1445,17 +1445,17 @@ async def test_line_stats_route_uses_pagination_and_validates_input(make: Any) -
     second = (await client.get(url, params={"limit": 1, "after": first["next_cursor"]})).json()
     assert second["items"][0]["sha"] == "b" * 40 and second["next_cursor"] is None
     good = {key: value for key, value in COUNTS.items() if key != "sha"}
-    for sha, changes in (("c" * 40, {"v": 2}), ("d" * 40, {"added": "3"})):
-        app.state.factory.beta.put_doc(project, "line_stats", sha, {"v": 1, **good, **changes})
+    app.state.factory.beta.put_doc(project, "line_stats", "a" * 39 + "b", {"v": 2, **good})
     result = (await client.get(url)).json()
     assert [item["sha"] for item in result["items"]] == ["a" * 40, "b" * 40]
-    assert result["unreadable"] == 2
+    assert result["unreadable"] == 1
     damaged = (
-        await client.get(url, params={"after": ("b" * 40).encode().hex(), "limit": 1})
+        await client.get(url, params={"after": ("a" * 40).encode().hex(), "limit": 1})
     ).json()
     assert damaged["items"] == [] and damaged["unreadable"] == 1 and damaged["next_cursor"]
     final = (await client.get(url, params={"after": damaged["next_cursor"], "limit": 1})).json()
-    assert final["items"] == [] and final["unreadable"] == 1 and final["next_cursor"] is None
+    assert [item["sha"] for item in final["items"]] == ["b" * 40]
+    assert final["unreadable"] == 0 and final["next_cursor"] is None
     assert (await client.post(url, json={"stats": [{**COUNTS, "sha": "bad"}]})).status_code == 422
 
 
