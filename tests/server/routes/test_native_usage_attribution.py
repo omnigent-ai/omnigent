@@ -14,7 +14,7 @@ import asyncio
 import dataclasses
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 
 import pytest
@@ -768,6 +768,136 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
     ]
     assert [e.get("context_tokens") for e in usage_events] == [1234, None, None]
     assert [e["usage_by_model"]["m1"]["input_tokens"] for e in usage_events] == [200, 220, 310]
+
+
+async def _flush(store: SqlAlchemyConversationStore, session_id: str, data: dict) -> None:
+    """Deliver one usage report the way the events route does, with its row in hand."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    await _persist_external_session_usage(
+        session_id,
+        SessionEventInput(type="external_session_usage", data=data),
+        store,
+        store.get_conversation(session_id),
+    )
+
+
+def _latest_costs(events: list[dict]) -> dict[str, float]:
+    """Each conversation's most recently published subtree cost."""
+    return {e["conversation_id"]: e["total_cost_usd"] for e in events if "total_cost_usd" in e}
+
+
+@pytest.mark.asyncio
+async def test_a_flush_burst_settles_every_badge_on_its_subtree_total(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """Back-to-back flushes in one tree leave every badge on the store's total.
+
+    Each flush publishes its own context fields before it returns. Once the
+    burst's roll-ups have run, each reporter and each of its ancestors last
+    showed its current subtree total, and a session outside every reporter's
+    ancestor chain got no event.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    burst = [
+        (tree.leaf, {"cumulative_cost_usd": 4.5, "context_tokens": 11}),
+        (tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 22}),
+        (tree.leaf, {"cumulative_cost_usd": 5.0, "context_tokens": 33}),
+    ]
+    for session_id, data in burst:
+        await _flush(store, session_id, data)
+        assert any(
+            e["conversation_id"] == session_id
+            and e.get("context_tokens") == data["context_tokens"]
+            for e in usage_events
+        ), f"the context of {data} was not published before its flush returned"
+
+    # grandchild 20; leaf 5 + 20; mid adds 2; root adds 1 + sibling 8.
+    settled = {tree.grandchild: 20.0, tree.leaf: 25.0, tree.mid: 27.0, tree.root: 36.0}
+    with suppress(AssertionError):
+        await poll_until_async(
+            lambda: _latest_costs(usage_events) == settled, timeout_s=budget(10)
+        )
+    assert _latest_costs(usage_events) == settled
+    assert all(e["conversation_id"] != tree.sibling for e in usage_events)
+
+
+@pytest.mark.asyncio
+async def test_flushes_in_different_trees_each_publish_before_returning(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """One spawn tree's roll-up never holds back another tree's badges."""
+    store = SqlAlchemyConversationStore(db_uri)
+    for tree in (_seed_usage_tree(store), _seed_usage_tree(store)):
+        usage_events.clear()
+        await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
+        assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+            (tree.leaf, 20.5),
+            (tree.mid, 22.5),
+            (tree.root, 31.5),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_hidden_cost_marks_every_event_of_a_flush_burst(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With cost hidden, every event a burst publishes says so and carries no cost."""
+    from omnigent.server.routes._sessions.helpers import HIDE_COST_ENV_VAR
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    monkeypatch.setenv(HIDE_COST_ENV_VAR, "1")
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5, "context_tokens": 11})
+    await _flush(store, tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 22})
+
+    # Each flush updates the root's badge once its roll-up has run.
+    await poll_until_async(
+        lambda: sum(e["conversation_id"] == tree.root for e in usage_events) >= 2,
+        timeout_s=budget(10),
+    )
+    assert {e.get("context_tokens") for e in usage_events} >= {11, 22}
+    assert all(e.get("cost_hidden") is True for e in usage_events), usage_events
+    assert all("total_cost_usd" not in e for e in usage_events), usage_events
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rollup_fails_an_idle_trees_flush_after_persisting(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lone flush whose tree read fails returns the error, so its sender retries.
+
+    Its usage is already persisted, so the cost gate still sees it.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    def _fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("tree read failed")
+
+    monkeypatch.setattr(orchestration, "load_session_usage_and_tree", _fail)
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+
+    with pytest.raises(RuntimeError, match="tree read failed"):
+        await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
+
+    assert _usage(store, tree.leaf)["total_cost_usd"] == pytest.approx(4.5)
+    assert usage_events == []
 
 
 @pytest.mark.asyncio
