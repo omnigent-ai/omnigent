@@ -86,7 +86,10 @@ import { DesktopAppHandoffPage } from "@/components/DesktopAppHandoffPage";
 import { useDesktopAppHandoff } from "@/hooks/useDesktopAppHandoff";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isSessionWindow } from "@/lib/sessionWindow";
-import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarViewport";
+import {
+  isSideBySideSidebarViewport,
+  useIsSideBySideSidebarViewport,
+} from "@/hooks/useIsSideBySideSidebarViewport";
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
@@ -2410,6 +2413,15 @@ function AppShellImpl() {
     setSidebarOpen(false);
     setSidebarPeek(false);
   }, [setSidebarOpen]);
+  // A pinned sidebar stays put, matching a click on its own nav rows.
+  const dismissTransientSidebar = useCallback(() => {
+    setSidebarPeek(false);
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) {
+      // Leaving Settings must not restore the drawer over the destination.
+      sidebarOpenBeforeSettingsRef.current = null;
+      setSidebarOpen(false);
+    }
+  }, [setSidebarOpen]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
       setSidebarOpen(!peek);
@@ -4207,6 +4219,7 @@ function AppShellImpl() {
             setCommandPaletteOpen={setCommandPaletteOpen}
             toggleLeftSidebar={paletteToggleLeftSidebar}
             toggleRightPanel={paletteToggleRightPanel}
+            dismissTransientSidebar={dismissTransientSidebar}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
             serverConversationId={serverConversationId}
