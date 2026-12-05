@@ -503,6 +503,8 @@ question in the terminal. If the answer can't be sent, a notice asks the user
 to answer in the terminal. An open question is not restored after the
 forwarder reconnects.
 
+The foreground `omnigent server --plane <all|session|project>` option selects server routes and workers; it does not change the native launcher commands below.
+
 **Matrix.** "Mock" means the verification instance can drive the harness with
 the mock model; the others need their real CLI and vendor credentials. Test
 columns name one journey test per harness; "—" means none exists yet.
