@@ -2237,6 +2237,9 @@ def create_app(
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
     """
+    from omnigent.server.server_config import server_plane
+
+    plane = server_plane()
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
 
@@ -2321,7 +2324,7 @@ def create_app(
     # an AccountStore, defeating the whole "accounts is opt-in"
     # framing.
     _bootstrap_result = None  # populated below for the lifespan hook
-    if auth_provider is not None and account_store is not None:
+    if plane != "project" and auth_provider is not None and account_store is not None:
         from omnigent.server.auth import UnifiedAuthProvider
 
         if isinstance(auth_provider, UnifiedAuthProvider) and auth_provider._source == "accounts":
@@ -2445,6 +2448,28 @@ def create_app(
 
         _log_level_name = _os.environ.get("OMNIGENT_LOG_LEVEL", "INFO").upper()
         logging.getLogger("omnigent").setLevel(getattr(logging, _log_level_name, logging.INFO))
+
+        if plane == "project":
+            # This read-only plane shares a database with the process owning workers.
+            metrics_publish_task = asyncio.create_task(
+                publish_server_metrics_periodically(
+                    server_metrics, otel_publisher=server_metrics_otel
+                )
+            )
+            try:
+                with monitor_event_loop():
+                    yield
+            finally:
+                metrics_publish_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await metrics_publish_task
+                if app_inst.state.factory is not None:
+                    app_inst.state.factory.close()
+                await pull_request_refresher.aclose()
+                await background_title_coordinator.shutdown()
+                await runner_router.aclose()
+                await _mcp_pool.shutdown_all()
+            return
 
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
@@ -6520,6 +6545,25 @@ def create_app(
         # Only wired when a base path is configured: a root deployment pays
         # no per-request cost.
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
+
+    if plane != "all":
+        # Retain the existing endpoints and dependencies; only their ownership changes.
+        project_route = "/v1/projects/{project_id}/factory"
+        app.router.routes[:] = [
+            route
+            for route in app.routes
+            if (
+                (
+                    getattr(route, "path", None) in (project_route, "/health")
+                    and getattr(route, "methods", None) == {"GET"}
+                )
+                if plane == "project"
+                else not (
+                    getattr(route, "path", None) == project_route
+                    and getattr(route, "methods", None) == {"GET"}
+                )
+            )
+        ]
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)

@@ -5141,6 +5141,11 @@ def server(
         frozenset({_tunnel_token}) if _tunnel_token else None
     )
 
+    from omnigent.server.server_config import server_plane
+
+    if server_plane() == "project" and agent_dirs:
+        raise click.UsageError("Agent registration is unavailable with OMNIGENT_PLANE=project")
+
     # Refresh built-ins first so explicit --agent bundles take precedence.
     suppressed_agent_names: frozenset[str] = frozenset()
     if agent_dirs:

@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -57,6 +57,17 @@ RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
 #: Agent name a fresh New Chat starts on, e.g. ``"polly"``.
 DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
+
+
+ServerPlane = Literal["session", "project", "all"]
+
+
+def server_plane() -> ServerPlane:
+    """Read the process's route and worker ownership mode at startup."""
+    value = os.environ.get("OMNIGENT_PLANE", "all")
+    if value not in ("session", "project", "all"):
+        raise ValueError("OMNIGENT_PLANE must be session, project or all")
+    return cast(ServerPlane, value)
 
 
 def resolve_config_path() -> Path | None:

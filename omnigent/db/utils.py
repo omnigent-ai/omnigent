@@ -536,6 +536,11 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
 
 def _ensure_conversation_tables(engine: Engine) -> None:
     """Create AP tables (conversations, conversation_items, conversation_labels) if absent."""
+    from omnigent.server.server_config import server_plane
+
+    if server_plane() == "project":
+        return  # The session plane owns schema setup for a separate conversation database.
+
     from omnigent.db.db_models import ConversationBase
 
     with query_name_scope("omnigent.database.ensure_conversation_schema"):
@@ -688,10 +693,16 @@ def run_migrations_with_retry(
 
     from sqlalchemy.exc import OperationalError
 
+    from omnigent.server.server_config import server_plane
+
+    plane = server_plane()
     for attempt in range(1, max_attempts + 1):
         engine = engine_factory(db_uri)
         try:
-            _run_migrations(engine, db_uri)
+            if plane == "project":
+                _initialize_or_verify_schema(engine, db_uri)
+            else:
+                _run_migrations(engine, db_uri)
             return
         except OperationalError as exc:
             if attempt == max_attempts:
@@ -838,6 +849,18 @@ def _initialize_or_verify_schema(engine: Engine, db_uri: str) -> None:
     :raises RuntimeError: If automatic schema migration fails or does
         not bring the database to head.
     """
+    from omnigent.server.server_config import server_plane
+
+    if server_plane() == "project":
+        current = _get_current_db_revision(engine)
+        head = _get_head_db_revision(db_uri)
+        if current != head:
+            raise RuntimeError(
+                "The project plane requires a ready database prepared by an all or session "
+                f"server (found revision {current!r}, expected {head!r})"
+            )
+        return
+
     if is_cockroachdb(engine.dialect.name):
         _initialize_or_verify_crdb_schema(engine, db_uri)
         return
