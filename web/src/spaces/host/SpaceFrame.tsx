@@ -1109,6 +1109,8 @@ export function SpaceFrame({
               ref={iframeRef}
               id={mount.frameId}
               title={title}
+              // A preview's frame is not a tab stop, so Tab moves on from the dialog's controls.
+              tabIndex={preview ? -1 : undefined}
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"

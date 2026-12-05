@@ -200,6 +200,10 @@ afterEach(async () => {
 });
 
 describe("bug burndown page", () => {
+  it("declares its language", () => {
+    expect(BUG_BURNDOWN_HTML).toMatch(/^<!doctype html><html lang="en">/);
+  });
+
   it("suggests targets without writing and accepts a named query", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
