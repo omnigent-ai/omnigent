@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 
@@ -254,3 +255,19 @@ async def test_the_batch_task_keeps_the_batch_of_the_call_that_started_it() -> N
     assert await throttle.run_or_defer("tree", "c", rec.inline("c"), later_batch) is False
     assert await rec.next_batch() == ["b", "c"]
     assert later_batches == []
+
+
+async def test_a_batch_takes_at_most_max_batch_members_and_keeps_the_rest_queued() -> None:
+    throttle = TrailingBatchThrottle(
+        min_interval_s=0.05, duration_multiple=10.0, max_interval_s=1.0, max_batch=2
+    )
+    rec = _Recorder()
+
+    await throttle.run_or_defer("tree", "a", rec.inline("a"), rec.batch)
+    for member in ("b", "c", "d", "e", "f"):
+        assert await throttle.run_or_defer("tree", member, rec.inline(member), rec.batch) is False
+
+    # Arrival order, never more than two per run, and no member lost.
+    assert [await rec.next_batch() for _ in range(3)] == [["b", "c"], ["d", "e"], ["f"]]
+    starts = [at for kind, _, at in rec.runs if kind == "batch"]
+    assert all(later - earlier >= 0.05 - _SLACK_S for earlier, later in itertools.pairwise(starts))

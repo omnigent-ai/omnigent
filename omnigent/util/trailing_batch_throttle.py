@@ -10,6 +10,7 @@ scales with how long the work took, so costly work runs proportionally less ofte
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from collections.abc import Awaitable, Callable, Coroutine
@@ -45,6 +46,8 @@ class TrailingBatchThrottle:
         duration, so one key's work is busy at most ``1 / duration_multiple`` of
         the time.
     :param max_interval_s: Longest gap, however slow the last run was.
+    :param max_batch: Most members one batch run handles. The rest stay queued,
+        in arrival order, for the next run, one interval later.
     :param clock: Monotonic clock in seconds, injectable for tests.
     :param max_idle_keys: Idle keys kept before a sweep drops the expired ones.
     """
@@ -55,10 +58,12 @@ class TrailingBatchThrottle:
         min_interval_s: float,
         duration_multiple: float,
         max_interval_s: float,
+        max_batch: int = 100,
         clock: Callable[[], float] = time.monotonic,
         max_idle_keys: int = 1024,
     ) -> None:
         self._min_interval_s = min_interval_s
+        self._max_batch = max_batch
         self._duration_multiple = duration_multiple
         self._max_interval_s = max_interval_s
         self._clock = clock
@@ -150,8 +155,9 @@ class TrailingBatchThrottle:
                 # resolution early.
                 while (delay := state.not_before - self._clock()) > 0:
                     await asyncio.sleep(delay)
-                members = list(state.pending)
-                state.pending.clear()
+                members = list(itertools.islice(state.pending, self._max_batch))
+                for member in members:
+                    del state.pending[member]
                 state.running = True
                 started = self._clock()
                 try:

@@ -2826,7 +2826,7 @@ def _publish_subtree_costs_for_sessions(
     their tree's roll-up was running or had just run. Each session, then each
     of its ancestors not yet covered, gets one ``session.usage`` event with its
     current subtree total. A session no longer in the root's tree (deleted and
-    recreated elsewhere) is summed from its own tree.
+    recreated elsewhere) is summed from its own tree, loaded once per tree.
 
     Sync (store reads + SSE fan-out); call via :func:`asyncio.to_thread`.
 
@@ -2836,13 +2836,14 @@ def _publish_subtree_costs_for_sessions(
         in :func:`load_session_tree`; ``None`` resolves it from the first session.
     :returns: None.
     """
-    tree = load_session_tree(session_ids[0], conversation_store, root_conversation_id)
-    member_ids = {row.id for row in tree}
+    first = load_session_tree(session_ids[0], conversation_store, root_conversation_id)
+    loaded = [({row.id for row in first}, first)]
     published: set[str] = set()
     for session_id in session_ids:
-        rows = (
-            tree if session_id in member_ids else load_session_tree(session_id, conversation_store)
-        )
+        rows = next((tree for ids, tree in loaded if session_id in ids), None)
+        if rows is None:
+            rows = load_session_tree(session_id, conversation_store)
+            loaded.append(({row.id for row in rows}, rows))
         for target_id in (session_id, *ancestor_ids_from_tree(rows, session_id)):
             if target_id not in published:
                 published.add(target_id)

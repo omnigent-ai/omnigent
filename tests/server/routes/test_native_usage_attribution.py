@@ -1130,7 +1130,10 @@ async def test_a_deferred_rollup_whose_first_reporter_was_deleted_settles_the_re
     usage_events: list[dict],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A queued reporter deleted before its roll-up doesn't stop the others' totals."""
+    """A queued reporter deleted before its roll-up doesn't stop the others' totals.
+
+    The surviving reporters share one tree, which the roll-up reads once.
+    """
     clock = _frozen_rollups(monkeypatch)
     store = SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
@@ -1138,17 +1141,21 @@ async def test_a_deferred_rollup_whose_first_reporter_was_deleted_settles_the_re
     await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
     await _flush(store, tree.grandchild, {"cumulative_cost_usd": 20.0})
     await _flush(store, tree.leaf, {"cumulative_cost_usd": 5.0})
+    await _flush(store, tree.mid, {"cumulative_cost_usd": 2.5})
     usage_events.clear()
     assert await store.delete_conversation(tree.grandchild)
 
-    clock.now = 30.0
-    await _wait_for_events(usage_events, 3)
+    with _captured_sql(db_uri) as statements:
+        clock.now = 30.0
+        await _wait_for_events(usage_events, 3)
 
-    # Without the grandchild: leaf 5; mid adds 2; root adds 1 + sibling 8.
+    # One read finds the deleted reporter gone; one more serves both survivors.
+    assert len(_conversation_tree_scans(statements)) == 2
+    # Without the grandchild: leaf 5; mid adds 2.5; root adds 1 + sibling 8.
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 5.0),
-        (tree.mid, 7.0),
-        (tree.root, 16.0),
+        (tree.mid, 7.5),
+        (tree.root, 16.5),
     ]
 
 
