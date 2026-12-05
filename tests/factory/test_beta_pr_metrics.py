@@ -1595,6 +1595,7 @@ def test_expired_writers_are_fenced_at_each_mutation(
     original_read = SessionPullRequestStore.read_many
     original_put, original_delete = runtime.beta.put_doc, runtime.beta.delete_doc_by_raw_key
     original_checkpoint = runtime.beta.checkpoint_lease
+    original_acquire = runtime.beta.acquire_lease
     interrupted, winner_running = False, False
     winner_url, late_url = URL + "9", URL + "8"
     winner_marker: dict[str, Any] = {}
@@ -1655,9 +1656,14 @@ def test_expired_writers_are_fenced_at_each_mutation(
             assert winner_marker["generation"] != prior_generation
         return original_checkpoint(*args, **kwargs)
 
+    def acquire_lease(*args: Any, **kwargs: Any) -> Any:
+        assert "state" not in kwargs, "Refresh checkpoints must not re-acquire a lease"
+        return original_acquire(*args, **kwargs)
+
     monkeypatch.setattr(SessionPullRequestStore, "read_many", read_many)
     monkeypatch.setattr(runtime.beta, "put_doc", put_doc)
     monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", delete_doc)
+    monkeypatch.setattr(runtime.beta, "acquire_lease", acquire_lease)
     if takeover == "checkpoint":
         monkeypatch.setattr(runtime.beta, "checkpoint_lease", checkpoint)
     with pytest.raises(BetaRateLimitError, match="lease"):
@@ -1682,7 +1688,7 @@ def test_expired_writers_are_fenced_at_each_mutation(
         name = pr_metrics._writer_name(project)
         assert (
             stale_state
-            and runtime.beta.acquire_lease(name, "recovery", 60, state=stale_state) == stale_state
+            and original_acquire(name, "recovery", 60, state=stale_state) == stale_state
         )
         runtime.beta.release_lease(name, "recovery")
         recovered = refresh(runtime, entity)
