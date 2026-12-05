@@ -348,7 +348,14 @@ def test_a_clicked_section_tab_draws_no_focus_ring_until_a_key_moves_focus(
     full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
     full_screen.click()
     expect(full_screen).to_have_attribute("aria-pressed", "true")
+    # The first sections this page shows open from a click, which focuses their control; a key
+    # press after it, such as Escape, still draws no ring.
     row.get_by_text(_TITLE, exact=True).click()
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^Overview"))).to_be_focused(timeout=60_000)
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.activeElement.getAnimations().length === 0")
+    drawn = page.evaluate(_FOCUS_DRAWN)
+    assert (drawn["outline"], drawn["ring"]) == (False, False), drawn
     changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
     changes.click()
     expect(changes).to_have_attribute("aria-selected", "true")

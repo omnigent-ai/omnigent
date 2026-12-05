@@ -24,6 +24,7 @@ import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
+import { trackFocusOrigin } from "./lib/focusOrigin";
 import { initNativeInsets } from "./lib/nativeInsets";
 import { initBrowserTelemetry } from "./lib/telemetry";
 import {
@@ -86,6 +87,10 @@ const bootIdentity = resolveIdentity();
 // Mirror the iOS shell's native bar footprints into the inset CSS variables.
 // No-op off the iOS shell (the inset vars stay at their env()-only defaults).
 initNativeInsets();
+
+// Follow pointer and key presses from the first one, so focus a click sends into a view that
+// mounts after it, such as a pull request's sections, knows it came from the pointer.
+trackFocusOrigin();
 
 // Scope the macOS frameless-window CSS from <html> before first paint.
 applyMacElectronShellAttribute();

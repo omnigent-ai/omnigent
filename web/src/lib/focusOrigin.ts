@@ -21,7 +21,7 @@ export function movesFocus(event: Pick<KeyboardEvent, "key">): boolean {
   return FOCUS_MOVING_KEYS.has(event.key);
 }
 
-/** Start following pointer presses and key presses, once for the page. */
+/** Start following pointer presses and key presses, once for the page, as it boots. */
 export function trackFocusOrigin(): void {
   if (tracking || typeof document === "undefined") return;
   tracking = true;

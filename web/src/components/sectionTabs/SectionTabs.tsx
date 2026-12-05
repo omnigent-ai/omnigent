@@ -3,7 +3,7 @@
 // live row and its passive measuring copy share one face, class and stylesheet scope.
 
 import type { LucideIcon } from "lucide-react";
-import { type ComponentProps, useEffect, useLayoutEffect, useRef } from "react";
+import { type ComponentProps, useLayoutEffect, useRef } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -19,7 +19,7 @@ import {
   tabsListVariants,
   tabsTriggerClassName,
 } from "@/components/ui/tabs";
-import { focusFromPointer, movesFocus, trackFocusOrigin } from "@/lib/focusOrigin";
+import { focusFromPointer, movesFocus } from "@/lib/focusOrigin";
 import { cn } from "@/lib/utils";
 
 import { useSlidingTabIndicator } from "./useSlidingTabIndicator";
@@ -218,7 +218,6 @@ export function FoldingSectionTabs<Id extends string>({
   pickerProps?: Record<`data-${string}`, string>;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  useEffect(trackFocusOrigin, []);
   // Marks focus a pointer put here, kept through the swap below, until a key moves it.
   const markFocusOrigin = (fromPointer: boolean) => {
     const container = containerRef.current;

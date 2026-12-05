@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { FileDiffIcon, GitCommitHorizontalIcon, MessagesSquareIcon } from "lucide-react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { Tabs } from "@/components/ui/tabs";
-import { resetFocusOriginForTests } from "@/lib/focusOrigin";
+import { resetFocusOriginForTests, trackFocusOrigin } from "@/lib/focusOrigin";
 
 import {
   FoldingSectionTabs,
@@ -44,6 +44,8 @@ describe("SectionTabs", () => {
 });
 
 describe("FoldingSectionTabs' focus ring", () => {
+  // As the app starts it.
+  beforeAll(() => trackFocusOrigin());
   beforeEach(() => resetFocusOriginForTests());
 
   function renderNavigation(folded: boolean) {
