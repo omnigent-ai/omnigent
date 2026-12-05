@@ -662,6 +662,49 @@ def test_ensure_host_daemon_reuses_equivalent_host_identity(
     assert torn_down == []
 
 
+@pytest.mark.parametrize("identity_changed", [False, True])
+def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, identity_changed: bool
+) -> None:
+    from omnigent.host import local_server
+
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        host_id="host_old" if identity_changed else "host_abc",
+        config_sig=cli.server_config_signature(),
+        resolved_server_url="http://127.0.0.1:8123",
+    )
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text("4243\n8123\nall\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
+    terminated = []
+    stopped = []
+    monkeypatch.setattr(
+        cli, "_terminate_daemon", lambda record, *, force: terminated.append(record.pid)
+    )
+    monkeypatch.setattr(cli, "stop_local_omnigent_server", lambda: stopped.append(True))
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")
+
+    with pytest.raises(click.ClickException, match=r"Running server plane.*Stop the server"):
+        _ensure_host_daemon(None)
+
+    assert terminated == []
+    assert stopped == []
+    assert "args" not in captured
+    assert pid_file.read_text() == "4243\n8123\nall\n"
+    assert cli._find_daemon_record("local").pid == 4242
+
+
 def test_ensure_host_daemon_respawns_on_config_drift(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

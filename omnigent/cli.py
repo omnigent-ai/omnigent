@@ -3256,6 +3256,13 @@ def _reuse_existing_daemon_record(target: str) -> _DaemonReuseDecision:
         _delete_daemon_record(existing)
         return _DaemonReuseDecision(reuse=False, config_changed=False)
 
+    if target == _LOCAL_DAEMON_MARKER:
+        from omnigent.host.local_server import require_local_server_plane
+        from omnigent.server.server_config import server_plane
+
+        # Refuse a plane change before config or identity drift can stop the server.
+        require_local_server_plane(server_plane())
+
     background = existing.log_path is not None
     if background and _daemon_host_identity_changed(existing):
         _terminate_host_unit(existing, reason="host identity changed")
