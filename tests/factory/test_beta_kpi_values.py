@@ -1291,7 +1291,12 @@ def test_snapshot_staging_payloads_skip_conservatively(
     runtime.beta.put_doc(project, snapshots.ROWS_KIND, key, valid)
     step = snapshots.BuildStep(runtime, project, state, WorkerLease("unused", "unused"))
     expected = {identifier: 2, peer: 2} if kind == "a" else {identifier: 1, peer: 1}
-    assert step.weights(root.id, TODAY) == expected
+    with recorded_statements(engines=[runtime.beta._engine]) as statements:
+        assert step.weights(root.id, TODAY) == expected
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == (1 if kind == "a" else 3), statements
+    if kind != "a":
+        assert " IN " in reads[-1] and "LIMIT" in reads[-1]
     if kind == "c":
         runtime.beta.put_doc(project, snapshots.ROWS_KIND, key, {**valid, "at": TODAY * DAY - 1})
         assert step.weights(root.id, TODAY) == {peer: 1}

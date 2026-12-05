@@ -544,23 +544,22 @@ class BuildStep:
         self.state.skip("spend_attribution", invalid)
         if page.unreadable or invalid:
             return {}
+        completions = self.runtime.beta.get_docs_page(
+            self.project,
+            ROWS_KIND,
+            [f"{self.state.generation}:c:{row.key.removeprefix(prefix)}" for row in page.items],
+        )
+        invalid = completions.unreadable + sum(
+            not _valid_staging(row.payload, "c") for row in completions.items
+        )
+        self.state.skip("spend_attribution", invalid)
+        if invalid:
+            return {}
+        by_key = {row.key: row for row in completions.items}
         result = {}
-        invalid = 0
         for row in page.items:
             ticket = row.key.removeprefix(prefix)
-            try:
-                completion = self.runtime.beta.get_doc(
-                    self.project,
-                    ROWS_KIND,
-                    f"{self.state.generation}:c:{ticket}",
-                    require_readable=True,
-                )
-            except BetaUnreadableDocumentError:
-                invalid += 1
-                continue
-            if completion is not None and not _valid_staging(completion.payload, "c"):
-                invalid += 1
-                continue
+            completion = by_key.get(f"{self.state.generation}:c:{ticket}")
             at = (
                 completion.payload["at"]
                 if completion is not None and completion.payload["complete"]
@@ -568,8 +567,7 @@ class BuildStep:
             )
             if row.payload["at"] < (day + 1) * 86_400 and at >= day * 86_400:
                 result[ticket] = 1
-        self.state.skip("spend_attribution", invalid)
-        return {} if invalid else result
+        return result
 
     def cost(self) -> None:
         while True:

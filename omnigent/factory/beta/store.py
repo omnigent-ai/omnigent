@@ -1015,13 +1015,20 @@ class SqlAlchemyBetaFactoryStore:
         Missing and permanently damaged documents are omitted. A temporary
         cipher outage raises, just as it does for :meth:`get_doc`.
         """
+        return {doc.key: doc for doc in self.get_docs_page(project_id, kind, keys).items}
+
+    def get_docs_page(self, project_id: str, kind: str, keys: Sequence[str]) -> Page[Doc]:
+        """Read exact keys in one query and cipher call, counting present damaged rows.
+
+        Missing keys are absent from both ``items`` and ``raw_keys``. Cipher outages raise.
+        """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         if len(keys) > PAGE_MAX:
             raise BetaStoreError(f"At most {PAGE_MAX} document keys may be read together")
         raw_keys = list(dict.fromkeys(_key(spec, key) for key in keys))
         if not raw_keys or not self._gate(project):
-            return {}
+            return Page([])
         workspace = current_workspace_id()
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1038,11 +1045,16 @@ class SqlAlchemyBetaFactoryStore:
         with self._session("get_docs") as session:
             rows = list(session.execute(stmt))
         payloads = _open_page(workspace, [row[1] for row in rows])
-        return {
-            doc.key: doc
+        docs = [
+            doc
             for row, payload in zip(rows, payloads, strict=True)
             if (doc := self._doc(project, kind, row, payload)) is not None
-        }
+        ]
+        return Page(
+            docs,
+            unreadable=len(rows) - len(docs),
+            raw_keys=tuple(row.doc_key for row in rows),
+        )
 
     def list_docs(
         self,

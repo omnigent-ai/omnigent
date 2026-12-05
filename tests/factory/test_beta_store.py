@@ -45,6 +45,7 @@ from omnigent.factory.beta.store import (
     BetaRateLimitError,
     BetaStoreError,
     BetaValueTooLargeError,
+    Page,
     SqlAlchemyBetaFactoryStore,
     WorkerLease,
     day_of,
@@ -141,15 +142,24 @@ def test_exact_document_batches_are_bounded_and_scoped(
         store.put_doc(project, "note", "a", {"v": 1, "text": "other workspace"})
     docs = store.get_docs(project, "note", ["b", "a", "missing", "a"])
     assert {key: doc.payload["text"] for key, doc in docs.items()} == {"a": "own", "b": "second"}
+    with recorded_statements(engines=[store._engine]) as statements:
+        page = store.get_docs_page(project, "note", ["b", "a", "missing", "a"])
+    assert {doc.key: doc for doc in page.items} == docs
+    assert page.unreadable == 0 and page.next_cursor is None
+    assert set(page.raw_keys) == {b"a", b"b"}
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 1 and " IN " in reads[0] and "LIMIT" in reads[0]
     assert store.get_docs(project, "note", ["a"])["a"] == store.get_doc(project, "note", "a")
     with recorded_statements(engines=[store._engine]) as statements:
         assert store.get_docs(project, "note", []) == {}
+        assert store.get_docs_page(project, "note", []) == Page([])
         with pytest.raises(BetaStoreError, match="At most"):
             store.get_docs(project, "note", ["a"] * 101)
         with pytest.raises(BetaStoreError):
             store.get_docs(project, "note", ["invalid key"])
         closed.add(project)
         assert store.get_docs(project, "note", ["a"]) == {}
+        assert store.get_docs_page(project, "note", ["a"]) == Page([])
     assert statements == []
 
 
@@ -1237,6 +1247,15 @@ def test_reads_skip_payloads_they_cannot_open(
     damaged = store.list_docs(project, "note", limit=len(docs))
     assert damaged.unreadable == len(docs)
     assert damaged.raw_keys == tuple(key for key, _ in docs)
+    exact = store.get_docs_page(
+        project, "note", [*(f"bad{index}" for index in range(len(payloads))), "good", "missing"]
+    )
+    assert [doc.key for doc in exact.items] == ["good"]
+    assert exact.unreadable == len(payloads)
+    assert set(exact.raw_keys) == {
+        b"good",
+        *(f"bad{index}".encode() for index in range(len(payloads))),
+    }
     first_events = store.read_events(
         project, "usage", first_day=day, last_day=day, limit=len(payloads)
     )
