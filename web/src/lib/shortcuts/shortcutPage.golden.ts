@@ -1,4 +1,4 @@
-// Golden Keyboard shortcuts rows for macOS and other platforms across all 4,096 runtime contexts,
+// Golden Keyboard shortcuts rows for macOS and other platforms across all 8,192 runtime contexts,
 // pinning the page's output independently of the registry that builds it.
 
 /** A recorded row: keys as space-separated caps on macOS, then on other platforms. */
@@ -32,7 +32,7 @@ export const GOLDEN_GROUP_FLAGS = {
   "In chats": ["submitWithModEnter", "preventsKeyboardSubmit", "alwaysSteer"],
   Navigation: ["electron", "native", "quickPick"],
   View: ["native", "browser", "contentSearch", "desktopCommands", "preventsKeyboardSubmit"],
-  Panes: ["grids", "splitTerminal"],
+  Panes: ["grids", "splitTerminal", "panesView"],
   "Slash commands": [],
 } as const;
 
@@ -269,6 +269,23 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
     title: "Panes",
     note: "in grids and split terminals",
     rows: [44, 45, 46, 47],
+  },
+  // The panes view splits with its own keys, so the classic Split terminal rows go.
+  "Panes: panesView": null,
+  "Panes: grids+panesView": {
+    title: "Panes",
+    note: "in grids and split terminals",
+    rows: [44, 45],
+  },
+  "Panes: splitTerminal+panesView": {
+    title: "Panes",
+    note: "in grids and split terminals",
+    rows: [44, 45],
+  },
+  "Panes: grids+splitTerminal+panesView": {
+    title: "Panes",
+    note: "in grids and split terminals",
+    rows: [44, 45],
   },
   "Slash commands: -": {
     title: "Slash commands",

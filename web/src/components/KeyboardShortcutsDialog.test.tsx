@@ -18,6 +18,7 @@ const supportsDesktopCommands = vi.fn(() => false);
 const contentSearchEnabled = vi.fn(() => false);
 const gridsEnabled = vi.fn(() => false);
 const splitTerminalEnabled = vi.fn(() => false);
+const panesViewEnabled = vi.fn(() => false);
 const siblingSessionsEnabled = vi.fn(() => false);
 const quickPickEnabled = vi.fn(() => false);
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -27,6 +28,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
       workspace_content_search: contentSearchEnabled(),
       grid_sessions_display_ui: gridsEnabled(),
       splittable_terminal_view_ui: splitTerminalEnabled(),
+      workspace_sidebar_v2: panesViewEnabled(),
       quick_pick_palette: quickPickEnabled(),
     },
   }),
@@ -40,6 +42,8 @@ vi.mock("@/lib/nativeBridge", () => ({
   // DialogContent (rendered here) reads isIOSShell to size modals for the iOS
   // keyboard; this suite exercises the browser path, so it's always false.
   isIOSShell: () => false,
+  // The panes view's gate reads these; this suite is a desktop browser.
+  isAndroidShell: () => false,
 }));
 
 beforeEach(() => {
@@ -50,6 +54,7 @@ beforeEach(() => {
   contentSearchEnabled.mockReturnValue(false);
   gridsEnabled.mockReturnValue(false);
   splitTerminalEnabled.mockReturnValue(false);
+  panesViewEnabled.mockReturnValue(false);
   siblingSessionsEnabled.mockReturnValue(false);
   quickPickEnabled.mockReturnValue(false);
   localStorage.clear();
@@ -141,6 +146,16 @@ describe("KeyboardShortcutsDialog", () => {
     expect(keysFor("Focus previous pane")).toEqual(["Ctrl", "Alt", "⇧", "["]);
     expect(keysFor("Split terminal right")).toEqual(["Ctrl", "Alt", "⇧", "\\"]);
     expect(keysFor("Split terminal down")).toEqual(["Ctrl", "Alt", "-"]);
+  });
+
+  it("leaves the classic Split terminal keys out where the panes view splits with its own", () => {
+    splitTerminalEnabled.mockReturnValue(true);
+    panesViewEnabled.mockReturnValue(true);
+    render(<KeyboardShortcutsList />);
+    expect(screen.queryByText("Split terminal right")).toBeNull();
+    expect(screen.queryByText("Split terminal down")).toBeNull();
+    // The panes view still moves between its panes with these.
+    expect(keysFor("Focus next pane")).toEqual(["Ctrl", "Alt", "⇧", "]"]);
   });
 
   it("advertises the session-search chord without taking the Print shortcut", () => {

@@ -21,6 +21,7 @@ const CONTEXT: ShortcutPageContext = {
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: false,
   alwaysSteer: false,

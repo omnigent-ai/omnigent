@@ -682,6 +682,7 @@ describe("Keyboard shortcuts page metadata", () => {
     contentSearch: false,
     grids: false,
     splitTerminal: false,
+    panesView: false,
     siblingSessions: false,
     desktopCommands: false,
     alwaysSteer: false,
