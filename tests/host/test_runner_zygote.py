@@ -545,6 +545,21 @@ def test_signal_of_exited_runner_is_a_safe_noop(manager: ZygoteManager, tmp_path
     proc.kill()
 
 
+@pytest.mark.parametrize(
+    ("operation", "expected_signal"), [("terminate", signal.SIGTERM), ("kill", signal.SIGKILL)]
+)
+def test_signal_targets_owned_live_runner(
+    manager: ZygoteManager, tmp_path: Path, operation: str, expected_signal: int
+) -> None:
+    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
+    try:
+        getattr(proc, operation)()
+        assert _wait_exit(proc) == -expected_signal
+    finally:
+        proc.kill()
+        _wait_exit(proc)
+
+
 @pytest.mark.parametrize("method", ["terminate", "kill"])
 @pytest.mark.parametrize("identity", ["reused", "gone", "cached_exit"])
 def test_signal_preserves_runner_identity(
