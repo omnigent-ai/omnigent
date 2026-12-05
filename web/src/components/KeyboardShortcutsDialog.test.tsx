@@ -8,6 +8,8 @@ import {
   openKeyboardShortcuts,
 } from "./KeyboardShortcutsDialog";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { useMarkPanesViewFallback } from "@/shell/panesViewGate";
+import { useChatStore } from "@/store/chatStore";
 
 // The pinned-session row shows in both shells; only its chord differs (Alt in
 // the browser). Default the mock to browser (false); flip per-test for native.
@@ -156,6 +158,24 @@ describe("KeyboardShortcutsDialog", () => {
     expect(screen.queryByText("Split terminal down")).toBeNull();
     // The panes view still moves between its panes with these.
     expect(keysFor("Focus next pane")).toEqual(["Ctrl", "Alt", "⇧", "]"]);
+  });
+
+  it("lists the classic Split terminal keys again where the open session's panes view fell back", () => {
+    splitTerminalEnabled.mockReturnValue(true);
+    panesViewEnabled.mockReturnValue(true);
+    useChatStore.setState({ conversationId: "conv_fallback" });
+    function FallbackShown() {
+      useMarkPanesViewFallback("conv_fallback");
+      return null;
+    }
+    render(
+      <>
+        <FallbackShown />
+        <KeyboardShortcutsList />
+      </>,
+    );
+    expect(keysFor("Split terminal right")).toEqual(["Ctrl", "Alt", "⇧", "\\"]);
+    useChatStore.setState({ conversationId: null });
   });
 
   it("advertises the session-search chord without taking the Print shortcut", () => {

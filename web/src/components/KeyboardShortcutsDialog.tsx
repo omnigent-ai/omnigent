@@ -30,7 +30,8 @@ import {
   shortcutPageGroups,
 } from "@/lib/shortcuts/shortcutPage";
 import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
-import { usePanesView } from "@/shell/panesViewGate";
+import { usePanesViewShown } from "@/shell/panesViewGate";
+import { useChatStore } from "@/store/chatStore";
 
 // Custom event the dialog listens for, so non-adjacent surfaces (e.g. the
 // account menu) can open it without threading state through the tree.
@@ -49,7 +50,8 @@ export function useShortcutPageContext(): ShortcutPageContext {
   const preventsKeyboardSubmit = isMobileViewport;
   const serverInfo = useServerInfo();
   const alwaysSteer = useAlwaysSteer();
-  const panesView = usePanesView();
+  // The open session's main area, which may show the classic Terminal view in the panes view's place.
+  const panesView = usePanesViewShown(useChatStore((state) => state.conversationId));
   return {
     native: isNativeShell(),
     electron: isElectronShell(),

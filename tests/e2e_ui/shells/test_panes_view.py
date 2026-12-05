@@ -477,38 +477,38 @@ def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_clos
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh · "))).to_have_count(0)
 
 
+def _header_splits(page: Page) -> Locator:
+    """The session header's Split right and Split down, from the classic view's header splits."""
+    return page.get_by_test_id("terminal-split-controls").get_by_role(
+        "button", name=re.compile(r"^Split (right|down)$")
+    )
+
+
 def test_flag_off_keeps_the_classic_terminal_view(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """With ``-workspace_sidebar_v2`` the same session shows the classic Terminal view."""
+    """With ``-workspace_sidebar_v2`` the same session shows the classic Terminal view, whose
+    header keeps Split right and Split down."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, flag=False)
+    _open(page, base_url, session_id, flag=False, header_splits=True)
     _select_view(page, "terminal")
     _connected(page.locator(".main-terminal-view").get_by_test_id("terminal-view").first)
     expect(page.get_by_test_id("split-panes-main-view")).to_have_count(0)
     expect(page.locator("[data-pane-strip]")).to_have_count(0)
+    expect(_header_splits(page)).to_have_count(2, timeout=30_000)
 
 
-@pytest.mark.parametrize("flag", [True, False])
-def test_the_session_header_offers_splits_only_in_the_classic_terminal_view(
-    page: Page, panes_session: tuple[str, str], flag: bool
+def test_the_panes_view_splits_from_its_panes_not_the_session_header(
+    page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """With the classic view's header splits on too, the panes view splits from its panes alone,
-    and the classic Terminal view keeps its header's Split right and Split down."""
+    """With the classic view's header splits on too, the panes view splits from its panes alone:
+    the pane's row offers Split right, and the session header offers none."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, flag=flag, floating=flag, header_splits=True)
+    _open(page, base_url, session_id, header_splits=True)
     _select_view(page, "terminal")
-    header_splits = page.get_by_test_id("terminal-split-controls").get_by_role(
-        "button", name=re.compile(r"^Split (right|down)$")
-    )
-    if flag:
-        agent = _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-        expect(agent).to_be_attached()
-        expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
-        expect(header_splits).to_have_count(0)
-    else:
-        _connected(page.locator(".main-terminal-view").get_by_test_id("terminal-view").first)
-        expect(header_splits).to_have_count(2, timeout=30_000)
+    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
+    expect(_header_splits(page)).to_have_count(0)
 
 
 def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(

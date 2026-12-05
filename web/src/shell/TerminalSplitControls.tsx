@@ -37,7 +37,7 @@ import {
   type TerminalSplitAxis,
 } from "@/lib/terminalSplitLayout";
 import { CloseShellDialog } from "./CloseShellDialog";
-import { usePanesView } from "./panesViewGate";
+import { usePanesViewShown } from "./panesViewGate";
 import { useShellCloseRequest } from "./shellCloseCheck";
 import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
@@ -51,7 +51,7 @@ export const TerminalSplitControls = memo(function TerminalSplitControls({
   permissionLevel?: number | null;
 }) {
   const enabled = isFeatureEnabled(useServerInfo(), "splittable_terminal_view_ui");
-  const panesView = usePanesView();
+  const panesView = usePanesViewShown(conversationId);
   const terminalFirst = useTerminalFirst();
   const isMobile = useIsMobileViewport();
   const { data: agent } = useSessionAgent(conversationId);
