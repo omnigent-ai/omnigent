@@ -7602,6 +7602,27 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     return rules
 
 
+def _composer_frame_geometry(pane: str) -> dict[str, int]:
+    """Describe selected borders without retaining their labels or draft text."""
+    lines = pane.splitlines()
+    frame_rules = _composer_frame_rule_indices(lines)
+    geometry = {"composer_frame_rule_rows": len(frame_rules)}
+    if frame_rules:
+        geometry["composer_frame_first_rule_row"] = frame_rules[0]
+        geometry["composer_frame_last_rule_row"] = frame_rules[-1]
+    raw_rules = [
+        (row_index, rule_indent)
+        for row_index, line in enumerate(lines)
+        if (rule_indent := _box_rule_start(line)) is not None
+    ]
+    for label, (row_index, rule_indent) in zip(
+        ("last", "previous"), reversed(raw_rules[-2:]), strict=False
+    ):
+        geometry[f"composer_{label}_rule_row"] = row_index
+        geometry[f"composer_{label}_rule_indent"] = rule_indent
+    return geometry
+
+
 def _composer_box(pane: str) -> _ComposerBox | None:
     """
     Return every visible row of Claude Code's live input box, or ``None``.
@@ -7762,6 +7783,7 @@ def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> 
                 rows=None if box is None else box.rows,
                 framed=box is not None and box.framed,
                 rule_count=sum(1 for line in pane.splitlines() if _is_box_rule(line)),
+                frame_reader=_composer_frame_geometry,
             )
             raise ClaudeComposerNotCleared(
                 "Claude Code's input box could not be verified clear, so nothing was sent. "

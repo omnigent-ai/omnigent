@@ -817,3 +817,46 @@ def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
         ]
         assert len(pending) >= 3, f"only {len(pending)} frames sampled the pending switch"
         expect(panes.locator("[data-chat-pane-body]")).to_be_visible()
+
+
+def test_a_sessions_number_key_returns_to_its_terminal_without_reconnecting(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A row's number key switches as its click does: going back to a session in Terminal view
+    shows its agent's terminal still attached, with no new socket and no Connecting."""
+    base_url, first_id = panes_session
+    # The session shown: another session's panes stay mounted, hidden, once visited.
+    shown_panes = page.locator('[data-testid="split-panes-main-view"][data-visible="true"]')
+    with _terminal_first_session(base_url) as second_id:
+        _open(page, base_url, first_id)
+        _select_view(page, "terminal")
+        _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        page.locator(f'a[href$="/c/{second_id}"]').first.click()
+        expect(page.locator(f'main[data-session-id="{second_id}"]')).to_have_count(
+            1, timeout=30_000
+        )
+        _select_view(page, "terminal")
+        _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+        # Both sessions are live now; a click back and forth leaves both terminals warm.
+        for session_id in (first_id, second_id):
+            page.locator(f'a[href$="/c/{session_id}"]').first.click()
+            expect(page.locator(f'main[data-session-id="{session_id}"]')).to_have_count(
+                1, timeout=30_000
+            )
+            _connected(shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+
+        attaches: list[str] = []
+        page.on(
+            "websocket",
+            lambda socket: attaches.append(socket.url) if "/attach" in socket.url else None,
+        )
+        first_row = page.locator(f'a[href$="/c/{first_id}"]').first
+        chord = first_row.get_attribute("aria-keyshortcuts", timeout=10_000)
+        assert chord, "the session's row has no number key"
+        page.keyboard.press(chord)
+        expect(page).to_have_url(re.compile(f"/c/{first_id}"), timeout=30_000)
+        agent = shown_panes.locator(_AGENT_PANE).get_by_test_id("terminal-view")
+        expect(agent).to_have_attribute("data-state", "connected", timeout=30_000)
+        page.wait_for_timeout(1_500)
+        assert [url for url in attaches if first_id in url] == [], attaches
+        expect(page.get_by_text("Connecting…")).to_have_count(0)

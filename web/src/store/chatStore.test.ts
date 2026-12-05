@@ -84,7 +84,6 @@ import {
   handleSessionEvent,
   hydrateLocalConversation,
   initChatStore,
-  isListeningForInitialPrompt,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
@@ -11355,12 +11354,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");

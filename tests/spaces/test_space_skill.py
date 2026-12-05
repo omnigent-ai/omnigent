@@ -63,6 +63,7 @@ def test_every_reference_the_skill_names_exists() -> None:
     assert named == {
         "references/sdk.md",
         "references/revisions.md",
+        "references/design.md",
         "references/example-page.html",
     }
     for name in named:
@@ -217,6 +218,47 @@ def test_the_example_page_has_one_status_source_while_following_a_request(tmp_pa
         "disabled": False,
     }
     assert observed["snapshot after a rejected request"]["status"] == "Could not request it: boom"
+
+
+# -- Design kit parity with web/src/spaces/sdk/spaceDesignKit.ts --------------------------------
+
+DESIGN_REFERENCE = SKILL_DIR / "references" / "design.md"
+DESIGN_KIT = REPO_ROOT / "web" / "src" / "spaces" / "sdk" / "spaceDesignKit.ts"
+_KIT_STYLESHEET = re.compile(r"export const SPACE_DESIGN_KIT_CSS = `(.*?)`;", re.DOTALL)
+_KIT_CLASS = re.compile(r"\.(omni-[a-z][a-z0-9_-]*)")
+_DOCUMENTED_CLASS = re.compile(r"(?<![\w-])(omni-[a-z][a-z0-9_-]*)")
+_KIT_TOKEN = re.compile(r"(--omni-[a-z][a-z-]*)\s*:")
+_DOCUMENTED_TOKEN = re.compile(r"(--omni-[a-z][a-z-]*)")
+
+
+def _kit_stylesheet() -> str:
+    match = _KIT_STYLESHEET.search(DESIGN_KIT.read_text())
+    assert match is not None, "spaceDesignKit.ts exports SPACE_DESIGN_KIT_CSS"
+    return match.group(1)
+
+
+def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> None:
+    stylesheet = _kit_stylesheet()
+    document = DESIGN_REFERENCE.read_text()
+    kit_classes = set(_KIT_CLASS.findall(stylesheet))
+    documented_classes = set(_DOCUMENTED_CLASS.findall(document))
+    assert documented_classes - kit_classes == set(), "documented but not in the kit"
+    assert kit_classes - documented_classes == set(), "in the kit but not documented"
+    kit_tokens = set(_KIT_TOKEN.findall(stylesheet))
+    documented_tokens = set(_DOCUMENTED_TOKEN.findall(document))
+    assert documented_tokens - kit_tokens == set(), "documented but not declared"
+    assert kit_tokens - documented_tokens == set(), "declared but not documented"
+
+
+def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
+    classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
+    page = EXAMPLE_PAGE.read_text()
+    assert '<body class="omni-page">' in page
+    # Class names in HTML attributes and in the script's `className =` assignments.
+    used = set(
+        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
+    )
+    assert used <= classes, used - classes
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:

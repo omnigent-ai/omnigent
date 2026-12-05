@@ -636,11 +636,12 @@ export function ChatHeader({
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header group/project-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title sits below the sidebar controls.
+        // Other desktop page titles sit below the sidebar controls.
         hasPageTitle &&
           "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
+        "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -658,19 +659,23 @@ export function ChatHeader({
           sidebar row — on a phone the sidebar is collapsed and the
           nesting is invisible, so this affordance is the only way
           out of a child session without opening the sidebar. */}
-      {/* Collapsed session titles clear the macOS title-bar controls horizontally.
-          Page titles already sit below that row. */}
+      {/* Collapsed sessions and compact Factory titles clear native controls horizontally.
+          Other page titles sit below that row. */}
       <div
         className={cn(
           "flex min-w-0 items-center gap-1 md:gap-6",
           !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
+          !sidebarOpen &&
+            hasPageTitle &&
+            "md:group-has-[[data-factory-project-header]]/project-header:pl-[var(--mac-header-actions-clearance,0px)]",
         )}
       >
         {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
           <div
             className={cn(
               "contents",
-              hasPageTitle && "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center",
+              hasPageTitle &&
+                "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center md:group-has-[[data-factory-project-header]]/project-header:static md:group-has-[[data-factory-project-header]]/project-header:h-auto md:group-has-[[data-factory-project-header]]/project-header:contents",
             )}
           >
             <SidebarOpenButton

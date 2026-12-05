@@ -1392,6 +1392,7 @@ def _build_session_list_item(
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
+    pending_revision: int = 0,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1423,6 +1424,10 @@ def _build_session_list_item(
         wired; gates owner/level population to mirror ``list_sessions``.
     :param pending_count: Number of outstanding elicitations for this
         conversation, from ``pending_elicitations.counts_for()``.
+    :param pending_revision: The conversation's pending revision, from
+        ``pending_elicitations.revisions_for()``. It changes on every park
+        and resolve, so a client can tell a re-asked prompt from the one it
+        already has even when the count reads the same.
     :param child_session_ids: Direct sub-agent children for this
         conversation, as returned by
         ``conversation_store.list_child_conversation_ids_by_parent()``.
@@ -1497,6 +1502,7 @@ def _build_session_list_item(
             if conv.runner_id is not None
             else pending_count
         ),
+        pending_elicitations_revision=pending_revision,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         workspace=conv.workspace,
@@ -7993,7 +7999,9 @@ async def _forward_native_terminal_message(
         )
 
         try:
-            event["content"] = _resolve_message_content(
+            # Store and artifact reads are synchronous; keep them off the event loop.
+            event["content"] = await asyncio.to_thread(
+                _resolve_message_content,
                 event["content"],
                 file_store,
                 artifact_store,
@@ -8653,7 +8661,9 @@ async def _forward_event_to_runner(
         ]
         if _unresolved:
             try:
-                forwarded_data["content"] = _resolve_message_content(
+                # Store and artifact reads are synchronous; keep them off the event loop.
+                forwarded_data["content"] = await asyncio.to_thread(
+                    _resolve_message_content,
                     forwarded_data["content"],
                     file_store,
                     artifact_store,

@@ -12,10 +12,12 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
     EventActor,
     SqlAlchemyProjectTicketStore,
     TicketChange,
     TicketStoreError,
+    notification_singleton_recipient,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.factory.test_project_settings import _stages
@@ -64,6 +66,31 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     assert tickets.latest_event(project_id, ticket.id, "updated").actor.session_id == "42"
     appended = tickets.append_event(project_id, ticket.id, kind="comment", payload={}, actor=agent)
     assert appended is not None and appended.actor.session_id == "42"
+    [filtered] = tickets.list_events_of_kind(project_id, ticket.id, "comment").items
+    assert filtered.id == appended.id and filtered.actor.session_id == "42"
+
+    # Compact metadata uses the deployment codec, then keeps its public id opaque.
+    candidate = tickets.append_event(
+        project_id,
+        ticket.id,
+        kind="created",
+        payload={"title": "Compact"},
+        actor=agent,
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert candidate is not None
+    reserved = tickets.reserve_notification_singleton(candidate, session_id="00012")
+    assert reserved is not None
+    assert notification_singleton_recipient(reserved) == "12"
+    replay = tickets.reserve_notification_singleton(candidate, session_id="17")
+    assert replay == reserved
+    [loaded] = [
+        event
+        for event in tickets.list_events(project_id, ticket.id).items
+        if event.id == candidate.id
+    ]
+    assert notification_singleton_recipient(loaded) == "12"
+    assert loaded.actor == agent and loaded.created_at == candidate.created_at
 
     # Links page in stored order with decimal cursors, and unlink by decimal id.
     for session_id in ("17", "3", "123456789012345678901234567890"):
@@ -138,6 +165,9 @@ def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -
     a_uuid = "a" * 32
     with pytest.raises(TicketStoreError):
         tickets.link_session(project_id, ticket.id, a_uuid)
+    [created] = tickets.list_events(project_id, ticket.id).items
+    with pytest.raises(TicketStoreError):
+        tickets.reserve_notification_singleton(created, session_id=a_uuid)
     with pytest.raises(TicketStoreError):
         tickets.append_event(
             project_id, ticket.id, kind="comment", payload={}, actor=EventActor(session_id=a_uuid)
