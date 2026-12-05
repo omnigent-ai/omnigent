@@ -2785,7 +2785,10 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             ap_auth_headers={"Authorization": "Bearer test-token"},
         )
         [command] = [
-            hook["command"] for group in settings["hooks"]["PreToolUse"] for hook in group["hooks"]
+            hook["command"]
+            for group in settings["hooks"]["PreToolUse"]
+            if "matcher" not in group
+            for hook in group["hooks"]
         ]
         result = subprocess.run(
             ["/bin/sh", "-c", command],
