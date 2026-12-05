@@ -11,6 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { diffReviewCommands } from "./diffReviewCommands";
 import { DEFAULT_DIFF_REVIEW_FILTERS, type LineBreakdown } from "./diffReviewModel";
 import { DiffReviewToolbar, DiffReviewToolbarProgress } from "./DiffReviewToolbar";
+import type { ViewedProgress } from "./viewedFiles";
 
 /** One TypeScript file's worth of line counts. */
 function breakdownOf(additions: number, deletions: number): LineBreakdown {
@@ -21,10 +22,11 @@ function breakdownOf(additions: number, deletions: number): LineBreakdown {
   };
 }
 
-function toolbar(active: boolean) {
+function toolbar(active: boolean, viewed?: ViewedProgress) {
   return (
     <TooltipProvider>
       <DiffReviewToolbar
+        {...(viewed ? { viewed } : {})}
         commands={[]}
         fileCount={2}
         breakdown={breakdownOf(126, 125)}
@@ -189,5 +191,37 @@ describe("DiffReviewToolbar's line counts in a narrow review", () => {
     expect(screen.getByRole("button", { name: "More view options" })).toBeInTheDocument();
     await user.click(screen.getByTestId("diff-review-line-counts"));
     expect(setLanguagesOpen).toHaveBeenCalledWith(true);
+  });
+});
+
+describe("DiffReviewToolbar's viewed count", () => {
+  it("leads the controls at the right with a ring and the count, after the status", () => {
+    render(toolbar(true, { viewed: 3, total: 6 }));
+    const viewed = screen.getByTestId("diff-review-viewed-progress");
+    expect(viewed).toHaveTextContent("3 / 6 viewed");
+    const ring = screen.getByRole("progressbar", { name: "3 of 6 files viewed" });
+    expect(ring).toHaveAttribute("aria-valuenow", "3");
+    expect(ring).toHaveAttribute("aria-valuemax", "6");
+    expect(ring).toHaveAttribute("aria-valuetext", "3 of 6");
+    const status = screen.getByRole("status");
+    const find = screen.getByRole("button", { name: "Find in changes" });
+    expect(status.compareDocumentPosition(viewed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(viewed.compareDocumentPosition(find) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
+  });
+
+  it("names one file in the singular", () => {
+    render(toolbar(false, { viewed: 0, total: 1 }));
+    expect(screen.getByRole("progressbar", { name: "0 of 1 file viewed" })).toBeInTheDocument();
+    cleanup();
+  });
+
+  it("shows nothing for a review that can't keep marks, or has no file to mark", () => {
+    render(toolbar(false));
+    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
+    cleanup();
+    render(toolbar(false, { viewed: 0, total: 0 }));
+    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
+    cleanup();
   });
 });

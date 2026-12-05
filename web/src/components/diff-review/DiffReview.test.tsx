@@ -1642,6 +1642,19 @@ describe("file headers", () => {
     expect(lineCounts()).not.toHaveAccessibleName(/not viewed/);
   });
 
+  it("counts the review's viewed files in the toolbar's ring, as marks come and go", () => {
+    render(<DiffReview {...review({ commandHeading: "Changes" })} />);
+    const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
+    expect(ring()).toHaveAccessibleName("0 of 2 files viewed");
+    expect(screen.getByTestId("diff-review-viewed-progress")).toHaveTextContent("0 / 2 viewed");
+    clickViewed(SECOND);
+    expect(ring()).toHaveAccessibleName("1 of 2 files viewed");
+    expect(ring()).toHaveAttribute("aria-valuenow", "1");
+    act(() => paletteCommand("mark-all-viewed")!.run());
+    expect(ring()).toHaveAccessibleName("2 of 2 files viewed");
+    expect(screen.getByTestId("diff-review-viewed-progress")).toHaveTextContent("2 / 2 viewed");
+  });
+
   it("opens a viewed file again once its changes are edited", () => {
     const view = render(<DiffReview {...review()} />);
     clickViewed(SECOND);
@@ -1718,6 +1731,7 @@ describe("file headers", () => {
     const kept = window.localStorage.getItem("omnigent.diffReview.viewedFiles");
     render(<DiffReview {...review({ commandHeading: "Changes", viewedMarks: false })} />);
     expect(header(SECOND).queryByRole("button", { name: `Viewed ${SECOND}` })).toBeNull();
+    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
     // A mark made in the review's scope elsewhere doesn't fold the file here.
     expect(itemFor(SECOND).collapsed).toBe(false);
     for (const id of ["toggle-viewed", "mark-all-viewed", "mark-all-not-viewed"]) {
