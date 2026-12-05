@@ -5,9 +5,9 @@
  */
 
 /** The selectable tabs in the right workspace rail, in display order.
- *  "browser", "sidechat" and "space" are dynamic-tab modes (a browser tab / a
- *  side-chat tab / a space tab is selected), not fixed nav tabs — the nav strip
- *  renders the first four.
+ *  "browser", "chrome-browser", "sidechat" and "space" are dynamic-tab modes (a
+ *  browser tab, the Chrome browser, a side-chat tab or a space tab is selected),
+ *  not fixed nav tabs — the nav strip renders the first four.
  *  "github" is a stable stored id for the Pull Requests tab; renaming it drops saved choices. */
 export type RightRailTab =
   | "files"
@@ -16,6 +16,7 @@ export type RightRailTab =
   | "tasks"
   | "subagents"
   | "browser"
+  | "chrome-browser"
   | "sidechat"
   | "content-search"
   | "space";
