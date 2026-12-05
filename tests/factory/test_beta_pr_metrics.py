@@ -1679,7 +1679,7 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     runtime.beta.release_lease(name, "after-workspace-write", completed=True)
 
 
-@pytest.mark.parametrize("boundary", ["gather", "switch", "published-retry"])
+@pytest.mark.parametrize("boundary", ["gather", "slow-staging", "switch", "published-retry"])
 def test_refresh_deadline_refuses_and_releases_its_lease(
     runtime: FactoryRuntime,
     project: str,
@@ -1691,10 +1691,52 @@ def test_refresh_deadline_refuses_and_releases_its_lease(
     entity = _project(runtime, project)
     assert refresh(runtime, entity)["complete"] is True
     cached = snapshot_page(runtime.beta, project).items
-    _ticket(runtime, project, URL + "8")
+    ticket = _ticket(runtime, project, URL + "8")
     from omnigent.factory.beta import pr_metrics_build
 
     monkeypatch.setattr(pr_metrics_build, "time", SimpleNamespace(monotonic=clock))
+    if boundary == "slow-staging":
+        for _ in range(33):
+            runtime.tickets.append_event(
+                project,
+                ticket,
+                kind="output",
+                actor=EventActor(),
+                payload={"type": "pull_request", "url": URL + "8"},
+            )
+        put = runtime.beta.put_doc
+        staged: list[str] = []
+
+        def slow_staging(project_id: str, kind: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            result = put(project_id, kind, key, *args, **kwargs)
+            if kind == "merged_prs_staging":
+                staged.append(key)
+                clock.now += 2
+            return result
+
+        monkeypatch.setattr(runtime.beta, "put_doc", slow_staging)
+        positions: list[int] = []
+        for _ in range(100):
+            before = clock.now
+            result = pr_metrics.refresh(runtime, entity)
+            assert clock.now - before <= 8
+            if result["complete"]:
+                break
+            assert snapshot_page(runtime.beta, project).items == cached
+            saved = runtime.beta.acquire_lease(pr_metrics._writer_name(project), "inspect", 60)
+            assert saved is not None
+            if saved["event_after"] is not None:
+                positions.append(int(saved["event_after"].split(":")[0]))
+            runtime.beta.release_lease(pr_metrics._writer_name(project), "inspect")
+        else:
+            pytest.fail("Sustained staging slowness prevented refresh progress")
+        assert len(positions) >= 8 and positions == sorted(set(positions))
+        assert len(staged) == 34
+        items = [doc.payload["item"] for doc in snapshot_page(runtime.beta, project).items]
+        assert len(items) == 2
+        assert next(item for item in items if item["url"] == URL + "8")["ticket_count"] == 1
+        assert not runtime.beta.list_docs(project, "merged_prs_staging").raw_keys
+        return
     if boundary in {"switch", "published-retry"}:
         switch = pr_metrics_build.Builder.switch
 
