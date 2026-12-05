@@ -102,6 +102,51 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
+def test_a_shell_pane_dragged_onto_the_sidebar_rings_it_and_goes_back_there(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar shell opened as a pane, dragged by its row over the workspace sidebar, rings the
+    sidebar as the spot it would go; the ring clears off it, and the drop makes it a tab again."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    sidebar, tab = _open_sidebar_shell(page)
+    shell_id = _sidebar_shell_id(sidebar)
+    tab.click(button="right")
+    page.get_by_role("menuitem", name="Open as Pane").click()
+    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(shell_pane).to_have_count(1, timeout=30_000)
+    _connected(shell_pane.get_by_test_id("terminal-view"))
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+    row = _box(shell_pane.locator("[data-pane-strip]"))
+    page.mouse.move(row["x"] + 10, row["y"] + row["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(row["x"] + 40, row["y"] + row["height"] / 2, steps=4)
+    rail = _box(sidebar)
+    page.mouse.move(rail["x"] + rail["width"] / 2, rail["y"] + rail["height"] / 2, steps=12)
+    expect(sidebar).to_have_attribute("data-app-pane-drop-target", "")
+    _capture(page, "pane-drop-over-sidebar")
+    expect(sidebar).not_to_have_css("box-shadow", "none")
+    # Back over the panes, the sidebar is no longer the drop's spot.
+    panes_box = _box(panes)
+    page.mouse.move(panes_box["x"] + 20, panes_box["y"] + panes_box["height"] / 2, steps=8)
+    expect(sidebar).not_to_have_attribute("data-app-pane-drop-target", "")
+    expect(sidebar).to_have_css("box-shadow", "none")
+    page.mouse.move(rail["x"] + rail["width"] / 2, rail["y"] + rail["height"] / 2, steps=8)
+    expect(sidebar).not_to_have_css("box-shadow", "none")
+
+    page.mouse.up()
+    expect(sidebar).to_have_css("box-shadow", "none")
+    expect(shell_pane).to_have_count(0, timeout=30_000)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
+    expect(
+        sidebar.locator(f'[data-testid="terminal-view"][data-terminal-id="{shell_id}"]')
+    ).to_have_count(1, timeout=30_000)
+
+
 def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
