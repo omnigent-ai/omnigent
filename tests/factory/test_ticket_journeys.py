@@ -173,6 +173,7 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
         "PATCH", ticket, add_labels=[{"key": "kind", "value": "fix"}], remove_labels=["area"]
     )
     assert [label["key"] for label in edited["labels"]] == ["assignee", "size", "kind"]
+    assert edited["latest_update"] == "Updated the ticket"
     replaced = await call("PATCH", ticket, add_labels=[{"key": "size", "value": "large"}])
     assert [label for label in replaced["labels"] if label["key"] == "size"] == [
         {"key": "size", "value": "large"}
@@ -210,7 +211,8 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
         if event["kind"] == "updated" and "stage_id" in event["payload"]["changes"]
     ]
     assert moves[-1]["payload"]["changes"] == {"stage_id": "done"}
-    assert (await call("PATCH", ticket, stage_id="open"))["stage_id"] == "open"
+    reopened = await call("PATCH", ticket, stage_id="open")
+    assert reopened["stage_id"] == "open" and reopened["latest_update"] == "Moved to Open"
     retired = await board.client.post(
         identity_path + "/" + role + "/retire", headers=AS_ALICE, json={"reason": "Finished"}
     )
@@ -447,7 +449,8 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     )
     assert [event["position"] for event in resumed["data"]] == [2]
     monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
-    await call("PATCH", ticket, outputs=[{"type": "pull_request", "url": pr + "2"}])
+    linked = await call("PATCH", ticket, outputs=[{"type": "pull_request", "url": pr + "2"}])
+    assert linked["latest_update"] == "Linked a pull request"
     links = await call("GET", ticket + "/pull-requests")
     assert links["next_cursor"]
     assert (await call("GET", ticket + "/pull-requests?after=" + links["next_cursor"]))["data"]

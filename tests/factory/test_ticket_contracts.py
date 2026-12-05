@@ -522,12 +522,20 @@ def test_writes_racing_a_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The final locked pass removes child writes that arrive after the initial sweeps."""
+    monkeypatch.setattr(ticket_store, "DELETE_BATCH", 2)
     sweep = store._delete_children
+    swept = 0
 
     def then_write(model: Any, order: Any, key: Any) -> None:
+        nonlocal swept
         sweep(model, order, key)
-        assert store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
-        assert store.link_session(project, ticket.id, uuid.uuid4().hex)
+        swept += 1
+        if swept == len(ticket_store._CHILDREN):
+            for _ in range(3):
+                assert store.append_event(
+                    project, ticket.id, kind="comment", payload={}, actor=ACTOR
+                )
+            assert store.link_session(project, ticket.id, uuid.uuid4().hex)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "_delete_children", then_write)
@@ -537,6 +545,35 @@ def test_writes_racing_a_delete(
     assert store.get_ticket(project, ticket.id) is None
     assert store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR) is None
     assert store.link_session(project, ticket.id, uuid.uuid4().hex) is None
+
+    from omnigent.factory.ticket_store import DeleteProgress
+
+    interrupted = _create(store, project, "Interrupted")
+    store.link_session(project, interrupted.id, uuid.uuid4().hex)
+
+    def committed_then_fail(*args: Any) -> None:
+        sweep(*args)
+        raise RuntimeError("Interrupted after a committed sweep")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_delete_children", committed_then_fail)
+        with pytest.raises(RuntimeError, match="committed sweep"):
+            store.delete_project_tickets(project)
+    assert store.get_ticket(project, interrupted.id) is not None
+    assert store.list_events(project, interrupted.id).items == []
+    assert store.delete_project_tickets(project) == DeleteProgress(1, False)
+    for _ in range(3):
+        _create(store, project)
+    delete = store.delete_ticket
+
+    def lose_candidate(project: str, ticket: str) -> bool:
+        assert delete(project, ticket)
+        return delete(project, ticket)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "delete_ticket", lose_candidate)
+        assert store.delete_project_tickets(project, max_tickets=2) == DeleteProgress(0, True)
+    assert len(store.list_tickets(project).items) == 1
 
 
 def test_cleanup_sees_committed_children(store: Any, project: str, db_uri: str) -> None:
@@ -977,10 +1014,13 @@ def test_bounded_summary_counts(store: Any, project: str, monkeypatch: pytest.Mo
 
 def test_search_scan_budget(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Search windows stop at SCAN_MAX, bound SQL pages and resume from the cursor."""
-    for _ in range(4):
-        _create(store, project)
+    clock = iter(range(1_800_000_000, 1_800_001_000))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    matches = [_create(store, project, "Needle") for _ in range(2)]
+    for _ in range(2):
+        _create(store, project, "Unrelated")
     runtime = SimpleNamespace(tickets=store)
-    caller = SimpleNamespace(project=SimpleNamespace(id=project))
+    caller = FactoryCaller(ALICE, SimpleNamespace(id=project, config={}), LEVEL_MANAGE)
     monkeypatch.setattr(tickets, "SCAN_MAX", 2)
 
     def hit(ticket: Any) -> Any:
@@ -991,6 +1031,16 @@ def test_search_scan_budget(store: Any, project: str, monkeypatch: pytest.Monkey
         rest, end = tickets._scan(runtime, caller, hit, stage_id=None, after=cursor, limit=10)
     assert first == rest == [] and cursor and end is None
     assert len(captured) == 2 and all(query._limit_clause.value == 3 for query in captured)
+
+    empty = tickets.search_tickets(runtime, caller, "needle", limit=1)
+    assert empty["data"] == [] and empty["next_cursor"]
+    for expected in reversed(matches):
+        page = tickets.search_tickets(
+            runtime, caller, "needle", after=empty["next_cursor"], limit=1
+        )
+        assert [row["id"] for row in page["data"]] == [expected.id]
+        empty = page
+    assert empty["next_cursor"] is None
 
 
 @pytest.mark.parametrize("bound", ["related", "lanes"])
@@ -1579,15 +1629,19 @@ def test_handoff_reads_bound_each_state(
             2,
         )
 
-    def reply() -> None:
-        store.edit_ticket(
-            project,
-            ticket.id,
-            actor=ACTOR,
-            edit=lambda *_: ticket_store.TicketChange(
-                comment={"text": "Answered"}, settles_handoffs_for=worker
-            ),
-        )
+    def reply(by: str = worker) -> None:
+        with monkeypatch.context() as sealing:
+            sealing.setattr(
+                cipher, "encrypt", Mock(side_effect=AssertionError("Scalar encryption"))
+            )
+            store.edit_ticket(
+                project,
+                ticket.id,
+                actor=ACTOR,
+                edit=lambda *_: ticket_store.TicketChange(
+                    comment={"text": "Answered"}, settles_handoffs_for=by
+                ),
+            )
 
     before = store.get_ticket(project, ticket.id), history()
     select_rows = ticket_store.select_envelope_rows
@@ -1609,6 +1663,22 @@ def test_handoff_reads_bound_each_state(
         for row in history()
         if ticket_store.HANDOFF_PAYLOAD_KEY in row.payload
     } == expected
+
+    pending_rows = [row for row in history() if row.id in expected]
+    for row in pending_rows:
+        if row.notification_state == ticket_store.NOTIFICATION_HANDOFF_PENDING:
+            assert store.set_notification_state(
+                row,
+                ticket_store.NOTIFICATION_AWAITING_WORKER,
+                expected=ticket_store.NOTIFICATION_HANDOFF_PENDING,
+            )
+    for recipient in (other, worker, other, worker):
+        reply(recipient)
+    assert {
+        row.id: (row.notification_state, row.payload[ticket_store.HANDOFF_PAYLOAD_KEY]["pending"])
+        for row in history()
+        if row.id in expected
+    } == {key: (ticket_store.NOTIFICATION_QUEUED, []) for key in expected}
 
 
 @pytest.mark.asyncio
@@ -1657,7 +1727,7 @@ def test_pull_request_link_path(url: str) -> None:
 
 
 def test_ticket_cipher_failure_is_atomic(
-    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Failed sealing changes neither an existing ticket nor a newly created one."""
     from omnigent.db import envelope
@@ -1670,6 +1740,17 @@ def test_ticket_cipher_failure_is_atomic(
     cipher.calls.clear()
     assert store.list_tickets(project).items == [ticket]
     assert cipher.calls == [("decrypt", 0, 4)]
+    cipher.calls.clear()
+    ticket = store.update_ticket(
+        project, ticket.id, actor=ACTOR, title="Renamed", description="New text"
+    )
+    assert cipher.calls == [("decrypt", 0, 4), ("encrypt", 0, 3)]
+    assert (ticket.title, ticket.description) == ("Renamed", "New text")
+    other = _create(store, project, "Another")
+    cipher.calls.clear()
+    assert len(store.list_tickets(project, limit=1).items) == 1
+    assert cipher.calls == [("decrypt", 0, 8)]
+    assert store.delete_ticket(project, other.id)
     events = store.list_events(project, ticket.id)
     for write in (
         lambda: store.update_ticket(project, ticket.id, actor=ACTOR, title="Not saved"),
@@ -1682,6 +1763,13 @@ def test_ticket_cipher_failure_is_atomic(
         assert store.get_ticket(project, ticket.id) == ticket
         assert store.list_events(project, ticket.id) == events
         assert [row.id for row in store.list_tickets(project).items] == [ticket.id]
+
+    caplog.clear()
+    cipher.damage = 0
+    with pytest.raises(envelope.EnvelopeDecodeError):
+        store.list_tickets(project)
+    assert "Unreadable stored content in project_tickets" in caplog.text
+    assert all(value not in caplog.text for value in ("Renamed", "New text", "damaged item"))
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -2252,6 +2340,25 @@ def test_encrypted_views_share_one_batch(service: Any, monkeypatch: pytest.Monke
         if "data" not in result:
             assert view["ask"] == filed["ask"]
 
+    unassigned = tickets.create_ticket(factory, owner, title="Unassigned")
+    assert factory._stores["usage_delivery"].flush()
+    expected = {filed["id"]: filed["labels"], unassigned["id"]: unassigned["labels"]}
+    seen, cursor = [], None
+    for _ in range(2):
+        cipher.calls.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(
+                cipher, "decrypt", Mock(side_effect=AssertionError("Scalar decryption"))
+            )
+            page = tickets.list_tickets(factory, owner, limit=1, after=cursor)
+        [view] = page["data"]
+        seen.append(view["id"])
+        assert view["labels"] == expected[view["id"]]
+        assert [operation for operation, _workspace, _count in cipher.calls] == ["decrypt"]
+        cursor = page["next_cursor"]
+        assert (cursor is None) == (len(seen) == 2)
+    assert set(seen) == set(expected)
+
 
 @pytest.mark.parametrize("damage", ["ask-envelope", "ask-json", "role"])
 @pytest.mark.parametrize("needed", [False, True])
@@ -2420,7 +2527,7 @@ def test_assignee_input_forms(value: str, expected: str | None) -> None:
 def test_sqlite_deep_activity_seek(store: Any, project: str, ticket: Any, reverse: bool) -> None:
     """Adding a catch-up bound to a deep cursor keeps the activity seek bounded."""
     if store._dialect != "sqlite":
-        return
+        pytest.skip("SQLite query-plan and work contract")
     _seed_events(store, ticket, 1900)
     first = store.list_events(project, ticket.id, since_position=1799, limit=1)
     assert first.items[0].position == 1800 and first.next_cursor is not None
