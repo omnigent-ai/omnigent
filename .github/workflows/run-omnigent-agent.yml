@@ -13,21 +13,21 @@ on:
         default: 'claude-native-ui'
         type: string
       model:
-        description: 'Model to use'
+        description: 'Model to use (leave empty for Omnigent default)'
         required: false
-        default: 'claude-sonnet-4-20250514'
-        type: choice
-        options:
-          - claude-sonnet-4-20250514
-          - claude-opus-4-20250514
-          - gpt-4o
-          - gpt-4o-mini
+        default: ''
+        type: string
+      enable_ssh:
+        description: 'Enable SSH access for interactive Omnigent setup'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   run-agent:
     name: Run Omnigent Agent
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -48,39 +48,58 @@ jobs:
           curl -fsSL https://claude.ai/install.sh | sh
           echo "$HOME/.claude/bin" >> $GITHUB_PATH
 
-      - name: Configure Omnigent
+      - name: Setup Omnigent config
         run: |
           mkdir -p ~/.omnigent
-          cat > ~/.omnigent/config.yaml << 'EOF'
-          providers:
-            anthropic:
-              api_key_ref: env:ANTHROPIC_API_KEY
-              models:
-                default: ${{ inputs.model }}
-            openai:
-              api_key_ref: env:OPENAI_API_KEY
-              models:
-                default: ${{ inputs.model }}
-          EOF
+          # Use repo config if exists, otherwise Omnigent uses native provider discovery
+          if [ -f ".omnigent/config.yaml" ]; then
+            cp .omnigent/config.yaml ~/.omnigent/config.yaml
+            echo "Using repository Omnigent config"
+          else
+            echo "Using Omnigent native provider discovery"
+          fi
+
+      - name: SSH Debug Session (Interactive Setup)
+        if: ${{ inputs.enable_ssh }}
+        uses: mxschmitt/action-tmate@v3
+        timeout-minutes: 30
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        with:
+          detached: false
 
       - name: Run agent
+        if: ${{ !inputs.enable_ssh }}
         id: run-agent
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          OMNIGENT_MODEL: ${{ inputs.model }}
         run: |
           echo "Running agent: ${{ inputs.agent }}"
-          echo "Model: ${{ inputs.model }}"
+          echo "Model: ${OMNIGENT_MODEL:-'(Omnigent default)'}"
           echo "Prompt: ${{ inputs.prompt }}"
           echo "---"
           
           # Create output directory
           mkdir -p output
           
-          # Run the agent
+          # Build model flag if specified
+          MODEL_FLAG=""
+          if [ -n "${{ inputs.model }}" ]; then
+            MODEL_FLAG="--model ${{ inputs.model }}"
+          fi
+          
+          # Run the agent using Omnigent's native setup
           omnigent run "${{ inputs.agent }}" \
             -p "${{ inputs.prompt }}" \
             --no-session \
+            $MODEL_FLAG \
             2>&1 | tee output/agent-output.txt
           
           echo "---"
@@ -88,19 +107,19 @@ jobs:
 
       - name: Upload output
         uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !inputs.enable_ssh && always() }}
         with:
           name: agent-output
           path: output/
           retention-days: 7
 
       - name: Post summary
-        if: always()
+        if: ${{ !inputs.enable_ssh && always() }}
         run: |
           echo "## Omnigent Agent Run Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Agent:** \`${{ inputs.agent }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Model:** \`${{ inputs.model }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Model:** \`${{ inputs.model || 'Omnigent default' }}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Prompt:**" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           echo "${{ inputs.prompt }}" >> $GITHUB_STEP_SUMMARY
