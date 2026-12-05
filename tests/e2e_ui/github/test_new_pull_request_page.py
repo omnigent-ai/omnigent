@@ -429,6 +429,37 @@ def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
     _assert_no_gh_call_failed(pull_request_session.gh_binary)
 
 
+def test_changes_counts_the_files_marked_viewed_in_a_ring(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """Changes' toolbar shows how many of the PR's files are viewed: a ring that fills and the
+    count, which follow a file's Viewed mark."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+    expect(
+        sidebar.locator("diffs-container").get_by_text("return text.split()").first
+    ).to_be_visible(timeout=60_000)
+    viewed_count = sidebar.get_by_role("progressbar", name=re.compile(r"files? viewed$"))
+    expect(viewed_count).to_have_accessible_name("0 of 1 file viewed")
+    progress = sidebar.get_by_test_id("diff-review-viewed-progress")
+    expect(progress).to_have_text("0 / 1 viewed")
+
+    sidebar.get_by_role("button", name="Viewed parser/split.py").click()
+    expect(viewed_count).to_have_accessible_name("1 of 1 file viewed")
+    expect(progress).to_have_text("1 / 1 viewed")
+    toolbar = sidebar.get_by_role("toolbar", name="Diff review")
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        toolbar.screenshot(
+            path=str(tmp_path / f"changes-viewed-{scheme}.png"), animations="disabled"
+        )
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:

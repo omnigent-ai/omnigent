@@ -46,6 +46,11 @@ answer, how a pending review is finished or discarded, and the commit history.
   account, it is a menu headed **For owner/repo on this session’s host**. Its
   choice applies to that repository for every session on the host. The menu
   waits while a change to the repository is unconfirmed.
+- `changes-viewed-progress`: The Changes tab's toolbar shows how many of the pull
+  request's files are viewed: a ring that fills as files are marked **Viewed**, and
+  **3 / 6 viewed**. It counts every file whatever the filters show, except one whose
+  changes can never be compared, and reads to assistive tech as **3 of 6 files
+  viewed**. The tabs sidebar's Diffs review (`workspace_sidebar_v2`) shows the same.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
@@ -103,6 +108,11 @@ manual steps after them check the labels.
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.
   Manually, open Commits, type part of a commit SHA in **Find commits**, and
   open the matching card. Its changes show.
+- `changes-viewed-progress`: `web/src/components/diff-review/DiffReview.test.tsx`,
+  `web/src/components/diff-review/viewedFiles.test.ts`,
+  `tests/e2e_ui/github/test_new_pull_request_page.py` and
+  `tests/e2e_ui/files/test_diffs_review.py`. Manually, open Changes and mark a file
+  **Viewed**: the ring fills by one file's share and the count goes up by one.
 - `header-account`: unit tests only, in
   `web/src/pullRequestPage/PullRequestAccountTrigger.test.tsx` and the header's
   account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
