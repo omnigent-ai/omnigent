@@ -117,7 +117,7 @@ def _seed_events(store: Any, ticket: Any, count: int, **columns: Any) -> None:
 
 
 def test_service_permissions(db_uri: str) -> None:
-    """Guards critical permission cells; blind review missed a lookup leaking ticket existence."""
+    """Guards caller and local owner permissions as a critical security grid."""
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
@@ -183,7 +183,12 @@ def test_service_permissions(db_uri: str) -> None:
         before = tickets.list_events(factory, local_owner, filed["id"])
         tickets.update_ticket(factory, local_owner, filed["id"])
         assert tickets.list_events(factory, local_owner, filed["id"]) == before
-        tickets.link_session(factory, local_owner, filed["id"], uuid.uuid4().hex)
+        session_id = uuid.uuid4().hex
+        tickets.link_session(factory, local_owner, filed["id"], session_id)
+        assert [
+            row["session_id"]
+            for row in tickets.list_sessions(factory, local_owner, filed["id"])["data"]
+        ] == [session_id]
     finally:
         factory.close()
 
@@ -213,26 +218,101 @@ def test_scanner_failure_redacts(
     assert "private" not in caplog.text.lower()
 
 
-@pytest.mark.parametrize("operation", ["ticket", "project"])
-def test_bounded_scoped_cleanup(
-    store: Any, project: str, ticket: Any, db_uri: str, operation: str
+@pytest.mark.parametrize("workspace", [0, 99])
+@pytest.mark.parametrize("operation", ["append", "link", "ticket", "project", "interrupted"])
+def test_same_id_workspace_isolation(
+    store: Any,
+    project: str,
+    ticket: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: int,
+    operation: str,
 ) -> None:
-    """Guards critical workspace isolation as a deletion grid across real child tables."""
+    """Guards same-ID isolation and rollback, critical data-safety properties kept as a grid."""
     with workspace_scope(99):
-        SqlAlchemyProjectStore(db_uri).create(project, "Retained", ALICE)
-        other = _create(store, project, "Other workspace")
-        store.link_session(project, other.id, uuid.uuid4().hex, involvement="Private work")
-        before = store.list_events(project, other.id), store.ticket_sessions(project, other.id)
-    if operation == "ticket":
-        store.delete_ticket(project, ticket.id)
-    else:
-        store.delete_project_ticket_batch(project)
-    with workspace_scope(99):
-        assert store.get_ticket(project, other.id) == other
-        assert (
-            store.list_events(project, other.id),
-            store.ticket_sessions(project, other.id),
-        ) == before
+        SqlAlchemyProjectStore(db_uri).create(project, "Other workspace", ALICE)
+        other = _create(store, project, "Private workspace")
+        with store._engine.begin() as connection:
+            for model, column in (
+                (SqlProjectTicket, SqlProjectTicket.id),
+                (SqlProjectTicketEvent, SqlProjectTicketEvent.ticket_id),
+            ):
+                assert (
+                    connection.execute(
+                        sa.update(model)
+                        .where(model.workspace_id == 99, column == other.id)
+                        .values({column.key: ticket.id})
+                    ).rowcount
+                    == 1
+                )
+    session_id = uuid.uuid4().hex
+
+    def snapshot() -> Any:
+        return (
+            store.get_ticket(project, ticket.id),
+            store.list_events(project, ticket.id),
+            store.ticket_sessions(project, ticket.id),
+        )
+
+    before = {}
+    for scope in (0, 99):
+        with workspace_scope(scope):
+            assert (
+                store.link_session(
+                    project, ticket.id, session_id, involvement=f"Workspace {scope}"
+                )
+                is not None
+            )
+            before[scope] = snapshot()
+    with workspace_scope(workspace):
+        if operation == "append":
+            event = store.append_event(
+                project, ticket.id, kind="comment", payload={"text": "Scoped comment"}, actor=ACTOR
+            )
+            assert event is not None and event.workspace_id == workspace
+            assert store.list_events(project, ticket.id).items[-1] == event
+            assert store.get_ticket(project, ticket.id).comment_count == 1
+        elif operation == "link":
+            link = store.link_session(project, ticket.id, session_id, involvement="Updated")
+            assert link is not None and link.involvement == "Updated"
+            assert store.ticket_sessions(project, ticket.id).items == [link]
+        else:
+            if operation == "interrupted":
+                monkeypatch.setattr(ticket_store, "DELETE_BATCH", 2)
+                for _ in range(2):
+                    store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
+                first = store.delete_project_ticket_batch(project)
+                assert first == {"deleted": 0, "removed_rows": 2, "remaining": 1}
+                committed = snapshot()
+
+                def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+                    if (
+                        sql.lstrip().upper().startswith("SELECT")
+                        and "FROM project_ticket_sessions" in sql
+                    ):
+                        raise RuntimeError("Interrupted child cleanup")
+
+                sa.event.listen(store._engine, "before_cursor_execute", interrupted)
+                try:
+                    with pytest.raises(RuntimeError, match="Interrupted child cleanup"):
+                        store.delete_project_ticket_batch(project)
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+                assert snapshot() == committed
+            if operation == "ticket":
+                assert store.delete_ticket(project, ticket.id)
+            else:
+                for _ in range(3):
+                    progress = store.delete_project_ticket_batch(project)
+                    if progress["remaining"] == 0:
+                        break
+                assert progress["remaining"] == 0
+            assert store.get_ticket(project, ticket.id) is None
+            assert store.list_events(project, ticket.id).items == []
+            assert store.ticket_sessions(project, ticket.id).items == []
+    with workspace_scope(99 - workspace):
+        assert snapshot() == before[99 - workspace]
 
 
 @pytest.mark.parametrize("outbox", [False, True])
@@ -669,7 +749,7 @@ def test_agent_audits_describe_only_changed_fields(
 
 
 @pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner"])
-def test_encrypted_views_share_one_batch(
+def test_views_never_read_private_role_instructions(
     service: Any, monkeypatch: pytest.MonkeyPatch, view: str
 ) -> None:
     """Guards the critical view privacy grid that must never read private role instructions."""
@@ -767,3 +847,54 @@ def test_sqlite_deep_activity_seek(store: Any, project: str, ticket: Any, revers
             plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
         assert "ix_project_ticket_events_position" in plan
     assert all(cost <= costs[0] * 2 + 200 for cost in costs[1:]), costs
+
+
+def test_cleanup_sees_committed_children(store: Any, project: str, db_uri: str) -> None:
+    """Guards MySQL cleanup snapshots; forced commits expose hidden private orphan rows."""
+    if store._engine.dialect.name == "sqlite":
+        pytest.skip("SQLite serializes writers before candidate selection.")
+    ticket = _create(store, project, "Concurrent children")
+    writer = SqlAlchemyProjectTicketStore(db_uri)
+    committed = False
+
+    def commit_children(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal committed
+        if (
+            not committed
+            and "FROM project_tickets" in statement
+            and "ORDER BY project_tickets.id" in statement
+            and "FOR UPDATE" not in statement
+        ):
+            # This read has established the cleanup snapshot, but no ticket is locked yet.
+            assert conn.in_transaction()
+            committed = True
+            assert writer.link_session(project, ticket.id, uuid.uuid4().hex) is not None
+            assert (
+                writer.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={"text": "Concurrent"},
+                    actor=ACTOR,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "after_cursor_execute", commit_children)
+    try:
+        progress = store.delete_project_ticket_batch(project)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", commit_children)
+    assert committed and progress["deleted"] == 1
+    assert store.get_ticket(project, ticket.id) is None
+    with store._session("check_cleanup_children") as session:
+        for model, _ in ticket_store._CHILDREN:
+            assert (
+                session.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(model)
+                    .where(*ticket_store._child_filter(model, (0, project, ticket.id)))
+                )
+                == 0
+            )
+    assert progress == {"deleted": 1, "removed_rows": 4, "remaining": 0}

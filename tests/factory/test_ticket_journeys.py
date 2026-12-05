@@ -1,5 +1,6 @@
 """Ticket journeys through HTTP, project access, the service and the database."""
 
+import time
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -7,12 +8,16 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
+from fastapi.testclient import TestClient
 
 from omnigent.factory import ticket_store, tickets
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 # Reuse the existing ASGI server fixtures.
+from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
 from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
 from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
@@ -394,7 +399,7 @@ async def test_activity_capacity_preserves_stage_moves_and_final_updates(
 async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directions(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Guards viewer credentials and paging across HTTP, storage and the external Git provider."""
+    """Guards viewer access and credentials as a critical security grid through GitHub."""
     call = board.request
     ticket = "/" + (await call("POST", title="Link the work"))["id"]
     pr = "https://github.com/example/repo/pull/1"
@@ -402,7 +407,10 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     outputs = [{"type": "pull_request", "url": url} for url in (pr, pr + "/files", other)]
     await call("POST", ticket + "/comments", text="Opened the fix", outputs=outputs)
 
+    viewer = ALICE
+
     async def credential(_state: Any, user_id: str | None) -> tuple[str, str]:
+        assert user_id == viewer, "GitHub credentials must belong to the viewer"
         return f"user:{user_id}", f"token:{user_id}"
 
     async def statuses(urls: list[str], *, scope: str, token: str | None) -> list[Any]:
@@ -419,6 +427,8 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     assert (await call("GET", ticket + "/pull-requests/status"))["data"] == [
         {"url": pr, "state": "MERGED"}
     ]
+    viewer = BOB
+    await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
     _share(db_uri, board.project, LEVEL_READ)
     assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == [
         {"url": other, "state": "OPEN"}
@@ -569,3 +579,37 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
         {"id": "open", "count": 2, "more": False},
         {"id": "open", "count": 1, "more": False},
     ]
+
+
+@pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER, None])
+async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) -> None:
+    """Guards ticket watches against agent requests, a critical security grid."""
+    client, _shares, app = await server("factory")
+    project = await _project(client, db_uri, opted_in=False)
+    runtime = app.state.factory
+    runtime.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+    ticket = runtime.tickets.create_ticket(
+        project,
+        title="Watch",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    headers = {**AS_ALICE, **({header: "present"} if header else {})}
+    listeners, allowed = len(runtime._ticket_listeners), header is None
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
+        with recorded_statements(db_uri) as statements:
+            socket.send_json(
+                {
+                    "type": "watch",
+                    "session_ids": [],
+                    "tickets": [{"project_id": project, "ticket_id": ticket.id}],
+                }
+            )
+            socket.send_json({"type": "watch", "session_ids": []})
+            snapshots, deadline = 0, time.monotonic() + 5
+            while snapshots < 2:
+                snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
+            assert len(runtime._ticket_listeners) == listeners + int(allowed)
+            assert any("FROM project_tickets" in sql for sql in statements) is allowed
+    assert len(runtime._ticket_listeners) == listeners
