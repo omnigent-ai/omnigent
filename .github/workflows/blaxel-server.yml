@@ -21,7 +21,7 @@ on:
         required: false
         default: "24h"
       image:
-        description: "Optional image override. Must contain Omnigent and Blaxel sandbox-api."
+        description: "Optional base image override. Must contain Blaxel sandbox-api and pip; this checkout is installed on top."
         required: false
         default: ""
 

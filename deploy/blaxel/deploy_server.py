@@ -12,8 +12,11 @@ import os
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-from omnigent.onboarding.sandboxes.blaxel import DEFAULT_BLAXEL_HOST_IMAGE
+from omnigent.onboarding.sandboxes import build_wheels, ship_wheels
+from omnigent.onboarding.sandboxes.blaxel import DEFAULT_BLAXEL_HOST_IMAGE, BlaxelSandboxLauncher
+from omnigent.onboarding.sandboxes.bootstrap import DEFAULT_WHEELS_TGZ
 
 _HEALTH_TIMEOUT_S = 300
 
@@ -51,13 +54,26 @@ def main() -> None:
     )
     sandbox_id = str(sandbox.metadata.name or name)
     try:
+        # The stock host image has no web UI; install this checkout's wheels (built with it).
+        launcher = BlaxelSandboxLauncher()
+        launcher.attach(sandbox_id)
+        wheels_tgz = Path(DEFAULT_WHEELS_TGZ)
+        build_wheels(
+            Path(__file__).resolve().parents[2],
+            tgz_path=wheels_tgz,
+            pypi_proxy=launcher.wheel_build_index_url,
+        )
+        ship_wheels(launcher, sandbox_id, wheels_tgz=wheels_tgz)
         env = {}
         if os.environ.get("OMNIGENT_ADMIN_PASSWORD"):
             env["OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"] = os.environ["OMNIGENT_ADMIN_PASSWORD"]
         sandbox.process.exec(
             {
                 "name": "omnigent-server",
-                "command": f"omnigent server --host 0.0.0.0 --port {port} --no-open",
+                "command": (
+                    "export PATH=$HOME/.local/bin:$PATH; "
+                    f"omnigent server --host 0.0.0.0 --port {port} --no-open"
+                ),
                 "env": env,
                 "wait_for_completion": False,
                 "keep_alive": True,
