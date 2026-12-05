@@ -2499,7 +2499,9 @@ def create_scheduled_tasks_router(
                 raise OmnigentError(
                     "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
                 )
-            await check_host(existing.user_id, fields.get("host_id", existing.host_id))
+            fields["host_id"] = await check_host(
+                existing.user_id, fields.get("host_id", existing.host_id)
+            )
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -2813,7 +2815,11 @@ def create_scheduled_tasks_router(
                     manager_executor.run(
                         prepare_reset,
                         existing,
-                        replace(existing, **(fields | {"prompt": manager_prompt})),
+                        replace(
+                            existing,
+                            **{key: value for key, value in fields.items() if key != "prompt"},
+                            prompt=manager_prompt,
+                        ),
                     )
                 )
                 try:

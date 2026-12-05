@@ -288,7 +288,7 @@ class FactoryRuntime:
         )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
         self.slack_manager_check_host: (
-            Callable[[str | None, str | None], Awaitable[None]] | None
+            Callable[[str | None, str | None], Awaitable[str]] | None
         ) = None
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None

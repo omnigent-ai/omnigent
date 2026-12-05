@@ -196,7 +196,7 @@ def pause_unbound_manager(
     task: ScheduledTask,
     target: tuple[str, str],
 ) -> str | None:
-    """Pause an orphan before polling, using only its project and one binding read."""
+    """Pause an orphan before polling; serialize a refusal with link changes."""
     if not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
     project_id, binding_id = target
@@ -212,30 +212,48 @@ def pause_unbound_manager(
                 "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
             )
         binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
-        if binding is not None and binding.payload.get("v") == 1:
+
+        def binding_problem(payload: dict[str, Any]) -> str | None:
             if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
-                reason = "This Slack manager is shared; remove sharing before resuming it."
-            elif binding.payload.get("manager_task_id") == task.id:
+                return "This Slack manager is shared; remove sharing before resuming it."
+            if payload.get("manager_task_id") == task.id:
                 if task.session_id and _usable_manager_session(factory, task) is not None:
                     return None
-                reason = (
+                return (
                     "This Slack manager's session needs repair. Remove sharing first if needed, "
                     "then Repair, then Resume from Automations."
                 )
-            elif not task.session_id:
+            if not task.session_id:
                 # One bootstrap fire creates the session and origin needed for association.
                 return None
-            else:
-                reason = (
-                    "This Slack manager isn't associated with its link; associate it to resume it."
-                )
+            return "This Slack manager isn't associated with its link; associate it to resume it."
+
+        if binding is not None and binding.payload.get("v") == 1:
+            if binding_problem(binding.payload) is None:
+                return None
+            # The healthy path costs one read. Recheck a refusal under the same
+            # lease as association so a stale read cannot undo its resume.
+            with manager_operation(factory.beta, project_id, binding_id) as payload:
+                problem = binding_problem(payload)
+                if problem is None:
+                    return None
+                _pause_unbound_task(tasks, task, target)
+                return problem
+
+    _pause_unbound_task(tasks, task, target)
+    return reason
+
+
+def _pause_unbound_task(
+    tasks: ScheduledTaskStore, task: ScheduledTask, target: tuple[str, str]
+) -> None:
 
     def unchanged(current: ScheduledTask) -> None:
         if current.user_id != task.user_id or factory_target(current.prompt) != target:
             raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        _require_snapshot(current, task, task.state)
 
     tasks.update(task.id, state="paused", guard=unchanged)
-    return reason
 
 
 def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
@@ -435,7 +453,12 @@ def retire_manager(
 
 
 def ensure_manager(
-    factory: FactoryRuntime, project: Project, binding_id: str, agent_id: str
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    agent_id: str,
+    *,
+    host_id: str | None = None,
 ) -> dict[str, Any]:
     """Create or repair a manager while excluding unlink and manual association."""
     with manager_operation(factory.beta, project.id, binding_id) as payload:
@@ -447,7 +470,9 @@ def ensure_manager(
         )
         paused: list[ScheduledTask] = []
         try:
-            result = _ensure_manager(factory, project, binding_id, agent_id, paused=paused)
+            result = _ensure_manager(
+                factory, project, binding_id, agent_id, paused=paused, host_id=host_id
+            )
             if (
                 tasks
                 and previous
@@ -536,6 +561,7 @@ def _ensure_manager(
     agent_id: str,
     *,
     paused: list[ScheduledTask],
+    host_id: str | None = None,
 ) -> dict[str, Any]:
     tasks = factory.slack_manager_tasks()
     if tasks is None:
@@ -610,6 +636,9 @@ def _ensure_manager(
             raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
         task_id = allocated
         task = None
+        # A replacement owns a new continuation. The displaced manual task
+        # retains its session and origin label while it stays paused.
+        session_id = None
     configuration = manager_configuration(project.id, binding_id, binding["channel_id"])
     created_here = False
     if task is None:
@@ -664,7 +693,7 @@ def _ensure_manager(
                 session_mode="continue",
                 agent_id=agent_id,
                 session_id=None,
-                host_id=None if discard_routing else snapshot.host_id,
+                host_id=host_id or (None if discard_routing else snapshot.host_id),
                 workspace=None if discard_routing else snapshot.workspace,
                 base_branch=None if discard_routing else snapshot.base_branch,
                 project_id=None,

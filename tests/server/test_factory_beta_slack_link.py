@@ -1585,6 +1585,27 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
 
 
 @pytest.mark.asyncio
+async def test_manager_discovery_refuses_many_hosts_before_any_write(
+    make: Any, db_uri: str
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    for number in range(50):
+        app.state.host_store.upsert_on_connect(uuid.uuid4().hex, f"host-{number:02d}", ALICE)
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        response = await _link(client, project)
+    assert response.status_code == 409, response.text
+    assert (
+        "You have many hosts; choose this manager's host in its automation settings"
+        in response.text
+    )
+    assert not [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("location", ["offline", "another-replica"])
 async def test_link_without_host_waits_for_repair_and_explicit_resume(
     make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, location: str
@@ -1661,6 +1682,11 @@ async def test_reset_without_host_preserves_the_private_continuation(
         app.state.host_store.set_offline(
             next(iter(app.state.host_store.list_hosts(ALICE))).host_id
         )
+
+    def unexpected_listing(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Pinned manager routing must use a point lookup, not list hosts")
+
+    monkeypatch.setattr(app.state.host_store, "list_hosts", unexpected_listing)
     with _statements([get_or_create_engine(db_uri)]) as statements:
         response = await client.patch(
             f"/v1/scheduled-tasks/{previous.id}", json={"session_id": None}
@@ -1678,6 +1704,13 @@ async def test_reset_without_host_preserves_the_private_continuation(
         assert response.status_code == 409, response.text
         assert "Your host is offline" in response.text
     assert tasks.get(previous.id) == previous
+    host_reads = [
+        sql
+        for sql in statements
+        if "hosts" in sql.lower() and sql.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(host_reads) == 1
+    assert all("host_id =" in sql for sql in host_reads)
 
     # This release also refuses activation of an older paused, sessionless row.
     paused = tasks.update(previous.id, state="paused", session_id=None)

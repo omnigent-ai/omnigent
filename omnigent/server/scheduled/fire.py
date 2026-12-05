@@ -2264,7 +2264,7 @@ def _session_labels(
 
 async def check_private_manager_host(
     deps: FireDeps, owner: str | None, host_id: str | None = None
-) -> None:
+) -> str:
     """Classify manager setup routing before its route writes any resource.
 
     Use shared host liveness to distinguish another replica from an offline
@@ -2272,26 +2272,36 @@ async def check_private_manager_host(
     """
     from omnigent.db.account_authority import account_generation
     from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
 
     if deps.host_store is not None and deps.host_registry is not None:
-        hosts = await asyncio.to_thread(deps.host_store.list_hosts, owner or RESERVED_USER_LOCAL)
+        if host_id is not None:
+            pinned = await asyncio.to_thread(deps.host_store.get_host, host_id)
+            hosts = [pinned] if pinned is not None else []
+        else:
+            hosts = await asyncio.to_thread(
+                deps.host_store.list_owner_hosts, owner or RESERVED_USER_LOCAL, limit=51
+            )
+            if len(hosts) == 51:
+                raise OmnigentError(
+                    "You have many hosts; choose this manager's host in its automation settings",
+                    code=ErrorCode.CONFLICT,
+                )
         eligible = [
             host
             for host in hosts
-            if (owner is None or host.account_generation == account_generation(owner))
+            if (owner is None or host.user_id == owner)
+            and (owner is None or host.account_generation == account_generation(owner))
+            and host.deleted_at is None
             and host.sandbox_provider is None
-            and (host_id is None or host.host_id == host_id)
         ]
-        if any(deps.host_registry.get(host.host_id) is not None for host in eligible):
-            return
-        if _deployment_is_sharded() and deps.runner_router is not None:
-            for host in eligible:
-                if await asyncio.to_thread(
-                    deps.runner_router.host_is_on_another_replica, host.host_id
-                ):
-                    raise WrongReplicaError(
-                        "Your host is connected to another replica", host_id=host.host_id
-                    )
+        for host in sorted(eligible, key=lambda candidate: candidate.updated_at, reverse=True):
+            if deps.host_registry.get(host.host_id) is not None:
+                return host.host_id
+            if _deployment_is_sharded() and host_is_live(host):
+                raise WrongReplicaError(
+                    "Your host is connected to another replica", host_id=host.host_id
+                )
     raise OmnigentError(
         "Your host is offline; reconnect it and try again.", code=ErrorCode.CONFLICT
     )
@@ -2310,6 +2320,8 @@ async def prepare_private_manager_session(
 
     if factory_target(task.prompt) is None or task.session_mode != "continue":
         raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
+    if task.host_id is None:
+        task = replace(task, host_id=await check_private_manager_host(deps, task.user_id))
     try:
         task = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as error:

@@ -352,7 +352,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     async def check_manager_host(
         request: Request, caller: BetaCaller, binding: dict[str, Any] | None
-    ) -> None:
+    ) -> str:
         factory = request.app.state.factory
         check = factory.slack_manager_check_host
         if check is None:
@@ -371,7 +371,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if await asyncio.to_thread(_usable_manager_session, factory, task) is None:
                 # Repair discards stale placement together with an unusable continuation.
                 host_id = None
-        await check(caller.user_id, host_id)
+        return await check(caller.user_id, host_id)
 
     async def manager_agent(request: Request, caller: BetaCaller) -> str:
         from omnigent.server.bundles import agent_for_user
@@ -460,7 +460,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
         previous = await asyncio.to_thread(_link_for, beta(request), caller.project.id, channel_id)
-        await check_manager_host(request, caller, previous)
+        host_id = await check_manager_host(request, caller, previous)
         agent_id = await manager_agent(request, caller)
         found = await asyncio.to_thread(
             link,
@@ -480,7 +480,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
         if saved_task is None:
             found = await request.app.state.factory.slack_manager_executor.run(
-                ensure_manager, request.app.state.factory, caller.project, found["id"], agent_id
+                ensure_manager,
+                request.app.state.factory,
+                caller.project,
+                found["id"],
+                agent_id,
+                host_id=host_id,
             )
         await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(
@@ -576,10 +581,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if previous is not None and previous.payload.get("v") == 1
             else None
         )
-        await check_manager_host(request, caller, binding)
+        host_id = await check_manager_host(request, caller, binding)
         agent_id = await manager_agent(request, caller)
         found = await request.app.state.factory.slack_manager_executor.run(
-            ensure_manager, request.app.state.factory, caller.project, key, agent_id
+            ensure_manager,
+            request.app.state.factory,
+            caller.project,
+            key,
+            agent_id,
+            host_id=host_id,
         )
         await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(

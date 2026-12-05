@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import uuid
 from dataclasses import replace
 from types import SimpleNamespace
@@ -778,7 +779,11 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from omnigent.factory.beta.slack_manager import ensure_manager
+    from omnigent.factory.beta.slack_manager import (
+        _usable_manager_session,
+        ensure_manager,
+        pause_unbound_manager,
+    )
 
     env = manager
     task_id = env.task_id
@@ -874,6 +879,30 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     created = env.tasks.get(result["manager_task_id"])
     assert created.session_id is not None and created.session_mode == "continue"
     assert created.state == ("active" if replacement == "active_manual" else "paused")
+    continuation = env.conversations.get_conversation(created.session_id)
+    assert continuation.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == created.id
+    assert continuation.agent_id == created.agent_id == original.agent_id
+    assert _usable_manager_session(env.app.state.factory, created) == continuation.id
+    assert (
+        pause_unbound_manager(
+            env.app.state.factory, env.tasks, created, (env.project, env.binding)
+        )
+        is None
+    )
+    if replacement == "active_manual":
+        # A fire can have loaded the broken snapshot before Repair attached its
+        # private continuation, while the binding continues to name this task.
+        with pytest.raises(OmnigentError, match="changed"):
+            pause_unbound_manager(
+                env.app.state.factory,
+                env.tasks,
+                replace(created, session_id=None),
+                (env.project, env.binding),
+            )
+        assert env.tasks.get(created.id) == created
+    if replacement not in ("paused_shared_automatic", "retire-fails"):
+        retained = env.conversations.get_conversation(original.session_id)
+        assert retained.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == original.id
 
 
 @pytest.mark.asyncio
@@ -1018,9 +1047,21 @@ async def test_an_existing_name_scoped_manager_keeps_forwarding(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("associated,shared", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "associated,shared,starting_state",
+    [
+        (False, False, "paused"),
+        (False, False, "active"),
+        (True, False, "paused"),
+        (False, True, "paused"),
+    ],
+)
 async def test_manual_manager_bootstraps_then_association_resumes_it(
-    manager: Any, associated: bool, shared: bool
+    manager: Any,
+    associated: bool,
+    shared: bool,
+    starting_state: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
@@ -1140,8 +1181,39 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
     env.app.state.scheduled_task_scheduler = SimpleNamespace(
         update=lambda current: synced.append(current.id)
     )
-    response = await env.client.put(env.route, json={"task_id": task_id})
-    assert response.status_code == 200, response.text
+    # Let association commit after a fire has read the old, unassociated binding.
+    from tests.budgets import budget
+
+    read_binding = env.app.state.factory.beta.get_doc_after_gate
+    binding_read = threading.Event()
+    associated_done = threading.Event()
+
+    def stale_binding(*args: Any, **kwargs: Any) -> Any:
+        saved = read_binding(*args, **kwargs)
+        if (
+            args == (env.project, slack_link.BINDING_KIND, env.binding)
+            and not binding_read.is_set()
+        ):
+            binding_read.set()
+            assert associated_done.wait(budget(10))
+        return saved
+
+    env.tasks.update(task_id, state=starting_state)
+    with monkeypatch.context() as race:
+        race.setattr(env.app.state.factory.beta, "get_doc_after_gate", stale_binding)
+        try:
+            if starting_state == "paused":
+                response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
+                assert response.status_code == 202, response.text
+            else:
+                await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+            assert await asyncio.to_thread(binding_read.wait, budget(10))
+            response = await env.client.put(env.route, json={"task_id": task_id})
+            assert response.status_code == 200, response.text
+        finally:
+            associated_done.set()
+        await _drain()
+    assert launches == [task_id, task_id]
     assert env.tasks.get(task_id).state == "active"
     assert synced == [task_id]
     with recorded_statements(
@@ -1150,7 +1222,7 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
         await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
         await _drain()
     assert len(_beta_reads(statements)) == 1
-    assert launches == [task_id, task_id]
+    assert launches == [task_id, task_id, task_id]
     assert env.tasks.get(task_id).session_id == source.id
     assert (
         session_messaging.forwarding_context(
@@ -1165,7 +1237,7 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
         await fire.build_on_fire(deps, launch_dispatch=launch)(0, original.id)
         await _drain()
         assert env.tasks.get(original.id).state == "paused"
-        assert launches == [task_id, task_id]
+        assert launches == [task_id, task_id, task_id]
 
 
 @pytest.mark.asyncio

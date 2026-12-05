@@ -36,6 +36,11 @@ beside the Automations heading reopens it.
 - **Mobile web:** open Automations from navigation or open `/tasks` directly.
 - **Managed embedded:** open Automations through the host app's navigation.
   The same page and dialog render inside the embedded app.
+- **Slack manager editor:** open Automations → manager → Edit. The editor keeps
+  the Factory target and hides the server-owned schedule. The regression scenario
+  `keeps a server-written Factory target on edit and hides its polling schedule`
+  in `web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx` changes its
+  title and saves it with the target intact.
 
 ## Driving it with the repro environment
 

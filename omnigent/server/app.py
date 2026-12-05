@@ -3110,10 +3110,10 @@ def create_app(
                 project_store=project_store,
             )
 
-        async def check_manager_host(owner: str | None, host_id: str | None) -> None:
+        async def check_manager_host(owner: str | None, host_id: str | None) -> str:
             from omnigent.server.scheduled.fire import check_private_manager_host
 
-            await check_private_manager_host(manager_session_deps(), owner, host_id)
+            return await check_private_manager_host(manager_session_deps(), owner, host_id)
 
         app.state.factory.slack_manager_check_host = check_manager_host
 
