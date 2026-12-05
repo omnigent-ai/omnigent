@@ -96,6 +96,14 @@ async def test_plane_route_mounting(
         assert health.status_code == 200 and health.json() == {"status": "ok"}
         factory = await client.get(FACTORY_PATH.format(project_id=project.id), headers=AS_ALICE)
         assert factory.status_code == (200 if plane == "project" else 404), factory.text
+        if plane == "session":
+            updated = await client.put(
+                FACTORY_PATH.format(project_id=project.id),
+                json={"enabled": False},
+                headers=AS_ALICE,
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["enabled"] is False
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}

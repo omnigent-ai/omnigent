@@ -499,3 +499,54 @@ def test_background_validates_plane_before_dispatch(monkeypatch, plane, agents, 
     assert result.exit_code != 0
     assert message in result.output
     assert called == []
+
+
+@pytest.mark.parametrize(
+    "running,requested,compatible",
+    [
+        ("all", "project", False),
+        ("project", None, False),
+        ("all", None, True),
+        ("project", "project", True),
+    ],
+)
+def test_foreground_server_checks_plane_before_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    running: str,
+    requested: str | None,
+    compatible: bool,
+) -> None:
+    from omnigent.host import local_server
+
+    pid_file = tmp_path / "local_server.pid"
+    pid_file.write_text(f"4242\n8123\n{running}\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(
+        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
+    )
+    if requested is None:
+        monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_PLANE", requested)
+    stop = Mock()
+    spawn = Mock()
+    detach = Mock()
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", stop)
+    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", stop)
+    monkeypatch.setattr(local_server, "_spawn_local_server", spawn)
+    monkeypatch.setattr("omnigent.cli._run_background_server", detach)
+
+    result = CliRunner().invoke(cli, ["server"])
+
+    if compatible:
+        assert result.exit_code == 0, result.output
+        assert "reusing it" in result.output
+    else:
+        assert result.exit_code != 0
+        assert "Running server plane" in result.output
+        assert "Stop the server" in result.output
+        assert "reusing it" not in result.output
+    stop.assert_not_called()
+    spawn.assert_not_called()
+    detach.assert_not_called()

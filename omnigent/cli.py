@@ -4968,10 +4968,12 @@ def server(
         from omnigent.host.local_server import (
             local_server_url_if_healthy,
             pick_local_port,
+            require_local_server_plane,
         )
 
         _existing = local_server_url_if_healthy()
         if _existing is not None:
+            require_local_server_plane(plane)
             click.echo(
                 f"A local server is already running at {_existing} — reusing it.\n"
                 "Stop it first if you want to start a fresh one "

@@ -613,6 +613,26 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
+def require_local_server_plane(plane: str) -> None:
+    """Refuse reuse when the recorded server runs on a different plane.
+
+    :param plane: Requested server plane, already validated at startup.
+    :raises click.ClickException: If the recorded plane differs. The running
+        server is neither stopped nor replaced.
+    """
+    try:
+        lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
+    except FileNotFoundError:
+        lines = []
+    # Servers predating plane selection ran in the default all mode.
+    running_plane = lines[2] if len(lines) > 2 else "all"
+    if running_plane != plane:
+        raise click.ClickException(
+            f"Running server plane is {running_plane!r}, requested {plane!r}. "
+            "Stop the server before changing OMNIGENT_PLANE."
+        )
+
+
 def ensure_local_omnigent_server() -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
@@ -643,17 +663,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
-        try:
-            lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
-        except FileNotFoundError:
-            lines = []
-        # Servers predating plane selection ran in the default all mode.
-        running_plane = lines[2] if len(lines) > 2 else "all"
-        if running_plane != plane:
-            raise click.ClickException(
-                f"Running server plane is {running_plane!r}, requested {plane!r}. "
-                "Stop the server before changing OMNIGENT_PLANE."
-            )
+        require_local_server_plane(plane)
         if _read_local_server_sig() == desired_sig:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()
