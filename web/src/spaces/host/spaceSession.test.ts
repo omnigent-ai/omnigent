@@ -279,6 +279,48 @@ describe("space session", () => {
       maximize: true,
       keepSidebar: false,
     });
+    // The remembered session is only shown: it must not become the space's action session.
+    const [link] = server.requests("put", `${API}/app-1/sessions/s_1`);
+    expect(await link.json()).toEqual({ linked: true, handles_actions: false });
+  });
+
+  it("keeps another tab's space session when the remembered session is shown", async () => {
+    // Another tab made S2 the viewer's space session. The lookup reads it only after the link to
+    // the remembered S1 has been handled, so a link that registered S1 would win here.
+    let pointer = "s_2";
+    let linkHandled: () => void = () => undefined;
+    const remoteLinkHandled = new Promise<void>((resolve) => {
+      linkHandled = resolve;
+    });
+    server.use(
+      rest.get(`${API}/app-1/session`, async (_req, res, ctx) => {
+        await remoteLinkHandled;
+        return res(ctx.json({ session_id: pointer, version: "v" }));
+      }),
+      rest.put(`${API}/app-1/sessions/s_1`, async (req, res, ctx) => {
+        const body = (await (req as { json: () => Promise<unknown> }).json()) as {
+          handles_actions?: boolean;
+        };
+        if (body.handles_actions !== false) pointer = "s_1";
+        linkHandled();
+        return res(ctx.json({ items: [] }));
+      }),
+      rest.put(`${API}/app-1/sessions/s_2`, (_req, res, ctx) => {
+        pointer = "s_2";
+        return res(ctx.json({ items: [] }));
+      }),
+    );
+    const router = fakeRouter();
+    const remember = vi.fn();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember, isOnSession: router.isOnSession },
+    });
+
+    await waitFor(() => expect(router.navigateTo).toHaveBeenCalledTimes(2));
+    expect(router.navigateTo.mock.calls.map(([url]) => url)).toEqual(["/c/s_1", "/c/s_2"]);
+    expect(pointer).toBe("s_2");
+    expect(remember).toHaveBeenCalledWith("s_2");
   });
 
   it("moves to the session the server names, once that session is linked", async () => {

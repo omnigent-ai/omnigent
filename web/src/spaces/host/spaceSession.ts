@@ -148,16 +148,23 @@ export interface RememberedSpaceSession {
   isOnSession: (sessionId: string) => boolean;
 }
 
-/** Links the space to a session, then navigates to it; false when the session is gone. */
+/**
+ * Links the space to a session, then navigates to it; false when the session is gone.
+ * `handlesActions: false` only shows the space there, so the session does not become the
+ * space's action session.
+ */
 async function linkAndOpen(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
-  keepSidebar: boolean,
-  mayOpen: () => boolean = () => true,
+  {
+    keepSidebar,
+    mayOpen = () => true,
+    handlesActions = true,
+  }: { keepSidebar: boolean; mayOpen?: () => boolean; handlesActions?: boolean },
 ): Promise<boolean> {
   try {
-    await showSpaceInSession(app.id, sessionId);
+    await showSpaceInSession(app.id, sessionId, { handlesActions });
   } catch (error) {
     if (sessionGone(error)) return false;
     throw error;
@@ -183,7 +190,8 @@ function openNewSession(app: SpaceInfo, navigate: SpaceNavigate): void {
 
 /**
  * After a reopen has opened the remembered session, moves the viewer to the session the server
- * names, if it names another one, unless the viewer has navigated away meanwhile.
+ * names, unless it names the opened one (the pointer already does, so nothing is written) or the
+ * viewer has navigated away meanwhile.
  */
 async function correctOpenedSession(
   app: SpaceInfo,
@@ -203,7 +211,10 @@ async function correctOpenedSession(
     openNewSession(app, navigateLater);
     return;
   }
-  const opened = await linkAndOpen(app, answer, navigateLater, keepSidebar, stillOpened);
+  const opened = await linkAndOpen(app, answer, navigateLater, {
+    keepSidebar,
+    mayOpen: stillOpened,
+  });
   if (!opened && stillOpened()) openNewSession(app, navigateLater);
 }
 
@@ -214,9 +225,9 @@ async function correctOpenedSession(
  * the sidebar (`keepSidebar`), the sidebar stays open.
  *
  * With a remembered session, the space opens in it as soon as its link answers, without waiting
- * for the lookup. The lookup runs alongside and corrects the open if the server names another
- * session; `navigateLater` carries that correction, which only happens while the viewer is still
- * on the opened session.
+ * for the lookup. That link only shows the space, so the lookup alone decides the action session.
+ * The lookup then confirms the session or corrects the open; `navigateLater` carries the
+ * correction, which only happens while the viewer is still on the opened session.
  */
 export async function openSpaceFullScreen(
   app: SpaceInfo,
@@ -238,7 +249,7 @@ export async function openSpaceFullScreen(
   if (remembered === undefined || remembered.sessionId === undefined) {
     const sessionId = await getSpaceSession(app.id).catch(() => null);
     remembered?.remember(sessionId);
-    if (sessionId !== null && (await linkAndOpen(app, sessionId, navigate, keepSidebar))) {
+    if (sessionId !== null && (await linkAndOpen(app, sessionId, navigate, { keepSidebar }))) {
       return;
     }
     openNewSession(app, navigate);
@@ -246,7 +257,7 @@ export async function openSpaceFullScreen(
   }
   const openedId = remembered.sessionId;
   const lookup = getSpaceSession(app.id).catch(() => undefined);
-  if (await linkAndOpen(app, openedId, navigate, keepSidebar)) {
+  if (await linkAndOpen(app, openedId, navigate, { keepSidebar, handlesActions: false })) {
     void lookup
       .then((answer) =>
         correctOpenedSession(app, openedId, answer, remembered, navigateLater, keepSidebar),
@@ -260,7 +271,7 @@ export async function openSpaceFullScreen(
   if (
     answer !== null &&
     answer !== openedId &&
-    (await linkAndOpen(app, answer, navigate, keepSidebar))
+    (await linkAndOpen(app, answer, navigate, { keepSidebar }))
   ) {
     return;
   }

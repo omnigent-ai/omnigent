@@ -4162,6 +4162,18 @@ def test_hiding_and_showing_a_space_in_a_cited_session_keeps_its_action_session(
     assert owner.get_space_session(space["id"])["session_id"] == "Session_A1"
 
 
+def test_a_display_only_link_shows_the_space_without_registering_the_session(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    space = owner.create("Display only")
+    assert owner.get_space_session(space["id"])["session_id"] is None
+    # Shown with handles_actions false: the viewer's space session is unchanged.
+    owner.link_session(space["id"], "Session_R1", {"linked": True, "handles_actions": False})
+    assert owner.get_space_session(space["id"])["session_id"] is None
+    assert [item["id"] for item in owner.session_spaces("Session_R1")["items"]] == [space["id"]]
+
+
 def test_a_shelf_written_before_hidden_spaces_were_kept_still_reads(spaces: Fixture) -> None:
     owner = spaces.service()
     space = owner.create("Legacy")
