@@ -1,0 +1,1722 @@
+"""KPI calculations from bounded sources and reconciliation of daily cost attribution."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+from omnigent.db import envelope
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.factory import tickets as ticket_api
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.beta import cleanup, kinds, kpi_values, kpis, pr_metrics
+from omnigent.factory.beta.cost import total_key
+from omnigent.factory.beta.kpi_models import ProjectKpi, SetProjectKpis
+from omnigent.factory.beta.kpi_values import DAY, values
+from omnigent.factory.beta.store import (
+    BetaCapError,
+    BetaStoreError,
+    Page,
+    SqlAlchemyBetaFactoryStore,
+    day_of,
+)
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import EventActor
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _BatchCipher
+from tests.factory._beta_helpers import URL, FakeClock, _session, opt_in_runtime, snapshot_key
+from tests.factory._beta_helpers import finish_pr_refresh as refresh_pr_snapshot
+
+NOW = 1_800_000_000
+TODAY = day_of(NOW)
+OPEN = {"id": "open", "name": "Open", "is_complete": False}
+REVIEW = {"id": "review", "name": "Review", "is_complete": False}
+DONE = {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}
+CANCELLED = {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"}
+
+REFRESH = {
+    "v": 1,
+    "complete": True,
+    "generation": "f" * 32,
+    "refreshed_at": NOW,
+    "count": 4,
+}
+
+
+@pytest.fixture
+def runtime(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
+) -> Iterator[FactoryRuntime]:
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory
+
+
+def build_attribution(
+    runtime: FactoryRuntime, project: str, *, days: int, now: float | None
+) -> None:
+    """Drive the explicit refresh steps before a scenario reads its snapshot."""
+    from omnigent.factory.beta.attribution_snapshot import refresh_snapshot
+
+    for _ in range(200):
+        if refresh_snapshot(runtime, project, days=days, now=now)["complete"]:
+            return
+    pytest.fail("Attribution refresh did not finish")
+
+
+def attribution(runtime: FactoryRuntime, project: str, **options: Any) -> dict[str, Any]:
+    """Build a missing snapshot; continuations always read the served generation."""
+    days = options.get("days", 30)
+    head = runtime.beta.get_doc(project, "spend_attribution_head", str(days))
+    if options.get("after") is None and (head is None or "generation" not in head.payload):
+        build_attribution(runtime, project, days=days, now=options.get("now"))
+    return kpi_values.attribution(
+        runtime, project, **{key: value for key, value in options.items() if key != "now"}
+    )
+
+
+def define(
+    runtime: FactoryRuntime,
+    project: str,
+    *metrics: str,
+    identity_id: str | None = None,
+    target: float = 1,
+    direction: str = "at_least",
+) -> None:
+    definitions = [
+        {
+            "name": metric,
+            "metric": metric,
+            "why": "Measure useful progress.",
+            "target": target,
+            "direction": direction,
+            **({"not_measured_reason": "No source yet."} if metric == "none" else {}),
+        }
+        for metric in metrics
+    ]
+    kpis.save(
+        runtime,
+        project,
+        SetProjectKpis.model_validate({"kpis": definitions}),
+        identity_id=identity_id,
+    )
+
+
+def ticket(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    moves: list[tuple[int, dict[str, Any]]],
+    *,
+    session: str | None = None,
+    labels: list[dict[str, str]] | None = None,
+) -> str:
+    # The ticket and its durable event snapshots share a deterministic clock.
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: moves[0][0])
+    entity = runtime.tickets.create_ticket(
+        project,
+        title="Deliver a change",
+        description="",
+        stage_id=moves[0][1]["id"],
+        labels=labels or [],
+        actor=EventActor(session_id=session),
+        payload={"stage": moves[0][1]},
+    )
+    previous = moves[0][1]
+    for at, stage in moves[1:]:
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda at=at: at)
+        runtime.tickets.update_ticket(
+            project,
+            entity.id,
+            actor=EventActor(session_id=session),
+            stage_id=stage["id"],
+            payload={"stage": stage, "previous_stage": previous},
+        )
+        previous = stage
+    return entity.id
+
+
+def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = (TODAY - 3) * DAY
+    ticket(
+        runtime,
+        project,
+        monkeypatch,
+        [
+            (start, OPEN),
+            (start + 3600, REVIEW),
+            (start + 7200, OPEN),
+            (start + DAY, DONE),
+            (start + DAY + 60, OPEN),
+            (start + 2 * DAY, DONE),
+        ],
+    )
+    ticket(
+        runtime,
+        project,
+        monkeypatch,
+        [(start, OPEN), (start + 3600, DONE), (start + 7200, CANCELLED)],
+    )
+    ticket(runtime, project, monkeypatch, [(start, DONE)])
+    define(
+        runtime,
+        project,
+        "tickets_shipped",
+        "rework_tickets",
+        "time_to_merged_median_hours",
+        "time_to_merged_p90_hours",
+    )
+    rows = {row["metric"]: row for row in values(runtime, project, now=NOW)["kpis"]}
+    assert rows["tickets_shipped"]["value"] == 1
+    assert rows["rework_tickets"]["value"] == 1
+    assert rows["time_to_merged_median_hours"]["value"] == 48
+    assert rows["time_to_merged_p90_hours"]["value"] == 48
+    assert rows["time_to_merged_p90_hours"]["sample_size"] == 1
+    # One ticket shipped on two days still counts once over the whole window.
+    assert sum(row["value"] for row in rows["tickets_shipped"]["by_day"]) == 2
+
+
+def test_spend_ratio_windows_and_target_trends(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = uuid.uuid4().hex
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {
+            total_key(TODAY - 1, root): 9_000_000,
+            total_key(TODAY, root): 100_000_000,
+            total_key(TODAY - 8, root): 7_000_000,
+        },
+        field="micros",
+    )
+    ticket(runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)])
+    define(
+        runtime,
+        project,
+        "spend_usd",
+        "spend_per_finished_ticket_usd",
+        target=10,
+        direction="at_most",
+    )
+    result = values(runtime, project, days=1, now=NOW)
+    assert (result["first_day"], result["last_day"]) == (TODAY - 1, TODAY - 1)
+    for row in result["kpis"]:
+        assert row["value"] == 9
+        assert row["status"] == row["trend"]["status"] == "met"
+        assert row["trend"]["value"] == 9
+        assert len(row["trend"]["by_day"]) == 7
+    empty = values(runtime, project, days=1, now=(TODAY - 1) * DAY)["kpis"][1]
+    assert empty["value"] is None and empty["status"] == "no_data"
+    read = runtime.beta.list_docs
+    for closed_source in ("cost_day", "stage_moves"):
+        closed_reads = []
+
+        def disabled_during_scan(
+            *args: Any, source: str = closed_source, reads: list[str] = closed_reads, **kwargs: Any
+        ) -> Any:
+            if kwargs.get("kind", args[1] if len(args) > 1 else None) == source:
+                reads.append(source)
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime.beta, "_gate", lambda _: False)
+                    with recorded_statements(engines=[runtime.beta._engine]) as sql:
+                        try:
+                            return read(*args, **kwargs)
+                        finally:
+                            assert sql == []
+            return read(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.beta, "list_docs", disabled_during_scan)
+            with pytest.raises(BetaStoreError, match="Factory is off"):
+                values(runtime, project, days=1, now=NOW)
+            if closed_source == "cost_day":
+                with pytest.raises(BetaStoreError, match="Factory is off"):
+                    attribution(runtime, project, dimension="ticket", days=2, now=NOW)
+        assert closed_reads
+        assert values(runtime, project, days=1, now=NOW) == result
+    define(runtime, project, "spend_usd", target=8, direction="at_most")
+    assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
+    define(runtime, project, "tickets_shipped", target=2)
+    assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
+
+
+def test_nearest_rank_and_empty_samples() -> None:
+    day = TODAY - 1
+    samples = [(day, str(index), hours) for index, hours in enumerate((1, 3, 9, 10))]
+    for metric, expected in (("time_to_merged_median_hours", 6), ("time_to_merged_p90_hours", 10)):
+        assert kpi_values._aggregate(metric, samples, day, day) == (expected, 4)
+        assert kpi_values._aggregate(metric, samples, day + 1, day + 1) == (None, 0)
+        definition = ProjectKpi.model_validate(
+            {
+                "name": metric,
+                "metric": metric,
+                "why": "Measure delivery time.",
+                "target": 1,
+                "direction": "at_least",
+            }
+        )
+        assert kpi_values._status(definition, None, True) == "no_data"
+
+
+@pytest.mark.parametrize(
+    "change", ["stable", "building", "pending", "replaced", "legacy", "invalid", "gate"]
+)
+def test_merged_snapshot_excludes_undated_and_unfinished_refresh(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    define(runtime, project, "merged_prs")
+    assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "unavailable"
+    runtime.beta.put_doc(
+        project,
+        "merged_prs_refresh",
+        "refresh",
+        {"v": 1, "complete": False, "generation": REFRESH["generation"]},
+    )
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] is None
+    for index, at in enumerate((None, (TODAY - 1) * DAY, TODAY * DAY, (TODAY - 9) * DAY)):
+        url = f"https://github.com/example/repo/pull/{index + 1}"
+        runtime.beta.put_doc(
+            project,
+            "merged_prs",
+            snapshot_key(runtime.beta, project, pr_metrics.pr_key(url)),
+            {
+                "v": 1,
+                "url": url,
+                "merged_at": at,
+                "session_id": None,
+                "ticket_ids": [],
+                "ticket_count": 0,
+            },
+        )
+    marker = dict(REFRESH)
+    if change == "legacy":
+        marker.pop("generation")
+    elif change == "invalid":
+        marker["generation"] = "invalid"
+    elif change == "building":
+        marker.update(building=True, building_generation="e" * 32)
+    runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", marker)
+    # Replaced and unfinished generations coexist with the served generation.
+    url = "https://github.com/example/repo/pull/2"
+    runtime.beta.put_doc(
+        project,
+        "merged_prs",
+        f"{'e' * 32}:{pr_metrics.pr_key(url)}",
+        {
+            "v": 1,
+            "url": url,
+            "merged_at": (TODAY - 1) * DAY,
+            "session_id": None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        },
+    )
+    read = runtime.beta.list_docs
+
+    def interleaved(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("kind") == "merged_prs" and change == "gate":
+            # The cached gate reopens before a second marker read could notice it.
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "_gate", lambda _: False)
+                return read(*args, **kwargs)
+        if kwargs.get("kind") == "merged_prs" and change in {"pending", "replaced"}:
+            # Replacement can complete in the same second; only its generation differs.
+            runtime.beta.put_doc(
+                project,
+                "merged_prs_refresh",
+                "refresh",
+                {**REFRESH, "generation": "e" * 32, "complete": change == "replaced"},
+            )
+            runtime.beta.delete_doc(
+                project,
+                "merged_prs",
+                f"{REFRESH['generation']}:{pr_metrics.pr_key(url)}",
+            )
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.beta, "list_docs", interleaved)
+    if change == "gate":
+        with pytest.raises(BetaStoreError, match="Factory is off"):
+            values(runtime, project, now=NOW)
+        marker_doc = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
+        assert marker_doc is not None and marker_doc.payload["complete"] is True
+        return
+    result = values(runtime, project, now=NOW)
+    row = result["kpis"][0]
+    if change in {"stable", "building"}:
+        assert row["value"] == row["trend"]["value"] == 1
+    else:
+        assert row["value"] is row["trend"]["value"] is None
+        assert row["status"] == row["trend"]["status"] == "unavailable"
+        assert row["unavailable_reason"]
+        assert all(point["value"] is None for point in row["by_day"] + row["trend"]["by_day"])
+        assert not (result["merged_prs_refresh"] or {}).get("complete")
+
+
+def test_unavailable_metrics_and_unmeasured_definitions(
+    runtime: FactoryRuntime, project: str
+) -> None:
+    assert kpis.current(runtime, project) == {"revision": 0, "kpis": []}
+    define(runtime, project, "changes_landed", "daily_active_humans", "none")
+    rows = values(runtime, project, now=NOW)["kpis"]
+    assert [row["status"] for row in rows] == ["unavailable", "unavailable", "not_measured"]
+    assert all(row["unavailable_reason"] for row in rows[:2])
+    assert rows[2]["trend"] is None
+    revision = kpis.current(runtime, project)["revision"]
+    runtime.beta.delete_doc(project, "kpi_rev", str(revision))
+    assert kpis.current(runtime, project)["readable"] is False
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"] == []
+    assert result["partial"] is True and result["skipped"] == 1
+    assert result["skipped_by_source"] == {"kpi_rev": 1}
+    runtime.beta.put_doc(project, "kpi_head", "project", {"v": 2, "revision": 1})
+    assert kpis.current(runtime, project) == {
+        "revision": None,
+        "kpis": [],
+        "readable": False,
+        "unreadable_reason": "unsupported_head",
+    }
+    result = values(runtime, project, now=NOW)
+    assert result["revision"] is None and result["kpis"] == []
+    assert result["readable"] is False and result["unreadable_reason"] == "unsupported_head"
+    assert result["partial"] is False
+
+
+def product_assigned_ticket(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, assignee: str
+) -> str:
+    entity = runtime.project(project)
+    assert entity is not None
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 3) * DAY)
+    identifier = ticket_api.create_ticket(
+        runtime,
+        caller,
+        title="Ship assigned work",
+        labels=[{"key": "assignee", "value": assignee}],
+    )["id"]
+    for at, stage in (
+        ((TODAY - 2) * DAY, "done"),
+        ((TODAY - 2) * DAY + 1, "open"),
+        ((TODAY - 1) * DAY, "done"),
+    ):
+        monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda at=at: at)
+        ticket_api.update_ticket(runtime, caller, identifier, stage_id=stage)
+    return identifier
+
+
+@pytest.mark.parametrize("lead", [False, True])
+def test_role_values_use_assigned_tickets_and_role_roots(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, lead: bool
+) -> None:
+    role = (
+        runtime.identities.get_identity(project, LEAD_IDENTITY_UUID)
+        if lead
+        else runtime.identities.create_identity(project, actor_user_id=None, name="Builder")
+    )
+    assert role is not None
+    identifier = product_assigned_ticket(runtime, project, monkeypatch, role.name)
+    stored = runtime.tickets.get_ticket(project, identifier)
+    assert (
+        stored is not None and {"key": "assignee", "value": f"identity:{role.id}"} in stored.labels
+    )
+    ticket(runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)])
+    root = runtime.conversation_store.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role.id}
+    )
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {
+            total_key(TODAY - 1, root.id): 2_000_000,
+            total_key(TODAY - 1, uuid.uuid4().hex): 7_000_000,
+        },
+        field="micros",
+    )
+    define(
+        runtime,
+        project,
+        "tickets_shipped",
+        "rework_tickets",
+        "time_to_merged_median_hours",
+        "time_to_merged_p90_hours",
+        "spend_usd",
+        "spend_per_finished_ticket_usd",
+        identity_id=role.id,
+    )
+    read_tickets = runtime.tickets.list_tickets
+    scans = []
+
+    def counted_tickets(*args: Any, **kwargs: Any) -> Any:
+        scans.append(kwargs)
+        return read_tickets(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.tickets, "list_tickets", counted_tickets)
+        result = values(runtime, project, identity_id=role.id, now=NOW)
+    assert len(scans) == 1
+    if lead:
+        assert values(runtime, project, identity_id="orchestrator", now=NOW) == result
+    assert [row["value"] for row in result["kpis"]] == [1, 1, 48, 48, 2, 2]
+    runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
+    runtime.beta.put_doc(
+        project,
+        "merged_prs",
+        snapshot_key(
+            runtime.beta, project, pr_metrics.pr_key("https://github.com/example/repo/pull/1")
+        ),
+        {
+            "v": 1,
+            "url": "https://github.com/example/repo/pull/1",
+            "merged_at": (TODAY - 1) * DAY,
+            "session_id": root.id,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        },
+    )
+    define(runtime, project, "merged_prs", identity_id=role.id)
+    result = values(runtime, project, identity_id=role.id, now=NOW)
+    if lead:
+        assert values(runtime, project, identity_id="orchestrator", now=NOW) == result
+    assert result["kpis"][0]["value"] == 1
+    assert result["role_scope"]
+    assert result["partial"] is False and result["skipped"] == 0
+    assert result["skipped_by_source"] == {}
+
+    # The session supplies membership, and an unassigned ticket supplies the date.
+    child_id = _session(runtime, project, parent_conversation_id=root.id)
+    child = runtime.conversation_store.get_conversation(child_id)
+    assert child is not None and child.root_conversation_id == root.id
+    assert not child.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    entity = runtime.project(project)
+    assert entity is not None
+    caller = FactoryCaller(None, entity, LEVEL_MANAGE)
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 2) * DAY)
+    unassigned = ticket_api.create_ticket(runtime, caller, title="Ship unassigned work")["id"]
+    runtime.tickets.append_event(
+        project,
+        unassigned,
+        kind="output",
+        actor=EventActor(),
+        payload={"type": "pull_request", "url": URL},
+    )
+    monkeypatch.setattr("omnigent.factory.ticket_store.now_epoch", lambda: (TODAY - 1) * DAY)
+    ticket_api.update_ticket(runtime, caller, unassigned, stage_id="done")
+    monkeypatch.setattr(
+        pr_metrics, "time", SimpleNamespace(time=lambda: NOW, monotonic=time.monotonic)
+    )
+    refresh_pr_snapshot(runtime, entity)
+    merged = runtime.beta.get_doc(
+        project, "merged_prs", snapshot_key(runtime.beta, project, pr_metrics.pr_key(URL))
+    )
+    assert merged is not None
+    merged_payload = pr_metrics._merged_pr(merged)
+    assert merged_payload is not None and merged_payload["session_id"] == child_id
+    assert merged_payload["ticket_ids"] == [unassigned]
+    assert merged_payload["merged_at"] == (TODAY - 1) * DAY
+    define(runtime, project, "merged_prs")
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
+    hydrate = runtime.conversation_store.get_conversations
+    batches = []
+
+    def hydrated(ids: Any, **kwargs: Any) -> Any:
+        batches.append(list(ids))
+        return hydrate(ids, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.conversation_store, "get_conversations", hydrated)
+        scoped = values(runtime, project, identity_id=role.id, now=NOW)
+    assert scoped["kpis"][0]["value"] == scoped["kpis"][0]["trend"]["value"] == 1
+    assert batches == [[child_id], [root.id]]
+    if lead:
+        assert values(runtime, project, identity_id="orchestrator", now=NOW) == scoped
+
+
+@pytest.mark.parametrize("proven_by", [None, "ticket", "session"])
+def test_role_values_do_not_treat_the_ticket_sample_as_exhaustive(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, proven_by: str | None
+) -> None:
+    role = runtime.identities.create_identity(project, actor_user_id=None, name="Builder")
+    sample = [
+        ticket(runtime, project, monkeypatch, [((TODAY - 1) * DAY, DONE)]) for _ in range(20)
+    ]
+    assigned = product_assigned_ticket(runtime, project, monkeypatch, role.name)
+    root = runtime.conversation_store.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role.id}
+    )
+    runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
+    runtime.beta.put_doc(
+        project,
+        "merged_prs",
+        snapshot_key(
+            runtime.beta, project, pr_metrics.pr_key("https://github.com/example/repo/pull/1")
+        ),
+        {
+            "v": 1,
+            "url": "https://github.com/example/repo/pull/1",
+            "merged_at": (TODAY - 1) * DAY,
+            "ticket_ids": [assigned, *sample[:19]] if proven_by == "ticket" else sample,
+            "ticket_count": 21,
+            "session_id": root.id if proven_by == "session" else None,
+        },
+    )
+    define(runtime, project, "merged_prs")
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
+    define(runtime, project, "merged_prs", identity_id=role.id)
+    row = values(runtime, project, identity_id=role.id, now=NOW)["kpis"][0]
+    if proven_by:
+        assert row["value"] == row["trend"]["value"] == 1
+        assert row["status"] == "met"
+    else:
+        assert row["value"] is row["trend"]["value"] is None
+        assert row["status"] == row["trend"]["status"] == "unavailable"
+        assert "sample" in row["unavailable_reason"].lower()
+
+
+def test_attribution_weights_activity_links_and_unknowns_exactly(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations = runtime.conversation_store
+    root = conversations.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: str(uuid.UUID("a" * 32))}
+    )
+    child = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, project_id=project
+    )
+    day = TODAY * DAY
+    first = ticket(
+        runtime, project, monkeypatch, [(day + 1, OPEN), (day + 2, REVIEW)], session=child.id
+    )
+    second = ticket(runtime, project, monkeypatch, [(day + 3, OPEN)], session=root.id)
+    lead = conversations.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    linked = conversations.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: "b" * 32}
+    )
+    runtime.tickets.link_session(project, first, linked.id)
+    runtime.tickets.link_session(project, second, linked.id)
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {
+            total_key(TODAY, root.id): 10,
+            total_key(TODAY, lead.id): 4,
+            total_key(TODAY, linked.id): 5,
+            total_key(TODAY, uuid.uuid4().hex): 7,
+        },
+        field="micros",
+    )
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["total_micros"] == 26
+    role_result = attribution(runtime, project, dimension="role", days=1, now=NOW)
+    assert role_result["items"] == [
+        {"identity_id": "a" * 32, "micros": 10},
+        {"identity_id": "b" * 32, "micros": 5},
+        {"identity_id": "orchestrator", "micros": 4},
+    ]
+    assert result["unattributed_role_micros"] == 7
+    amounts = {row["ticket_id"]: row["micros"] for row in result["items"]}
+    # Activity splits 10 as 7/3. Two equally weighted fallback links split 5
+    # as 2/3, with the remainder going to the lexicographically larger ID.
+    fallback = {first: 2, second: 2}
+    fallback[max(first, second)] += 1
+    assert amounts == {first: 7 + fallback[first], second: 3 + fallback[second]}
+    assert result["unattributed_ticket_micros"] == 11
+    assert sum(amounts.values()) + result["unattributed_ticket_micros"] == result["total_micros"]
+    for dimension, complete in (("ticket", result), ("role", role_result)):
+        page = attribution(runtime, project, dimension=dimension, days=1, now=NOW, limit=1)
+        items = []
+        while True:
+            items.extend(page["items"])
+            assert {
+                key: value for key, value in page.items() if key not in {"items", "next_cursor"}
+            } == {
+                key: value
+                for key, value in complete.items()
+                if key not in {"items", "next_cursor"}
+            }
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+            for wrong in (
+                {"dimension": "role" if dimension == "ticket" else "ticket", "days": 1},
+                {"dimension": dimension, "days": 2},
+            ):
+                with pytest.raises(BetaStoreError, match="cursor"):
+                    attribution(runtime, project, now=NOW, after=cursor, **wrong)
+            page = attribution(
+                runtime, project, dimension=dimension, days=1, now=NOW, after=cursor, limit=1
+            )
+        assert items == complete["items"]
+        with pytest.raises(BetaStoreError, match="cursor"):
+            attribution(runtime, project, dimension=dimension, days=1, now=NOW, after="broken")
+
+    assert (
+        sum(row["micros"] for row in role_result["items"]) + result["unattributed_role_micros"]
+        == result["total_micros"]
+    )
+
+
+@pytest.mark.parametrize("days", [0, 401, -1, True, 1.5])
+def test_invalid_windows(days: Any) -> None:
+    with pytest.raises(BetaStoreError, match="days"):
+        kpi_values._days(days, NOW)
+
+
+def test_source_paging_caps_and_corrupt_rows(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    define(runtime, project, "spend_usd")
+    monkeypatch.setattr(kpi_values, "PAGE_MAX", 2)
+    for index in range(5):
+        runtime.beta.put_doc(
+            project,
+            "cost_day",
+            total_key(TODAY - 1, f"root{index}"),
+            {"v": 1, "micros": 1_000_000},
+        )
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 5
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 1)
+    ticket(runtime, project, monkeypatch, [((TODAY - 1) * DAY, OPEN)])
+    ticket(runtime, project, monkeypatch, [((TODAY - 1) * DAY, OPEN)])
+    define(runtime, project, "tickets_shipped")
+    with pytest.raises(BetaCapError):
+        values(runtime, project, now=NOW)
+    define(runtime, project, "spend_usd")
+    runtime.beta.put_doc(
+        project, "cost_day", total_key(TODAY - 1, "broken"), {"v": 1, "micros": "bad"}
+    )
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"][0]["value"] == 5
+    assert result["partial"] is True
+    assert result["skipped"] == 1
+    assert result["skipped_by_source"] == {"cost_day": 1}
+
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
+    read_links = runtime.tickets.ticket_sessions
+
+    def excessive_links(*args: Any, **kwargs: Any) -> Any:
+        raise BetaCapError("ticket links", 2)
+
+    monkeypatch.setattr(runtime.tickets, "ticket_sessions", excessive_links)
+    define(runtime, project, "tickets_shipped")
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 0
+    with pytest.raises(BetaCapError, match="ticket links"):
+        attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+    monkeypatch.setattr(runtime.tickets, "ticket_sessions", read_links)
+
+    # The budget covers lifetime history, even when none falls in this window.
+    monkeypatch.setattr(kpi_values, "SOURCE_MAX", 2)
+    monkeypatch.setattr(kpi_values, "EVENT_MAX", 1)
+    define(runtime, project, "tickets_shipped")
+    with pytest.raises(kpi_values.KpiHistoryLimitError, match="full history is too large"):
+        values(runtime, project, days=1, now=NOW)
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY, "a" * 32): 1}, field="micros"
+    )
+    # Attribution traverses history in steps instead of using the values cap.
+    assert (
+        attribution(runtime, project, dimension="ticket", limit=1, days=1, now=NOW)["total_micros"]
+        >= 1
+    )
+
+
+def test_cache_fallback_and_project_cleanup(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
+) -> None:
+    identifier = ticket(
+        runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+    )
+    kpis.rebuild_stage_moves(runtime, project, identifier)
+    define(runtime, project, "tickets_shipped", "spend_usd")
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY - 1, "root"): 1_000_000}, field="micros"
+    )
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
+    read = runtime.tickets.list_events
+
+    def missing_snapshot(*args: Any, **kwargs: Any) -> Any:
+        page = read(*args, **kwargs)
+        return replace(page, items=[replace(event, payload={}) for event in page.items])
+
+    monkeypatch.setattr(runtime.tickets, "list_events", missing_snapshot)
+    assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
+    assert cleanup.delete_project(runtime.beta, project, max_batches=20)
+    assert values(runtime, project, now=clock.now)["kpis"] == []
+    from omnigent.factory.beta.attribution_snapshot import SnapshotUnavailable
+
+    with pytest.raises(SnapshotUnavailable, match="hasn't been calculated"):
+        kpi_values.attribution(runtime, project, dimension="ticket")
+    for kind in ("kpi_rev", "kpi_head", "stage_moves", "cost_day"):
+        assert runtime.beta.list_docs(project, kind).items == []
+
+
+def test_completed_links_and_future_links_do_not_take_daily_spend(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations = runtime.conversation_store
+    root = conversations.create_conversation(project_id=project)
+    finished = ticket(
+        runtime, project, monkeypatch, [((TODAY - 3) * DAY, OPEN), ((TODAY - 2) * DAY, DONE)]
+    )
+    runtime.tickets.link_session(project, finished, root.id)
+    future = ticket(runtime, project, monkeypatch, [((TODAY + 1) * DAY, OPEN)])
+    runtime.tickets.link_session(project, future, root.id)
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY, root.id): 11}, field="micros"
+    )
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["items"] == []
+    assert result["unattributed_ticket_micros"] == 11
+
+
+def test_missing_or_foreign_sessions_stay_unattributed(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = runtime.conversation_store.create_conversation(
+        project_id=uuid.uuid4().hex, labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    )
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {
+            total_key(TODAY, root.id): 11,
+            total_key(TODAY, uuid.uuid4().hex): 7,
+            total_key(TODAY, "opaque-root"): 13,
+        },
+        field="micros",
+    )
+    hydrated = []
+    hydrate = runtime.conversation_store.get_conversations
+
+    def track_hydration(ids: Any, **kwargs: Any) -> Any:
+        hydrated.extend(ids)
+        return hydrate(ids, **kwargs)
+
+    monkeypatch.setattr(runtime.conversation_store, "get_conversations", track_hydration)
+    result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
+    assert result["items"] == []
+    assert attribution(runtime, project, dimension="role", days=1, now=NOW)["items"] == []
+    assert (
+        result["total_micros"]
+        == result["unattributed_role_micros"]
+        == result["unattributed_ticket_micros"]
+        == 31
+    )
+    assert "opaque-root" not in hydrated
+    assert result["partial"] is False
+
+
+@pytest.mark.parametrize(
+    "kind,role_scope",
+    [
+        ("cost_day", False),
+        ("cost_day", True),
+        ("merged_prs", False),
+        ("merged_prs", True),
+        ("stage_moves", False),
+    ],
+)
+def test_document_sources_skip_damage_and_new_versions(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    role_scope: bool,
+) -> None:
+    role = (
+        runtime.identities.create_identity(project, actor_user_id=None, name="Builder")
+        if role_scope
+        else None
+    )
+    root = (
+        runtime.conversation_store.create_conversation(
+            project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role.id}
+        )
+        if role
+        else None
+    )
+    # One-row pages force the reader to advance even when a whole page is unreadable.
+    monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
+    if kind == "cost_day":
+        keys = [total_key(TODAY - 1, character * 32) for character in ("1", "2", "3")]
+        if root is not None:
+            keys[2] = total_key(TODAY - 1, root.id)
+        # This is a supported cost token, but it cannot identify a session.
+        runtime.beta.add_to_totals(
+            project,
+            "cost_day",
+            {total_key(TODAY - 1, "opaque-cost-root"): 1_000_000},
+            field="micros",
+        )
+        payload = {"v": 1, "micros": 1_000_000}
+        metric = "spend_usd"
+    elif kind == "merged_prs":
+        urls = [f"https://github.com/example/repo/pull/{index}" for index in (1, 2, 3)]
+        keys = [f"{REFRESH['generation']}:{pr_metrics.pr_key(url)}" for url in urls]
+        payload = {
+            "v": 1,
+            "url": urls[2],
+            "merged_at": (TODAY - 1) * DAY,
+            "session_id": root.id if root else None,
+            "ticket_ids": [],
+            "ticket_count": 0,
+        }
+        metric = "merged_prs"
+        runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
+    else:
+        identifier = ticket(
+            runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+        )
+        keys = ["a" * 32 + ":0", "b" * 32 + ":0", identifier + ":1"]
+        payload = {"v": 1, "stage": DONE, "kind": "updated", "created_at": (TODAY - 1) * DAY}
+        metric = "tickets_shipped"
+    define(runtime, project, metric)
+    for key, version in zip(keys, (1, 2, 1), strict=True):
+        runtime.beta.put_doc(project, kind, key, {**payload, "v": version})
+    docs = SqlBetaFactoryDoc
+    with runtime.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == kinds.DOC_KINDS[kind].code,
+                docs.doc_key == keys[0].encode(),
+            )
+            .values(payload=sa.type_coerce(b"damaged envelope", sa.LargeBinary))
+        )
+    malformed = []
+    if kind == "merged_prs":
+        # Field combinations belong in the canonical reader's pure matrix.
+        malformed = [{"session_id": "not-a-uuid"}]
+        for index, changes in enumerate(malformed, 10):
+            url = f"https://github.com/example/repo/pull/{index}"
+            runtime.beta.put_doc(
+                project,
+                kind,
+                snapshot_key(runtime.beta, project, pr_metrics.pr_key(url)),
+                {**payload, "url": url, **changes},
+            )
+        # A supported version with missing required fields must be rejected too.
+        runtime.beta.put_doc(
+            project,
+            kind,
+            snapshot_key(runtime.beta, project, "f" * 32),
+            {"v": 1, "merged_at": (TODAY - 1) * DAY},
+        )
+        malformed.append({})
+    expected_skips = 2 + len(malformed)
+    if role_scope:
+        assert role is not None and root is not None
+        define(runtime, project, metric, identity_id=role.id)
+        hydrate = runtime.conversation_store.get_conversations
+        hydrated = []
+
+        def checked_hydration(ids: Any, **kwargs: Any) -> Any:
+            hydrated.extend(ids)
+            assert all(
+                len(identifier) == 32 and uuid.UUID(identifier).hex == identifier
+                for identifier in ids
+            )
+            return hydrate(ids, **kwargs)
+
+        monkeypatch.setattr(runtime.conversation_store, "get_conversations", checked_hydration)
+        result = values(runtime, project, identity_id=role.id, now=NOW)
+        assert result["kpis"][0]["value"] == 1
+        assert hydrated == [root.id]
+    else:
+        result = values(runtime, project, now=NOW)
+        assert result["kpis"][0]["value"] == (2 if kind == "cost_day" else 1)
+    assert result["partial"] is True and result["skipped"] == expected_skips
+    assert result["skipped_by_source"] == {kind: expected_skips}
+    if kind == "cost_day":
+        spend = attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+        assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 2_000_000
+        assert spend["partial"] is True and spend["skipped"] == 2
+        assert spend["skipped_by_source"] == {kind: 2}
+
+
+@pytest.mark.parametrize("version", [None, 2])
+def test_bad_refresh_marker_reports_a_skip_and_unavailable_value(
+    runtime: FactoryRuntime, project: str, version: int | None
+) -> None:
+    define(runtime, project, "merged_prs")
+    runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
+    payload = (
+        {"v": version, "complete": True}
+        if version is not None
+        else sa.type_coerce(b"bad envelope", sa.LargeBinary)
+    )
+    docs = SqlBetaFactoryDoc
+    with runtime.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == kinds.DOC_KINDS["merged_prs_refresh"].code,
+            )
+            .values(payload=payload)
+        )
+    result = values(runtime, project, now=NOW)
+    assert result["partial"] is True and result["skipped"] == 1
+    assert result["skipped_by_source"] == {"merged_prs_refresh": 1}
+    assert result["kpis"][0]["status"] == "unavailable"
+
+
+def test_unreadable_rows_still_consume_the_source_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kpi_values, "PAGE_MAX", 1)
+    calls = []
+
+    def unreadable_page(**kwargs: Any) -> Page[Any]:
+        calls.append(kwargs)
+        return Page([], next_cursor=str(len(calls)), unreadable=1)
+
+    skipped: Counter[str] = Counter()
+    with pytest.raises(BetaCapError):
+        kpi_values._pages(unreadable_page, 2, skipped=skipped, source="records")
+    assert len(calls) == 3
+    assert all(call["limit"] == 1 for call in calls)
+    assert skipped == {"records": 3}
+
+
+def test_incomplete_ticket_history_does_not_hide_other_tickets(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moves = [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
+    damaged = ticket(runtime, project, monkeypatch, moves)
+    ticket(runtime, project, monkeypatch, moves)
+    define(runtime, project, "tickets_shipped")
+    read = runtime.tickets.list_events
+
+    def missing_history(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
+        page = read(project_id, ticket_id, **kwargs)
+        # An explicitly incomplete core ticket page has no beta unreadable count.
+        return replace(page, items=[]) if ticket_id == damaged else page
+
+    monkeypatch.setattr(runtime.tickets, "list_events", missing_history)
+    result = values(runtime, project, now=NOW)
+    assert result["kpis"][0]["value"] == 1
+    assert result["partial"] is True and result["skipped"] == 1
+    assert result["skipped_by_source"] == {"ticket_history": 1}
+
+
+@pytest.mark.parametrize("metric", ["spend_usd", "merged_prs", "tickets_shipped"])
+def test_source_cipher_outages_remain_failures(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, metric: str
+) -> None:
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    define(runtime, project, metric)
+    definitions = kpis.current(runtime, project)
+    monkeypatch.setattr(kpis, "current", lambda *_args, **_kwargs: definitions)
+    if metric == "spend_usd":
+        runtime.beta.put_doc(
+            project, "cost_day", total_key(TODAY - 1, "root"), {"v": 1, "micros": 1}
+        )
+    elif metric == "merged_prs":
+        runtime.beta.put_doc(project, "merged_prs_refresh", "refresh", REFRESH)
+    else:
+        runtime.beta.put_doc(project, "stage_moves", "a" * 32 + ":0", {"v": 1, "stage": OPEN})
+    if metric == "spend_usd":
+        build_attribution(runtime, project, days=2, now=NOW)
+    with monkeypatch.context() as patch:
+        patch.delitem(envelope._ciphers, "factory")
+        with pytest.raises(EnvelopeCipherUnavailableError):
+            values(runtime, project, now=NOW)
+        if metric == "spend_usd":
+            with pytest.raises(EnvelopeCipherUnavailableError):
+                attribution(runtime, project, dimension="ticket", days=2, now=NOW)
+
+
+def test_snapshot_step_replays_every_written_row(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta.attribution_snapshot import BuildState, BuildStep
+    from omnigent.factory.beta.store import BetaRateLimitError, WorkerLease
+
+    root = runtime.conversation_store.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    identifier = ticket(
+        runtime, project, monkeypatch, [(NOW - 60, OPEN), (NOW - 30, DONE)], session=root.id
+    )
+    runtime.tickets.link_session(project, identifier, root.id)
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(TODAY, root.id): 17, total_key(TODAY, "opaque_root"): 9},
+        field="micros",
+    )
+    put = runtime.beta.put_doc
+    normal_rows = None
+    write_count = 0
+    # First learn every flush position, then stop after each committed write.
+    # Replay uses the unchanged checkpoint, including its old scalar totals.
+    for failure_mode in ("clean", "crash", "rate", "expired"):
+        for stop_after in range(1, 2 if failure_mode == "clean" else write_count + 1):
+            generation = uuid.uuid4().hex
+            state = BuildState(generation=generation, days=1, first_day=TODAY, last_day=TODAY)
+            holder = uuid.uuid4().hex
+            name = f"snapshot-replay:{project}:{generation}"
+            lease = WorkerLease(name, holder)
+            assert (
+                runtime.beta.acquire_lease(name, holder, 60, state=state.model_dump()) is not None
+            )
+            written = 0
+            stopped = False
+
+            def interrupted(
+                *args: Any,
+                lease: WorkerLease = lease,
+                generation: str = generation,
+                failure_mode: str = failure_mode,
+                stop_after: int = stop_after,
+                **kwargs: Any,
+            ) -> bool:
+                nonlocal written, stopped
+                result = put(*args, lease=lease, **kwargs)
+                written += 1
+                if failure_mode != "clean" and not stopped and written == stop_after:
+                    stopped = True
+                    if args[2] == f"{generation}:s:{total_key(TODAY, root.id)}":
+                        # The source can change after its plan commits. Replaying
+                        # must use that plan for both the groups and the totals.
+                        put(
+                            project, "cost_day", total_key(TODAY, root.id), {"v": 1, "micros": 999}
+                        )
+                    if failure_mode == "expired":
+                        clock.now += 61
+                        with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
+                            put(*args, lease=lease, **kwargs)
+                    if failure_mode == "rate":
+                        raise BetaRateLimitError("Stopped write", retry_after_seconds=1)
+                    raise RuntimeError("Stopped after committed write")
+                return result
+
+            while state.phase != "switch":
+                before = state.model_dump()
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime.beta, "put_doc", interrupted)
+                    try:
+                        state = BuildStep(runtime, project, state, lease).run()
+                    except (RuntimeError, BetaRateLimitError):
+                        assert state.model_dump() == before
+                        assert runtime.beta.acquire_lease(name, holder, 60) == before
+                        continue
+                assert (
+                    runtime.beta.acquire_lease(name, holder, 60, state=state.model_dump())
+                    is not None
+                )
+                clock.now += 5
+            rows = {
+                row.key.removeprefix(generation + ":"): row.payload
+                for row in runtime.beta.list_docs(
+                    project, "spend_attribution", prefix=generation + ":", limit=100
+                ).items
+            }
+            assert state.total_micros == 26
+            assert state.unattributed_role_micros == 9
+            assert state.unattributed_ticket_micros == 9
+            assert rows["r:orchestrator"]["micros"] == 17
+            assert rows[f"t:{identifier}"]["micros"] == 17
+            if failure_mode == "clean":
+                normal_rows = rows
+                write_count = written
+                assert write_count >= 4
+            else:
+                assert stopped, (failure_mode, stop_after, written)
+                assert rows == normal_rows
+            runtime.beta.release_lease(name, holder, completed=True)
+            put(project, "cost_day", total_key(TODAY, root.id), {"v": 1, "micros": 17})
+            clock.now += 5
+
+
+def test_snapshot_refresh_pages_and_cleanup(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+    from omnigent.factory.beta.store import (
+        BetaRateLimitError,
+        BetaUnreadableDocumentError,
+        WorkerLease,
+    )
+
+    for role, amount in ((LEAD_IDENTITY_UUID, 17), ("a" * 32, 7)):
+        root = runtime.conversation_store.create_conversation(
+            project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role}
+        )
+        identifier = ticket(
+            runtime, project, monkeypatch, [(NOW - 60, OPEN), (NOW + 60, DONE)], session=root.id
+        )
+        runtime.tickets.link_session(project, identifier, root.id)
+        runtime.beta.add_to_totals(
+            project, "cost_day", {total_key(TODAY, root.id): amount}, field="micros"
+        )
+    future_ticket = ticket(runtime, project, monkeypatch, [(NOW + 120, OPEN)], session=root.id)
+    runtime.tickets.link_session(project, future_ticket, root.id)
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY, "opaque_root"): 9}, field="micros"
+    )
+    with pytest.raises(snapshots.SnapshotUnavailable, match="hasn't been calculated"):
+        snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    first = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+    assert first["generation"] is None
+    assert first["building_generation"] is not None
+    assert first["total_micros"] is None
+    assert runtime.beta.list_docs(project, "spend_attribution").items == []
+    head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+    assert head is not None and head.payload["building_generation"] == first["building_generation"]
+
+    def finish(days: int = 1) -> dict[str, Any]:
+        for _ in range(100):
+            clock.now += 5
+            answer = snapshots.refresh_snapshot(runtime, project, days=days, now=NOW)
+            if answer["complete"]:
+                return answer
+        pytest.fail("Snapshot build did not finish in bounded steps")
+
+    built = finish()
+    assert built["total_micros"] == 33
+    assert built["generation"] == first["building_generation"]
+    assert built["building_generation"] is None
+    assert built["progress"] is None
+    old_generation = built["generation"]
+    completion_rows = runtime.beta.list_docs(
+        project, "spend_attribution", prefix=old_generation + ":c:"
+    ).items
+    assert len(completion_rows) == 2
+    assert all(row.payload["complete"] is False for row in completion_rows)
+    assert all(future_ticket not in row.key for row in completion_rows)
+    role_pages = []
+    for dimension in ("role", "ticket"):
+        cursor = None
+        items = []
+        pages = []
+        while True:
+            with recorded_statements(engines=[runtime.beta._engine]) as statements:
+                page = snapshots.read_snapshot(
+                    runtime, project, dimension=dimension, days=1, limit=1, after=cursor
+                )
+            # Two exact head reads surround one range read; no tickets,
+            # events, costs, sessions, counters or lease reads on any page.
+            reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            assert len(reads) == 3, statements
+            assert all("beta_factory_docs" in sql for sql in reads)
+            assert page["total_micros"] == 33
+            assert page["unattributed_role_micros"] == page["unattributed_ticket_micros"] == 9
+            assert page["generation"] == old_generation
+            assert page["started_at"] == NOW
+            items.extend(page["items"])
+            pages.append(page)
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        field = "identity_id" if dimension == "role" else "ticket_id"
+        assert len(items) == 2
+        assert len({row[field] for row in items}) == 2
+        assert sum(row["micros"] for row in items) == 24
+        if dimension == "role":
+            role_pages = pages
+        for invalid in (
+            "broken",
+            role_pages[0]["next_cursor"] if dimension == "ticket" else "AAAA",
+        ):
+            with pytest.raises(snapshots.SnapshotCursorError):
+                snapshots.read_snapshot(
+                    runtime, project, dimension=dimension, days=1, after=invalid
+                )
+
+    # The next refresh drains staging before starting a new generation.
+    refreshed = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+    assert refreshed["progress"]["phase"] == "cleanup"
+    assert (
+        snapshots.read_snapshot(runtime, project, dimension="role", days=1)["generation"]
+        == old_generation
+    )
+    put = runtime.beta.put_doc
+    named_before_write = []
+    switch_interrupted = False
+
+    def named(*args: Any, **kwargs: Any) -> bool:
+        nonlocal switch_interrupted
+        assert kwargs.get("lease") is not None
+        if args[1] == "spend_attribution":
+            manifest = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+            assert manifest is not None
+            assert args[2].startswith(manifest.payload["building_generation"] + ":")
+            named_before_write.append(args[2])
+        result = put(*args, **kwargs)
+        if (
+            args[1] == "spend_attribution_head"
+            and args[3].get("generation") not in {None, old_generation}
+            and not args[3].get("building")
+            and not switch_interrupted
+        ):
+            switch_interrupted = True
+            raise RuntimeError("Stopped after head switch")
+        return result
+
+    read_groups = runtime.beta.list_docs
+    replacement: dict[str, Any] = {}
+
+    def replace_before_group_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal head, replacement
+        assert args[:2] == (project, snapshots.ROWS_KIND)
+        assert kwargs["prefix"] == old_generation + ":r:"
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.beta, "list_docs", read_groups)
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "put_doc", named)
+                with pytest.raises(RuntimeError, match="Stopped after head switch"):
+                    finish()
+                replacement = finish()
+            assert named_before_write
+            assert replacement["generation"] != old_generation
+            assert replacement["total_micros"] == 33
+            with pytest.raises(snapshots.SnapshotCursorError):
+                snapshots.read_snapshot(
+                    runtime, project, dimension="role", days=1, after=role_pages[0]["next_cursor"]
+                )
+
+            # An interruption after each cleanup delete replays the physical page.
+            delete = runtime.beta.delete_doc_by_raw_key
+            deleted = []
+
+            def interrupted_delete(*args: Any, **kwargs: Any) -> bool:
+                assert kwargs.get("lease") is not None
+                delete(*args, **kwargs)
+                deleted.append(args[2])
+                raise RuntimeError("Stopped after cleanup delete")
+
+            for _ in range(20):
+                head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+                assert head is not None
+                if old_generation not in head.payload["pending_cleanup"]:
+                    break
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime.beta, "delete_doc_by_raw_key", interrupted_delete)
+                    try:
+                        snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+                    except RuntimeError as exc:
+                        assert str(exc) == "Stopped after cleanup delete"
+                clock.now += 5
+            assert deleted
+            assert (
+                runtime.beta.list_docs(
+                    project, "spend_attribution", prefix=old_generation + ":"
+                ).items
+                == []
+            )
+            assert (
+                snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"]
+                == 33
+            )
+        return read_groups(*args, **kwargs)
+
+    # The reader already selected G1 when the writer replaces and cleans it up.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "list_docs", replace_before_group_read)
+        with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+            snapshots.read_snapshot(runtime, project, dimension="role", days=1, limit=1)
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    assert preserved["generation"] == replacement["generation"]
+    assert sum(row["micros"] for row in preserved["items"]) == 24
+
+    readable_head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    assert readable_head is not None
+
+    def damage_head_during_read(*args: Any, **kwargs: Any) -> Any:
+        with runtime.beta._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.HEAD_KIND].code,
+                    SqlBetaFactoryDoc.doc_key == b"1",
+                )
+                .values(payload=sa.type_coerce(b"damaged head", sa.LargeBinary))
+            )
+        with pytest.raises(BetaUnreadableDocumentError):
+            runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1", require_readable=True)
+        return read_groups(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "list_docs", damage_head_during_read)
+        with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+            snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    put(project, snapshots.HEAD_KIND, "1", readable_head.payload)
+    assert snapshots.read_snapshot(runtime, project, dimension="role", days=1) == preserved
+
+    # A successor may finish twice and remove its lease before an expired
+    # writer saves progress. That writer must not recreate obsolete state.
+    acquire, checkpoint = runtime.beta.acquire_lease, runtime.beta.checkpoint_lease
+    stale_state: dict[str, Any] = {}
+    successors: list[dict[str, Any]] = []
+
+    def delayed_save(save: Any, *args: Any, **kwargs: Any) -> Any:
+        state = kwargs.get("state")
+        manifest = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+        if (
+            state
+            and not stale_state
+            and manifest is not None
+            and manifest.payload.get("building_generation") == state["generation"]
+        ):
+            stale_state.update(state)
+            clock.now += snapshots.LEASE_SECONDS + 1
+            successors.extend((finish(), finish()))
+        return save(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "acquire_lease", partial(delayed_save, acquire))
+        patch.setattr(runtime.beta, "checkpoint_lease", partial(delayed_save, checkpoint))
+        with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
+            finish()
+    assert stale_state and len(successors) == 2
+    assert successors[0]["generation"] == stale_state["generation"]
+    assert successors[1]["generation"] != stale_state["generation"]
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    assert preserved["generation"] == successors[1]["generation"]
+    assert preserved["total_micros"] == 33
+    assert acquire(f"spend:{project}", "inspect", 60) == {}
+    runtime.beta.release_lease(f"spend:{project}", "inspect", completed=True)
+
+    # Legacy checkpoints can outlive either a newer served generation or a
+    # lost head. Both recover without trying to publish the obsolete build.
+    for lost_head in (False, True):
+        if lost_head:
+
+            def lose_head_during_read(*args: Any, **kwargs: Any) -> Any:
+                runtime.beta.delete_doc_by_raw_key(project, "spend_attribution_head", b"1")
+                return read_groups(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.beta, "list_docs", lose_head_during_read)
+                with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+                    snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+        assert acquire(f"spend:{project}", "fixture", 60, state=stale_state) is not None
+        runtime.beta.release_lease(f"spend:{project}", "fixture")
+        replacement = finish()
+        assert replacement["generation"] != stale_state["generation"]
+        assert replacement["total_micros"] == 33
+
+    lease = WorkerLease(f"spend:{project}", "another-holder")
+    assert runtime.beta.acquire_lease(lease.name, lease.holder, 60) is not None
+    with pytest.raises(snapshots.SnapshotRefreshConflict, match="already running"):
+        snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+    clock.now += 61
+    with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
+        put(project, "spend_attribution_head", "1", head.payload, lease=lease)
+
+    # A cap can follow earlier writes. The whole generation is abandoned,
+    # while the complete served totals and rows remain readable.
+    served_generation = replacement["generation"]
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            kinds.DOC_KINDS,
+            "spend_attribution",
+            replace(kinds.DOC_KINDS["spend_attribution"], cap=5),
+        )
+        with pytest.raises(BetaCapError):
+            finish()
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    assert preserved["generation"] == served_generation
+    assert preserved["total_micros"] == 33
+    assert preserved["building"] is False
+    refused = runtime.beta.get_doc(project, "spend_attribution_head", "1")
+    assert refused is not None and refused.payload["pending_cleanup"]
+
+    # Three window heads are retained. A fourth durably queues the oldest
+    # before evicting it, and cleans that generation before building new rows.
+    for days in (2, 3, 4):
+        assert finish(days)["total_micros"] == 33
+    heads = runtime.beta.list_docs(project, "spend_attribution_head", limit=3)
+    assert {row.key for row in heads.items} == {"2", "3", "4"}
+    with pytest.raises(snapshots.SnapshotUnavailable):
+        snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+
+
+def test_snapshot_steps_bound_auxiliary_reads_and_writes(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    root = runtime.conversation_store.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    for _ in range(40):
+        identifier = ticket(
+            runtime,
+            project,
+            monkeypatch,
+            [(NOW - 60, OPEN), (NOW - 30, REVIEW), (NOW - 10, DONE)],
+            session=root.id,
+        )
+        runtime.tickets.link_session(project, identifier, root.id)
+    runtime.beta.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(TODAY - day, root.id): 100 for day in range(8)},
+        field="micros",
+    )
+    extra_rows, writes, deletes = [], [], []
+    list_docs = runtime.beta.list_docs
+    get_docs = runtime.beta.get_docs
+    put = runtime.beta.put_doc
+    delete = runtime.beta.delete_doc_by_raw_key
+
+    def measured_docs(*args: Any, **kwargs: Any) -> Any:
+        page = list_docs(*args, **kwargs)
+        extra_rows.append(max(0, len(page.raw_keys) + int(page.next_cursor is not None) - 1))
+        return page
+
+    def measured_get_docs(*args: Any, **kwargs: Any) -> Any:
+        # Count even absent keys conservatively as physical rows for this bound.
+        extra_rows.append(max(0, len(args[2]) - 1))
+        return get_docs(*args, **kwargs)
+
+    def measured_put(*args: Any, **kwargs: Any) -> bool:
+        assert kwargs.get("lease") is not None
+        writes.append(args[2])
+        return put(*args, **kwargs)
+
+    def measured_delete(*args: Any, **kwargs: Any) -> bool:
+        assert kwargs.get("lease") is not None
+        deletes.append(args[2])
+        return delete(*args, **kwargs)
+
+    for method in ("list_tickets", "list_events", "ticket_sessions"):
+        read = getattr(runtime.tickets, method)
+
+        def measured_page(*args: Any, read: Any = read, **kwargs: Any) -> Any:
+            page = read(*args, **kwargs)
+            extra_rows.append(
+                max(
+                    0,
+                    len(page.items)
+                    + getattr(page, "unreadable", 0)
+                    + int(page.next_cursor is not None)
+                    - 1,
+                )
+            )
+            return page
+
+        monkeypatch.setattr(runtime.tickets, method, measured_page)
+    monkeypatch.setattr(runtime.beta, "list_docs", measured_docs)
+    monkeypatch.setattr(runtime.beta, "get_docs", measured_get_docs)
+    monkeypatch.setattr(runtime.beta, "put_doc", measured_put)
+    monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", measured_delete)
+    phases = Counter()
+    measurements = []
+    for _ in range(100):
+        extra_rows.clear()
+        writes.clear()
+        deletes.clear()
+        with recorded_statements(
+            engines=[
+                runtime.beta._engine,
+                runtime.tickets._engine,
+                runtime.conversation_store._engine,
+            ]
+        ) as statements:
+            result = snapshots.refresh_snapshot(runtime, project, days=8, now=NOW)
+        # Every SELECT counts, including leases, row-existence checks and both
+        # document counters inside writes. Range and IN reads pay their extra rows.
+        reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) + sum(
+            extra_rows
+        )
+        assert reads <= snapshots.STEP_READ_MAX, (reads, result, statements)
+        assert len(writes) <= snapshots.STEP_WRITE_MAX
+        assert len(deletes) <= snapshots.CLEANUP_MAX
+        measurements.append((reads, len(writes), len(deletes)))
+        if result["complete"]:
+            break
+        phases[result["progress"]["phase"]] += 1
+        clock.now += 5
+    else:
+        pytest.fail("The source phases did not finish")
+    assert all(phases[phase] >= 2 for phase in ("events", "links", "cost", "apply")), phases
+    assert result["total_micros"] == 800
+    assert max(reads for reads, _, _ in measurements) > 100
+    served = snapshots.read_snapshot(runtime, project, dimension="ticket", days=8)
+    assert "weights_capped" in served["approximation_reasons"]
+    assert (
+        sum(row["micros"] for row in served["items"]) + served["unattributed_ticket_micros"] == 800
+    )
+
+
+@pytest.mark.parametrize("head_loss", ["missing", "damaged", "empty-manifest"])
+def test_snapshot_reset_preserves_other_windows_and_replays(
+    runtime: FactoryRuntime,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+    head_loss: str,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    root = runtime.conversation_store.create_conversation(
+        project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    )
+    runtime.beta.add_to_totals(project, "cost_day", {total_key(TODAY, root.id): 9}, field="micros")
+    build_attribution(runtime, project, days=7, now=NOW)
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
+    build_attribution(runtime, project, days=1, now=NOW)
+    other = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "7")
+    assert other is not None
+    building = uuid.uuid4().hex
+    runtime.beta.put_doc(
+        project, snapshots.ROWS_KIND, building + ":r:orchestrator", {"v": 1, "micros": 4}
+    )
+    runtime.beta.put_doc(
+        project,
+        snapshots.HEAD_KIND,
+        "7",
+        {**other.payload, "building": True, "building_generation": building},
+    )
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
+    lost = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    assert lost is not None
+    orphan = lost.payload["generation"]
+    for _ in range(127):
+        runtime.beta.put_doc(
+            project,
+            snapshots.ROWS_KIND,
+            f"{orphan}:t:{uuid.uuid4().hex}",
+            {"v": 1, "micros": 1, "applied": {"apply": "source"}},
+        )
+    # Recovery must also delete a row whose physical key cannot be decoded.
+    with runtime.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == 117,
+                SqlBetaFactoryDoc.doc_key == f"{orphan}:r:orchestrator".encode(),
+            )
+            .values(doc_key=f"{orphan}:".encode() + b"\xff")
+        )
+    if head_loss == "missing":
+        runtime.beta.delete_doc(project, snapshots.HEAD_KIND, "1")
+    elif head_loss == "empty-manifest":
+        # A lease checkpoint can survive damage to its building manifest.
+        state = snapshots.BuildState(
+            generation=orphan,
+            days=1,
+            first_day=TODAY,
+            last_day=TODAY,
+            phase="cost",
+            started_at=NOW,
+        )
+        lease_name = f"spend:{project}"
+        assert (
+            runtime.beta.acquire_lease(lease_name, "stopped-holder", 60, state=state.model_dump())
+            is not None
+        )
+        runtime.beta.release_lease(lease_name, "stopped-holder")
+        runtime.beta.put_doc(project, snapshots.HEAD_KIND, "1", {"v": 1, "building": False})
+    else:
+        with runtime.beta._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == 118,
+                    SqlBetaFactoryDoc.doc_key == b"1",
+                )
+                .values(payload=sa.type_coerce(b"damaged head", sa.LargeBinary))
+            )
+    list_docs = runtime.beta.list_docs
+    delete = runtime.beta.delete_doc_by_raw_key
+    run = snapshots.BuildStep.run
+    deleted, range_extras = [], []
+    stopped = False
+    source_steps = []
+
+    def interrupted_delete(*args: Any, **kwargs: Any) -> bool:
+        nonlocal stopped
+        assert kwargs.get("lease") is not None
+        result = delete(*args, **kwargs)
+        if args[1] == snapshots.ROWS_KIND and args[2].startswith(orphan.encode() + b":"):
+            deleted.append(args[2])
+            if len(deleted) == 3 and not stopped:
+                stopped = True
+                raise RuntimeError("Stopped during orphan reset")
+        return result
+
+    def measured_docs(*args: Any, **kwargs: Any) -> Any:
+        page = list_docs(*args, **kwargs)
+        range_extras.append(max(0, len(page.raw_keys) + int(page.next_cursor is not None) - 1))
+        return page
+
+    def source_step(step: Any) -> Any:
+        assert list_docs(project, snapshots.ROWS_KIND, prefix=orphan + ":", limit=1).raw_keys == ()
+        source_steps.append(step.state.phase)
+        return run(step)
+
+    monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", interrupted_delete)
+    monkeypatch.setattr(runtime.beta, "list_docs", measured_docs)
+    monkeypatch.setattr(snapshots.BuildStep, "run", source_step)
+    for _ in range(100):
+        range_extras.clear()
+        delete_start = len(deleted)
+        with recorded_statements(engines=[runtime.beta._engine]) as statements:
+            try:
+                result = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+            except RuntimeError as exc:
+                assert str(exc) == "Stopped during orphan reset"
+                result = {"complete": False}
+        reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) + sum(
+            range_extras
+        )
+        assert reads <= snapshots.STEP_READ_MAX
+        assert len(deleted) - delete_start <= snapshots.CLEANUP_MAX
+        current = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
+        assert current == preserved
+        clock.now += 5
+        if result["complete"]:
+            break
+    else:
+        pytest.fail("Recovery did not finish")
+    assert stopped and len(deleted) == 129
+    assert source_steps
+    assert snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"] == 9
+    assert list_docs(project, snapshots.ROWS_KIND, prefix=orphan + ":").raw_keys == ()
+    assert len(list_docs(project, snapshots.ROWS_KIND, prefix=building + ":").raw_keys) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            snapshots,
+            "reset_step",
+            lambda *_args, **_kwargs: pytest.fail(
+                "A valid finished head must keep normal cleanup"
+            ),
+        )
+        snapshots.refresh_snapshot(runtime, project, days=7, now=NOW)
