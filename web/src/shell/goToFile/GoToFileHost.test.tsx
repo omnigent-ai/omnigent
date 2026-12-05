@@ -173,6 +173,19 @@ describe("GoToFileHost", () => {
     ]);
   });
 
+  it("finds only files and text, with no session search in its tabs or ⌘K", async () => {
+    renderHost();
+    act(() => void requestFileFinder(SESSION));
+    await screen.findByTestId("go-to-file-input");
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/^Files/),
+      expect.stringMatching(/^Text/),
+    ]);
+    expect(registeredPaletteCommands().map((command) => command.label)).not.toContain(
+      "Search in Sessions…",
+    );
+  });
+
   it("opens from its chord and closes from it again", async () => {
     renderHost();
     act(() => pressGoToFile());
