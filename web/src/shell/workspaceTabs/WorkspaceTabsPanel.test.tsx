@@ -24,6 +24,9 @@ import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCo
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
+import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
+import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
+import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
 import {
   appPaneTabActions,
@@ -142,6 +145,17 @@ vi.mock("../ContentSearchPanel", () => ({
     contentSearch.onFileSelect = props.onFileSelect;
     return <input aria-label="Search text in workspace" ref={props.inputRef} />;
   },
+}));
+// Off as these tests' server reports it, with no route to the new page; a test turns them on.
+const pullRequestPage = vi.hoisted(() => ({
+  v2: false,
+  route: null as null | "loading" | PullRequestPageRoute,
+}));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestPage.v2 }));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof PullRequestPageRouteModule>()),
+  // As the real hook, a view with no session asks for no route.
+  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
@@ -303,6 +317,8 @@ afterEach(() => {
   queryClient.clear();
   resetSessionResumes();
   knownPullRequests.facts = null;
+  pullRequestPage.v2 = false;
+  pullRequestPage.route = null;
   panesGate.shown = false;
   resetPaneSplitsCache();
   resetTerminalPlacement();
@@ -2233,6 +2249,59 @@ describe("closing a group of tabs", () => {
     await waitFor(() =>
       expect(store.tabs().some((tab) => "place" in tab && tab.place.kind === "pull")).toBe(false),
     );
+  });
+});
+
+describe("a pull request tab's label", () => {
+  const url = "https://github.example.com/acme/repo/pull/12";
+  const title = "Show who wrote each comment";
+  const newPageRoute: PullRequestPageRoute = {
+    route: "server",
+    key: "server:s",
+    served: new Set(),
+  };
+
+  /** The new pull request page's read of `url` in `conversationId`, as its query caches it. */
+  function newPageReads(conversationId: string) {
+    act(() => {
+      queryClient.setQueryData(
+        pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(conversationId)),
+        { object: "session.github.info", available: true, pr: { url, number: 12, title } },
+      );
+    });
+  }
+
+  async function openPullRequestTab(conversationId: string) {
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+  }
+
+  it("is the PR's title once the new page reads it, and its number until then", async () => {
+    pullRequestPage.v2 = true;
+    pullRequestPage.route = newPageRoute;
+    await openPullRequestTab("s-pull-title");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+
+    // The PR isn't linked to the session: only the new page's own read knows its title.
+    newPageReads("s-pull-title");
+    const tab = await screen.findByRole("tab", { name: new RegExp(`^${title}`) });
+    expect(tab).not.toHaveTextContent("#12");
+  });
+
+  it.each([
+    { case: "with Pull Requests v2 off", v2: false, route: newPageRoute },
+    { case: "on a host the new page can't read through", v2: true, route: null },
+    { case: "while the page's route is still asked", v2: true, route: "loading" as const },
+  ])("keeps its number on the classic pull request page $case", async ({ v2, route }) => {
+    pullRequestPage.v2 = v2;
+    pullRequestPage.route = route;
+    await openPullRequestTab("s-pull-title-classic");
+    newPageReads("s-pull-title-classic");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: new RegExp(`^${title}`) })).toBeNull();
   });
 });
 
