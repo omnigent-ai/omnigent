@@ -570,6 +570,41 @@ def test_background_server_refuses_non_all_planes(monkeypatch, plane, command):
     assert called == []
 
 
+@pytest.mark.parametrize("plane", ["session", "project"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--help", "server"],
+        ["--version", "server"],
+        ["--profiling", "server"],
+        ["--debug", "server"],
+        ["--log-to-stderr", "server"],
+        ["server", "--help"],
+    ],
+)
+def test_split_plane_refuses_root_eager_options(monkeypatch, plane, args):
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    calls = []
+    for option in cli.params:
+        if option.is_eager and option.name != "version":
+            monkeypatch.setattr(
+                option,
+                "callback",
+                lambda ctx, param, value: calls.append("option") if value else None,
+            )
+    monkeypatch.setattr(cli.commands["server"], "callback", lambda **kw: calls.append("server"))
+
+    result = CliRunner().invoke(cli, args)
+
+    if args == ["server", "--help"]:
+        assert result.exit_code == 0, result.output
+        assert "Usage:" in result.output
+    else:
+        assert result.exit_code != 0, result.output
+        assert "supported only for a foreground" in result.output
+    assert calls == []
+
+
 @pytest.mark.parametrize("plane", ["all", "project", "session"])
 @pytest.mark.parametrize(
     "args",

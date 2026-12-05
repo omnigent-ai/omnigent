@@ -115,6 +115,8 @@ be able to write resources without a separate Omnigent account.
 
 ## How to get to it (user POV)
 
+With `OMNIGENT_PLANE=session` or `project`, the CLI permits only a foreground `omnigent server` and its own options; login and host commands are refused before authentication or startup.
+
 **CLI sign-in:** `omnigent login <server-url>`.
 
 **Host:** `omnigent host <server-url>` (or `--server`), `omnigent host ""` for a

@@ -1958,7 +1958,11 @@ class _OmnigentCLI(click.Group):
             raise click.UsageError(str(exc)) from exc
         if plane != "all" and not ctx.resilient_parsing:
             # Parser-only probes classify flags without running their callbacks.
-            _, remaining, _ = self.make_parser(ctx).parse_args(list(args))
+            root_options, remaining, _ = self.make_parser(ctx).parse_args(list(args))
+            if any(
+                option.is_eager and option.name in root_options for option in self.get_params(ctx)
+            ):
+                _require_all_plane_for_daemon()
             if remaining and remaining[0] == "server":
                 command = self.commands["server"]
                 with click.Context(command, parent=ctx) as server_ctx:
