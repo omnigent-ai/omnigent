@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { applyCustomTheme, DEFAULT_CUSTOM_THEME, deriveCustomTheme } from "./customTheme";
 import {
+  FIXED_TERMINAL_SURFACE_PALETTE,
+  fixedTerminalSurfaceColors,
   readTerminalSurfacePalette,
   subscribeTerminalSurfaceColors,
   terminalSurfaceColors,
@@ -18,6 +20,35 @@ afterEach(() => {
   document.documentElement.removeAttribute("data-theme");
   document.documentElement.removeAttribute("style");
   localStorage.clear();
+});
+
+describe("fixedTerminalSurfaceColors", () => {
+  it("keeps the fixed terminal colors whatever theme is on screen", () => {
+    applyCustomTheme(WARM);
+    applyThemePalette("custom");
+    expect(fixedTerminalSurfaceColors(false)).toEqual({
+      background: "#ffffff",
+      foreground: "#18181b",
+      muted: "#f4f4f5",
+      mutedForeground: "#71717a",
+      border: "#e4e4e7",
+      destructive: "#c8324c",
+      selection: "#0891b233",
+    });
+    expect(fixedTerminalSurfaceColors(true)).toEqual({
+      background: "#0a0a0a",
+      foreground: "#e4e4e7",
+      muted: "#27272a",
+      mutedForeground: "#a1a1aa",
+      border: "#27272a",
+      destructive: "#e65b77",
+      selection: "#22d3ee33",
+    });
+    expect(FIXED_TERMINAL_SURFACE_PALETTE).toEqual({
+      light: fixedTerminalSurfaceColors(false),
+      dark: fixedTerminalSurfaceColors(true),
+    });
+  });
 });
 
 describe("terminalSurfaceColors", () => {
@@ -162,6 +193,24 @@ describe("an embedded app's theme roots", () => {
 });
 
 describe("terminalSurfaceStyle", () => {
+  it("repaints a block in the fixed colors, with selected text in the terminal's text color", () => {
+    const style = terminalSurfaceStyle(fixedTerminalSurfaceColors(true), true) as Record<
+      string,
+      string
+    >;
+    expect(style).toEqual({
+      colorScheme: "dark",
+      "--background": "#0a0a0a",
+      "--foreground": "#e4e4e7",
+      "--muted": "#27272a",
+      "--muted-foreground": "#a1a1aa",
+      "--border": "#27272a",
+      "--destructive": "#e65b77",
+      "--selection-background": "#22d3ee33",
+      "--selection-foreground": "#e4e4e7",
+    });
+  });
+
   it("repaints a block in the terminal's colors and appearance", () => {
     applyThemePalette("nord");
     const style = terminalSurfaceStyle(terminalSurfaceColors(true), true) as Record<string, string>;

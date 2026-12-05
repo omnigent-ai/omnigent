@@ -308,6 +308,8 @@ export function TerminalView({
   // reconnect the WebSocket on every theme change).
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const terminalColorsRef = useRef(terminalColors);
+  terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
@@ -674,6 +676,7 @@ export function TerminalView({
           focusOnConnectRef.current,
           terminalId === "terminal_codex_main",
           notifyFileLink,
+          terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -712,10 +715,9 @@ export function TerminalView({
     ],
   );
 
-  // Push theme changes into the live session without remounting. The session reads the
-  // theme's colors itself; a new `terminalColors` says they changed.
+  // Push theme changes into the live session without remounting.
   useEffect(() => {
-    sessionRef.current?.setTheme(isDark);
+    sessionRef.current?.setTheme(isDark, terminalColors);
   }, [isDark, terminalColors]);
 
   useEffect(() => {

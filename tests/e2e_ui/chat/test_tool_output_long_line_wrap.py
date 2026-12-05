@@ -119,27 +119,6 @@ os_env:
 """
 
 
-# The theme's dark background and selected-text colors, as a `.dark` element resolves them.
-_THEME_DARK_COLORS = """() => {
-  const dark = document.createElement("div");
-  dark.className = "dark";
-  const probe = document.createElement("div");
-  dark.append(probe);
-  document.body.append(dark);
-  const style = getComputedStyle(dark);
-  const resolve = (name) => {
-    probe.style.color = style.getPropertyValue(name).trim();
-    return getComputedStyle(probe).color;
-  };
-  const colors = {
-    background: resolve("--background"),
-    selection: resolve("--selection-foreground"),
-  };
-  dark.remove();
-  return colors;
-}"""
-
-
 @pytest.fixture
 def long_output_session(
     live_server: str,
@@ -280,11 +259,10 @@ def test_tool_output_long_line_wraps_instead_of_clipping(
     expect(terminal.get_by_role("button", name="Enable word wrap")).to_be_visible()
     page.wait_for_function(_SCROLLS, timeout=8_000)
     expect(terminal).to_have_attribute("data-terminal-theme", "dark")
-    # The panel takes the theme's dark colors, read from the app's own CSS for its dark side.
-    dark = page.evaluate(_THEME_DARK_COLORS)
-    expect(terminal).to_have_css("background-color", dark["background"])
-    # Selected text takes the dark side's selection color instead of the light app's.
+    expect(terminal).to_have_css("background-color", "rgb(10, 10, 10)")
+    # Selected text stays light on the dark panel instead of taking the light
+    # app's dark selection text.
     selected_text = terminal.evaluate(
         "(el) => getComputedStyle(el.querySelector('pre code span'), '::selection').color"
     )
-    assert selected_text == dark["selection"]
+    assert selected_text == "rgb(228, 228, 231)"

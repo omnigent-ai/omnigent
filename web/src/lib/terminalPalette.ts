@@ -11,9 +11,9 @@ import {
   type ThemeSelection,
 } from "./themePalette";
 
-// Terminal colors come from the active theme, so the xterm pane and the chat's
-// terminal-styled shell blocks read as the app's own surface. The terminal theme
-// setting only picks which of the theme's appearances they use.
+// With `terminal_theme_colors` on, terminal colors come from the active theme, so the xterm
+// pane and the chat's terminal-styled shell blocks read as the app's own surface; off, they keep
+// the fixed palette below. The terminal theme setting only picks the appearance.
 
 /** The theme colors a terminal surface takes. */
 const SURFACE_TOKENS = [
@@ -39,8 +39,38 @@ export interface TerminalSurfaceColors {
   border: string;
   destructive: string;
   selection: string;
-  /** Selected text, as the app's own selection draws it over `selection`. */
-  selectionForeground: string;
+  /**
+   * Selected text, as the app's own selection draws it over `selection`. The fixed palette
+   * leaves it unset: xterm keeps each cell's own color, and DOM blocks use `foreground`.
+   */
+  selectionForeground?: string;
+}
+
+/** The fixed terminal colors in each appearance; the backgrounds match the default `--card`. */
+const FIXED_TERMINAL_COLORS = {
+  light: {
+    background: "#ffffff",
+    foreground: "#18181b",
+    muted: "#f4f4f5",
+    mutedForeground: "#71717a",
+    border: "#e4e4e7",
+    destructive: "#c8324c",
+    selection: "#0891b233",
+  },
+  dark: {
+    background: "#0a0a0a",
+    foreground: "#e4e4e7",
+    muted: "#27272a",
+    mutedForeground: "#a1a1aa",
+    border: "#27272a",
+    destructive: "#e65b77",
+    selection: "#22d3ee33",
+  },
+} as const satisfies Record<"light" | "dark", TerminalSurfaceColors>;
+
+/** The fixed terminal colors, whatever theme is on screen, as with `terminal_theme_colors` off. */
+export function fixedTerminalSurfaceColors(isDark: boolean): TerminalSurfaceColors {
+  return isDark ? FIXED_TERMINAL_COLORS.dark : FIXED_TERMINAL_COLORS.light;
 }
 
 /** The palette on screen: the theme root's `data-theme`, which previews set too. */
@@ -89,6 +119,9 @@ export interface TerminalSurfacePalette {
   light: TerminalSurfaceColors;
   dark: TerminalSurfaceColors;
 }
+
+/** The fixed colors in both appearances, as one object that never changes. */
+export const FIXED_TERMINAL_SURFACE_PALETTE: TerminalSurfacePalette = FIXED_TERMINAL_COLORS;
 
 let cachedPalette: { key: string; palette: TerminalSurfacePalette } | null = null;
 /** Every subscriber, notified by one shared observer of the theme roots. */
@@ -173,6 +206,6 @@ export function terminalSurfaceStyle(
     "--destructive": colors.destructive,
     // The selection follows the terminal's appearance, which may not be the app's.
     "--selection-background": colors.selection,
-    "--selection-foreground": colors.selectionForeground,
+    "--selection-foreground": colors.selectionForeground ?? colors.foreground,
   } as CSSProperties;
 }
