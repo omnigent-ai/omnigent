@@ -164,6 +164,7 @@ try:
 
     import uvicorn
 
+    from omnigent.process_logging import _server_uvicorn_log_config
     from omnigent.runtime import init as init_runtime
     from omnigent.runtime import telemetry
     from omnigent.runtime.agent_cache import AgentCache
@@ -360,6 +361,7 @@ try:
             app,
             host="0.0.0.0",
             port=PORT,
+            log_config=_server_uvicorn_log_config(),
             # Tunnel frame cap + keepalive: without them uvicorn's 20 s default closes
             # a busy-but-healthy runner or host tunnel with 1011 after a client-path
             # stall, while both clients tolerate 90 s.

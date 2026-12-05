@@ -17,6 +17,9 @@ succeed.
 from __future__ import annotations
 
 import importlib
+import logging
+import logging.config
+import runpy
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -186,6 +189,58 @@ def _stub_downstream_boot(monkeypatch: pytest.MonkeyPatch) -> None:
         module_path, cls_name = dotted.rsplit(".", 1)
         mod = importlib.import_module(module_path)
         monkeypatch.setattr(mod, cls_name, MagicMock(return_value=MagicMock()))
+
+
+def test_managed_server_access_logs_include_request_context(
+    monkeypatch: pytest.MonkeyPatch, boot_exit_codes: list[int]
+) -> None:
+    from omnigent.server.performance_metrics import (
+        set_request_duration_for_access_log,
+        set_request_id_for_access_log,
+        set_request_session_id_for_access_log,
+        set_request_user_agent_for_access_log,
+    )
+
+    _patch_migrations(monkeypatch, lambda _attempt: None)
+    _stub_downstream_boot(monkeypatch)
+    config = MagicMock()
+    serve = MagicMock()
+    monkeypatch.setattr("uvicorn.Config", config)
+    monkeypatch.setattr("omnigent.server.graceful_shutdown.serve", serve)
+    monkeypatch.setattr("omnigent.process_logging.terminal_supports_color", lambda: False)
+
+    runpy.run_module(_APP_MODULE, run_name="__main__")
+
+    assert boot_exit_codes == []
+    config.assert_called_once()
+    serve.assert_called_once_with(config.return_value)
+    log_config = config.call_args.kwargs["log_config"]
+    assert log_config["handlers"]["access"]["formatter"] == "access"
+    formatter = logging.config.DictConfigurator(log_config).configure_formatter(
+        log_config["formatters"]["access"]
+    )
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", "/v1/sessions/conv_test", "1.1", 200),
+        None,
+    )
+    set_request_duration_for_access_log(0.12345)
+    set_request_id_for_access_log("request-test")
+    set_request_user_agent_for_access_log("test-client/1.0")
+    set_request_session_id_for_access_log("conv_test")
+    try:
+        assert formatter.format(record).endswith(
+            '200 OK 123.5ms rid=request-test ua="test-client/1.0" sid=conv_test'
+        )
+    finally:
+        set_request_duration_for_access_log(None)
+        set_request_id_for_access_log(None)
+        set_request_user_agent_for_access_log(None)
+        set_request_session_id_for_access_log(None)
 
 
 def _transient_resume_error() -> OperationalError:
