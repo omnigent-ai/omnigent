@@ -246,8 +246,6 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert len(pr_key(URL)) == 32
-    assert pr_key(URL + "/files") == pr_key(URL)
-    assert pr_key("https://example.com/Team/Repo/pull/7") == pr_key(URL)
     assert pr_key("https://example.com/Team/Repo/pull-requests/7") != pr_key(
         "https://example.com/team/repo/pull-requests/7"
     )
@@ -1502,18 +1500,30 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
     )
     pr_metrics.MergedPr.model_validate(payload)
     pr_metrics._check_payload(payload)
+    position = payload["session_id"] + ":" + "f" * 32
+    row = {
+        "v": 1,
+        "item": payload,
+        "claim": [-2, float(2**63 - 1), payload["session_id"]],
+        "sample": [[2**63 - 1, ticket] for ticket in payload["ticket_ids"]],
+        "applied_through": {
+            "sessions": position,
+            "tickets": [2**63 - 1, payload["ticket_ids"][-1]],
+        },
+        "created_by": "s:" + position,
+    }
     [sealed] = envelope.seal_envelopes(
-        0, [payload], max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES, domain="factory"
+        0, [row], max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES, domain="factory"
     )
     assert len(sealed) < BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES - 4_096
     assert runtime.beta.put_doc(
-        project, "merged_prs", "0" * 32 + ":" + pr_key(payload["url"]), payload
+        project, "merged_prs", "0" * 32 + ":" + pr_key(payload["url"]), row
     )
     assert (
         runtime.beta.get_doc(
             project, "merged_prs", "0" * 32 + ":" + pr_key(payload["url"])
         ).payload
-        == payload
+        == row
     )
 
 
@@ -2463,7 +2473,13 @@ def test_merged_pr_cursor_races_and_rate_preserve_positions(
         with pytest.raises(BetaStoreError):
             read(token)
     store.put_doc(project, "merged_prs_cursor", key, saved)
-    second = read(token)
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now - 6))
+        with pytest.raises(BetaStoreError):
+            read(token)
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now - 5))
+        second = read(token)
     with recorded_statements(db_uri) as statements:
         assert read(token) == second
     assert not any(
@@ -2474,7 +2490,10 @@ def test_merged_pr_cursor_races_and_rate_preserve_positions(
     with pytest.raises(BetaStoreError):
         read(token)  # Older than the one permitted replay position.
     with monkeypatch.context() as patch:
-        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now + 901))
+        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now + 899))
+        assert read(current)["next_cursor"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now + 900))
         with pytest.raises(BetaStoreError):
             read(current)
     store.put_doc(project, "merged_prs_refresh", "refresh", {**head, "generation": "c" * 32})

@@ -180,7 +180,8 @@ def _cursor_state(
         state.project != project
         or state.generation != generation
         or state.limit != limit
-        or not 0 <= now - state.written_at < 900
+        # Allow small clock differences without extending the idle expiry.
+        or not -5 <= now - state.written_at < 900
     ):
         raise BetaStoreError("Restart merged PR pagination from page 1")
     return state
