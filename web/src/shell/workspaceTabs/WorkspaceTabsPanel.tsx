@@ -169,6 +169,7 @@ import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
 } from "./recentPullRequestRow";
@@ -719,6 +720,13 @@ function WorkspaceTabsPanelImpl({
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
       page: page ? { url: page.url, title: page.title } : undefined,
+      pullRequest:
+        place.kind === "pull"
+          ? {
+              number: pullRequestFacts.details.get(place.url)?.number,
+              title: knownPullRequestTitle(place.url, pullRequestFacts),
+            }
+          : undefined,
       // An attached shell shows its terminal, so its icon follows that, not the list.
       connecting:
         binding?.kind === "terminal" &&

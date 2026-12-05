@@ -2160,6 +2160,30 @@ describe("closing a group of tabs", () => {
   });
 });
 
+describe("a pull request tab's label", () => {
+  it("is the PR's title once its details are read, and its number until then", async () => {
+    const conversationId = "s-pull-title";
+    const url = "https://github.example.com/acme/repo/pull/12";
+    knownPullRequests.facts = { linked: [], details: new Map() };
+    const { rerender } = renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+
+    knownPullRequests.facts = {
+      linked: [],
+      details: new Map([
+        [url, { url, number: 12, title: "Show who wrote each comment" } as PullRequest],
+      ]),
+    };
+    rerender([{ conversationId }]);
+    const tab = await screen.findByRole("tab", { name: /^Show who wrote each comment/ });
+    expect(tab).not.toHaveTextContent("#12");
+  });
+});
+
 describe("a browser tab's label", () => {
   afterEach(() => {
     delete (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop;
