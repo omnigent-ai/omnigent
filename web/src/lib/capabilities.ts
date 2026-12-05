@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { sanitizeServerName } from "./serverNames";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -218,6 +219,12 @@ export interface ServerInfo {
    * live server always reports it.
    */
   server_version: string | null;
+  /**
+   * Operator-chosen display name for this deployment (``branding.server_name``
+   * or ``OMNIGENT_SERVER_NAME``). Display-only — never falls back to
+   * ``branding.app_name``. ``null`` when unset or on older servers.
+   */
+  server_name?: string | null;
   /**
    * True when the server has a routing client configured — a server ``llm:``
    * block, or a ``routing.provider=external`` block.
@@ -627,6 +634,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
   server_version: null,
+  server_name: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
   features: {},
@@ -829,6 +837,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           public_sharing_enabled: data.public_sharing_enabled !== false,
           public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
           server_version: typeof data.server_version === "string" ? data.server_version : null,
+          server_name: sanitizeServerName(data.server_name),
           smart_routing_enabled: smartRoutingEnabled,
           smart_routing_sources: parseSmartRoutingSources(
             data.smart_routing_sources,
