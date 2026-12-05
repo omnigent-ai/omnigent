@@ -366,12 +366,26 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(bridge.browserSetActive).toHaveBeenCalledTimes(1);
     });
 
-    it("takes a lone pane's page off", async () => {
+    it("leaves no page on screen when both stay mounted and go inactive together, the pane's first", async () => {
       const bridge = withPages();
-      const { rerender } = render(pages(true, false));
+      const paneFirst = (pane: boolean, sidebar: boolean) => (
+        <>
+          <BrowserPane conversationId="conv_pane" active={pane} />
+          <BrowserPane conversationId="conv_sidebar" active={sidebar} />
+        </>
+      );
+      // The sidebar's page shows, then the pane's replaces it.
+      const { rerender } = render(paneFirst(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(paneFirst(true, true));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
-      rerender(pages(false, false));
+      bridge.browserSetActive.mockClear();
+
+      // The pane's page, showing, leaves first; the sidebar's leaves in the same change, so it
+      // never shows again on the way out.
+      rerender(paneFirst(false, false));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+      expect(bridge.browserSetActive).toHaveBeenCalledTimes(1);
     });
   });
 

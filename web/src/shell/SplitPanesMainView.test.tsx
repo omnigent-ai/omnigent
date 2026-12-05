@@ -12,7 +12,13 @@ import { resetPanePaletteOwnerForTests } from "@/hooks/useTerminalPaneHotkeys";
 import { TERMINAL_SURFACE_ATTRIBUTE } from "@/lib/paneSurfaces";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
-import { resetAppPanes, setAppPaneTabActions, setAppPaneTitle } from "./appPanes";
+import {
+  resetAppPanes,
+  setAppPaneTabActions,
+  setAppPaneTitle,
+  useAppPaneHosts,
+  useHiddenAppPanes,
+} from "./appPanes";
 import { ChatPaneBody } from "./ChatPaneBody";
 import { ChatPaneStrip } from "./ChatPaneStrip";
 import { useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -20,6 +26,8 @@ import { isPaneShellEnded, resetEndedPaneShellsForTests } from "./paneShellExit"
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "./paneSplitStore";
 import { SidebarTerminalPanes } from "./SidebarTerminalPanes";
 import { SplitPanesMainView, type SplitPanesMainViewProps } from "./SplitPanesMainView";
+import { unzoomPane, zoomFocusedPane } from "./terminalPaneZoom";
+import { mainSplitTarget } from "./terminalSplitTarget";
 import type { TerminalPaneSurfaceProps } from "./TerminalPaneSurface";
 import {
   pendingTerminalFocus,
@@ -519,6 +527,48 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${AGENT_ID}`);
     expect(document.querySelector('[data-app-pane-host="files"]')).not.toBeNull();
     expect(document.querySelector('[data-pane-strip="app:files"]')?.textContent).toContain("Files");
+  });
+
+  it("takes a workspace tab's pane off screen behind a maximized pane and with the view, and back", async () => {
+    const conversationId = nextConversation();
+    setAppPaneTabActions(conversationId, { close: vi.fn(), moveToSidebar: vi.fn() });
+    updatePaneSplit(conversationId, () => ({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT, "app:files"] },
+      focusedKey: AGENT,
+    }));
+    let hosts: ReadonlyMap<string, HTMLElement> = new Map();
+    let hidden: ReadonlyMap<string, true> = new Map();
+    function Panes() {
+      hosts = useAppPaneHosts(conversationId);
+      hidden = useHiddenAppPanes(conversationId);
+      return null;
+    }
+    const view = (visible: boolean) => (
+      <>
+        <Panes />
+        <View conversationId={conversationId} visible={visible} />
+      </>
+    );
+    const { rerender } = render(view(true));
+    await screen.findByTestId(`terminal-${AGENT_ID}`);
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
+
+    // Behind the agent's maximized pane, the pane stays, marked hidden, so its tab goes inactive.
+    act(() => void zoomFocusedPane(mainSplitTarget(conversationId)));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(true);
+    act(() => unzoomPane(mainSplitTarget(conversationId)));
+    expect(hidden.has("files")).toBe(false);
+
+    // A hidden view, as while the window shows another session, shows no split: the pane goes,
+    // and its tab with it, until the view shows again.
+    rerender(view(false));
+    expect(hosts.has("files")).toBe(false);
+    expect(document.querySelector('[data-app-pane-host="files"]')).toBeNull();
+    rerender(view(true));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
   });
 
   it("renders the web chat as the agent's pane while the session shows Chat beside a split", async () => {
