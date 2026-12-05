@@ -9,6 +9,16 @@ import uuid
 from omnigent.process_logging import redact_log_text
 
 FailureContext = dict[str, str | int | float | bool]
+
+_TERMINAL_FAILURE_FIELDS = frozenset(
+    {
+        "terminal_failure_context_version",
+        "terminal_failure_provenance",
+        "terminal_failure_raw_exit_status",
+        "terminal_failure_instance_id",
+        "terminal_failure_launch_id",
+    }
+)
 _PROVIDER_ERROR_TEXT_LIMIT = 16384
 
 _TEXT_FIELDS = frozenset(
@@ -125,18 +135,43 @@ def normalize_failure_context(value: object) -> FailureContext:
             and math.isfinite(raw)
         ):
             result[key] = raw
+    if (
+        type(value.get("terminal_failure_context_version")) is int
+        and value["terminal_failure_context_version"] == 1
+        and value.get("terminal_failure_provenance") == "required_terminal_exit_event"
+    ):
+        result["terminal_failure_context_version"] = 1
+        result["terminal_failure_provenance"] = "required_terminal_exit_event"
+        raw_status = value.get("terminal_failure_raw_exit_status")
+        if type(raw_status) is int and -(2**31) <= raw_status < 2**31:
+            result["terminal_failure_raw_exit_status"] = raw_status
+        for key in ("terminal_failure_instance_id", "terminal_failure_launch_id"):
+            identity = value.get(key)
+            if (
+                isinstance(identity, str)
+                and len(identity) == 32
+                and all(character in "0123456789abcdef" for character in identity)
+            ):
+                result[key] = identity
     return result
+
+
+def terminal_failure_context(value: object) -> FailureContext:
+    """Read only validated terminal observations, never canonical attribution."""
+    context = normalize_failure_context(value)
+    return {key: field for key, field in context.items() if key in _TERMINAL_FAILURE_FIELDS}
 
 
 def failure_log_attributes(value: object) -> dict[str, str]:
     """Flatten evidence for the log sink and make unavailable source fields explicit."""
     result = normalize_failure_context(value)
+    terminal = {key: result.pop(key) for key in _TERMINAL_FAILURE_FIELDS if key in result}
     if result:
         result["failure_context_version"] = 1
         result["failure_context_missing_fields"] = ",".join(
             field for field in _AVAILABILITY_FIELDS if field not in result
         )
-    return {key: str(field_value) for key, field_value in result.items()}
+    return {key: str(field_value) for key, field_value in {**result, **terminal}.items()}
 
 
 def provider_error_fields(error: object) -> FailureContext:
