@@ -316,8 +316,8 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A file header copies its path, marks the file viewed across reloads, and its
-    collapsed context opens in place."""
+    """A file header copies its path, marks the file viewed across reloads, as the toolbar's
+    ring counts, and its collapsed context opens in place."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
@@ -328,10 +328,17 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(page.get_by_text("Copied path")).to_be_visible()
     assert page.evaluate("navigator.clipboard.readText()").endswith("src/mod1.py")
 
+    # The toolbar's ring counts the files marked viewed out of the review's.
+    viewed_count = review.get_by_role("progressbar", name=re.compile(r"files? viewed$"))
+    expect(viewed_count).to_have_accessible_name(f"0 of {len(_MODULES)} files viewed")
     viewed = review.get_by_role("button", name="Viewed src/mod1.py")
     viewed.click()
     expect(viewed).to_have_attribute("aria-pressed", "true")
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
+    expect(review.get_by_test_id("diff-review-viewed-progress")).to_have_text(
+        f"1 / {len(_MODULES)} viewed"
+    )
     # The mark is remembered for this session's changes.
     page.reload()
     open_right_rail(page)
@@ -339,6 +346,7 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
         "aria-pressed", "true", timeout=30_000
     )
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
 
     # Collapsed context opens in place.
     expect(review.get_by_text("old 0 0", exact=True)).to_have_count(0)

@@ -24,6 +24,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { type DiffReviewBase, DiffReviewBaseMenu } from "./DiffReviewBaseMenu";
 import type { DiffReviewCommand, DiffReviewCommandId } from "./diffReviewCommands";
 import { DiffReviewOptions } from "./DiffReviewOptions";
+import { DiffReviewViewedProgress } from "./DiffReviewViewedProgress";
 import { LanguageBreakdown } from "./LanguageBreakdown";
 import {
   hasActiveFilters,
@@ -34,6 +35,7 @@ import {
   type LineBreakdown,
 } from "./diffReviewModel";
 import { GENERATED_FILES_NOTICE } from "./fileClassification";
+import type { ViewedProgress } from "./viewedFiles";
 
 /** Commands with their own toolbar button, in order after the filter menu. */
 const VIEW_BUTTONS: readonly DiffReviewCommandId[] = [
@@ -77,6 +79,8 @@ export interface DiffReviewToolbarProps {
   comparison?: ReactNode;
   /** Commands that keep no toolbar button here; ⌘K still offers them. */
   omit?: readonly DiffReviewCommandId[];
+  /** How many files are viewed, for a review whose files can be marked; absent shows none. */
+  viewed?: ViewedProgress;
 }
 
 export function DiffReviewToolbar({
@@ -100,6 +104,7 @@ export function DiffReviewToolbar({
   treePopover = false,
   comparison,
   omit,
+  viewed,
 }: DiffReviewToolbarProps) {
   const byId = new Map(
     commands
@@ -150,6 +155,7 @@ export function DiffReviewToolbar({
         />
       )}
       <span className="ml-auto flex items-center pr-1">{status}</span>
+      {viewed && <DiffReviewViewedProgress progress={viewed} />}
       {filter && (
         <DropdownMenu open={filtersOpen} onOpenChange={setFiltersOpen}>
           <Tooltip>

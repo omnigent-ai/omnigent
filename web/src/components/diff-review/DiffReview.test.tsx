@@ -1611,20 +1611,31 @@ describe("file headers", () => {
   });
 
   it("folds a viewed file and remembers it for the review, until it's cleared", () => {
+    const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
+    const viewedText = () => screen.getByTestId("diff-review-viewed-progress");
     const first = render(<DiffReview {...review()} />);
     expect(itemFor(SECOND).collapsed).toBe(false);
+    expect(ring()).toHaveAccessibleName("0 of 2 files viewed");
+    expect(viewedText()).toHaveTextContent("0 / 2 viewed");
     clickViewed(SECOND);
     expect(itemFor(SECOND).collapsed).toBe(true);
     expect(viewedToggle(SECOND)).toHaveAttribute("aria-pressed", "true");
+    expect(ring()).toHaveAccessibleName("1 of 2 files viewed");
+    expect(ring()).toHaveAttribute("aria-valuenow", "1");
+    expect(viewedText()).toHaveTextContent("1 / 2 viewed");
 
     // Opening the review again keeps the mark.
     first.unmount();
     const second = render(<DiffReview {...review()} />);
     expect(itemFor(SECOND).collapsed).toBe(true);
     expect(itemFor(FIRST).collapsed).toBe(false);
+    expect(ring()).toHaveAccessibleName("1 of 2 files viewed");
     clickViewed(SECOND);
     expect(itemFor(SECOND).collapsed).toBe(false);
     expect(viewedToggle(SECOND)).toHaveAttribute("aria-pressed", "false");
+    // Clearing the mark counts it down again.
+    expect(ring()).toHaveAccessibleName("0 of 2 files viewed");
+    expect(ring()).toHaveAttribute("aria-valuenow", "0");
     second.unmount();
     render(<DiffReview {...review({ reviewScope: "another-review" })} />);
     expect(itemFor(SECOND).collapsed).toBe(false);
@@ -1718,6 +1729,7 @@ describe("file headers", () => {
     const kept = window.localStorage.getItem("omnigent.diffReview.viewedFiles");
     render(<DiffReview {...review({ commandHeading: "Changes", viewedMarks: false })} />);
     expect(header(SECOND).queryByRole("button", { name: `Viewed ${SECOND}` })).toBeNull();
+    expect(screen.queryByTestId("diff-review-viewed-progress")).toBeNull();
     // A mark made in the review's scope elsewhere doesn't fold the file here.
     expect(itemFor(SECOND).collapsed).toBe(false);
     for (const id of ["toggle-viewed", "mark-all-viewed", "mark-all-not-viewed"]) {
@@ -1742,18 +1754,21 @@ describe("file headers", () => {
   it("marks every file viewed from ⌘K, and clears every mark", () => {
     render(<DiffReview {...review({ commandHeading: "Changes" })} />);
     expect(paletteCommand("mark-all-not-viewed")).toBeUndefined();
+    const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
     const markAll = paletteCommand("mark-all-viewed")!;
     expect(markAll.label).toBe("Mark all files as viewed");
     act(() => markAll.run());
     expect(itemFor(FIRST).collapsed).toBe(true);
     expect(itemFor(SECOND).collapsed).toBe(true);
     expect(paletteCommand("mark-all-viewed")).toBeUndefined();
+    expect(ring()).toHaveAccessibleName("2 of 2 files viewed");
 
     const clearAll = paletteCommand("mark-all-not-viewed")!;
     expect(clearAll.label).toBe("Mark all files as not viewed");
     act(() => clearAll.run());
     expect(itemFor(FIRST).collapsed).toBe(false);
     expect(viewedToggle(SECOND)).toHaveAttribute("aria-pressed", "false");
+    expect(ring()).toHaveAccessibleName("0 of 2 files viewed");
   });
 
   it("waits for loading files before marking every file viewed", () => {
@@ -2242,6 +2257,45 @@ describe("the toolbar's changes by language", () => {
     expect(screen.queryByRole("dialog", { name: "Changes by language" })).toBeNull();
     expect(document.activeElement).not.toBe(lineCounts());
   });
+
+  it.each([
+    ["Skip test files", "skip-tests"],
+    ["a chosen language", "language"],
+  ] as const)(
+    "keeps the viewed ring's count and total while %s hides a viewed file",
+    async (_name, narrowing) => {
+      const user = userEvent.setup();
+      // Only the test file's changes are loaded, so it's the one file ⌘K can mark viewed.
+      const pythonReady: DiffReviewContent = {
+        status: "ready",
+        fileDiff: computeFileDiff({
+          path: PY_TEST,
+          before: "a\n",
+          after: "b\n",
+          ignoreWhitespace: false,
+          revision: "1",
+        }),
+      };
+      render(<DiffReview {...review({ contents: new Map([[PY_TEST, pythonReady]]) })} />);
+      const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
+      expect(ring()).toHaveAccessibleName("0 of 3 files viewed");
+      const markAll = Object.values(usePaletteCommandsStore.getState().groups)
+        .flatMap((group) => group.commands)
+        .find((command) => command.id === "mark-all-viewed")!;
+      act(() => markAll.run());
+      expect(ring()).toHaveAccessibleName("1 of 3 files viewed");
+
+      if (narrowing === "skip-tests") {
+        await user.click(screen.getByRole("button", { name: "Skip test files" }));
+      } else {
+        await user.click(lineCounts());
+        await user.click(row("TypeScript"));
+      }
+      expect(listed()).toEqual([TS_A, TS_B]);
+      expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("2 files");
+      expect(ring()).toHaveAccessibleName("1 of 3 files viewed");
+    },
+  );
 
   it("can't open while the filters leave no file listed", async () => {
     const user = userEvent.setup();

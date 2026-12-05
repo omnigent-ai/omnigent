@@ -432,7 +432,8 @@ def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
 def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
-    """After a push, Changes shows the previous push's files marked Outdated, then the new ones."""
+    """Changes' ring counts the files marked viewed; after a push, Changes shows the previous
+    push's files marked Outdated, then the new ones."""
     session = pull_request_session
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
@@ -444,6 +445,18 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     # Only a push whose patch has loaded is kept, and the file list can land before the patch.
     drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
     expect(drawn_line.first).to_be_visible(timeout=60_000)
+
+    # The toolbar's ring counts the PR's files marked viewed, and counts down once cleared.
+    viewed_count = sidebar.get_by_role("progressbar", name=re.compile(r"files? viewed$"))
+    progress = sidebar.get_by_test_id("diff-review-viewed-progress")
+    expect(viewed_count).to_have_accessible_name("0 of 1 file viewed")
+    viewed = sidebar.get_by_role("button", name="Viewed parser/split.py")
+    viewed.click()
+    expect(viewed_count).to_have_accessible_name("1 of 1 file viewed")
+    expect(progress).to_have_text("1 / 1 viewed")
+    viewed.click()
+    expect(viewed_count).to_have_accessible_name("0 of 1 file viewed")
+    expect(drawn_line.first).to_be_visible()
 
     # The new push's files and patch wait in the browser until the test lets them through.
     parked: list[Route] = []
