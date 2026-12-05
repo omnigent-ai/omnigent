@@ -437,9 +437,16 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
     expect(row).to_be_visible(timeout=60_000)
+    # Full screen gives the header room for its tabs, so Changes isn't folded into a picker,
+    # or moving as the header fits, when it's clicked.
+    full_screen = sidebar.get_by_role("button", name=re.compile(r"full screen$", re.IGNORECASE))
+    full_screen.click()
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
     # The title opens the PR; a click elsewhere on the row only selects it.
     row.get_by_text(_TITLE, exact=True).click()
-    sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+    changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    changes.click()
+    expect(changes).to_have_attribute("aria-selected", "true")
     expect(sidebar.get_by_text("parser/split.py").first).to_be_visible(timeout=60_000)
     # Only a push whose patch has loaded is kept, and the file list can land before the patch.
     drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
