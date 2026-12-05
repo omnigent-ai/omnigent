@@ -107,6 +107,49 @@ function useRepositoryChangesHeld(prUrl: string): boolean {
   );
 }
 
+/** The part of either page's preference mutation an account switch uses. */
+interface AccountPreferenceMutation {
+  isPending: boolean;
+  mutate: (
+    body: { account: string; pr_url?: string },
+    options: { onSettled: (data: unknown, error: unknown) => void },
+  ) => void;
+}
+
+/**
+ * Switching the account the host saves for `prUrl`'s repository, as the header and both recovery
+ * screens do. It waits while a write to the repository is unresolved, and checks again at the
+ * choice. Settled, every other session on that host reading the repository forgets its account.
+ */
+export function useRepositoryAccountSwitch(
+  session: string,
+  prUrl: string | undefined,
+  setPreference: AccountPreferenceMutation,
+): { held: boolean; busy: boolean; choose: (account: string) => void } {
+  const queryClient = useQueryClient();
+  const stateHeld = useRepositoryChangesHeld(prUrl ?? "");
+  // Read again each render, as the menu opens, and at the choice: other stores hold writes too.
+  const held = prUrl !== undefined && (stateHeld || repositoryWritesUnresolved(queryClient, prUrl));
+  const choose = (account: string) => {
+    if (prUrl !== undefined && repositoryWritesUnresolved(queryClient, prUrl)) return;
+    setPreference.mutate(
+      { account, pr_url: prUrl },
+      {
+        // A failed reply may still have saved it, so this session's own account is forgotten too.
+        onSettled: (_info, error) => {
+          if (prUrl === undefined) return;
+          forgetRepositoryAccounts(queryClient, {
+            session,
+            prUrl,
+            keep: error ? undefined : { session, prUrl },
+          });
+        },
+      },
+    );
+  };
+  return { held, busy: setPreference.isPending || held, choose };
+}
+
 export const ACCOUNT_TRIGGER_CLASS =
   "flex h-6 max-w-full min-w-0 items-center gap-1 rounded-md px-1.5 text-ui whitespace-nowrap";
 
@@ -146,12 +189,9 @@ export function PullRequestAccountTrigger({
   fit: "full" | "short" | "icon";
 }) {
   const { changeSession, prUrl, repository, info } = account;
-  const queryClient = useQueryClient();
   const setPreference = useSetPullRequestPreference(changeSession);
   const served = usePullRequestMethodServed(changeSession, "setPullRequestAccount");
-  const stateHeld = useRepositoryChangesHeld(prUrl);
-  // Read again each render, as the menu opens, and at the choice: other stores hold writes too.
-  const held = stateHeld || repositoryWritesUnresolved(queryClient, prUrl);
+  const { held, busy, choose } = useRepositoryAccountSwitch(changeSession, prUrl, setPreference);
   const login = shownLogin(info.auth.selected_account);
   // A chosen account the host can't sign in as is named, but never as the account in use.
   const signedOut = shownLogin(info.auth.unavailable_account);
@@ -169,23 +209,6 @@ export function PullRequestAccountTrigger({
       </span>
     );
   }
-  const busy = setPreference.isPending || held;
-  const choose = (chosen: string) => {
-    if (repositoryWritesUnresolved(queryClient, prUrl)) return;
-    setPreference.mutate(
-      { account: chosen, pr_url: prUrl },
-      {
-        // The switch applies to the repository on this host: every other session there reads again.
-        // A failed reply may still have saved it, so this session's own account is forgotten too.
-        onSettled: (_info, error) =>
-          forgetRepositoryAccounts(queryClient, {
-            session: changeSession,
-            prUrl,
-            keep: error ? undefined : { session: changeSession, prUrl },
-          }),
-      },
-    );
-  };
   return (
     <DropdownMenu>
       <DropdownMenuTrigger

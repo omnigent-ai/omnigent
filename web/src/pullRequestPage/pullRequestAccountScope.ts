@@ -39,6 +39,14 @@ function repositoryKeyOfInfo(info: PullRequestInfo): string | null {
     : null;
 }
 
+/** Both pages' PR info reads, keyed `[family, session, …]`: the new page's and the classic panel's. */
+const INFO_FAMILIES = ["pr-page-github-info", "github-info"] as const;
+
+function infoQueries(queryClient: QueryClient) {
+  const cache = queryClient.getQueryCache();
+  return INFO_FAMILIES.flatMap((family) => cache.findAll({ queryKey: [family] }));
+}
+
 /** The session a cached PR info read belongs to, from its key: `[family, session, …]`. */
 function sessionOfInfoKey(queryKey: readonly unknown[]): string | null {
   const session = queryKey[1];
@@ -77,7 +85,7 @@ export function forgetRepositoryAccounts(
       sameHost(other)
     );
   };
-  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["pr-page-github-info"] })) {
+  for (const query of infoQueries(queryClient)) {
     const info = query.state.data as PullRequestInfo | undefined;
     if (!affected(query.queryKey, info)) continue;
     queryClient.setQueryData<PullRequestInfo>(query.queryKey, (cached) =>
@@ -118,7 +126,7 @@ export function repositoryWritesUnresolved(queryClient: QueryClient, prUrl: stri
   const repository = repositoryKeyOfUrl(prUrl);
   if (repository === null) return false;
   const urls = new Set([prUrl]);
-  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["pr-page-github-info"] })) {
+  for (const query of infoQueries(queryClient)) {
     const keyed = query.queryKey[2];
     const info = query.state.data as PullRequestInfo | undefined;
     for (const url of [keyed, info?.selected_pr_url, info?.pr?.url]) {

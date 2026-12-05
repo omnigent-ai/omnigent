@@ -517,6 +517,7 @@ def test_title_timeout_at_request_deadline_retries_after_short_backoff(
     assert timeouts == [1.5, 1.5]
 
 
+@pytest.mark.parametrize("failing", ["pr view", "account token"])
 @pytest.mark.parametrize(
     ("returncode", "error", "command_seconds"),
     [(1, "not found", 2.0), (None, "spawn failed", 2.0), (None, "timed out", 0.5)],
@@ -527,18 +528,36 @@ def test_non_deadline_failures_keep_normal_title_cache(
     returncode: int | None,
     error: str,
     command_seconds: float,
+    failing: str,
 ) -> None:
+    """A failed lookup is checked, and waits the normal cache, so it can't stay first in line.
+
+    With ``account token``, A's repository has a saved account whose token lookup fails, so
+    the account rule refuses before any read: signed out, or gh couldn't answer.
+    """
     clock = 10.0
     wall_clock = 1000.0
     attempted = 0
     monkeypatch.setattr(github.time, "monotonic", lambda: clock)
     monkeypatch.setattr(github.time, "time", lambda: wall_clock)
     monkeypatch.setattr(github, "_gh_timeout_seconds", lambda: command_seconds)
+    if failing == "account token":
+        monkeypatch.setattr(github, "_in_sandbox", lambda: False)
+        monkeypatch.setattr(
+            github._config,
+            "github_account_preference",
+            lambda key: "work" if key == "github.com/example/one" else None,
+        )
 
     def run(argv: list[str], **_kwargs: object) -> tuple[int | None, str, str]:
         nonlocal clock, attempted
+        if failing == "account token" and argv[1:3] == ["auth", "token"]:
+            attempted += 1
+            clock += command_seconds
+            return returncode, "", error
         if argv[-1] != github._PR_STATUS_FIELDS:
             return 0, '{"title": "Selected PR"}', ""
+        assert failing == "pr view"
         attempted += 1
         clock += command_seconds
         return returncode, "", error

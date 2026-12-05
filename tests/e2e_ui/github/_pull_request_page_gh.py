@@ -104,15 +104,13 @@ signed_in = [
     if login not in state.get("signed_out", [])
 ]
 if args[:2] == ["auth", "status"]:
-    account = {"login": config["login"], "active": True, "state": "success"}
-    # More accounts gh is signed in to on github.com, none of them active.
-    inactive = [
-        {"login": login, "active": False, "state": "success"}
-        for login in config.get("other_logins", [])
-        if login in signed_in
+    # The active account first, then the others, none of them active; only those still signed in.
+    accounts = [
+        {"login": login, "active": login == config["login"], "state": "success"}
+        for login in signed_in
     ]
     if "--json" in args:
-        answer({"hosts": {"github.com": [account, *inactive]}})
+        answer({"hosts": {"github.com": accounts}})
     finish(0, text=f"github.com\n  Logged in to github.com account {config['login']}\n")
 # A write runs as the active account, so the host reads its token first.
 if args[:2] == ["auth", "token"]:

@@ -395,7 +395,10 @@ import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
-import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
+import {
+  headerAccountFor,
+  useRepositoryAccountSwitch,
+} from "@/pullRequestPage/PullRequestAccountTrigger";
 import { shownLogin } from "@/pullRequestPage/pullRequestAccountScope";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
@@ -496,6 +499,12 @@ function GithubAccountSelector({
   recovering?: boolean;
 }) {
   const setPref = useSetPullRequestPreference(conversationId);
+  // The choice is saved for the repository on this host, so it's the header's switch.
+  const accountSwitch = useRepositoryAccountSwitch(
+    conversationId,
+    info.selected_pr_url ?? undefined,
+    setPref,
+  );
   const changeServed = usePullRequestMethodServed(conversationId, "setPullRequestAccount");
   const offered = recovering
     ? accountRecoveryOffered(info, changeServed)
@@ -509,8 +518,10 @@ function GithubAccountSelector({
     <div className="flex w-full max-w-xs flex-col items-center gap-2 pt-2">
       <Select
         value={selectedAccount}
-        onValueChange={(login) => setPref.mutate({ account: login, pr_url: info.selected_pr_url })}
-        disabled={setPref.isPending}
+        onValueChange={(login) => {
+          if (!accountSwitch.busy) accountSwitch.choose(login);
+        }}
+        disabled={accountSwitch.busy}
       >
         <SelectTrigger
           aria-label={`${gitProviderCopy(info.provider, info.auth.hint, info.provider_display).label} account`}

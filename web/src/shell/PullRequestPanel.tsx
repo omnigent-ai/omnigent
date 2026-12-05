@@ -126,6 +126,7 @@ import {
   type PullRequestInfo,
   type PullRequestTimelineEvent,
 } from "@/hooks/usePullRequests";
+import { useRepositoryAccountSwitch } from "@/pullRequestPage/PullRequestAccountTrigger";
 import { shownLogin } from "@/pullRequestPage/pullRequestAccountScope";
 import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
@@ -221,6 +222,12 @@ function GithubAccountSelector({
   recovering?: boolean;
 }) {
   const setPref = useSetPullRequestPreference(conversationId);
+  // The choice is saved for the repository on this host, so it's the header's switch.
+  const accountSwitch = useRepositoryAccountSwitch(
+    conversationId,
+    info.selected_pr_url ?? undefined,
+    setPref,
+  );
   const accounts = info.auth.accounts ?? [];
   if (!info.capabilities.account_switching || accounts.length <= (recovering ? 0 : 1)) return null;
 
@@ -230,8 +237,10 @@ function GithubAccountSelector({
     <div className="flex w-full max-w-xs flex-col items-center gap-2 pt-2">
       <Select
         value={selectedAccount}
-        onValueChange={(login) => setPref.mutate({ account: login, pr_url: info.selected_pr_url })}
-        disabled={setPref.isPending}
+        onValueChange={(login) => {
+          if (!accountSwitch.busy) accountSwitch.choose(login);
+        }}
+        disabled={accountSwitch.busy}
       >
         <SelectTrigger
           aria-label={`${gitProviderCopy(info.provider, info.auth.hint, info.provider_display).label} account`}

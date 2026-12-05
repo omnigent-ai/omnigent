@@ -23,6 +23,13 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
+import { setSessionHost } from "@/lib/sessionHost";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+import {
+  commentEditKey,
+  resetCommentEditsForTests,
+  updateCommentEdit,
+} from "@/pullRequestComments/commentEditStore";
 import type * as UseSessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type {
@@ -36,6 +43,19 @@ import type {
   PullRequestRepoLabels,
   PullRequestReviewCandidates,
 } from "@/hooks/usePullRequests";
+
+// The stubbed account preference: what it was sent, and the reply its settle reports.
+const preference = vi.hoisted(() => {
+  const recorded = {
+    sent: [] as unknown[],
+    error: null as unknown,
+    mutate: (body: unknown, options?: { onSettled?: (data: unknown, error: unknown) => void }) => {
+      recorded.sent.push(body);
+      options?.onSettled?.(undefined, recorded.error);
+    },
+  };
+  return recorded;
+});
 
 const state = vi.hoisted(() => ({
   info: null as {
@@ -164,7 +184,7 @@ vi.mock("@/hooks/usePullRequests", async (importOriginal) => {
         ? original.useUpdateSessionPr(id)
         : { mutate: state.updateSessionPr, isPending: false, isError: false },
     useSetPullRequestPreference: () => ({
-      mutate: () => {},
+      mutate: preference.mutate,
       isPending: false,
       isError: false,
       error: null,
@@ -1865,6 +1885,76 @@ describe("PullRequestPanel", () => {
     expect(emptyState).toHaveTextContent("Nothing is read or changed as another account.");
     expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
     expect(screen.queryByText(/No open PR for/)).toBeNull();
+  });
+
+  describe("choosing an account to recover", () => {
+    const PR = "https://github.com/acme/app/pull/5";
+    const OTHER_REPOSITORY_PR = "https://github.com/acme/other/pull/1";
+    const cached = (url: string) =>
+      ({ selected_pr_url: url, auth: { selected_account: "gone" } }) as unknown as PullRequestInfo;
+
+    beforeEach(() => {
+      preference.sent = [];
+      preference.error = null;
+      setSessionHost("conv_1", "host_1");
+      setSessionHost("conv_2", "host_1");
+      setSessionHost("conv_other", "host_2");
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = true;
+      info.repo = { name_with_owner: "acme/app" };
+      info.selected_pr_url = PR;
+      info.selected_account = "gone";
+      info.selected_account_signed_in = false;
+      info.accounts = [{ login: "work", active: true, state: "success", host: "github.com" }];
+    });
+
+    afterEach(() => {
+      for (const session of ["conv_1", "conv_2", "conv_other"]) setSessionHost(session, null);
+      resetCommentEditsForTests();
+    });
+
+    it.each([
+      ["saved", null],
+      ["lost, so it may have been saved", new Error("The reply was lost")],
+    ])(
+      "makes another session on the host read the repository's account again when the reply is %s",
+      async (_reply, error) => {
+        preference.error = error;
+        const { client } = renderPanel();
+        for (const [session, url] of [
+          ["conv_2", PR],
+          ["conv_other", PR],
+          ["conv_2", OTHER_REPOSITORY_PR],
+        ]) {
+          client.setQueryData(["github-info", session, url], cached(url));
+        }
+        const shown = (session: string, url: string) =>
+          client.getQueryData<PullRequestInfo>(["github-info", session, url])?.auth
+            ?.selected_account;
+        await userEvent.click(screen.getByRole("combobox", { name: "GitHub account" }));
+        await userEvent.click(await screen.findByRole("option", { name: /work/ }));
+
+        expect(preference.sent).toEqual([{ account: "work", pr_url: PR }]);
+        expect(shown("conv_2", PR)).toBeNull();
+        expect(client.getQueryState(["github-info", "conv_2", PR])?.isInvalidated).toBe(true);
+        // Another host saves its own account; another repository keeps its own too.
+        expect(shown("conv_other", PR)).toBe("gone");
+        expect(shown("conv_2", OTHER_REPOSITORY_PR)).toBe("gone");
+      },
+    );
+
+    it("waits while a change to the repository is unconfirmed", () => {
+      act(() => {
+        updateCommentEdit(commentEditKey(draftOwner(), PR, "comment_1"), (entry) => ({
+          ...entry,
+          pending: { change: {} as never, requestId: "request_1" },
+        }));
+      });
+      renderPanel();
+      expect(screen.getByRole("combobox", { name: "GitHub account" })).toBeDisabled();
+      expect(preference.sent).toEqual([]);
+    });
   });
 
   it.each([1, 2])("offers the stored PR in the empty state with %i GitHub accounts", (count) => {

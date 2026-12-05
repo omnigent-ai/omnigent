@@ -646,6 +646,8 @@ def test_an_ssh_alias_workspace_reads_and_chooses_as_its_saved_account(
 def test_an_ssh_alias_to_a_host_not_set_up_for_github_never_falls_back_to_github_com(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Reads and choices refuse, and the report says why instead of offering accounts, since
+    no host could be checked for them."""
     calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="git.example.net")
 
     with pytest.raises(UnresolvedWorkspaceHostError, match="Couldn't tell which GitHub host"):
@@ -653,29 +655,6 @@ def test_an_ssh_alias_to_a_host_not_set_up_for_github_never_falls_back_to_github
     with pytest.raises(PullRequestError, match="which GitHub host"):
         pr_resource.set_pr_preference(str(repo), account="personal")
     assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
-
-
-@pytest.mark.parametrize(
-    "ssh_answer",
-    [(255, "", "Bad configuration option"), (None, "", ""), (0, "user git\nport 22\n", "")],
-    ids=["fails", "times-out", "names-no-hostname"],
-)
-def test_an_ssh_alias_ssh_can_t_resolve_refuses_reads_with_no_token_lookup(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, ssh_answer: SshAnswer
-) -> None:
-    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_answer=ssh_answer)
-
-    with pytest.raises(UnresolvedWorkspaceHostError):
-        pr_resource.pr_diff(str(repo))
-    assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
-    assert not [argv for argv, _token in calls if argv[:2] == ("auth", "token")]
-
-
-def test_an_unresolved_workspace_host_is_reported_without_a_signed_out_recovery(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """It says why instead of offering accounts, since no host could be checked for them."""
-    _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="git.example.net")
 
     report = github_resource._workspace_github_info(str(repo))
     info = pr_resource.pr_info(str(repo))
@@ -692,6 +671,22 @@ def test_an_unresolved_workspace_host_is_reported_without_a_signed_out_recovery(
         "github.com-work",
         None,
     )
+
+
+@pytest.mark.parametrize(
+    "ssh_answer",
+    [(255, "", "Bad configuration option"), (None, "", ""), (0, "user git\nport 22\n", "")],
+    ids=["fails", "times-out", "names-no-hostname"],
+)
+def test_an_ssh_alias_ssh_can_t_resolve_refuses_reads_with_no_token_lookup(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, ssh_answer: SshAnswer
+) -> None:
+    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_answer=ssh_answer)
+
+    with pytest.raises(UnresolvedWorkspaceHostError):
+        pr_resource.pr_diff(str(repo))
+    assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
+    assert not [argv for argv, _token in calls if argv[:2] == ("auth", "token")]
 
 
 @pytest.mark.parametrize(
