@@ -11,8 +11,9 @@ The runner's dispatch contract (verified in
 
 * Native harnesses inject ``/compact`` into the vendor TUI and return
   **200** on success or **5xx** on failure.
-* SDK harnesses return **204** (no-op) because their context is controlled
-  entirely by the vendor harness; the server surfaces a 400 error.
+* claude-sdk accepts ``/compact`` as a harness turn and returns **200**.
+* Other SDK harnesses return **204** (unsupported); the server surfaces a
+  400 error.
 * A failed injection (pane not attached) returns **503**.
 
 These tests pin the Omnigent side of that contract by stubbing the runner's
@@ -182,17 +183,21 @@ async def test_compact_returns_error_when_runner_noops(
     )
 
 
+@pytest.mark.parametrize("harness", ["openai-agents", "codex"])
 async def test_compact_sdk_harness_no_runner_returns_not_available(
     client: httpx.AsyncClient,
+    harness: str,
 ) -> None:
     """
     A compact request for an SDK-harness session with no runner returns a
     clear 400 "not available for this session type" error.
+
+    These runners answer ``/compact`` with 204, so waking one would not help.
     """
     agent = await create_test_agent(
         client,
-        name="sdk-no-runner-compact",
-        executor={"type": "omnigent", "config": {"harness": "openai-agents"}},
+        name=f"{harness}-no-runner-compact",
+        executor={"type": "omnigent", "config": {"harness": harness}},
         include_llm=False,
     )
     sid = await _create_session(client, agent["id"])
@@ -252,22 +257,24 @@ async def test_compact_errors_when_runner_injection_fails(
     )
 
 
-async def test_compact_native_session_no_runner_returns_reconnect_error(
+@pytest.mark.parametrize("harness", ["claude-native", "claude-sdk"])
+async def test_compact_runner_session_no_runner_returns_reconnect_error(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    harness: str,
 ) -> None:
     """
-    A native-terminal /compact with no reachable runner surfaces a clear
-    "reconnect first" 503, not a generic error.
+    A native-terminal or claude-sdk /compact with no reachable runner
+    surfaces a clear "reconnect first" 503, not a generic error.
 
-    Native sessions compact only in their vendor TUI, so when no runner is
-    bound the compact branch must try to wake the runner and, when it can't
+    Only the runner can compact these sessions, so when no runner is bound
+    the compact branch must try to wake the runner and, when it can't
     (un-host-bound session), return a RUNNER_UNAVAILABLE the user can act on.
     """
 
     async def _must_not_run(**_: Any) -> CompactionResult:
         raise AssertionError(
-            "compact_conversation_now must not run for a native session with no runner"
+            "compact_conversation_now must not run for a runner-compacted session"
         )
 
     monkeypatch.setattr(
@@ -278,8 +285,8 @@ async def test_compact_native_session_no_runner_returns_reconnect_error(
     # No runner bound (no set_runner_client) and no host_id → unwakeable.
     agent = await create_test_agent(
         client,
-        name="claude-native-compact",
-        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+        name=f"{harness}-compact",
+        executor={"type": "omnigent", "config": {"harness": harness}},
     )
     sid = await _create_session(client, agent["id"])
 
