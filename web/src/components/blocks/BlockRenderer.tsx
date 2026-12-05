@@ -33,6 +33,7 @@ import type { SessionStatus } from "@/lib/types";
 import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { A2uiSurfaceSlot } from "./A2uiSurfaceSlot";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
@@ -528,7 +529,8 @@ function partitionTurn(
       isPendingElicitation(item) ||
       isPersistentToolCard(item) ||
       isInProgressTool(item) ||
-      isSlashCommandCard(item)
+      isSlashCommandCard(item) ||
+      item.kind === "a2ui_surface"
     ) {
       built.push({ kind: "exempt", item, index: i });
       continue;
@@ -1048,6 +1050,8 @@ function renderItem(
           output={item.output}
         />
       );
+    case "a2ui_surface":
+      return <A2uiSurfaceSlot key={key} item={item.item} anchor={item.anchor} />;
     case "terminal_command":
       return (
         <TerminalCommandCard

@@ -1,4 +1,8 @@
-import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
+import type {
+  A2uiSurfaceMutationItem,
+  AssistantMessagePhase,
+  TerminalCommandSubmission,
+} from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -436,6 +440,24 @@ export interface TerminalCommandEvent {
   stderr: string | null;
   itemId: string;
   responseId: string;
+}
+
+/** A2UI surface mutation from `output_item.done` (type `a2ui_surface_mutation`). Display-only. */
+export interface A2uiSurfaceMutationEvent {
+  type: "a2ui_surface_mutation";
+  item: A2uiSurfaceMutationItem;
+  itemId: string;
+  responseId: string;
+}
+
+/** Transient `a2ui.action.accepted`: a user action on a surface was accepted. Not persisted. */
+export interface A2uiActionAcceptedEvent {
+  type: "a2ui_action_accepted";
+  instanceId: string;
+  actionId: string;
+  componentId: string;
+  revision: number;
+  actionCursor: number;
 }
 
 // ── File output ──────────────────────────────────────────
@@ -1068,6 +1090,8 @@ export type StreamEvent =
   | SlashCommand
   | RoutingDecision
   | TerminalCommandEvent
+  | A2uiSurfaceMutationEvent
+  | A2uiActionAcceptedEvent
   | MessageDone
   | ReasoningDone
   | OutputFileDone

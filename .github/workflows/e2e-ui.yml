@@ -221,6 +221,17 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --filter web
           pnpm --filter web run build
+          # The default build must not ship the A2UI renderer.
+          node web/scripts/check-a2ui-build.ts
+
+      - name: Check a VITE_OMNIGENT_A2UI build ships the A2UI renderer
+        if: matrix.shard_id == 0
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+          VITE_OMNIGENT_A2UI: "true"
+        run: |
+          pnpm --filter web run build --outDir "$RUNNER_TEMP/web-a2ui"
+          node web/scripts/check-a2ui-build.ts --expect-included "$RUNNER_TEMP/web-a2ui"
 
       - name: Run browser-contract tests
         env:

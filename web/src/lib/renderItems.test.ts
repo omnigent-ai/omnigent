@@ -11,6 +11,8 @@ import { BlockStream } from "./blockStream";
 import type { ConversationItem } from "./conversationItems";
 import type { StreamEvent } from "./events";
 import { itemsToBlocks } from "./itemsToBlocks";
+import { parseEvent } from "./sse";
+import { mutationItem } from "@/a2ui/testFixtures";
 import {
   type RoutingDecisionWire,
   routingDecisionBlock,
@@ -4650,5 +4652,54 @@ describe("buildBubbles — lastActivityAtS", () => {
     );
     const asst = bubbles[0] as Extract<Bubble, { kind: "assistant" }>;
     expect(asst.lastActivityAtS).toBeUndefined();
+  });
+});
+
+describe("A2UI surfaces", () => {
+  const surfaceItems: ConversationItem[] = [
+    mutationItem({ revision: 1 }),
+    mutationItem({
+      revision: 2,
+      messages: [
+        { version: "1.0", updateDataModel: { surfaceId: "booking", path: "/note", value: "hi" } },
+      ],
+    }),
+    mutationItem({ revision: 3, closed: true, messages: [] }),
+  ];
+
+  function surfaceRows(bubbles: Bubble[]) {
+    return bubbles
+      .flatMap((bubble) => (bubble.kind === "assistant" ? bubble.items : []))
+      .filter((item) => item.kind === "a2ui_surface")
+      .map((item) => ({
+        itemId: item.itemId,
+        anchor: item.anchor,
+        revision: item.item.revision,
+        closed: item.item.closed,
+      }));
+  }
+
+  it("places every mutation in transcript order and anchors only revision 1", () => {
+    const rows = surfaceRows(buildBubbles(itemsToBlocks(surfaceItems), null));
+
+    expect(rows).toEqual([
+      { itemId: "item_rev1", anchor: true, revision: 1, closed: false },
+      { itemId: "item_rev2", anchor: false, revision: 2, closed: false },
+      { itemId: "item_rev3", anchor: false, revision: 3, closed: true },
+    ]);
+  });
+
+  it("renders the same rows from live stream events as from history", () => {
+    const events = surfaceItems.map((item) =>
+      parseEvent("response.output_item.done", {
+        item,
+        response_id: item.response_id,
+      })!,
+    );
+    const live = new BlockStream({ textFlushThreshold: 10 }).reduceSync(events);
+
+    expect(surfaceRows(buildBubbles(live, null))).toEqual(
+      surfaceRows(buildBubbles(itemsToBlocks(surfaceItems), null)),
+    );
   });
 });

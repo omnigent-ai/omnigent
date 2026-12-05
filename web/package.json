@@ -23,6 +23,8 @@
     "dev:server-selector-v2": "vite --config vite.server-selector-v2.config.ts"
   },
   "dependencies": {
+    "@a2ui/react": "0.16.1",
+    "@a2ui/web_core": "0.16.1",
     "@bufbuild/protobuf": "^2.17.0",
     "@codemirror/autocomplete": "6.20.3",
     "@codemirror/commands": "6.11.1",
@@ -127,6 +129,7 @@
     "vega-interpreter": "2.3.2",
     "vega-lite": "6.5.0",
     "zod": "^4.6.7",
+    "zod-v3": "npm:zod@^3.25.76",
     "zustand": "^5.0.12"
   },
   "devDependencies": {

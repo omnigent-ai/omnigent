@@ -240,6 +240,10 @@ const useAuth =
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
 
+// A2UI is built in only on request. Always inline a literal so an unset flag folds
+// `A2UI_BUILT` to false and Rollup drops the renderer chunk.
+process.env.VITE_OMNIGENT_A2UI = process.env.VITE_OMNIGENT_A2UI === "true" ? "true" : "false";
+
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {
   return {
@@ -349,6 +353,8 @@ export default defineConfig(({ command, mode }) => ({
     globals: true,
     environment: "jsdom",
     setupFiles: ["./src/test-setup.ts"],
+    // Tests build A2UI in, so the suite covers the renderer; one test mocks it out.
+    env: { VITE_OMNIGENT_A2UI: "true" },
     // Scope discovery to src/ — the web suite lives there. Without this,
     // vitest's default glob descends into the nested electron package and
     // tries to run its node:test files (which aren't vitest suites).
