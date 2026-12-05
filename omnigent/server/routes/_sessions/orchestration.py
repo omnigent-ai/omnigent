@@ -2729,12 +2729,9 @@ async def _persist_external_session_usage(
             root_conversation_id,
         )
 
-    # Each roll-up reads the whole spawn tree, so a busy tree's flushes share
-    # one bounded-rate roll-up instead of each paying for their own. Keyed by
-    # workspace too: tree ids repeat across workspaces (imported sessions), and
-    # a batch runs in the workspace of the request that started it. A store
-    # whose calls are scoped to the request supplies ``create_background_task``
-    # so the later roll-up keeps a valid scope after this request returns.
+    # A busy tree's flushes share one bounded-rate roll-up, keyed by workspace too
+    # since tree ids repeat across workspaces. A request-scoped store can supply
+    # ``create_background_task`` to keep that scope for the deferred roll-up.
     ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
         f"{current_workspace_id()}:{root_conversation_id or session_id}",
         session_id,

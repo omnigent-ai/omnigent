@@ -81,11 +81,15 @@ class TrailingBatchThrottle:
         :param inline: Work for *member* alone. Its exception propagates to this
             caller, as if there were no throttle.
         :param batch: Work for every member queued since the last run began, in
-            arrival order. Runs later in a background task; it is logged and
-            dropped if it raises, and dropped if the loop shuts down first.
-        :param spawn: Starts that background task, e.g. one that keeps this
-            caller's request-scoped context valid after it returns. Called only
-            while a caller is in flight. ``None`` uses ``loop.create_task``.
+            arrival order; the latest caller's *batch* is the one that runs. It
+            runs later in a background task, is logged and dropped if it raises,
+            and is dropped if the loop shuts down first.
+        :param spawn: Starts that background task when this call schedules it,
+            while this caller is still in flight, e.g. so a request-scoped
+            context stays valid after the caller returns. The task serves every
+            later batch for *key* until no member is queued, so *batch* must not
+            rely on resources owned by a later caller. ``None`` uses
+            ``loop.create_task``.
         :returns: ``True`` when *inline* ran, ``False`` when *member* was queued.
         """
         state = self._state(key)
@@ -137,8 +141,9 @@ class TrailingBatchThrottle:
     async def _trail(self, key: str, state: _KeyState) -> None:
         try:
             while state.pending and state.batch is not None:
-                delay = state.not_before - self._clock()
-                if delay > 0:
+                # Re-check after waking: a loop timer may fire up to its clock
+                # resolution early.
+                while (delay := state.not_before - self._clock()) > 0:
                     await asyncio.sleep(delay)
                 members = list(state.pending)
                 state.pending.clear()

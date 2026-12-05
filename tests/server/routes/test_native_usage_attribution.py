@@ -1039,6 +1039,36 @@ async def test_context_only_flush_publishes_context_without_a_tree_read(
     ]
 
 
+class _FrozenClock:
+    """A monotonic clock that moves only when a test advances it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _frozen_rollups(monkeypatch: pytest.MonkeyPatch) -> _FrozenClock:
+    """Install a roll-up throttle on a frozen clock, so a flush defers until it advances."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
+
+    clock = _FrozenClock()
+    throttle = TrailingBatchThrottle(
+        min_interval_s=1.0, duration_multiple=10.0, max_interval_s=30.0, clock=clock
+    )
+    monkeypatch.setattr(orchestration, "_SUBTREE_USAGE_ROLLUPS", throttle)
+    return clock
+
+
+async def _wait_for_events(events: list[dict], count: int) -> None:
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    await poll_until_async(lambda: len(events) >= count, timeout_s=budget(10))
+
+
 @pytest.mark.asyncio
 async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
     db_uri: str,
@@ -1051,16 +1081,7 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
     publishing only their context; one later roll-up then publishes each
     changed session and each ancestor once, with the settled totals.
     """
-    from omnigent.server.routes._sessions import orchestration
-    from omnigent.server.schemas import SessionEventInput
-    from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
-    from tests.budgets import budget
-
-    monkeypatch.setattr(
-        orchestration,
-        "_SUBTREE_USAGE_ROLLUPS",
-        TrailingBatchThrottle(min_interval_s=0.2, duration_multiple=10.0, max_interval_s=1.0),
-    )
+    clock = _frozen_rollups(monkeypatch)
     store = SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
     spawned: list[str] = []
@@ -1072,15 +1093,7 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
 
     store.create_background_task = create_background_task  # type: ignore[attr-defined]
 
-    async def flush(session_id: str, data: dict) -> None:
-        await orchestration._persist_external_session_usage(
-            session_id,
-            SessionEventInput(type="external_session_usage", data=data),
-            store,
-            store.get_conversation(session_id),
-        )
-
-    await flush(tree.leaf, {"cumulative_cost_usd": 4.5})
+    await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 20.5),
         (tree.mid, 22.5),
@@ -1089,18 +1102,15 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
     usage_events.clear()
 
     with _captured_sql(db_uri) as statements:
-        await flush(tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 77})
-        await flush(tree.leaf, {"cumulative_cost_usd": 5.0})
+        await _flush(store, tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 77})
+        await _flush(store, tree.leaf, {"cumulative_cost_usd": 5.0})
         assert usage_events == [
             {"type": "session.usage", "conversation_id": tree.grandchild, "context_tokens": 77}
         ]
         assert _conversation_tree_scans(statements) == []
 
-        async def rolled_up() -> None:
-            while len(usage_events) < 5:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(rolled_up(), timeout=budget(5))
+        clock.now = 30.0
+        await _wait_for_events(usage_events, 5)
 
     assert len(_conversation_tree_scans(statements)) == 1
     assert spawned == ["rollup"]
@@ -1112,6 +1122,34 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
         (tree.root, 36.0),
     ]
     assert all("context_tokens" not in e for e in usage_events[1:])
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_rollup_whose_first_reporter_was_deleted_settles_the_rest(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued reporter deleted before its roll-up doesn't stop the others' totals."""
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+
+    await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
+    await _flush(store, tree.grandchild, {"cumulative_cost_usd": 20.0})
+    await _flush(store, tree.leaf, {"cumulative_cost_usd": 5.0})
+    usage_events.clear()
+    assert await store.delete_conversation(tree.grandchild)
+
+    clock.now = 30.0
+    await _wait_for_events(usage_events, 3)
+
+    # Without the grandchild: leaf 5; mid adds 2; root adds 1 + sibling 8.
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+        (tree.leaf, 5.0),
+        (tree.mid, 7.0),
+        (tree.root, 16.0),
+    ]
 
 
 @pytest.mark.asyncio
