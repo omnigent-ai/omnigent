@@ -527,7 +527,12 @@ describe("resolveServerInfo branding", () => {
       branding: {
         app_name: "Acme Agent",
         heading: "",
-        logos: { main: "/logo/main", loading: "/logo/loading", favicon: "/logo/favicon" },
+        logos: {
+          main: "/logo/main",
+          loading: "/logo/loading",
+          favicon: "/logo/favicon",
+          sidebar: "/logo/sidebar",
+        },
         powered_by: false,
       },
     });
@@ -535,7 +540,12 @@ describe("resolveServerInfo branding", () => {
     expect(brandingInfo.branding).toEqual({
       app_name: "Acme Agent",
       heading: "",
-      logos: { main: "/logo/main", loading: "/logo/loading", favicon: "/logo/favicon" },
+      logos: {
+          main: "/logo/main",
+          loading: "/logo/loading",
+          favicon: "/logo/favicon",
+          sidebar: "/logo/sidebar",
+        },
       powered_by: false,
     });
   });

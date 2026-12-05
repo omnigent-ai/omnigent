@@ -1017,12 +1017,24 @@
               }
             ],
             "title": "Main"
+          },
+          "sidebar": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sidebar"
           }
         },
         "required": [
           "main",
           "loading",
-          "favicon"
+          "favicon",
+          "sidebar"
         ],
         "title": "BrandingLogosInfo",
         "type": "object"

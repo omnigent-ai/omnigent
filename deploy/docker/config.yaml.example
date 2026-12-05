@@ -60,4 +60,5 @@ allowed_domains:
 #     main: logo.png             # hero / primary mark
 #     loading: loading.webp      # working indicator (falls back to main)
 #     favicon: favicon.png       # browser-tab icon
+#     sidebar: sidebar.png       # sidebar brand mark (replaces the app name text)
 #   powered_by: true             # "Powered by Omnigent" credit (only when branded); false to hide
