@@ -7,6 +7,7 @@ import pytest
 from omnigent.entities.conversation import (
     ConversationItem,
     MessageData,
+    client_set_server_only_flags,
     humanize_mention_markers,
     synthesize_conversation_title,
 )
@@ -229,3 +230,19 @@ def test_humanize_mention_markers_stays_linear_on_malformed_markers(text: str) -
 def test_humanize_mention_markers_keeps_a_hint_typed_mid_message() -> None:
     text = "why does [Tagged sessions: read] show up here?"
     assert humanize_mention_markers(text) == text
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"role": "user", "content": []}, []),
+        ({"role": "user", "is_meta": False, "user_authored": None}, []),
+        ({"role": "user", "is_meta": True}, ["is_meta"]),
+        ({"user_authored": True, "is_meta": True}, ["is_meta", "user_authored"]),
+        ("is_meta", []),
+    ],
+)
+def test_client_set_server_only_flags_reports_non_false_values(
+    data: object, expected: list[str]
+) -> None:
+    assert client_set_server_only_flags(data) == expected

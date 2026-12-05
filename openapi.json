@@ -5642,7 +5642,7 @@
           },
           "is_meta": {
             "default": false,
-            "description": "`True` for durable context that must be replayed to agents but hidden from user-facing transcripts, e.g. injected skill instructions. Defaults to `False` and is omitted from serialized payloads in that case.",
+            "description": "`True` for durable context that must be replayed to agents but hidden from user-facing transcripts, e.g. injected skill instructions. Set by the server or a bound runner; clients cannot send it on a message event. Defaults to `False` and is omitted from serialized payloads in that case.",
             "title": "Is Meta",
             "type": "boolean"
           },
@@ -5726,7 +5726,7 @@
           },
           "user_authored": {
             "default": false,
-            "description": "Originated from an explicit user action; may be server-expanded, e.g. skill instructions. Independent of `is_meta`; client-settable by convention, not a trust signal. Also exempts the message from legacy markup cleanup on import.",
+            "description": "Originated from an explicit user action; may be server-expanded, e.g. skill instructions. Independent of `is_meta`. Set by the server; clients cannot send it on a message event. Also exempts the message from legacy markup cleanup on import.",
             "title": "User Authored",
             "type": "boolean"
           }
