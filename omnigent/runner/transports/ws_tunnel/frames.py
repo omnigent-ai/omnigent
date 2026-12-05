@@ -212,6 +212,9 @@ class WSCloseFrame:
 # Additive extension of the runner tunnel, negotiated after hello. These are
 # not tunneled HTTP responses or terminal WebSocket channel frames.
 EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
+# The runner holds per-session credentials from session-init and sends each one only
+# while doing that session's work.
+SESSION_CREDENTIALS_CAPABILITY = "session_credentials"
 
 # Close reason (with code 1000) a runner sends when its idle watchdog found no
 # active work, so the server settles the runner's sessions instead of failing them.

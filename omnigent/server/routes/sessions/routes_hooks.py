@@ -106,6 +106,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ElicitationRequestParams,
 )
+from omnigent.server.session_credentials import require_request_credential
 from omnigent.spec.types import (
     Phase,
     PolicyAction,
@@ -806,6 +807,8 @@ def register_hooks_routes(
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
+        # This session's own hook or runner calls here; its credential, if needed, must be its own.
+        await require_request_credential(request, session_id, conversation_store)
         is_read_only = permission_store is not None and (
             access.level is None or access.level < LEVEL_EDIT
         )
@@ -1726,6 +1729,8 @@ def register_hooks_routes(
         await _require_access(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
+        # This session's own hook or runner calls here; its credential, if needed, must be its own.
+        await require_request_credential(request, session_id, conversation_store)
         try:
             payload = await request.json()
         except json.JSONDecodeError as exc:
@@ -1991,6 +1996,8 @@ def register_hooks_routes(
         await _require_access(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
+        # This session's own hook or runner calls here; its credential, if needed, must be its own.
+        await require_request_credential(request, session_id, conversation_store)
         try:
             payload = await request.json()
         except json.JSONDecodeError as exc:

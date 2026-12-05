@@ -24,6 +24,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from starlette.datastructures import Headers
+from starlette.requests import HTTPConnection
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
@@ -336,6 +337,7 @@ from omnigent.server.schemas import (
     McpServerStartup,
     SessionEventInput,
 )
+from omnigent.server.session_credentials import CredentialCheck, request_credential_check
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
@@ -1151,11 +1153,25 @@ def register_events_routes(
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
 
-    def _has_bound_runner_authority(
+    async def _session_credential(
+        request: Request | _RunnerEventContext | StartupInputContext, conv: Any
+    ) -> CredentialCheck | None:
+        """The request's credential check for *conv*; ``None`` off HTTP."""
+        if not isinstance(request, HTTPConnection):
+            return None
+        return await request_credential_check(request, conv.id, conversation_store)
+
+    async def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
         if isinstance(request, _RunnerEventContext):
             return conv.runner_id == request.runner_id
+        # The session's credential, when sent, must be its own; it proves the runner.
+        credential = await _session_credential(request, conv)
+        if credential is CredentialCheck.REFUSED:
+            return False
+        if credential is CredentialCheck.PROVEN:
+            return True
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         if not token:
             return False
@@ -1171,15 +1187,20 @@ def register_events_routes(
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         return token_bound_runner_id(token) if token else None
 
-    def _has_runner_created_by_authority(
+    async def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
         if isinstance(request, _RunnerEventContext):
-            return _has_bound_runner_authority(request, conv)
+            return await _has_bound_runner_authority(request, conv)
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-        if token and runner_tunnel_tokens is not None and token in runner_tunnel_tokens:
+        if (
+            token
+            and runner_tunnel_tokens is not None
+            and token in runner_tunnel_tokens
+            and await _session_credential(request, conv) is not CredentialCheck.REFUSED
+        ):
             return True
-        return _has_bound_runner_authority(request, conv)
+        return await _has_bound_runner_authority(request, conv)
 
     async def _authorized_conversation(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -1207,7 +1228,7 @@ def register_events_routes(
                 raise _RunnerNotBoundError(
                     "session is not bound to this runner", code=ErrorCode.FORBIDDEN
                 )
-            if _has_bound_runner_authority(request, conv):
+            if await _has_bound_runner_authority(request, conv):
                 return user_id, conv
         access = await _require_access_and_level(
             user_id,
@@ -1233,6 +1254,7 @@ def register_events_routes(
             runner_id=_reporting_runner_id(request),
             named_source=request.headers.get(ORCHESTRATION_SOURCE_HEADER),
             peer_message=peer_message,
+            credential=await _session_credential(request, conv),
         )
         return user_id, conv
 
@@ -1861,7 +1883,7 @@ def register_events_routes(
         if body.type in {
             _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE,
             _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
-        } and not _has_bound_runner_authority(request, conv):
+        } and not await _has_bound_runner_authority(request, conv):
             # Owner-authenticated local forwarders also report native settings.
             await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
@@ -1894,7 +1916,7 @@ def register_events_routes(
         created_by = _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
-            if not _has_runner_created_by_authority(request, conv):
+            if not await _has_runner_created_by_authority(request, conv):
                 raise OmnigentError(
                     "created_by is reserved for runner-originated session events",
                     code=ErrorCode.FORBIDDEN,
@@ -3628,7 +3650,7 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
-                allow_side_chat=_has_bound_runner_authority(request, conv)
+                allow_side_chat=await _has_bound_runner_authority(request, conv)
                 or await asyncio.to_thread(
                     _is_session_owner,
                     user_id,

@@ -264,6 +264,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_subagent_routing_override,
     announce_projects_changed,
     reconcile_orphaned_running_status,
+    seeds_subagent_labels,
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
@@ -324,6 +325,10 @@ from omnigent.server.schemas import (
     SessionRewindResponse,
     SupersessionReason,
     UpdateSessionRequest,
+)
+from omnigent.server.session_credentials import (
+    check_session_credential,
+    with_session_credential,
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
@@ -2469,13 +2474,17 @@ def register_core_routes(
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
-                            init_body = await with_session_instructions(
-                                build_runner_session_init_payload(
+                            init_body = await with_session_credential(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=True,
+                                    ),
                                     conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=True,
                                 ),
                                 conv,
+                                request.app,
                             )
                         except Exception:
                             # Must not fail the create, but the degradation loses the
@@ -2798,6 +2807,17 @@ def register_core_routes(
             inherited_runner_id=inherited_runner_id,
             allowed_tunnel_tokens=runner_tunnel_tokens,
             multi_user=permission_store is not None,
+            parent_credential=(
+                await asyncio.to_thread(
+                    check_session_credential,
+                    request,
+                    parsed_metadata.parent_session_id,
+                    conversation_store,
+                )
+                if parsed_metadata.parent_session_id is not None
+                and seeds_subagent_labels(parsed_metadata.labels)
+                else None
+            ),
         )
 
         sandbox_profile = await prepare_profile(
@@ -3079,6 +3099,7 @@ def register_core_routes(
                         result.agent_id,
                         runner_router,
                         conversation_store=conversation_store,
+                        app=request.app,
                     )
                 # Grant the creator ownership BEFORE scheduling the managed
                 # launch, mirroring the JSON path: a managed-guard failure
@@ -4855,6 +4876,15 @@ def register_core_routes(
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
             _reserved_labels = reserved_cost_control_keys(body.labels)
+            _runner_owned_keys = runner_only_label_keys(body.labels, session_id=session_id)
+            # The session's credential, when sent, must be its own; it proves the runner.
+            _label_credential = (
+                await asyncio.to_thread(
+                    check_session_credential, request, session_id, conversation_store
+                )
+                if _reserved_labels or _runner_owned_keys
+                else None
+            )
             if _reserved_labels:
                 _conv_for_reserved = await asyncio.to_thread(
                     conversation_store.get_conversation, session_id
@@ -4867,9 +4897,9 @@ def register_core_routes(
                     ),
                     allowed_tunnel_tokens=runner_tunnel_tokens,
                     multi_user=permission_store is not None,
+                    credential=_label_credential,
                 )
             # Runner-written keys (bridge ids, sub-agent ids) need the bound runner's proof.
-            _runner_owned_keys = runner_only_label_keys(body.labels, session_id=session_id)
             if _runner_owned_keys:
                 _conv_for_runner_owned = await asyncio.to_thread(
                     conversation_store.get_conversation, session_id
@@ -4885,6 +4915,7 @@ def register_core_routes(
                     ),
                     allowed_tunnel_tokens=runner_tunnel_tokens,
                     multi_user=permission_store is not None,
+                    credential=_label_credential,
                 )
         collaboration_mode_requested = "collaboration_mode" in body.model_fields_set
         requested_codex_collaboration_mode: str | None = None
@@ -5356,16 +5387,20 @@ def register_core_routes(
                     try:
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=await with_session_instructions(
-                                build_runner_session_init_payload(
-                                    conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=(
-                                        suppress_recovery_turn
-                                        or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            json=await with_session_credential(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=(
+                                            suppress_recovery_turn
+                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                        ),
                                     ),
+                                    conv,
                                 ),
                                 conv,
+                                request.app,
                             ),
                             timeout=10.0,
                         )

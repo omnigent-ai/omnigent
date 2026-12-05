@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
 
@@ -23,8 +23,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.assistant_sessions import assistant_owner_id, assistant_sessions
 from omnigent.server.auth import AuthProvider
+from omnigent.server.session_credentials import CredentialCheck, check_session_credential
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.uuid import normalize_uuid
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -108,6 +112,7 @@ async def refuse_foreign_writer(
     runner_id: str | None,
     named_source: str | None,
     peer_message: bool,
+    credential: CredentialCheck | None = None,
 ) -> None:
     """Refuse a write to an assistant's session from any agent but the assistant itself.
 
@@ -119,6 +124,8 @@ async def refuse_foreign_writer(
     :param runner_id: The runner the request's token is bound to, or ``None`` for a person.
     :param named_source: The session the request names as its source, if any.
     :param peer_message: Whether the event is a session message.
+    :param credential: The request's credential check for *conv*. The assistant's runner
+        counts only with the assistant's own credential, which its sessions always need.
     """
     if peer_message:
         return
@@ -128,7 +135,12 @@ async def refuse_foreign_writer(
             source_id = normalize_uuid(source_id)
     names_another = bool(source_id) and source_id != conv.id
     if not names_another and (
-        runner_id is None or (conv.runner_id is not None and runner_id == conv.runner_id)
+        runner_id is None
+        or (
+            conv.runner_id is not None
+            and runner_id == conv.runner_id
+            and credential is not CredentialCheck.REFUSED
+        )
     ):
         return
     if await assistant_owner(app, conv.id) is None:
@@ -140,7 +152,9 @@ async def refuse_foreign_writer(
     )
 
 
-async def refuse_outside_timer(request: Request, conv: Conversation) -> None:
+async def refuse_outside_timer(
+    request: Request, conv: Conversation, conversations: ConversationStore
+) -> None:
     """Refuse a timer on an assistant's session unless the assistant itself sets it.
 
     A timer's firing is a hidden wake that skips the event checks, so anyone else's
@@ -151,7 +165,14 @@ async def refuse_outside_timer(request: Request, conv: Conversation) -> None:
     if await assistant_owner(request.app, conv.id) is None:
         return
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    if token and conv.runner_id and token_bound_runner_id(token) == conv.runner_id:
+    if (
+        token
+        and conv.runner_id
+        and token_bound_runner_id(token) == conv.runner_id
+        # Another session on the assistant's runner holds the token too.
+        and await asyncio.to_thread(check_session_credential, request, conv.id, conversations)
+        is not CredentialCheck.REFUSED
+    ):
         return
     raise OmnigentError(
         "That session is a person's assistant; only it can set timers on itself",

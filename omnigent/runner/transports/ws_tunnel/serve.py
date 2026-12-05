@@ -51,6 +51,7 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispa
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    SESSION_CREDENTIALS_CAPABILITY,
     EventAckFrame,
     EventReadyFrame,
     HelloFrame,
@@ -1686,6 +1687,7 @@ async def _send_hello(
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     CAP_PROJECT_INSTRUCTION_REFRESH,
+                    SESSION_CREDENTIALS_CAPABILITY,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,

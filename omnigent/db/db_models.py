@@ -934,6 +934,11 @@ class SqlConversationMetadata(OmnigentBase):
     # Enum stored as a stable int code (CONVERSATION_KIND: default=1, sub_agent=2).
     kind: Mapped[int] = mapped_column(SmallInteger, default=1)
     runner_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Set once the session is bound to a runner that holds session credentials, and never
+    # cleared: from then on a claim to be this session needs its credential. NULL is false.
+    requires_session_credential: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Bumped whenever the bound runner changes; part of the session credential.
+    session_credential_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # No FK: host records are managed outside this table.
     host_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     sub_agent_name: Mapped[str | None] = mapped_column(String(128), nullable=True)

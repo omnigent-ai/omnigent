@@ -90,6 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.runner.subagent_routing import routing_enabled, write_advertisement
 
 if TYPE_CHECKING:
@@ -914,11 +915,13 @@ def make_server_relay_resolver(
             "model": req.model,
         }
         try:
-            resp = await server_client.post(
-                SERVER_ROUTE_PATH.format(session_id=urllib.parse.quote(session_id, safe="")),
-                json=body,
-                timeout=timeout_s,
-            )
+            # The router serves this one session and refuses any other id.
+            with acting_for_session(session_id):
+                resp = await server_client.post(
+                    SERVER_ROUTE_PATH.format(session_id=urllib.parse.quote(session_id, safe="")),
+                    json=body,
+                    timeout=timeout_s,
+                )
             resp.raise_for_status()
             payload = resp.json()
         except Exception:  # server hop failures are expected

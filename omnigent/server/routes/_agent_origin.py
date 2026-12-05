@@ -18,10 +18,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
     token_bound_runner_id,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is_loopback
 from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_headers
+from omnigent.server.session_credentials import CredentialCheck, check_session_credential
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import Conversation
@@ -58,6 +60,7 @@ def is_agent_connection(connection: HTTPConnection) -> bool:
     return (
         ORCHESTRATION_SOURCE_HEADER in connection.headers
         or RUNNER_TUNNEL_TOKEN_HEADER in connection.headers
+        or SESSION_CREDENTIAL_HEADER in connection.headers
     )
 
 
@@ -172,6 +175,18 @@ def resolve_agent_origin(
     if source is None:
         missing = "a source session" if auth_off else "an owned source session"
         return AgentOrigin(is_agent=True, missing=missing)
+    # The credential binds the session, its runner and the binding's epoch. Without a
+    # token, a proven credential stands in for it; a token, when sent, must still agree.
+    credential = check_session_credential(connection, source.id, conversation_store)
+    if credential is CredentialCheck.REFUSED:
+        return AgentOrigin(is_agent=True, missing="the source session's credential")
+    if (
+        credential is CredentialCheck.PROVEN
+        and RUNNER_TUNNEL_TOKEN_HEADER not in connection.headers
+    ):
+        return AgentOrigin(
+            is_agent=True, session_ids=frozenset({source.id}), runner_id=source.runner_id
+        )
     try:
         expected_runner_id = _token_runner(connection)
     except ValueError:

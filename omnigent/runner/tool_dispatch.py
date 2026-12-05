@@ -83,6 +83,7 @@ from omnigent.runner.journal_tools import (
     execute_journal_tool,
     server_workflows_enabled,
 )
+from omnigent.runner.session_credentials import acts_for_conversation
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
@@ -8624,6 +8625,7 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+@acts_for_conversation
 async def execute_tool(
     *,
     tool_name: str,

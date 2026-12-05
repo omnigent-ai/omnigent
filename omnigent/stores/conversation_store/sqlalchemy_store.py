@@ -151,6 +151,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SessionAgent,
     SessionConnectivity,
+    SessionCredentialState,
     SessionTodosUpdate,
     SpawnTreeUsage,
     family_pinned_label_key,
@@ -334,9 +335,19 @@ class _RowCountResult(Protocol):
     rowcount: int
 
 
+def _next_credential_epoch() -> Any:
+    """The SQL value that starts a session's next credential epoch in a bulk ``UPDATE``."""
+    from sqlalchemy import func
+
+    return func.coalesce(SqlConversationMetadata.session_credential_epoch, 0) + 1
+
+
 def _bind_runner(meta: SqlConversationMetadata, runner_id: str | None) -> None:
     """
     Set a session's runner, resetting its background flag when the runner changes.
+
+    A change also starts a new credential epoch, so the old binding's session
+    credential stops verifying.
 
     Only the bound runner reports the flag, so the old runner's value would stay
     on a moved or unbound session, and report times from two runners' clocks
@@ -351,6 +362,7 @@ def _bind_runner(meta: SqlConversationMetadata, runner_id: str | None) -> None:
         meta.background_work_reported_at = None
         flag_modified(meta, "background_work_running")
         flag_modified(meta, "background_work_reported_at")
+        meta.session_credential_epoch = (meta.session_credential_epoch or 0) + 1
     meta.runner_id = runner_id
 
 
@@ -399,6 +411,7 @@ def _to_conversation(
         root_conversation_id=row.root_conversation_id,
         agent_id=row.agent_id,
         runner_id=meta.runner_id if meta else None,
+        session_credential_epoch=(meta.session_credential_epoch or 0) if meta else 0,
         host_id=meta.host_id if meta else None,
         labels=labels if labels is not None else {},
         session_state=session_state,
@@ -5960,6 +5973,59 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         return self.get_conversation(conversation_id)
 
+    def session_credential_state(self, conversation_id: str) -> SessionCredentialState | None:
+        """See :meth:`ConversationStore.session_credential_state`."""
+        from sqlalchemy import select
+
+        with self._session("read_session_credential_state") as session:
+            row = session.execute(
+                select(
+                    SqlConversationMetadata.runner_id,
+                    SqlConversationMetadata.session_credential_epoch,
+                    SqlConversationMetadata.requires_session_credential,
+                ).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            ).first()
+        if row is None:
+            return None
+        return SessionCredentialState(
+            runner_id=row.runner_id,
+            epoch=row.session_credential_epoch or 0,
+            required=bool(row.requires_session_credential),
+        )
+
+    def mark_requires_session_credential(self, conversation_id: str) -> None:
+        """See :meth:`ConversationStore.mark_requires_session_credential`."""
+        self._mark_session_credential_required(
+            "mark_session_credential_required",
+            SqlConversationMetadata.id == conversation_id,
+        )
+
+    def mark_runner_sessions_require_credential(self, runner_id: str) -> None:
+        """See :meth:`ConversationStore.mark_runner_sessions_require_credential`."""
+        self._mark_session_credential_required(
+            "mark_runner_sessions_credential_required",
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+
+    def _mark_session_credential_required(self, operation: str, scope: Any) -> None:
+        from sqlalchemy import update
+
+        def write(session: Session) -> None:
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    scope,
+                    SqlConversationMetadata.requires_session_credential.is_not(True),
+                )
+                .values(requires_session_credential=True)
+            )
+
+        run_write_transaction(self._session_immediate, operation, write)
+
     def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
         """
         Pin a conversation to a runner via atomic
@@ -5996,6 +6062,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     runner_id=runner_id,
                     background_work_running=None,
                     background_work_reported_at=None,
+                    session_credential_epoch=_next_credential_epoch(),
                 )
             )
             result = cast(_RowCountResult, session.execute(stmt))
@@ -6368,7 +6435,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             else:
                 # The old runner's background work is not the new runner's to report.
                 reset = (
-                    {"background_work_running": None, "background_work_reported_at": None}
+                    {
+                        "background_work_running": None,
+                        "background_work_reported_at": None,
+                        "session_credential_epoch": _next_credential_epoch(),
+                    }
                     if runner_id != expected_runner_id
                     else {}
                 )
@@ -6748,6 +6819,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta.runner_id,
             encode_snapshot(snapshot) if snapshot else None,
             meta.host_id if snapshot else None,
+            meta.session_credential_epoch or 0,
         )
 
     def get_profile_host_binding(self, conversation_id: str) -> ProfileHostBinding:
@@ -6875,6 +6947,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     previous.git_branch,
                 )
                 _bind_runner(meta, previous.runner_id)
+                meta.session_credential_epoch = previous.session_credential_epoch
             # Split databases retain the accepted reference if metadata rolls back;
             # deleting it first could leave a live binding without its profile.
             if previous.profile_snapshot is None and self._conv_engine is self._engine:
@@ -6931,6 +7004,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.workspace = previous.workspace
                 meta.git_branch = previous.git_branch
             _bind_runner(meta, previous.runner_id)
+            # The earlier binding comes back whole, so its runner's credential stays valid.
+            meta.session_credential_epoch = previous.session_credential_epoch
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)

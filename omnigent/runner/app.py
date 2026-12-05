@@ -178,6 +178,10 @@ from omnigent.runner.resource_registry import (
     trim_terminal_output,
 )
 from omnigent.runner.resource_routes import register_resource_routes
+from omnigent.runner.session_credentials import (
+    forget_session_credential,
+    remember_session_credential,
+)
 from omnigent.runner.session_history import build_session_history, is_cancellation_marker
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
@@ -1491,8 +1495,11 @@ def create_runner_app(
     app = FastAPI(title="omnigent-runner")
 
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
+    from omnigent.runner.session_credentials import ActingSessionMiddleware
 
     app.add_middleware(RunnerLogContextMiddleware)
+    # Tunnel requests for a session do its work, so they carry its credential.
+    app.add_middleware(ActingSessionMiddleware)
     mcp_execution_registry = McpExecutionRegistry()
     app.state.mcp_execution_registry = mcp_execution_registry
 
@@ -2933,6 +2940,7 @@ def create_runner_app(
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
+        remember_session_credential(session_id, envelope.session_credential)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -4125,6 +4133,7 @@ def create_runner_app(
             # request's value as well, so that its newer text or clear is not lost, but
             # only when its envelope names the same session, as init itself requires.
             remember_session_instructions(session_id, envelope.session_instructions)
+            remember_session_credential(session_id, envelope.session_credential)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -4384,6 +4393,7 @@ def create_runner_app(
 
         forget_spawn_family(session_id)
         forget_session_instructions(session_id)
+        forget_session_credential(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead
@@ -4689,9 +4699,9 @@ def create_runner_app(
     )
 
     async def _native_cost_popup_config_file(conv_id: str, harness: str) -> Path:
-        from omnigent.cli_auth import databricks_request_headers
         from omnigent.harnesses.opencode_native.bridge import write_cost_popup_config
         from omnigent.runner._entry import _make_auth_token_factory
+        from omnigent.runner.session_credentials import harness_server_headers
 
         if harness == "claude-native":
             from omnigent.harnesses.claude_native import bridge as _cnb
@@ -4718,7 +4728,9 @@ def create_runner_app(
             write_cost_popup_config,
             bridge_dir,
             ap_server_url=_server_url,
-            ap_auth_headers=databricks_request_headers(_server_url, bearer_token=_token),
+            ap_auth_headers=harness_server_headers(
+                _server_url, bearer_token=_token, session_id=conv_id
+            ),
         )
 
     async def _repop_pending_cost_popup_on_attach(

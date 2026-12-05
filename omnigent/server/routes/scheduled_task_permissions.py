@@ -32,7 +32,11 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
+)
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -104,7 +108,11 @@ def request_from_agent(request: HTTPConnection) -> bool:
     """Whether a runner sent this request for an agent tool, not a person."""
     return any(
         header in request.headers
-        for header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER)
+        for header in (
+            ORCHESTRATION_SOURCE_HEADER,
+            RUNNER_TUNNEL_TOKEN_HEADER,
+            SESSION_CREDENTIAL_HEADER,
+        )
     )
 
 

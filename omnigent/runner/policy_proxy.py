@@ -15,6 +15,7 @@ import httpcore
 import httpx
 
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runner.session_credentials import acts_for_conversation
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -49,6 +50,7 @@ _DEAD_HARNESS_CHANNEL_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+@acts_for_conversation
 async def _evaluate_policy_via_omnigent(
     *,
     server_client: httpx.AsyncClient,

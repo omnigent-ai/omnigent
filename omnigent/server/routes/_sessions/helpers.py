@@ -342,6 +342,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_credentials import CredentialCheck, with_session_credential
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
@@ -12193,6 +12194,7 @@ def _require_cost_control_label_authority(
     bound_runner_id: str | None,
     allowed_tunnel_tokens: frozenset[str] | None,
     multi_user: bool,
+    credential: CredentialCheck | None = None,
 ) -> None:
     """
     Authorize a label write touching the policy-owned ``cost_control.*`` keys.
@@ -12215,15 +12217,19 @@ def _require_cost_control_label_authority(
         or ``None`` when not configured.
     :param multi_user: ``True`` when the server enforces per-user
         permissions (a permission store is configured).
+    :param credential: The request's session-credential check for this session. A
+        proven credential proves the bound runner; a refused one is refused.
     :raises OmnigentError: 403 when the caller presents no acceptable
-        runner proof on a multi-user server.
+        runner proof on a multi-user server, or a refused session credential.
     """
-    if not multi_user:
-        return
-    if _runner_tunnel_proves_bound_runner(
-        tunnel_token=tunnel_token,
-        bound_runner_id=bound_runner_id,
-        allowed_tunnel_tokens=allowed_tunnel_tokens,
+    if credential is not CredentialCheck.REFUSED and (
+        not multi_user
+        or credential is CredentialCheck.PROVEN
+        or _runner_tunnel_proves_bound_runner(
+            tunnel_token=tunnel_token,
+            bound_runner_id=bound_runner_id,
+            allowed_tunnel_tokens=allowed_tunnel_tokens,
+        )
     ):
         return
     keys = ", ".join(repr(key) for key in reserved_keys)
@@ -12268,6 +12274,7 @@ def _require_runner_owned_label_authority(
     bound_runner_id: str | None,
     allowed_tunnel_tokens: frozenset[str] | None,
     multi_user: bool,
+    credential: CredentialCheck | None = None,
 ) -> None:
     """
     Authorize a PATCH of runner-written ``omnigent.*`` label keys.
@@ -12287,8 +12294,10 @@ def _require_runner_owned_label_authority(
     :param bound_runner_id: The session's current ``runner_id``, or ``None``.
     :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
     :param multi_user: ``True`` when the server enforces per-user permissions.
-    :raises OmnigentError: 403 when the caller is an agent call, or presents no
-        runner proof on a multi-user server.
+    :param credential: The request's session-credential check for this session. A
+        proven credential proves the bound runner; a refused one is refused.
+    :raises OmnigentError: 403 when the caller is an agent call, presents no
+        runner proof on a multi-user server, or a refused session credential.
     """
     keys = ", ".join(repr(key) for key in reserved_keys)
     if agent_call:
@@ -12296,16 +12305,25 @@ def _require_runner_owned_label_authority(
             f"labels {keys} are runner-owned and cannot be set by an agent's tool call",
             code=ErrorCode.FORBIDDEN,
         )
-    if not multi_user or _runner_tunnel_proves_bound_runner(
-        tunnel_token=tunnel_token,
-        bound_runner_id=bound_runner_id,
-        allowed_tunnel_tokens=allowed_tunnel_tokens,
+    if credential is not CredentialCheck.REFUSED and (
+        not multi_user
+        or credential is CredentialCheck.PROVEN
+        or _runner_tunnel_proves_bound_runner(
+            tunnel_token=tunnel_token,
+            bound_runner_id=bound_runner_id,
+            allowed_tunnel_tokens=allowed_tunnel_tokens,
+        )
     ):
         return
     raise OmnigentError(
         f"labels {keys} are runner-owned; only the session's bound runner may write them",
         code=ErrorCode.FORBIDDEN,
     )
+
+
+def seeds_subagent_labels(labels: Mapping[str, str]) -> bool:
+    """Whether a create's labels seed a runner-owned sub-agent id."""
+    return any(key in SUBAGENT_RUNNER_OWNED_LABEL_KEYS for key in labels)
 
 
 def _require_subagent_label_authority(
@@ -12316,6 +12334,7 @@ def _require_subagent_label_authority(
     inherited_runner_id: str | None,
     allowed_tunnel_tokens: frozenset[str] | None,
     multi_user: bool,
+    parent_credential: CredentialCheck | None = None,
 ) -> None:
     """
     Refuse a create that seeds a sub-agent dispatch or delivery id without the runner's proof.
@@ -12333,17 +12352,23 @@ def _require_subagent_label_authority(
         parent, e.g. ``"runner_abc123"``, or ``None``.
     :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
     :param multi_user: ``True`` when the server enforces per-user permissions.
+    :param parent_credential: The request's credential check for the dispatching parent
+        session; a refused one is refused. It never stands in for the token here.
     :raises OmnigentError: 400 when a sub-agent key is refused.
     """
     seeded = sorted(key for key in labels if key in SUBAGENT_RUNNER_OWNED_LABEL_KEYS)
     if not seeded:
         return
-    if agent_call or (
-        multi_user
-        and not _runner_tunnel_proves_bound_runner(
-            tunnel_token=tunnel_token,
-            bound_runner_id=inherited_runner_id,
-            allowed_tunnel_tokens=allowed_tunnel_tokens,
+    if (
+        agent_call
+        or parent_credential is CredentialCheck.REFUSED
+        or (
+            multi_user
+            and not _runner_tunnel_proves_bound_runner(
+                tunnel_token=tunnel_token,
+                bound_runner_id=inherited_runner_id,
+                allowed_tunnel_tokens=allowed_tunnel_tokens,
+            )
         )
     ):
         raise OmnigentError(
@@ -12601,6 +12626,7 @@ async def _notify_runner_of_bundled_child(
     conversation: Conversation | None = None,
     *,
     conversation_store: ConversationStore | None = None,
+    app: Any = None,
 ) -> None:
     """
     Notify the inherited runner that a bundled child session exists.
@@ -12641,13 +12667,17 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_session_instructions(
-                    build_runner_session_init_payload(
+                body = await with_session_credential(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conversation,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conversation,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     ),
                     conversation,
+                    app,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.

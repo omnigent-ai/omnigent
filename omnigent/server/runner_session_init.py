@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
@@ -15,6 +15,7 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.server.session_credentials import with_session_credential
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.update_check import _read_build_info
 
@@ -109,11 +110,14 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
+        # The server app whose stores and tunnels decide session credentials, once set.
+        self.credentials_app: Any = None
+        # Runner, tunnel generation, session, agent, sub-agent, credential epoch, resume.
         self._tasks: dict[
-            tuple[str, int, str, str, str | None, bool],
+            tuple[str, int, str, str, str | None, int, bool],
             asyncio.Task[httpx.Response],
         ] = {}
-        self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
+        self._recovery_ids: dict[tuple[str, int, str, str, str | None, int, bool], str] = {}
 
     def log_decision(
         self,
@@ -167,6 +171,8 @@ class RunnerSessionInitializer:
             conversation.id,
             agent_id,
             conversation.sub_agent_name,
+            # A new binding epoch means a new credential, which needs a new init.
+            conversation.session_credential_epoch,
         )
         for recovery in (False, True):
             task = self._tasks.get((*session_key, recovery))
@@ -225,6 +231,7 @@ class RunnerSessionInitializer:
             conversation.id,
             agent_id,
             conversation.sub_agent_name,
+            conversation.session_credential_epoch,
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
@@ -295,6 +302,9 @@ class RunnerSessionInitializer:
                         )
                 session_payload = await with_session_instructions(
                     payload, conversation, store_slots=store_slots
+                )
+                session_payload = await with_session_credential(
+                    session_payload, conversation, self.credentials_app
                 )
                 self.require_generation(runner_id, runner_client, generation)
                 return await self._post_initialize(

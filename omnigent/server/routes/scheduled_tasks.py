@@ -3358,7 +3358,7 @@ def create_scheduled_tasks_router(
         from omnigent.server.assistant_guards import refuse_outside_timer
 
         # A timer's firing skips the event checks, so only an assistant times itself.
-        await refuse_outside_timer(request, conv)
+        await refuse_outside_timer(request, conv, conversation_store)
         if conv.archived:
             raise OmnigentError(
                 "This session is archived, so it can't take timers",

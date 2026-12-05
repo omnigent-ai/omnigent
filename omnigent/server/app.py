@@ -3018,6 +3018,8 @@ def create_app(
     app.state.tunnel_registry = tunnel_registry
     app.state.runner_router = runner_router
     app.state.runner_session_initializer = runner_session_initializer
+    # Session-init sends deliver credentials from this app's stores and tunnels.
+    runner_session_initializer.credentials_app = app
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
@@ -6408,8 +6410,19 @@ def create_app(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
         )
+        from omnigent.server.session_credentials import mark_sessions_on_capable_connect
         from omnigent.server.startup_inputs import session_inputs
 
+        try:
+            # Before any session's work resumes: a runner that holds credentials hosts
+            # sessions whose claims need them from now on.
+            await mark_sessions_on_capable_connect(
+                conversation_store, runner_id, connection.hello.capabilities
+            )
+        except Exception:
+            _logger.exception(
+                "Failed to mark runner %s sessions as needing credentials", runner_id
+            )
         if inputs := session_inputs(app):
             inputs.runner_changed(app, runner_id)
         # A runner back on this replica is this replica's to reconcile again.

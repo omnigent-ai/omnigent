@@ -38,7 +38,11 @@ from omnigent.mcp_selection import (
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER, PROJECT_MEMORY_HEADER
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
-from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    OMNIGENT_INTERNAL_WS_ORIGIN,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIALS_CAPABILITY_HEADER,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -112,6 +116,10 @@ from omnigent.server.schemas import (
     MCPServerSummary,
     PolicySummary,
     SkillSummary,
+)
+from omnigent.server.session_credentials import (
+    require_request_credential,
+    session_needs_credential,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -370,6 +378,19 @@ def register_agent_routes(
             raise OmnigentError(
                 "This agent needs a newer Omnigent on the host to keep its tools isolated; "
                 "update Omnigent on the host, then start the session again",
+                code=ErrorCode.CONFLICT,
+            )
+        # A runner that can't present session credentials can't host a session that needs them.
+        if (
+            runner_spec_fetch
+            and request.headers.get(SESSION_CREDENTIALS_CAPABILITY_HEADER) != "1"
+            and await asyncio.to_thread(
+                session_needs_credential, request.app, conv.id, conversation_store
+            )
+        ):
+            raise OmnigentError(
+                "This session needs a newer Omnigent on the host to prove which session its "
+                "requests come from; update Omnigent on the host, then start the session again",
                 code=ErrorCode.CONFLICT,
             )
         owner_lookup: list[str | None] = []
@@ -699,6 +720,8 @@ def register_agent_routes(
         await _require_access(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
+        # Tools run as this session, so a claim to be it must carry its credential.
+        await require_request_credential(request, session_id, conversation_store)
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
         # 400) on failure — JSON-RPC errors travel in the body.

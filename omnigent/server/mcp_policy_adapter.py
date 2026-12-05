@@ -26,6 +26,7 @@ from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.helpers import _build_actor, _load_agent_spec_for_session
 from omnigent.server.routes._sessions.orchestration import _handle_mcp_tools_call
 from omnigent.server.routes.connections_base import ConnectionError
+from omnigent.server.session_credentials import CredentialCheck, check_session_credential
 from omnigent.spec.types import MCPServerConfig
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -67,6 +68,15 @@ class McpPolicyAdapter:
         conv = await asyncio.to_thread(self.conversation_store.get_conversation, session_id)
         if conv is None or conv.archived:
             raise HTTPException(404, "MCP session is unavailable")
+        # Tools run as this session, so its credential, when needed, must be its own.
+        # Not cached on the request: here it never stands in for the runner token.
+        if (
+            await asyncio.to_thread(
+                check_session_credential, request, conv.id, self.conversation_store
+            )
+            is CredentialCheck.REFUSED
+        ):
+            raise HTTPException(403, "The request doesn't carry this session's credential")
         if service_id == FACTORY_MCP_SERVICE:
             return await self._authorize_factory(request, conv, caller)
         spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, self.agent_store)

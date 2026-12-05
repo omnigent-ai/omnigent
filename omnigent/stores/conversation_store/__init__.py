@@ -561,6 +561,21 @@ class ConversationUpdateResult:
 
 
 @dataclass(frozen=True)
+class SessionCredentialState:
+    """
+    What a session credential is checked against, read fresh for each check.
+
+    :param runner_id: The runner the session is bound to, or ``None`` while unbound.
+    :param epoch: The binding's credential epoch, ``0`` before the first binding.
+    :param required: Whether a claim to be the session must carry its credential.
+    """
+
+    runner_id: str | None
+    epoch: int
+    required: bool
+
+
+@dataclass(frozen=True)
 class SessionConnectivity:
     """
     The minimal session fields the sidebar's online-dot needs.
@@ -790,6 +805,8 @@ class ProfileHostBinding:
     runner_id: str | None
     profile_snapshot: bytes | None
     profile_host_id: str | None
+    # Restored with the runner, so the earlier runner's credential stays valid.
+    session_credential_epoch: int = 0
 
 
 class ConversationStore(ABC):
@@ -2300,6 +2317,29 @@ class ConversationStore(ABC):
         generation represents an external identity, not a future registration.
         """
         ...
+
+    def session_credential_state(
+        self,
+        conversation_id: str,  # noqa: ARG002 — stores without credentials return None
+    ) -> SessionCredentialState | None:
+        """Read the session's binding and whether claims to be it need its credential.
+
+        :param conversation_id: The session, e.g. ``"conv_abc123"``.
+        :returns: The state, or ``None`` for a missing session or a store without credentials.
+        """
+        return None
+
+    def mark_requires_session_credential(self, conversation_id: str) -> None:  # noqa: B027
+        """Require the session's credential from now on. The mark is never cleared.
+
+        :param conversation_id: A session bound to a runner that holds session credentials.
+        """
+
+    def mark_runner_sessions_require_credential(self, runner_id: str) -> None:  # noqa: B027
+        """Require the credential of every session bound to *runner_id*, from now on.
+
+        :param runner_id: A runner whose tunnel advertises session credentials.
+        """
 
     @abstractmethod
     def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:

@@ -15,10 +15,12 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
     token_bound_runner_id,
 )
 from omnigent.runner.tool_dispatch import execute_tool
@@ -27,9 +29,14 @@ from omnigent.server.app import create_app
 from omnigent.server.assistant_guards import refuse_outside_timer
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.session_credentials import (
+    derive_session_credential,
+    session_credential_secret,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.assistant_mail_store import AssistantMailStore
+from omnigent.stores.conversation_store import SessionCredentialState
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -242,20 +249,59 @@ async def test_another_session_cannot_set_a_timer_on_otto(
     assert "only it can set timers" in response.text
 
 
-def _timer_request(app: Any, token: str | None) -> Any:
+def _timer_request(app: Any, token: str | None, credential: str | None = None) -> Any:
     headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if token else {}
+    if credential:
+        headers[SESSION_CREDENTIAL_HEADER] = credential
     return SimpleNamespace(app=app, headers=headers)
+
+
+@dataclass
+class _CredentialStates:
+    """The store's credential state for each session, as the checks read it."""
+
+    states: dict[str, SessionCredentialState]
+
+    def session_credential_state(self, conversation_id: str) -> SessionCredentialState | None:
+        return self.states.get(conversation_id)
+
+
+def _credential(session: Any, epoch: int = 1) -> str:
+    return derive_session_credential(
+        session_credential_secret(),
+        workspace_id=current_workspace_id(),
+        session_id=session.id,
+        runner_id=session.runner_id,
+        epoch=epoch,
+    )
 
 
 async def test_only_otto_itself_may_time_itself() -> None:
     otto_token, other_token = "otto-runner-token", "other-runner-token"
     otto = SimpleNamespace(id="a" * 32, runner_id=token_bound_runner_id(otto_token))
-    plain = SimpleNamespace(id="b" * 32, runner_id=token_bound_runner_id(other_token))
+    plain = SimpleNamespace(id="b" * 32, runner_id=token_bound_runner_id(otto_token))
     app = SimpleNamespace(state=SimpleNamespace(assistant_sessions=_Assistants("alice", otto.id)))
+    # Otto always needs its credential; the plain session shares Otto's runner.
+    conversations = _CredentialStates(
+        {
+            otto.id: SessionCredentialState(otto.runner_id, 1, required=True),
+            plain.id: SessionCredentialState(plain.runner_id, 1, required=True),
+        }
+    )
 
-    await refuse_outside_timer(_timer_request(app, otto_token), otto)
+    await refuse_outside_timer(
+        _timer_request(app, otto_token, _credential(otto)), otto, conversations
+    )
     # Any other session's timer is fine on a session that isn't an assistant.
-    await refuse_outside_timer(_timer_request(app, other_token), plain)
-    for token in (other_token, None):
+    await refuse_outside_timer(_timer_request(app, other_token), plain, conversations)
+    refused = (
+        (other_token, None),
+        (None, None),
+        # Another session on Otto's runner holds the same token, but not Otto's credential.
+        (otto_token, None),
+        (otto_token, _credential(plain)),
+        (otto_token, _credential(otto, epoch=0)),
+    )
+    for token, credential in refused:
         with pytest.raises(OmnigentError, match="only it can set timers"):
-            await refuse_outside_timer(_timer_request(app, token), otto)
+            await refuse_outside_timer(_timer_request(app, token, credential), otto, conversations)

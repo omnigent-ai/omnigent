@@ -147,7 +147,13 @@ def require_bound_source(
         permissions,
         private=private,
     )
+    from omnigent.server.session_credentials import CredentialCheck, require_session_credential
+
+    # The credential proves the session's runner; without it, the token must.
+    credential = require_session_credential(request, source.id, conversations)
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if credential is CredentialCheck.PROVEN and not token:
+        return source
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
         raise OmnigentError(
             "Session orchestration requires the sender's bound runner", code=ErrorCode.FORBIDDEN

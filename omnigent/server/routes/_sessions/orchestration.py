@@ -419,6 +419,7 @@ from omnigent.server.routes._sessions.helpers import (
     _wait_for_runner_client,
     cost_display_hidden,
     reconcile_orphaned_running_status,
+    seeds_subagent_labels,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.sandbox_profile_launch import (
@@ -448,6 +449,10 @@ from omnigent.server.schemas import (
     SessionResponse,
     SessionStatusEvent,
     SessionUsageEvent,
+)
+from omnigent.server.session_credentials import (
+    check_session_credential,
+    with_session_credential,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
@@ -7616,13 +7621,17 @@ async def _ensure_runner_session_initialized(
 
             resp = await runner_client.post(
                 "/v1/sessions",
-                json=await with_session_instructions(
-                    build_runner_session_init_payload(
+                json=await with_session_credential(
+                    await with_session_instructions(
+                        build_runner_session_init_payload(
+                            conv,
+                            server_version=VERSION,
+                            suppress_recovery_turn=suppress_recovery_turn,
+                        ),
                         conv,
-                        server_version=VERSION,
-                        suppress_recovery_turn=suppress_recovery_turn,
                     ),
                     conv,
+                    None,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
             )
@@ -14166,6 +14175,13 @@ async def _create_session_from_existing_agent(
         inherited_runner_id=inherited_runner_id,
         allowed_tunnel_tokens=runner_tunnel_tokens,
         multi_user=permission_store is not None,
+        parent_credential=(
+            await asyncio.to_thread(
+                check_session_credential, request, body.parent_session_id, conversation_store
+            )
+            if body.parent_session_id is not None and seeds_subagent_labels(body.labels)
+            else None
+        ),
     )
 
     registry_labels: dict[str, str] = {}

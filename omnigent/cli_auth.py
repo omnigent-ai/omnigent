@@ -898,11 +898,12 @@ def open_server_client(
     pinned.update(
         databricks_request_headers(server_url, bearer_token=bearer_token, host_id=host_id)
     )
+    from omnigent.runner.session_credentials import attach_session_credential
     from omnigent.session_host import SessionRoutingTransport, route_known_session_request
 
     trust_env = not is_loopback_url(server_url)
     kwargs: dict[str, Any] = {
-        "event_hooks": {"request": [route_known_session_request]},
+        "event_hooks": {"request": [route_known_session_request, attach_session_credential]},
         "transport": SessionRoutingTransport(transport=transport, trust_env=trust_env),
     }
     if timeout is not _TIMEOUT_UNSET:

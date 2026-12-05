@@ -92,6 +92,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # Proof, to the server, that a request comes from the runner hosting this session.
+    # Sent only to runners that advertise session credentials; never logged.
+    session_credential: str | None = Field(default=None, repr=False)
 
 
 def build_runner_session_init_payload(

@@ -123,6 +123,9 @@ class Conversation:
         the first dispatch claims a runner; thereafter every
         subsequent dispatch routes to this runner while it is
         online (or fails with ``runner_unavailable`` if not).
+    :param session_credential_epoch: Counts the session's runner bindings; part of its
+        session credential, so a new binding expires the old credential. ``0`` before
+        the first binding.
     :param host_id: Host that launched (or should launch) the
         runner for this session. Set when a session is created
         from the Web UI targeting a specific host. ``None`` for
@@ -297,6 +300,7 @@ class Conversation:
     parent_conversation_id: str | None = None
     agent_id: str | None = None
     runner_id: str | None = None
+    session_credential_epoch: int = 0
     host_id: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
     session_state: dict[str, Any] = field(default_factory=dict)

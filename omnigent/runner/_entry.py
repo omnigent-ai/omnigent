@@ -1724,6 +1724,7 @@ async def _resolve_agent_spec_from_server(
     )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
     from omnigent.native.native_terminal import request_with_429_retry
+    from omnigent.runner.identity import SESSION_CREDENTIALS_CAPABILITY_HEADER
 
     if session_id is None:
         _logger.warning(
@@ -1745,6 +1746,8 @@ async def _resolve_agent_spec_from_server(
                     ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
                     # This runner pins a spec's ``mcp_inherit: false`` in its harness.
                     MCP_PIN_HEADER: "1",
+                    # This runner holds and presents its sessions' credentials.
+                    SESSION_CREDENTIALS_CAPABILITY_HEADER: "1",
                 },
             ),
             delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
