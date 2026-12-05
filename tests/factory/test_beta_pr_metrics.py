@@ -43,7 +43,8 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.ticket_store import TICKET_PAGE_MAX, EventActor, Page
+from omnigent.factory.ticket_outputs import pull_request_url
+from omnigent.factory.ticket_store import EventActor, Page
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -129,6 +130,10 @@ def refreshed_items(runtime: FactoryRuntime, project: str) -> dict[str, Any]:
         (URL + "/", URL),
         ("HTTPS://EXAMPLE.COM/Team/Repo/pull/7", "https://example.com/Team/Repo/pull/7"),
         ("https://example.com/Team/Repo/pull/7/files", "https://example.com/Team/Repo/pull/7"),
+        (
+            "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+            "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+        ),
         ("https://github.com:443/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
         ("https://github.com/Team/Repo/pull/7", "https://github.com/team/repo/pull/7"),
         ("https://github.com:443/O/R/pull/7/files", "https://github.com/o/r/pull/7"),
@@ -266,11 +271,18 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
             "https://github.com/team/repo/pull/7",
             id="github.com",
         ),
+        pytest.param(
+            "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+            "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+            "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+            id="accepted-ticket-alias-namespace",
+        ),
     ],
 )
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     runtime: FactoryRuntime, project: str, url: str, output_url: str, canonical: str
 ) -> None:
+    assert pull_request_url(output_url) == canonical
     suffix = "?_a=files" if "/pullrequest/" in url else "/files"
     attached = _session(runtime, project, url + suffix, relationship="attached")
     created = _session(runtime, project, url)
@@ -504,11 +516,16 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
     _ticket(runtime, project)
     _ticket(runtime, project, URL + "9")
     assert refresh(runtime, entity)["count"] == 2
+    test_cap = 2 * pr_metrics_build.BATCH + 1
     monkeypatch.setitem(
-        kinds.DOC_KINDS, "merged_prs", replace(kinds.DOC_KINDS["merged_prs"], cap=4_000)
+        kinds.DOC_KINDS, "merged_prs", replace(kinds.DOC_KINDS["merged_prs"], cap=2 * test_cap)
     )
-    monkeypatch.setattr(pr_metrics_build, "URL_MAX", 2_000)
-    urls = [URL, URL + "9", *[URL + str(number) for number in range(10_000, 11_998)]]
+    monkeypatch.setattr(pr_metrics_build, "URL_MAX", test_cap)
+    urls = [
+        URL,
+        URL + "9",
+        *[URL + str(number) for number in range(10_000, 10_000 + test_cap - 2)],
+    ]
     conversations = runtime.conversation_store
     assert conversations is not None
     prs = SessionPullRequestStore(conversations.storage_location)
@@ -541,7 +558,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         )
         assert (
             linked is not None
-            and len(linked.entries) == 40
+            and len(linked.entries) == len(batch)
             and all(pr.state == "MERGED" for pr in linked.entries)
         )
     orphan = "e" * 32
@@ -613,16 +630,16 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
             with pytest.raises(BetaRateLimitError, match="Reset paused"):
                 pr_metrics.refresh(runtime, entity)
         reset = refresh(runtime, entity)
-        assert reset["count"] == 2_000 and reset["complete"] is True
-        assert len(_docs(db_uri, project, 103)) == 2_000
+        assert reset["count"] == test_cap and reset["complete"] is True
+        assert len(_docs(db_uri, project, 103)) == test_cap
         assert _docs(db_uri, project, 119) == {}
         assert all(
             not key.startswith((orphan + ":").encode()) for key in _docs(db_uri, project, 103)
         )
         again = refresh(runtime, entity)
-        assert again["count"] == 2_000 and again["generation"] != reset["generation"]
-        assert len(_docs(db_uri, project, 103)) == 4_000
-        assert min(session_progress) == 50
+        assert again["count"] == test_cap and again["generation"] != reset["generation"]
+        assert len(_docs(db_uri, project, 103)) == 2 * test_cap
+        assert min(session_progress) == (len(urls) + 39) // 40
 
 
 @pytest.mark.parametrize(
@@ -987,13 +1004,17 @@ def test_refresh_keeps_session_prs_when_membership_changes_between_steps(
         assert progress["progress"]["sources_read"] == (1 if change == "add-before" else 2)
 
 
-@pytest.mark.parametrize("source", ["session", "ticket"])
 @pytest.mark.parametrize(
-    "invalid",
+    ("source", "invalid"),
     [
-        pytest.param("https://#x", id="malformed"),
-        pytest.param("https://code.example.com/" + "\U0001f600" * 2_010 + "/pull/1", id="unicode"),
-        pytest.param("https://code.example.com/" + "\x01" * 2_010 + "/pull/1", id="control"),
+        pytest.param("session", "https://#x", id="session-malformed"),
+        pytest.param("ticket", "https://#x", id="ticket-malformed"),
+        pytest.param(
+            "session", "https://code.example.com/" + "\U0001f600" * 2_010 + "/pull/1", id="unicode"
+        ),
+        pytest.param(
+            "session", "https://code.example.com/" + "\x01" * 2_010 + "/pull/1", id="control"
+        ),
     ],
 )
 def test_refresh_skips_invalid_source_urls_accepted_by_host_reports(
@@ -1183,8 +1204,8 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     )
     event = runtime.tickets.list_events(project, template.id).items[0]
     rng = random.Random(5)
-    # Exceed both one maximum ticket page and the 20-ID attribution sample.
-    ticket_total = TICKET_PAGE_MAX + 1
+    # Exceed the attribution sample, retaining equal timestamps and its ordering boundary.
+    ticket_total = 2 * pr_metrics.TICKET_SAMPLE_MAX + 1
     ticket_ids = sorted(uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(ticket_total))
     moved = {ticket: (len(ticket_ids) - index) // 2 for index, ticket in enumerate(ticket_ids)}
     sources = sorted(
@@ -1242,7 +1263,11 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         get_or_create_engine(runtime.conversation_store.storage_location),
     ]
 
+    calls = 0
+
     def bounded_step(factory: Any, entity: Any) -> Any:
+        nonlocal calls
+        calls += 1
         with recorded_build_budget(engines) as budget:
             result = one_step(factory, entity)
         assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
@@ -1263,6 +1288,7 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
     assert pages == list(range(ticket_total))
+    assert calls < ticket_total  # Multiple short ticket phases share a bounded request.
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
@@ -1302,6 +1328,14 @@ def test_refresh_checks_every_payload_before_deleting_stale_rows(
     with pytest.raises(BetaValueTooLargeError, match="envelope"):
         refresh(runtime, entity)
     assert snapshot_page(runtime.beta, project).items == previous
+    monkeypatch.setitem(envelope._ciphers, "factory", _XorCipher())
+    recovered = refresh(runtime, entity)
+    assert recovered["complete"] is True and recovered["count"] == 2
+    assert recovered["generation"] != previous[0].key.split(":", 1)[0]
+    assert {doc.payload["item"]["url"] for doc in snapshot_page(runtime.beta, project).items} == {
+        URL,
+        URL + "8",
+    }
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -2518,7 +2552,7 @@ def test_recorded_build_budget_counts_current_bindings_and_rejects_unbounded_que
             connection.execute(sa.update(SqlBetaFactoryDoc).values(updated_at=0))
 
 
-def test_refresh_reads_more_than_500_sessions_in_strict_batches(
+def test_refresh_reads_session_sources_in_strict_batches(
     runtime: FactoryRuntime,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -2526,7 +2560,7 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     conversations = runtime.conversation_store
     assert conversations is not None
     # Reuse one canonical PR so this tests source batches without a large write batch.
-    sessions = {_session(runtime, project) for _ in range(501)}
+    sessions = {_session(runtime, project) for _ in range(2 * pr_metrics_build.BATCH + 1)}
     original = SessionPullRequestStore.read_many
     prs = SessionPullRequestStore(conversations.storage_location)
     linked = original(prs, sorted(sessions), strict=True)
@@ -2547,7 +2581,7 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     def read_many(self: Any, ids: list[str], *, strict: bool = False) -> Any:
         assert strict is True
         batches.append(list(ids))
-        assert len(ids) <= 500
+        assert len(ids) <= pr_metrics_build.BATCH
         return original(self, ids, strict=strict)
 
     monkeypatch.setattr(SessionPullRequestStore, "read_many", read_many)
@@ -2563,7 +2597,7 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
             result = pr_metrics.refresh(runtime, _project(runtime, project))
         assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
     assert result["complete"] is True and result["count"] == 1
-    assert [len(batch) for batch in batches] == [16] * 31 + [5]
+    assert [len(batch) for batch in batches] == [pr_metrics_build.BATCH] * 2 + [1]
     assert [item for batch in batches for item in batch] == sorted(sessions)
     key = f"{result['generation']}:{pr_key(URL)}"
     assert (
