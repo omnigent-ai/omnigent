@@ -1160,7 +1160,11 @@ def test_snapshot_refresh_pages_and_cleanup(
     clock: FakeClock,
 ) -> None:
     from omnigent.factory.beta import attribution_snapshot as snapshots
-    from omnigent.factory.beta.store import BetaRateLimitError, WorkerLease
+    from omnigent.factory.beta.store import (
+        BetaRateLimitError,
+        BetaUnreadableDocumentError,
+        WorkerLease,
+    )
 
     for role, amount in ((LEAD_IDENTITY_UUID, 17), ("a" * 32, 7)):
         root = runtime.conversation_store.create_conversation(
@@ -1342,6 +1346,31 @@ def test_snapshot_refresh_pages_and_cleanup(
     preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
     assert preserved["generation"] == replacement["generation"]
     assert sum(row["micros"] for row in preserved["items"]) == 24
+
+    readable_head = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+    assert readable_head is not None
+
+    def damage_head_during_read(*args: Any, **kwargs: Any) -> Any:
+        with runtime.beta._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[snapshots.HEAD_KIND].code,
+                    SqlBetaFactoryDoc.doc_key == b"1",
+                )
+                .values(payload=sa.type_coerce(b"damaged head", sa.LargeBinary))
+            )
+        with pytest.raises(BetaUnreadableDocumentError):
+            runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1", require_readable=True)
+        return read_groups(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.beta, "list_docs", damage_head_during_read)
+        with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
+            snapshots.read_snapshot(runtime, project, dimension="role", days=1)
+    put(project, snapshots.HEAD_KIND, "1", readable_head.payload)
+    assert snapshots.read_snapshot(runtime, project, dimension="role", days=1) == preserved
 
     # A successor may finish twice and remove its lease before an expired
     # writer saves progress. That writer must not recreate obsolete state.
