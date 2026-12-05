@@ -13,13 +13,7 @@ import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import {
-  rememberSpaceSession,
-  spaceContentQuery,
-  spaceSessionKey,
-  useLinkedSpacesSync,
-  useSpace,
-} from "./spaceQueries";
+import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
@@ -57,21 +51,13 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    // The session lookup may answer after this page has moved on, so its correction is not guarded.
-    const remembered = {
-      sessionId: queryClient.getQueryData<string>(spaceSessionKey(data.id)),
-      remember: (sessionId: string | null) => rememberSpaceSession(queryClient, data.id, sessionId),
-      isOnSession: (sessionId: string) => window.location.pathname.endsWith(`/c/${sessionId}`),
-    };
-    openSpaceFullScreen(data, open, { keepSidebar, remembered, navigateLater: go }).catch(
-      (error: unknown) => {
-        if (!cancelled) setOpenError(error);
-      },
-    );
+    openSpaceFullScreen(data, open, { keepSidebar }).catch((error: unknown) => {
+      if (!cancelled) setOpenError(error);
+    });
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, attempt, queryClient]);
+  }, [data, go, keepSidebar, attempt]);
 
   const error = space.isError ? space.error : openError;
   if (error === undefined) {
