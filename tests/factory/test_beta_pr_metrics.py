@@ -313,27 +313,44 @@ def test_saved_build_rejects_malformed_nested_progress(
 
 
 @pytest.mark.parametrize(
-    ("url", "output_url", "canonical"),
+    ("url", "output_url", "canonical", "gitlab_configuration"),
     [
-        pytest.param(URL, URL, URL, id="example.com"),
-        pytest.param(URL, URL + "/pull/8", URL, id="ticket-pr-subpath-is-trimmed-on-intake"),
+        pytest.param(URL, URL, URL, "", id="example.com"),
+        pytest.param(URL, URL + "/pull/8", URL, "", id="ticket-pr-subpath-is-trimmed-on-intake"),
         pytest.param(
             "https://github.com/team/repo/pull/7",
             "https://github.com/Team/Repo/pull/7",
             "https://github.com/team/repo/pull/7",
+            "",
             id="github.com",
         ),
         pytest.param(
             "https://forge.example.test/Team/Repo/pull/7",
             "https://forge.example.test/Team/Repo/pull/7",
             "https://forge.example.test/team/repo/pull/7",
+            "",
             id="unconfigured-provider-shaped",
         ),
         pytest.param(
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
             "https://code.example.com/a/b/pull/7x/r/pull-requests/5",
+            "",
             id="accepted-ticket-alias-namespace",
+        ),
+        pytest.param(
+            "https://code.example.test/team/space/pull/42/repo/-/merge_requests/7",
+            "https://code.example.test/team/space/pull/42/repo/-/merge_requests/7",
+            "https://code.example.test/team/space/pull/42/repo/-/merge_requests/7",
+            "matching",
+            id="custom-gitlab-matching-host-and-server",
+        ),
+        pytest.param(
+            "https://code.example.test/team/space/pull/42/repo/-/merge_requests/7",
+            "https://code.example.test/team/space/pull/42/repo/-/merge_requests/7",
+            "https://code.example.test/team/space/pull/42",
+            "host-only",
+            id="custom-gitlab-host-only-lossy-ticket-intake",
         ),
     ],
 )
@@ -343,12 +360,34 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     url: str,
     output_url: str,
     canonical: str,
+    gitlab_configuration: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(pr_metrics.EnvInstances, "hosts_for", lambda self, provider: [])
+    server_hosts = (
+        frozenset({"code.example.test"}) if gitlab_configuration == "matching" else frozenset()
+    )
+    monkeypatch.setattr(
+        pr_metrics.EnvInstances,
+        "hosts_for",
+        lambda self, provider: server_hosts if provider == "gitlab" else frozenset(),
+    )
+    if gitlab_configuration:
+        with monkeypatch.context() as host:
+            host.setattr(
+                pr_metrics.EnvInstances,
+                "hosts_for",
+                lambda self, provider: (
+                    frozenset({"code.example.test"}) if provider == "gitlab" else frozenset()
+                ),
+            )
+            resolved = pr_metrics.resolve_pr_url(url)
+            assert resolved is not None and resolved.provider == "gitlab" and resolved.url == url
     # Ticket intake trims PR subpages before the builder reads the stored output.
     stored_output_url = pull_request_url(output_url)
     assert stored_output_url == canonical
+    session_canonical = canonical_pr_url(url)
+    split = gitlab_configuration == "host-only"
+    assert (session_canonical != canonical) is split
     suffix = "?_a=files" if "/pullrequest/" in url else "/files"
     attached = _session(runtime, project, url + suffix, relationship="attached")
     created = _session(runtime, project, url)
@@ -357,13 +396,15 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     second = _ticket(runtime, project, stored_output_url + "?tab=checks")
     _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
-    assert refresh(runtime, _project(runtime, project))["count"] == 1
+    assert refresh(runtime, _project(runtime, project))["count"] == 1 + split
     page = snapshot_page(runtime.beta, project)
-    assert page.next_cursor is None and len(page.items) == 1
-    assert page.items[0].key.rsplit(":", 1)[-1] == pr_key(canonical)
-    item = page.items[0].payload["item"]
+    assert page.next_cursor is None and len(page.items) == 1 + split
+    by_key = {row.key.rsplit(":", 1)[-1]: row.payload["item"] for row in page.items}
+    assert set(by_key) == {pr_key(canonical), pr_key(session_canonical)}
+    item = by_key[pr_key(canonical)]
     assert item["url"] == canonical
-    assert item["session_id"] == created != attached
+    assert created != attached
+    assert item["session_id"] == (None if split else created)
     assert set(item["ticket_ids"]) == {first, second}
     assert item["ticket_count"] == 2
     assert item["merged_at"] == min(
@@ -372,6 +413,12 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
         for event in runtime.tickets.list_events(project, ticket).items
         if event.kind == "updated" and event.payload.get("changes", {}).get("stage_id") == "done"
     )
+    if split:
+        # Intake already discarded the suffix; a rebuild cannot recover its provider identity.
+        session_item = by_key[pr_key(session_canonical)]
+        assert session_item["url"] == session_canonical
+        assert session_item["session_id"] == created
+        assert session_item["ticket_ids"] == [] and session_item["ticket_count"] == 0
 
 
 def test_equal_rank_session_claims_use_time_then_id_in_either_order(
