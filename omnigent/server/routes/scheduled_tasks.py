@@ -1841,10 +1841,18 @@ def create_scheduled_tasks_router(
                     schedule_anchor=cloned_from.created_at if cloned_from is not None else None,
                 )
             except BaseException as exc:
-                if source_copy is not None:
-                    await _delete_session_quietly(source_copy.id)
-                if bound.id != agent.id:
-                    await asyncio.to_thread(agent_store.delete, bound.id)
+
+                async def cleanup_failed_create() -> None:
+                    if source_copy is not None:
+                        await _delete_session_quietly(source_copy.id)
+                    if bound.id != agent.id:
+                        await asyncio.to_thread(agent_store.delete, bound.id)
+
+                try:
+                    await await_joined(cleanup_failed_create())
+                finally:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise exc
                 if isinstance(exc, ScheduledTaskFirstRunMismatchError):
                     actual = (
                         datetime.fromtimestamp(exc.actual, UTC).isoformat()

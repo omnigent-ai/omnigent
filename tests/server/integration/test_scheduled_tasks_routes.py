@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -476,6 +477,57 @@ async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, m
         release.set()
         result = await pending
     assert result.status_code == 200, result.text
+
+
+async def test_failed_create_joins_queued_agent_cleanup(auth_client, auth_app, monkeypatch):
+    copy_id = uuid.uuid4().hex
+    deleted_agents, released_ids = [], []
+    queued = asyncio.Event()
+    release = threading.Event()
+    store = auth_app.state.scheduled_task_store
+
+    def fail_create(**fields):
+        raise RuntimeError("save failed")
+
+    def delete_copy(self, agent_id):
+        deleted_agents.append(agent_id)
+
+    monkeypatch.setattr(
+        scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
+    )
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
+    monkeypatch.setattr(store, "create", fail_create)
+    monkeypatch.setattr(store, "release_scheduled_task_id", released_ids.append)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # Occupy only the cleanup executor; other request/store calls can proceed.
+        executor.submit(release.wait, 15)
+
+        async def route_to_thread(func, *args, **kwargs):
+            if getattr(func, "__func__", None) is delete_copy:
+                deleting = asyncio.get_running_loop().run_in_executor(executor, func, *args)
+                queued.set()
+                return await deleting
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        route_asyncio = SimpleNamespace(**vars(asyncio))
+        route_asyncio.to_thread = route_to_thread
+        monkeypatch.setattr(scheduled_tasks_routes, "asyncio", route_asyncio)
+        pending = asyncio.create_task(
+            auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+        )
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=5)
+            pending.cancel()
+            await asyncio.wait([pending], timeout=0.1)
+            assert not pending.done()
+            assert deleted_agents == released_ids == []
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    assert deleted_agents == [copy_id]
+    assert len(released_ids) == 1
+    assert store.get(released_ids[0]) is None
 
 
 @pytest.mark.parametrize("save_fails", [False, True])
