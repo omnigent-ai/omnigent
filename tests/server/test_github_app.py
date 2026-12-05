@@ -169,3 +169,48 @@ async def test_list_branches_non_200_raises() -> None:
 
     with pytest.raises(GitHubAppError):
         await _client(handler).list_branches("ghu_bad", "caffeinelabs/nope")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_id", [2, 1])
+async def test_search_issues_requires_a_complete_window(second_id: int) -> None:
+    pages: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/example/project/issues":
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/search/issues"
+        page = int(request.url.params["page"])
+        pages.append(page)
+        issue_id = 1 if page == 1 else second_id
+        headers = {}
+        if page == 1:
+            headers["Link"] = '<https://api.github.com/search/issues?page=2>; rel="next"'
+        return httpx.Response(
+            200,
+            headers=headers,
+            json={
+                "total_count": 2,
+                "incomplete_results": False,
+                "items": [
+                    {
+                        "id": issue_id,
+                        "number": issue_id,
+                        "title": "Example issue",
+                        "html_url": f"https://github.com/example/project/issues/{issue_id}",
+                        "created_at": "2027-01-15T08:01:00Z",
+                    }
+                ],
+            },
+        )
+
+    matches = await _client(handler).search_issues(
+        "ghu_test", "example/project", "repo:example/project is:issue"
+    )
+
+    assert pages == [1, 2]
+    if second_id == 1:
+        assert matches is None
+    else:
+        assert matches is not None
+        assert [match.id for match in matches] == [1, 2]

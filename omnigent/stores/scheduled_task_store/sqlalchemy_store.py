@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import asdict
 from functools import partial
+from itertools import batched
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -70,6 +73,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import DEFAULT_SCHEDULED_TASK_RETRIES, GitHubIssueDispatch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.scheduled.run_reconciler import (
@@ -120,6 +124,8 @@ _FINISHED_RUN_STATUSES = {
 _TIMER_KIND = encode_scheduled_task_kind("timer")
 # Runs a timer's claim reads and cleans up; one firing at a time leaves at most one.
 _TIMER_HISTORY_READ_LIMIT = 2
+_GITHUB_ISSUES_PER_POLL = 10
+_GITHUB_ISSUE_RETRY_DELAYS = (60, 300)
 # Run now requests awaiting a claim; ordered like the expired-claims index.
 _PENDING_RUN_FILTER = (
     SqlScheduledTaskRun.status == encode_scheduled_task_run_status("scheduled"),
@@ -149,6 +155,39 @@ _NOT_DISPATCHED, _DISPATCHED = (
 _SKIP_MODE, _QUEUE_MODE = (encode_scheduled_task_overlap_mode(mode) for mode in ("skip", "queue"))
 # How many of a task's ``running`` runs the overlap check reads for one that is not stale.
 _RUNNING_RUN_READ_LIMIT = 20
+
+
+def _github_definition(task: ScheduledTask) -> str:
+    """Identify the search and worker settings that were authorized when an issue was queued."""
+    definition = (
+        task.prompt,
+        task.user_id,
+        task.account_generation,
+        task.agent_id,
+        task.session_mode,
+        task.session_id,
+        task.source_session_id,
+        task.execution_target,
+        task.host_id,
+        task.workspace,
+        task.base_branch,
+        task.workflow_id,
+        task.project_id,
+        task.model_override,
+        task.reasoning_effort,
+        task.permission_mode,
+        task.mcp_services,
+    )
+    return hashlib.sha256(json.dumps(definition, separators=(",", ":")).encode()).hexdigest()
+
+
+def _github_issue_was_never_started(delivery: SqlScheduledTaskRun) -> bool:
+    return (
+        delivery.fired_at is None
+        and delivery.conversation_id is None
+        and delivery.prompt_dispatch is None
+        and retry_attempt(delivery.trigger_key) == 0
+    )
 
 
 def _trigger_kind_code(trigger_key: str) -> int | None:
@@ -214,12 +253,18 @@ def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     return later is not None
 
 
+def _startup_retry_limit(task: SqlScheduledTask, run: SqlScheduledTaskRun) -> int:
+    if run.github_issue is not None:
+        return max(task.max_retries, DEFAULT_SCHEDULED_TASK_RETRIES)
+    return task.max_retries
+
+
 def _schedule_retry(
     session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, now: int
 ) -> None:
     """Record the next try of *run*'s occurrence if the task has a retry left.
 
-    The retry is due at once. It is left out when the task's next occurrence is due
+    A periodic retry is due at once. It is left out when the next occurrence is due
     or already started, since that occurrence runs the prompt anyway, and when
     another retry is still waiting. The caller holds the task lock.
     """
@@ -227,15 +272,20 @@ def _schedule_retry(
         run.trigger_key is None
         or task.kind == _TIMER_KIND
         or task.state not in _RETRYABLE_TASK_STATES
-        or retry_attempt(run.trigger_key) >= task.max_retries
+        or retry_attempt(run.trigger_key) >= _startup_retry_limit(task, run)
     ):
         return
     # Dated after the run it retries, so the two never sort the other way round.
     retry_at = max(now, run.scheduled_at + 1)
-    if task.next_run_at is not None and retry_at >= task.next_run_at:
-        return
-    if _has_later_occurrence(session, run) or _waiting_retry(session, task) is not None:
-        return
+    # A later poll cannot replace work already discovered for a distinct issue.
+    if run.github_issue is None:
+        if task.next_run_at is not None and retry_at >= task.next_run_at:
+            return
+        if _has_later_occurrence(session, run) or _waiting_retry(session, task) is not None:
+            return
+    else:
+        delay_index = min(retry_attempt(run.trigger_key), len(_GITHUB_ISSUE_RETRY_DELAYS) - 1)
+        retry_at = max(retry_at, now + _GITHUB_ISSUE_RETRY_DELAYS[delay_index])
     trigger_key = retry_trigger_key(run.trigger_key)
     session.add(
         SqlScheduledTaskRun(
@@ -245,8 +295,9 @@ def _schedule_retry(
             status=_PENDING,
             scheduled_at=retry_at,
             trigger_key=trigger_key,
-            trigger_kind=_RETRY_KIND,
+            trigger_kind=_RETRY_KIND if run.github_issue is None else None,
             host_id=occurrence_host_id(_to_entity(task), trigger_key),
+            github_issue=run.github_issue,
         )
     )
 
@@ -581,6 +632,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
+        github_poll_cursor=row.github_poll_cursor,
     )
 
 
@@ -624,6 +676,11 @@ def _run_to_entity(row: SqlScheduledTaskRun) -> ScheduledTaskRun:
         trigger_key=row.trigger_key,
         host_id=row.host_id,
         lease_expires_at=row.lease_expires_at,
+        github_issue=(
+            GitHubIssueDispatch(**row.github_issue["issue"])
+            if row.github_issue is not None
+            else None
+        ),
         prompt_dispatch=None
         if row.prompt_dispatch is None
         else decode_scheduled_task_run_prompt_dispatch(row.prompt_dispatch),
@@ -2287,6 +2344,121 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "request_manual_run", write)
 
+    def enqueue_github_issue_runs(
+        self,
+        task: ScheduledTask,
+        poll_run: ScheduledTaskRun,
+        issues: Sequence[GitHubIssueDispatch],
+        *,
+        checked_through: int,
+        now: Callable[[], float],
+    ) -> int | None:
+        """Advance the cursor only after making every newly discovered issue durable."""
+        self.check_dispatch_support()
+        if len(issues) >= 1000:
+            raise ValueError("A GitHub issue search window must contain fewer than 1000 matches.")
+        if (
+            task.workspace_id != current_workspace_id()
+            or poll_run.workspace_id != task.workspace_id
+            or poll_run.scheduled_task_id != task.id
+            or task.execution_target != "connected_host"
+            or (task.github_poll_cursor is not None and checked_through <= task.github_poll_cursor)
+        ):
+            return None
+
+        if any(issue.created_at > checked_through for issue in issues):
+            raise ValueError("A GitHub issue was created after the end of the search window.")
+        definition = _github_definition(task)
+        discovered = {
+            f"github-issue:{issue.id}": issue
+            for issue in sorted(issues, key=lambda item: (item.created_at, item.id))
+        }
+
+        def write(session: Session) -> int | None:
+            row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
+            if (
+                row is None
+                or row.state not in _RETRYABLE_TASK_STATES
+                or row.github_poll_cursor != task.github_poll_cursor
+                or _github_definition(_to_entity(row)) != definition
+            ):
+                return None
+            poll = session.get(
+                SqlScheduledTaskRun, (task.workspace_id, poll_run.id), with_for_update=True
+            )
+            timestamp = int(now())
+            if (
+                poll is None
+                or poll.scheduled_task_id != task.id
+                or poll.status != _STARTING
+                or poll.fired_at != poll_run.fired_at
+                or poll.lease_expires_at is None
+                or poll.lease_expires_at <= timestamp
+                or poll.github_issue is not None
+                or checked_through > timestamp
+            ):
+                return None
+
+            # Use the existing unique occurrence index. Batches stay below SQLite's bind limit.
+            existing: dict[str, SqlScheduledTaskRun] = {}
+            for keys in batched(discovered, 500):
+                existing.update(
+                    (delivery.trigger_key, delivery)
+                    for delivery in session.scalars(
+                        select(SqlScheduledTaskRun).where(
+                            SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                            SqlScheduledTaskRun.scheduled_task_id == task.id,
+                            SqlScheduledTaskRun.trigger_key.in_(keys),
+                        )
+                    )
+                    if delivery.trigger_key is not None
+                )
+
+            queued = 0
+            covered_through = checked_through
+            last_queued_at = checked_through
+            for trigger_key, issue in discovered.items():
+                delivery = existing.get(trigger_key)
+                if delivery is not None:
+                    # A changed search can rediscover an issue whose old work was never sent.
+                    if (
+                        delivery.github_issue is None
+                        or delivery.github_issue["definition"] == definition
+                        or not _github_issue_was_never_started(delivery)
+                        or not (
+                            delivery.status == _PENDING
+                            or (
+                                delivery.status == _SKIPPED
+                                and delivery.error_code == "github_trigger_changed"
+                            )
+                        )
+                    ):
+                        continue
+                if queued == _GITHUB_ISSUES_PER_POLL:
+                    covered_through = max(last_queued_at, row.github_poll_cursor or 0)
+                    break
+                if delivery is None:
+                    delivery = SqlScheduledTaskRun(
+                        workspace_id=task.workspace_id,
+                        id=uuid.uuid4().hex,
+                        scheduled_task_id=task.id,
+                        trigger_key=trigger_key,
+                    )
+                    session.add(delivery)
+                delivery.status = _PENDING
+                delivery.scheduled_at = timestamp
+                delivery.host_id = row.host_id
+                delivery.github_issue = {"definition": definition, "issue": asdict(issue)}
+                delivery.finished_at = None
+                delivery.error = None
+                delivery.error_code = None
+                last_queued_at = issue.created_at
+                queued += 1
+            row.github_poll_cursor = covered_through
+            return queued
+
+        return run_write_transaction(self._session_immediate, "enqueue_github_issue_runs", write)
+
     def list_pending_runs(
         self, *, after: TaskCursor | None = None, limit: int = 100
     ) -> builtins.list[ScheduledTaskRun]:
@@ -2349,6 +2521,22 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             attempt = retry_attempt(row.trigger_key)
             queued = is_queued_trigger_key(row.trigger_key)
             snapshot = _to_entity(task)
+            issue_delivery = row.github_issue
+            if issue_delivery is not None:
+                if issue_delivery["definition"] != _github_definition(snapshot):
+                    _skip_run(row, now, "github_trigger_changed")
+                    if (
+                        _github_issue_was_never_started(row)
+                        and task.github_poll_cursor is not None
+                    ):
+                        # Let the new search revalidate an old, unsent issue outside its overlap.
+                        task.github_poll_cursor = min(
+                            task.github_poll_cursor, issue_delivery["issue"]["created_at"]
+                        )
+                    return None
+                if task.state not in _RETRYABLE_TASK_STATES:
+                    # A pause stops dispatch without losing already-detected issues.
+                    return None
             authorized_session = manual_session_id(row.trigger_key)
             if authorized_session is not None and (
                 snapshot.session_id != authorized_session or snapshot.session_mode != "continue"
@@ -2361,12 +2549,19 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (attempt > 0 or queued) and task.state not in _RETRYABLE_TASK_STATES:
                 _skip_run(row, now, "task_paused")
                 return None
-            if attempt > task.max_retries:
+            if attempt > _startup_retry_limit(task, row):
                 _skip_run(row, now, "retry_cancelled")
                 return None
-            if attempt > 0 and task.next_run_at is not None and task.next_run_at <= now:
+            if (
+                attempt > 0
+                and issue_delivery is None
+                and task.next_run_at is not None
+                and task.next_run_at <= now
+            ):
                 # That occurrence takes its place, even if another replica records it later.
                 _skip_run(row, now, "retry_superseded")
+                return None
+            if attempt > 0 and issue_delivery is not None and row.scheduled_at > now:
                 return None
             host_id = occurrence_host_id(snapshot, row.trigger_key)
             if host_id != row.host_id:

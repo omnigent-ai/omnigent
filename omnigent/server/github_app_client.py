@@ -12,6 +12,9 @@ sink in separate modules is deliberate. See
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
+
 import httpx
 
 from omnigent.server.github_app import (
@@ -37,6 +40,22 @@ _BRANCHES_PER_PAGE = 100
 _BRANCHES_MAX_PAGES = 3
 
 _HTTP_TIMEOUT_S = 15.0
+
+
+class GitHubIssueSearchLimit(Exception):
+    """GitHub capped the requested search window at 1000 results."""
+
+
+@dataclass(frozen=True)
+class GitHubIssueMatch:
+    """Stable identity and display data for a GitHub search result."""
+
+    id: int
+    number: int
+    created_at: datetime
+    title: str
+    url: str
+    body: str
 
 
 class GitHubAppClient:
@@ -100,6 +119,60 @@ class GitHubAppClient:
         if not login or user_id is None:
             raise GitHubAppError("GitHub /user response missing login/id")
         return str(login), int(user_id)
+
+    async def search_issues(
+        self, access_token: str, repository: str, query: str
+    ) -> tuple[GitHubIssueMatch, ...] | None:
+        """Read all matches, or return None if GitHub cannot complete the window."""
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+        }
+        matches: dict[int, GitHubIssueMatch] = {}
+        expected_total: int | None = None
+        async with self._http_client() as client:
+            # Search can omit private data when the app lacks issue permissions.
+            access = await client.get(
+                f"https://api.github.com/repos/{repository}/issues",
+                headers=headers,
+                params={"state": "all", "per_page": 1},
+            )
+            access.raise_for_status()
+            for page in range(1, 11):
+                response = await client.get(
+                    "https://api.github.com/search/issues",
+                    headers=headers,
+                    params={
+                        "q": query,
+                        "sort": "created",
+                        "order": "asc",
+                        "per_page": 100,
+                        "page": page,
+                    },
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or data.get("incomplete_results") is not False:
+                    return None
+                total = data.get("total_count")
+                items = data.get("items")
+                if type(total) is not int or total < 0 or not isinstance(items, list):
+                    return None
+                if total >= 1000:
+                    raise GitHubIssueSearchLimit
+                if expected_total is not None and expected_total != total:
+                    return None
+                expected_total = total
+                for item in items:
+                    match = _issue_match(item)
+                    if match is None:
+                        return None
+                    matches[match.id] = match
+                if "next" not in response.links:
+                    if len(matches) != total:
+                        return None
+                    return tuple(matches.values())
+        return None
 
     async def list_repos(self, access_token: str) -> tuple[list[dict[str, object]], bool]:
         """List repos the authenticated user can access, App-scoped.
@@ -203,3 +276,43 @@ class GitHubAppClient:
         if resp.status_code != 200:
             raise GitHubAppError(f"GitHub token endpoint returned {resp.status_code}")
         return token_set_from_payload(resp.json())
+
+
+def _issue_match(item: object) -> GitHubIssueMatch | None:
+    if not isinstance(item, dict):
+        return None
+    issue_id, number = item.get("id"), item.get("number")
+    title, url, created = item.get("title"), item.get("html_url"), item.get("created_at")
+    body = item.get("body")
+    if (
+        type(issue_id) is not int
+        or issue_id <= 0
+        or type(number) is not int
+        or number <= 0
+        or not isinstance(title, str)
+        or not isinstance(url, str)
+        or not isinstance(created, str)
+        or (body is not None and not isinstance(body, str))
+        or "pull_request" in item
+    ):
+        return None
+    try:
+        created_at = datetime.fromisoformat(created)
+    except ValueError:
+        return None
+    if created_at.tzinfo is None:
+        return None
+    return GitHubIssueMatch(
+        issue_id,
+        number,
+        created_at,
+        _bounded_issue_text(title, 512),
+        url,
+        _bounded_issue_text(body or "", 5000),
+    )
+
+
+def _bounded_issue_text(value: str, max_bytes: int) -> str:
+    # Avoid expanding control characters into long escape sequences when persisted.
+    value = "".join(char for char in value if ord(char) >= 32 or char in "\r\n\t")
+    return value.encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="ignore")
