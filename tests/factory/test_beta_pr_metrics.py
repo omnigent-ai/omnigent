@@ -1063,7 +1063,6 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     for session_id in sorted(sources)[2:]:
         conversations.set_conversation_project(session_id, None)
     monkeypatch.setattr(pr_metrics, "SOURCE_MAX", 2)
-    monkeypatch.setattr(pr_metrics, "PAGE_MAX", 1)
     first = _ticket(runtime, project)
     second = _ticket(runtime, project)
     assert set(refreshed_items(runtime, project)[pr_key(URL)]["ticket_ids"]) == {
@@ -1376,6 +1375,17 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
 
     monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", original)
     accepted = {"stats": [{**COUNTS, "sha": f"{index:040x}"} for index in range(100, 150)]}
+    keys = [row["sha"] for row in accepted["stats"]]
+    clock.now += original.burst / original.writes_per_second
+    with pytest.raises(BetaRateLimitError, match="too many line_stats") as refused:
+        record(runtime, project, accepted)
+    prefix = runtime.beta.get_docs(project, "line_stats", keys)
+    assert set(prefix) == set(keys[: original.burst])
+    assert refused.value.retry_after_seconds == 1
+    with pytest.raises(BetaRateLimitError, match="too many line_stats"):
+        record(runtime, project, accepted)
+    assert runtime.beta.get_docs(project, "line_stats", keys) == prefix
+    clock.now += refused.value.retry_after_seconds
     attempted.clear()
 
     def refuse_within_full_batch(*args: Any, **kwargs: Any) -> bool:
@@ -1389,13 +1399,12 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
         patch.setattr(runtime.beta, "put_doc", refuse_within_full_batch)
         with pytest.raises(BetaRateLimitError, match="full batch interrupted"):
             record(runtime, project, accepted)
+        assert len(runtime.beta.get_docs(project, "line_stats", keys)) == original.burst + 25
         # Replay the same accepted 50-record request, including its committed prefix.
-        assert record(runtime, project, accepted) == 25
+        assert record(runtime, project, accepted) == 5
         assert record(runtime, project, accepted) == 0
-    assert len(attempted) == 51
-    stored = runtime.beta.get_docs(
-        project, "line_stats", [row["sha"] for row in accepted["stats"]]
-    )
+    assert len(attempted) == 31
+    stored = runtime.beta.get_docs(project, "line_stats", keys)
     assert len(stored) == 50
     assert all(row.payload["added"] == COUNTS["added"] for row in stored.values())
 

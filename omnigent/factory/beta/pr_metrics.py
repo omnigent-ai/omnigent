@@ -421,7 +421,10 @@ class RecordLineStats(BaseModel):
 
 
 def record(runtime: "FactoryRuntime", project_id: str, arguments: dict[str, Any]) -> int:
-    """Validate the whole batch before writing, and keep the first report for each SHA."""
+    """Validate the batch first and keep the first report for each SHA.
+
+    A rate refusal may leave a committed prefix; retry the same batch after Retry-After.
+    """
     try:
         batch = RecordLineStats.model_validate(arguments)
     except ValidationError as exc:
