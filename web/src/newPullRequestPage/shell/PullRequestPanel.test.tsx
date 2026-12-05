@@ -2712,6 +2712,19 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
   });
 
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    const info = state.info!.data!;
+    info.repo = null;
+    info.pr = null;
+    info.authenticated = false;
+    info.reason = "no_remote";
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
   describe("when the host's GitHub CLI can't reach the repo", () => {
     function signInState(accounts: PullRequestAccount[], authenticated = false) {
       const info = state.info!.data!;
@@ -4835,6 +4848,11 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });

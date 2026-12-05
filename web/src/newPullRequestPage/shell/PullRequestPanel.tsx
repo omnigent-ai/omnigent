@@ -211,6 +211,7 @@ import {
   githubRecovery,
   githubRecoveryCopy,
   type RecoverySurface,
+  NO_REMOTE_COPY,
   unsupportedRemoteRecovery,
 } from "@/lib/codeHostRecovery";
 import { gitProviderCopy, type GitProviderCopy, hostedOnGitHub } from "@/lib/gitProviders";
@@ -561,6 +562,7 @@ export type PullRequestPanelState =
   | { kind: "host-outdated" }
   | { kind: "unavailable" }
   | { kind: "not-a-git-repo" }
+  | { kind: "no-remote" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
@@ -632,6 +634,8 @@ export function derivePullRequestPanelState(info: {
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
   }
+  // No remote means no repository to resolve, whatever the sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // Not signed in, or signed in but the upstream repo can't be resolved —
   // both point the user at the provider's sign-in check.
   if (!auth.authenticated || !repo?.name_with_owner) {
@@ -3761,6 +3765,16 @@ export function PullRequestPanelDetails({
           icon={GitBranchIcon}
           title="Not a git repository"
           hint="This workspace isn’t a git checkout, so there’s no branch or PR to show."
+        >
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
+    case "no-remote":
+      return (
+        <PullRequestEmptyState
+          icon={GitBranchIcon}
+          title={NO_REMOTE_COPY.title}
+          hint={codeSpans(NO_REMOTE_COPY.hint)}
         >
           {emptyStateAction}
         </PullRequestEmptyState>
