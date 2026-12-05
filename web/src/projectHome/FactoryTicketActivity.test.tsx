@@ -727,6 +727,8 @@ describe("Factory activity paging", () => {
     }));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const attachments = factoryKeys.ticketAttachments("project", "ticket");
+    const pullRequests = factoryKeys.ticketPullRequests("project", "ticket");
+    client.setQueryData(pullRequests, { pages: [], pageParams: [] });
     const readAttachments = vi.fn().mockRejectedValue(new ApiError("Not Found", 404, null));
     const observer = new InfiniteQueryObserver(client, {
       queryKey: attachments,
@@ -747,6 +749,7 @@ describe("Factory activity paging", () => {
         });
       });
       await waitFor(() => expect(fetchEvents).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(true));
       expect(readAttachments).toHaveBeenCalledOnce();
     } finally {
       stop();

@@ -173,10 +173,11 @@ export function PdfDocumentViewer({
   // when the file changes. A truncated PDF is a partial byte stream pdf.js can't
   // parse, so show the error/banner UI instead.
   const truncated = !(data instanceof Blob) && !!data.truncated;
-  const pdfFile = useMemo(
-    () => (data instanceof Blob ? data : truncated ? null : fileContentToBlob(data)),
-    [data, truncated],
-  );
+  const pdfFile = useMemo(() => {
+    if (data instanceof Blob) return data;
+    if (truncated) return null;
+    return fileContentToBlob(data);
+  }, [data, truncated]);
 
   useEffect(() => {
     setErrored(truncated);
