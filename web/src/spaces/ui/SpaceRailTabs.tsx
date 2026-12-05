@@ -384,6 +384,7 @@ export function useSpaceRailTabState(
     onMaximizedChange,
     mobile = false,
     routed = true,
+    panelOpen = true,
   }: {
     readOnly: boolean;
     /** Whether the panel shows its space tab mode now. */
@@ -400,6 +401,8 @@ export function useSpaceRailTabState(
     mobile?: boolean;
     /** Whether this is the page's own panel, which names its full screen space in the URL. */
     routed?: boolean;
+    /** Whether the panel is open on the screen, so a shown space tab is seen. */
+    panelOpen?: boolean;
   },
 ): SpaceRailTabState {
   useLinkedSpacesSync();
@@ -716,7 +719,9 @@ export function useSpaceRailTabState(
   // A space tab the panel shows is a page view, once each time it becomes the shown tab. On a phone
   // the tab shows in the drawer, which is open only while the space is full screen.
   const spaceTabShown =
-    (mobile ? mobileOpen : showing) && selected !== null && spaceIdFromRailKey(selected) !== null;
+    (mobile ? mobileOpen : showing && panelOpen) &&
+    selected !== null &&
+    spaceIdFromRailKey(selected) !== null;
   useEffect(() => {
     if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
   }, [conversationId, selected, spaceTabShown]);

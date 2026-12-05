@@ -109,6 +109,7 @@ function Rail({
   onShow = showTab,
   onReveal,
   mobile = false,
+  panelOpen = true,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -116,6 +117,7 @@ function Rail({
   onShow?: () => boolean | void;
   onReveal?: () => void;
   mobile?: boolean;
+  panelOpen?: boolean;
 }) {
   const [showing, setShowing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -134,6 +136,7 @@ function Rail({
       setKeptSidebar(Boolean(options?.keepSidebar));
     },
     mobile,
+    panelOpen,
   });
   return (
     <div>
@@ -605,6 +608,32 @@ describe("space tabs in a session's side panel", () => {
       fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
       expect(drawer).toHaveAttribute("data-state", "closed");
       expect(spaceViews()).toBe(1);
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
+  it("reports a desktop space page view only while the panel is open on the space", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      // A session restored with its space tab selected, in a panel that is closed.
+      const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" panelOpen={false} />);
+      await screen.findByRole("tab", { name: "Board" });
+      act(() => requestSpaceRailTab("conv_1", "space:1"));
+      await screen.findByText("shows Board");
+      expect(spaceViews()).toBe(0);
+
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(1);
+
+      rerender(<Rail conversationId="conv_1" panelOpen={false} />);
+      expect(spaceViews()).toBe(1);
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(2);
     } finally {
       setOmnigentHostConfig({});
     }
