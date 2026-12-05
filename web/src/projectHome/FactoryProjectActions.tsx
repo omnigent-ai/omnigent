@@ -143,17 +143,22 @@ export function FactoryNewTicketDialog({
 /** Opens the enclosing New ticket dialog without owning its draft. */
 export function FactoryNewTicketTrigger({
   appearance = "primary",
+  compact = false,
 }: {
   appearance?: "primary" | "lane";
+  compact?: boolean;
 }) {
   return (
     <DialogTrigger asChild>
       <Button
         variant={appearance === "lane" ? "ghost" : "default"}
-        size={appearance === "lane" ? "sm" : "default"}
-        className={cn(appearance === "lane" && "justify-start text-muted-foreground")}
+        size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
+        className={cn(
+          appearance === "lane" && "justify-start text-muted-foreground",
+          compact && "justify-center",
+        )}
       >
-        <PlusIcon /> New ticket
+        <PlusIcon /> <span className={compact ? "sr-only" : undefined}>New ticket</span>
       </Button>
     </DialogTrigger>
   );
@@ -162,22 +167,27 @@ export function FactoryNewTicketTrigger({
 export function FactoryProjectActions({
   projectId,
   onNewSession,
+  compact = false,
 }: {
   projectId: string;
   onNewSession?: () => void;
+  compact?: boolean;
 }) {
   const openingSession = useRef(false);
   return (
     <FactoryNewTicketDialog projectId={projectId}>
       <DropdownMenu>
         <ButtonGroup aria-label="Create in this project">
-          <FactoryNewTicketTrigger />
+          <FactoryNewTicketTrigger compact={compact} />
           {onNewSession && (
             <DropdownMenuTrigger asChild>
               <Button
                 size="icon"
                 aria-label="More create options"
-                className="w-8 border-l! border-primary-cta-foreground/25!"
+                className={cn(
+                  "border-l! border-primary-cta-foreground/25!",
+                  compact ? "w-10" : "w-8",
+                )}
               >
                 <ChevronDownIcon />
               </Button>

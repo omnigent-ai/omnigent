@@ -38,6 +38,7 @@ import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
+import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 
 interface ProjectComposerState {
@@ -127,6 +128,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       <FactoryProjectActions
         key={projectId}
         projectId={projectId}
+        compact={isMobile}
         onNewSession={canCreateSession ? openComposer : undefined}
       />
     );
@@ -137,7 +139,11 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   }
   return (
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
-      <ProjectBoardSearch label={searchLabel} factory={projectId !== null} />
+      <ProjectBoardSearch
+        label={searchLabel}
+        factory={projectId !== null}
+        mobileProjectId={projectId ?? undefined}
+      />
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
@@ -348,22 +354,23 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Filters the board to matching cards. Desktop only; the phone header has no room. */
+/** Filters the board; Factory phones open the same field from their search button. */
 export function ProjectBoardSearch({
   label = "Filter sessions",
   factory = false,
+  mobileProjectId,
 }: {
   label?: string;
   /** Factory's primary board search gets the room available beside its create action. */
   factory?: boolean;
+  mobileProjectId?: string;
 }) {
   const isMobile = useIsMobileViewport();
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
   const inputRef = useRef<HTMLInputElement>(null);
-  if (isMobile) return null;
-  return (
-    <div className={cn("relative", factory ? "w-72 lg:w-96" : "w-56")}>
+  const field = (
+    <div className={cn("relative", isMobile ? "w-full" : factory ? "w-72 lg:w-96" : "w-56")}>
       <SearchIcon
         aria-hidden
         className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -395,6 +402,14 @@ export function ProjectBoardSearch({
       )}
     </div>
   );
+  if (isMobile) {
+    return factory ? (
+      <FactoryPhoneSearch key={mobileProjectId} label={label} active={query.trim() !== ""}>
+        {field}
+      </FactoryPhoneSearch>
+    ) : null;
+  }
+  return field;
 }
 
 /**
