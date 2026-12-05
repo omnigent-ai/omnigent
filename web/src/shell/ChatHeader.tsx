@@ -762,9 +762,7 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
-        {/* Split the classic Terminal view into shell panes — self-gates to null
-            unless the feature is on and the agent terminal is shown, and in the
-            panes view, which splits from its panes. */}
+        {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls
             conversationId={conversationId}
