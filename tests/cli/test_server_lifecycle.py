@@ -488,7 +488,7 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
     "plane,agents,message",
     [
         ("unknown", [], "OMNIGENT_PLANE"),
-        ("project", ["--agent", "."], "Agent registration is unavailable"),
+        ("project", ["--agent", "."], "supported only for a foreground"),
     ],
 )
 def test_background_validates_plane_before_dispatch(monkeypatch, plane, agents, message):
@@ -568,3 +568,48 @@ def test_background_server_refuses_non_all_planes(monkeypatch, plane, command):
     assert f"OMNIGENT_PLANE={plane}" in result.output
     assert "supported only for a foreground" in result.output
     assert called == []
+
+
+@pytest.mark.parametrize("plane", ["all", "project", "session"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["host"],
+        ["host", "--server", "https://server.example.com"],
+        ["usage"],
+        ["session", "export", "--id", "session_test"],
+        ["run"],
+        ["server", "--background"],
+        ["server", "stop"],
+        ["server"],
+        ["server", "--database-uri", "stop"],
+    ],
+)
+def test_plane_is_checked_before_command_dispatch(monkeypatch, plane, args):
+    from omnigent import cli as cli_module
+
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    calls = []
+    command = cli.commands[args[0]]
+    if args[:2] == ["session", "export"]:
+        command = command.commands["export"]
+    elif args[:2] == ["server", "stop"]:
+        command = command.commands["stop"]
+        monkeypatch.setattr(cli.commands["server"], "callback", lambda **kwargs: None)
+    monkeypatch.setattr(command, "callback", lambda **kwargs: calls.append("command"))
+    monkeypatch.setattr(
+        cli_module, "_ensure_databricks_server_auth", lambda *a, **kw: calls.append("auth")
+    )
+    monkeypatch.setattr(cli_module, "ensure_local_omnigent_server", lambda: calls.append("spawn"))
+    monkeypatch.setattr(cli_module, "stop_local_omnigent_server", lambda: calls.append("stop"))
+
+    result = CliRunner().invoke(cli, args)
+
+    foreground = args == ["server"] or args[:2] == ["server", "--database-uri"]
+    if plane == "all" or foreground:
+        assert result.exit_code == 0, result.output
+        assert calls == ["command"]
+    else:
+        assert result.exit_code != 0
+        assert "supported only for a foreground" in result.output
+        assert calls == []

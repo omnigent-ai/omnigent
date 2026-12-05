@@ -119,6 +119,9 @@ from omnigent.host.local_server import (
     stop_local_omnigent_server,
     stop_untracked_local_server,
 )
+from omnigent.host.local_server import (
+    require_all_plane_for_background as _require_all_plane_for_daemon,
+)
 from omnigent.inner import _proc, ui
 from omnigent.integration_daemon import IntegrationDaemon
 from omnigent.onboarding.sandboxes import available_providers as _sandbox_providers
@@ -1944,6 +1947,28 @@ class _OmnigentCLI(click.Group):
     clean. Only the top-level group overrides help; subcommand help
     (``omnigent run --help``) is untouched.
     """
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """Apply the plane restriction before option callbacks or command dispatch."""
+        from omnigent.server.server_config import server_plane
+
+        try:
+            plane = server_plane()
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        if plane != "all" and not ctx.resilient_parsing:
+            # Parser-only probes classify flags without running their callbacks.
+            _, remaining, _ = self.make_parser(ctx).parse_args(list(args))
+            if remaining and remaining[0] == "server":
+                command = self.commands["server"]
+                with click.Context(command, parent=ctx) as server_ctx:
+                    options, subcommands, _ = command.make_parser(server_ctx).parse_args(
+                        remaining[1:]
+                    )
+                if not subcommands and not options.get("background"):
+                    return super().parse_args(ctx, args)
+            _require_all_plane_for_daemon()
+        return super().parse_args(ctx, args)
 
     def format_usage(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Render the usage line with an accent-colored ``Usage:`` prefix."""
@@ -3884,17 +3909,6 @@ def _load_or_create_host_id() -> str | None:
         # env host_id — a foreground host has nothing to key on, so degrade to
         # None; the loud fail-fast is on the `omnigent host` connect path.
         return None
-
-
-def _require_all_plane_for_daemon() -> None:
-    """Limit CLI daemon startup and reuse to the combined plane in Phase 0."""
-    from omnigent.server.server_config import server_plane
-
-    plane = server_plane()
-    if plane != "all":
-        raise click.ClickException(
-            f"OMNIGENT_PLANE={plane} is supported only for a foreground `omnigent server`."
-        )
 
 
 def _ensure_host_daemon(server_url: str | None) -> bool:

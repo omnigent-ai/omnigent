@@ -151,11 +151,9 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
     assert local_server.local_server_url_if_healthy() is None
 
 
-@pytest.mark.parametrize("plane", ["all", "session", "project"])
 def test_ensure_local_omnigent_server_reuses_without_spawning(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    plane: str,
 ) -> None:
     """A healthy existing server with a matching config sig is reused.
 
@@ -167,9 +165,9 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(
     monkeypatch.setattr(
         local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
     )
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
     pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text(f"4242\n8123\n{plane}\n")
+    pid_file.write_text("4242\n8123\nall\n")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     # Stamp the sidecar with the signature this invocation will compute, so
     # the reuse path sees a config match.
@@ -1915,7 +1913,7 @@ def test_local_server_refuses_plane_drift(monkeypatch, tmp_path, running, reques
     monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: calls.append("stop"))
     monkeypatch.setattr(local_server, "_spawn_local_server", lambda *args: calls.append("spawn"))
     with pytest.raises(click.ClickException, match=r"plane.*Stop.*server"):
-        local_server.ensure_local_omnigent_server()
+        local_server.require_local_server_plane(requested)
     assert calls == []
 
 
@@ -1938,3 +1936,28 @@ def test_local_server_reuse_rejects_unknown_plane(monkeypatch):
     monkeypatch.setenv("OMNIGENT_PLANE", "unknown")
     with pytest.raises(ValueError, match="OMNIGENT_PLANE"):
         local_server.ensure_local_omnigent_server()
+
+
+@pytest.mark.parametrize("plane", ["session", "project"])
+@pytest.mark.parametrize("entrypoint", ["spawn", "cold", "drift"])
+def test_split_plane_helper_refuses_before_stop_or_spawn(monkeypatch, tmp_path, plane, entrypoint):
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    monkeypatch.setattr(local_server, "_local_data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(
+        local_server,
+        "local_server_url_if_healthy",
+        lambda: "http://127.0.0.1:8123" if entrypoint == "drift" else None,
+    )
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "server.pid")
+    monkeypatch.setattr(local_server, "_read_local_server_sig", lambda: "old-config")
+    calls = []
+    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: calls.append("stop"))
+    monkeypatch.setattr(local_server.subprocess, "Popen", lambda *a, **kw: calls.append("spawn"))
+
+    with pytest.raises(click.ClickException, match="supported only for a foreground"):
+        if entrypoint == "spawn":
+            local_server._spawn_local_server(8123, "")
+        else:
+            local_server.ensure_local_omnigent_server()
+    assert calls == []
+    assert not (tmp_path / "data").exists()

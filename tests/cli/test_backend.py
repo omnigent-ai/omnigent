@@ -709,6 +709,8 @@ def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
     pid_file.write_text("4243\n8123\nproject\n")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: pid == 4243)
+    monkeypatch.setattr("httpx.get", lambda *a, **kw: SimpleNamespace(status_code=200))
     terminated = []
     stopped = []
     monkeypatch.setattr(
@@ -729,6 +731,22 @@ def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
         assert record is None
     else:
         assert record is not None and record.pid == 4242
+
+
+def test_all_daemon_recovers_after_a_project_server_dies(monkeypatch, tmp_path):
+    from omnigent.host import local_server
+
+    captured = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
+    pid_file = tmp_path / "server.pid"
+    pid_file.write_text("4243\n8123\nproject\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
+    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: False)
+
+    _ensure_host_daemon(None)
+
+    assert "args" in captured
 
 
 def test_ensure_host_daemon_respawns_on_config_drift(

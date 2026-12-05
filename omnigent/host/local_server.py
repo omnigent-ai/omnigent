@@ -613,6 +613,17 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
+def require_all_plane_for_background() -> None:
+    """Refuse background lifecycle work for foreground-only split planes."""
+    from omnigent.server.server_config import server_plane
+
+    plane = server_plane()
+    if plane != "all":
+        raise click.ClickException(
+            f"OMNIGENT_PLANE={plane} is supported only for a foreground `omnigent server`."
+        )
+
+
 def require_local_server_plane(plane: str) -> None:
     """Refuse reuse when the recorded server runs on a different plane.
 
@@ -620,10 +631,12 @@ def require_local_server_plane(plane: str) -> None:
     :raises click.ClickException: If the recorded plane differs. The running
         server is neither stopped nor replaced.
     """
+    if local_server_url_if_healthy() is None:
+        return  # Ignore dead or unhealthy records, as on the ordinary recovery path.
     try:
         lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
     except FileNotFoundError:
-        lines = []
+        return
     # Servers predating plane selection ran in the default all mode.
     running_plane = lines[2] if len(lines) > 2 else "all"
     if running_plane != plane:
@@ -656,6 +669,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
+    require_all_plane_for_background()
     from omnigent.server.server_config import server_plane
 
     plane = server_plane()
@@ -804,6 +818,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
     :returns: The spawned subprocess plus its log path and base URL; the
         caller awaits readiness via :func:`_wait_for_local_omnigent_server`.
     """
+    require_all_plane_for_background()
     data_dir = _local_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "artifacts").mkdir(exist_ok=True)
