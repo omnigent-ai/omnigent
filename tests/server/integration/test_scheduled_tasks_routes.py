@@ -364,6 +364,156 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
 
 
 @pytest.mark.parametrize(
+    ("method", "suffix", "expected_calls"),
+    [
+        (
+            "GET",
+            "",
+            {
+                "list",
+                "list_running_runs_for_tasks",
+                "update_run",
+                "list_latest_run_status_for_tasks",
+            },
+        ),
+        (
+            "GET",
+            "/{id}",
+            {
+                "get",
+                "list_running_runs_for_tasks",
+                "update_run",
+                "list_latest_run_status_for_tasks",
+            },
+        ),
+        ("GET", "/{id}/runs", {"get", "list_runs", "update_run", "get_session_activity"}),
+        ("GET", "/{id}/run-steps", {"get", "list_runs"}),
+        ("GET", "/{id}/run-pull-requests", {"get", "list_runs"}),
+        ("PATCH", "/{id}", {"get", "update", "list_latest_run_status_for_tasks"}),
+        ("DELETE", "/{id}", {"get", "delete"}),
+        ("POST", "", {"create"}),
+    ],
+)
+async def test_route_store_calls_leave_the_event_loop(
+    auth_client, auth_app, db_uri, monkeypatch, method, suffix, expected_calls
+):
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "workflows"})
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
+    _seed_run(
+        db_uri,
+        task_id,
+        uuid.uuid4().hex,
+        status="running",
+        scheduled_at=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS - 60,
+        conversation_id=session.id,
+    )
+    loop_thread = threading.get_ident()
+    calls = set()
+
+    def checked(operation):
+        def invoke(*args, **kwargs):
+            assert threading.get_ident() != loop_thread, operation.__name__
+            calls.add(operation.__name__)
+            return operation(*args, **kwargs)
+
+        return invoke
+
+    store = auth_app.state.scheduled_task_store
+    for name in (
+        "get",
+        "list",
+        "create",
+        "update",
+        "delete",
+        "list_runs",
+        "update_run",
+        "list_running_runs_for_tasks",
+        "list_latest_run_status_for_tasks",
+    ):
+        monkeypatch.setattr(store, name, checked(getattr(store, name)))
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "get_session_activity",
+        checked(SqlAlchemyConversationStore.get_session_activity),
+    )
+    body = _create_body() if method == "POST" else {"name": "renamed"}
+    response = await auth_client.request(
+        method,
+        "/v1/scheduled-tasks" + suffix.format(id=task_id),
+        json=body if method in {"POST", "PATCH"} else None,
+        headers=_headers(),
+    )
+    assert response.status_code == 200, response.text
+    assert expected_calls <= calls
+
+
+async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, monkeypatch):
+    store = auth_app.state.scheduled_task_store
+    original = store.list
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_list(**kwargs):
+        entered.set()
+        assert release.wait(5), "task listing blocked the event loop"
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, "list", blocked_list)
+    pending = asyncio.create_task(auth_client.get("/v1/scheduled-tasks", headers=_headers()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        response = await asyncio.wait_for(auth_client.get("/health"), timeout=2)
+        assert response.status_code == 200, response.text
+        assert not pending.done()
+    finally:
+        release.set()
+        result = await pending
+    assert result.status_code == 200, result.text
+
+
+async def test_cancelled_create_settles_before_releasing_its_id(
+    auth_client, auth_app, monkeypatch
+):
+    store = auth_app.state.scheduled_task_store
+    original = store.create
+    entered, release = threading.Event(), threading.Event()
+    saved_ids, released_ids = [], []
+
+    def blocked_create(**fields):
+        entered.set()
+        assert release.wait(5)
+        saved = original(**fields)
+        saved_ids.append(saved.id)
+        return saved
+
+    monkeypatch.setattr(store, "create", blocked_create)
+    monkeypatch.setattr(store, "release_scheduled_task_id", released_ids.append)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert len(saved_ids) == 1
+    assert store.get(saved_ids[0]) is not None
+    assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is not None
+    assert released_ids == []
+
+
+@pytest.mark.parametrize(
     ("mode", "expected_status"),
     [
         ("bound-token", 200),
