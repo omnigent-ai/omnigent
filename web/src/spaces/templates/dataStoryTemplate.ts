@@ -200,7 +200,7 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .idea .question { margin: 0; }
 .idea .why { margin: 0; color: var(--muted); font-size: 13px; }
 .idea .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); }
+.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip[data-effort='quick'] { background: var(--done-soft); color: var(--done); }
 .chip[data-effort='deep'] { background: var(--waiting-soft); color: var(--waiting); }
 .idea .cited { font-size: 12.5px; color: var(--muted); }
@@ -890,7 +890,7 @@ ${SPACE_KIT_HELPERS}
   }
 
   function ideaCard(idea, picked, disabled) {
-    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail || null, text: source.name }); });
+    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail ? source.name + ': ' + source.detail : source.name, text: source.name }); });
     if (idea.effort) chips.unshift(el('span', { class: 'chip', 'data-effort': idea.effort, text: idea.effort === 'quick' ? 'Quick' : idea.effort === 'deep' ? 'Deep dive' : 'A few minutes' }));
     return el('article', { class: 'idea', 'data-picked': picked ? 'true' : null, 'data-omnigent-ref': 'ideas/current#' + idea.id, 'data-omnigent-label': idea.title }, [
       el('h3', { text: idea.title }),
