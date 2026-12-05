@@ -121,6 +121,10 @@ def test_text_search_finds_a_line_opens_it_there_and_hands_off_to_the_search_pag
     page.keyboard.press(_go_to_file_chord(page))
     files_query = page.get_by_role("combobox", name="Go to a file")
     expect(files_query).to_be_focused(timeout=15_000)
+    # The finder searches this session's files only: no tab for other sessions.
+    expect(page.get_by_role("tablist", name="Find files or text").get_by_role("tab")).to_have_text(
+        [re.compile("^Files"), re.compile("^Text")]
+    )
     files_query.fill("space")
     expect(page.get_by_role("option", name=re.compile(r"space\.py"))).to_be_visible(timeout=15_000)
     page.get_by_role("tab", name=re.compile("Text")).click()
