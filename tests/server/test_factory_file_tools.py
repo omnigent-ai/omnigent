@@ -11,7 +11,7 @@ import pytest
 from omnigent.factory import files
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -43,6 +43,7 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Critical permissions grid: native file tools enforce each caller's access level."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -71,6 +72,7 @@ async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Critical security journey: ticket artifacts become outputs and read back as fenced data."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -129,6 +131,7 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The read journey bounds text pages and avoids blob reads for binary files."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
@@ -177,6 +180,7 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
+    """Critical property: native file and comment tools preserve scope and enforce grant levels."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     client._transport.app.state.factory.comment_store = SqlAlchemyCommentStore(db_uri)
@@ -245,20 +249,45 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
     )
     assert failed and "needs comment_id" in missing, missing
 
-    # A Viewer's agent reads comments but doesn't answer them.
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
     _as(db_uri, agent, BOB)
-    _share(db_uri, project_id, LEVEL_READ)
-    failed, page = await _call(
-        client, agent, "file_comments", parse_json=False, action="list", file_id=saved["id"]
-    )
-    assert not failed, page
-    failed, refused = await _call(
-        client,
-        agent,
-        "file_comments",
-        action="reply",
-        file_id=saved["id"],
-        comment_id=question["id"],
-        body="+1",
-    )
-    assert failed and "Editor" in refused, refused
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=HEADERS["X-Forwarded-Email"])
+    shares = SqlProjectShareProvider(db_uri)
+    comments_store = client._transport.app.state.factory.comment_store
+    for role, level in (
+        ("unshared", None),
+        ("viewer", LEVEL_READ),
+        ("editor", LEVEL_EDIT),
+        ("manager", LEVEL_MANAGE),
+        ("revoked", None),
+    ):
+        if level is not None:
+            _share(db_uri, project_id, level)
+        else:
+            if role == "revoked":
+                _share(db_uri, project_id, LEVEL_EDIT)
+            shares.revoke(project, BOB, actor=project.user_id)
+        for action in ("list", "reply", "resolve", "reopen"):
+            arguments = {"action": action, "file_id": saved["id"]}
+            if action != "list":
+                arguments["comment_id"] = question["id"]
+            if action == "reply":
+                arguments["body"] = "+1"
+            before = comments_store.list_page(files.files_scope(project_id))
+            failed, output = await _call(
+                client, agent, "file_comments", parse_json=False, **arguments
+            )
+            allowed = level is not None and (action == "list" or level >= LEVEL_EDIT)
+            assert failed == (not allowed), (role, action, output)
+            if not allowed:
+                assert comments_store.list_page(files.files_scope(project_id)) == before
+            else:
+                result = json.loads(_fenced(output))
+                if action == "list":
+                    assert question["id"] in {item["id"] for item in result["data"]}
+                elif action == "reply":
+                    assert result["body"] == "+1" and result["id"] != question["id"]
+                else:
+                    assert result["status"] == {"resolve": "addressed", "reopen": "draft"}[action]
