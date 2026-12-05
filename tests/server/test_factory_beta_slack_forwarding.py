@@ -188,6 +188,7 @@ async def test_unlabeled_source_adds_no_query(manager: Any) -> None:
         ("public-share", 2),
         ("editor-share", 2),
         ("unshared", 2),
+        ("missing-session", 0),
     ],
 )
 async def test_binding_and_claim_checks_are_bounded_primary_keys(
@@ -195,7 +196,9 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
 ) -> None:
     env = manager
     store = env.app.state.factory.beta
-    if condition == "missing":
+    if condition == "missing-session":
+        env.tasks.update(env.task_id, session_id=None)
+    elif condition == "missing":
         slack_link.unlink(store, env.project, env.binding, actor=ALICE)
     elif condition == "lost-association":
         store.update_claim_metadata(
@@ -321,6 +324,9 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
                 assert runs[0].error_code == "factory_slack_binding_unavailable"
                 if condition in ("read-share", "public-share", "editor-share"):
                     assert "remove sharing" in (runs[0].error or "").lower()
+                if condition == "missing-session":
+                    assert env.tasks.get(env.task_id).session_id is None
+                    assert "Repair, then Resume" in (runs[0].error or "")
 
 
 @pytest.mark.asyncio
@@ -1183,7 +1189,8 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
     env = manager
     original = env.tasks.get(env.task_id)
     task = _task(
-        id=original.id,
+        # A never-associated manual task is allowed one bootstrap after reenable.
+        id=uuid.uuid4().hex,
         user_id=ALICE,
         agent_id=original.agent_id,
         prompt=original.prompt,
@@ -1277,7 +1284,7 @@ async def test_disabled_factory_skips_only_managers_and_can_be_reenabled(
             env.app.state.factory._may_be_enabled = lambda enabled=enabled: enabled
             env.app.state.factory._beta_ready = lambda ready=ready: ready
             task = _task(
-                id=env.task_id,
+                id=uuid.uuid4().hex,
                 user_id=ALICE,
                 agent_id=saved.agent_id,
                 prompt=saved.prompt if targeted else "Ordinary scheduled work",

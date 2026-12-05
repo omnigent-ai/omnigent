@@ -1235,6 +1235,7 @@ def _mount_automations(app: FastAPI) -> None:
         create_scheduled_tasks_router(
             app.state.scheduled_task_store,
             agent_store=app.state.agent_store,
+            agent_cache=app.state.factory.agent_cache,
             conversation_store=app.state.factory.conversation_store,
             permission_store=app.state.permission_store,
             auth_provider=UnifiedAuthProvider(source="header"),
@@ -1358,7 +1359,9 @@ async def test_automation_reset_prepares_private_session_before_swap(
         return result
 
     monkeypatch.setattr(tasks, "update", old_executor_can_claim)
-    response = await client.patch(f"/v1/scheduled-tasks/{original.id}", json={"session_id": None})
+    response = await client.patch(
+        f"/v1/scheduled-tasks/{original.id}", json={"session_id": None, "prompt": None}
+    )
     current = tasks.get(original.id)
     if race != "none":
         assert response.status_code == 409, response.text
@@ -1415,15 +1418,48 @@ async def test_old_executor_reuses_provisioned_private_manager(
         gate = "_may_be_enabled" if operation.startswith("deployment") else "_enabled_for"
         original_gate = getattr(app.state.factory, gate)
         setattr(app.state.factory, gate, lambda *args: False)
-        before = tasks.get(task_id)
         response = await client.patch(
             f"/v1/scheduled-tasks/{task_id}",
             json={"state": "active"} if "resume" in operation else {"session_id": None},
         )
-        assert response.status_code == 409, response.text
-        assert response.json()["error"]["code"] == "factory_disabled"
-        assert tasks.get(task_id) == before
+        assert response.status_code == 200, response.text
+        assert tasks.get(task_id).session_id is None
         setattr(app.state.factory, gate, original_gate)
+        task = tasks.get(task_id)
+        created = []
+        create = app.state.factory.conversation_store.create_conversation
+
+        def remember(**fields: Any) -> Any:
+            created.append(fields)
+            return create(**fields)
+
+        monkeypatch.setattr(app.state.factory.conversation_store, "create_conversation", remember)
+        deps = _deps(
+            tasks,
+            app_state=app.state,
+            agent_store=app.state.agent_store,
+            agent_cache=app.state.factory.agent_cache,
+            conversation_store=app.state.factory.conversation_store,
+            permission_store=app.state.permission_store,
+            host_store=app.state.host_store,
+            host_registry=app.state.host_registry,
+        )
+        launched = []
+
+        async def launch_after_reenable(conv: Any, current: Any) -> None:
+            launched.append(conv.id)
+
+        await fire.build_on_fire(deps, launch_dispatch=launch_after_reenable)(
+            task.workspace_id, task.id
+        )
+        await _drain()
+        assert tasks.get(task_id).state == "paused"
+        assert tasks.get(task_id).session_id is None
+        assert created == [] and launched == []
+        row = (await client.get(_links(project))).json()["data"][0]
+        assert row["manager_state"] == "needs_repair"
+        assert "Repair, then Resume" in tasks.list_runs(task_id)[0][0].error
+        return
     if "resume" in operation:
         response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"state": "active"})
         assert response.status_code == 200, response.text
@@ -1501,8 +1537,18 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bypass", ["flag-off", "ordinary"])
-@pytest.mark.parametrize("reset", [{"session_id": None}, {"session_mode": "new"}])
+@pytest.mark.parametrize("bypass", ["flag-off", "owner-off", "ordinary"])
+@pytest.mark.parametrize(
+    "reset",
+    [
+        {"session_id": None},
+        {"session_mode": "new"},
+        {"workspace": "/new-home"},
+        {"state": "active"},
+        {"prompt": None},
+        {"prompt": None, "session_id": None},
+    ],
+)
 async def test_automation_reset_skips_manager_hook_without_beta_reads(
     make: Any, db_uri: str, bypass: str, reset: dict[str, Any]
 ) -> None:
@@ -1511,26 +1557,31 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
+    if "state" in reset:
+        tasks.update(task_id, state="paused", session_id=None)
     if bypass == "flag-off":
         app.state.factory._may_be_enabled = lambda: False
+    elif bypass == "owner-off":
+        app.state.factory._enabled_for = lambda *args: False
     else:
         tasks.update(task_id, prompt="An ordinary task")
 
     def unexpected(*args: Any) -> None:
         pytest.fail("Manager preparation must not run")
 
+    async def unexpected_host_check(*args: Any) -> None:
+        pytest.fail("Manager routing must not run")
+
     app.state.factory.slack_manager_prepare_reset = unexpected
+    app.state.factory.slack_manager_check_host = unexpected_host_check
     before = tasks.get(task_id)
     with _statements([get_or_create_engine(db_uri)]) as statements:
         response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=reset)
-    if bypass == "flag-off":
-        assert response.status_code == 409, response.text
-        assert response.json()["error"]["code"] == "factory_disabled"
-        assert tasks.get(task_id) == before
-    else:
-        assert response.status_code == 200, response.text
-        assert tasks.get(task_id).session_id is None
-    assert not [statement for statement in statements if "beta_factory" in statement]
+    assert response.status_code == 200, response.text
+    assert tasks.get(task_id).session_id == (
+        before.session_id if reset == {"prompt": None} else None
+    )
+    assert not [statement for statement in statements if "factory_" in statement]
 
 
 @pytest.mark.asyncio

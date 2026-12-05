@@ -2472,12 +2472,18 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
-        from omnigent.factory.slack_trigger import FactoryManagerDisabledError, factory_target
+        from omnigent.factory.slack_trigger import factory_target
 
-        manager_target = factory_target(fields.get("prompt", existing.prompt))
-        resets_manager = (
-            manager_target is not None or factory_target(existing.prompt) is not None
-        ) and (
+        factory = getattr(request.app.state, "factory", None)
+        manager_preparation_enabled = (
+            factory is not None
+            and factory.may_be_enabled()
+            and factory.enabled_for(existing.user_id)
+        )
+        # A null prompt is unchanged, as in the store; an explicit empty string is an edit.
+        manager_prompt = fields["prompt"] if fields.get("prompt") is not None else existing.prompt
+        manager_target = factory_target(manager_prompt) if manager_preparation_enabled else None
+        resets_manager = manager_target is not None and (
             ("session_id" in fields and fields["session_id"] is None)
             or (fields.get("state") == "active" and existing.session_id is None)
             or fields.get("session_mode") == "new"
@@ -2487,21 +2493,13 @@ def create_scheduled_tasks_router(
             )
         )
         if resets_manager:
-            # Refuse or re-address before validation can bind a new agent or write resources.
-            factory = getattr(request.app.state, "factory", None)
-            if (
-                factory is None
-                or not factory.may_be_enabled()
-                or not factory.enabled_for(existing.user_id)
-            ):
-                raise FactoryManagerDisabledError()
-            if manager_target is not None:
-                check_host = getattr(factory, "slack_manager_check_host", None)
-                if check_host is None:
-                    raise OmnigentError(
-                        "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
-                    )
-                await check_host(existing.user_id, fields.get("host_id", existing.host_id))
+            # Only enabled Factory preparation adds a routing check before writes.
+            check_host = getattr(factory, "slack_manager_check_host", None)
+            if check_host is None:
+                raise OmnigentError(
+                    "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
+                )
+            await check_host(existing.user_id, fields.get("host_id", existing.host_id))
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -2790,20 +2788,17 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            # Prepare before the atomic swap: older executors must always see a session.
-            desired_target = factory_target(fields.get("prompt", existing.prompt))
+            # Enabled Factory prepares before the swap. Off-gate edits keep core behavior;
+            # a bound manager left sessionless is paused by preflight when Factory returns.
+            manager_prompt = (
+                fields["prompt"] if fields.get("prompt") is not None else existing.prompt
+            )
+            desired_target = (
+                factory_target(manager_prompt) if manager_preparation_enabled else None
+            )
             loses_session = fields.get("session_id", existing.session_id) is None and (
                 "session_id" in fields or fields.get("state") == "active"
             )
-            if loses_session and (desired_target is not None or factory_target(existing.prompt)):
-                # Check the loaded task too: an edit can remove its header and reset at once.
-                # Both flag checks are in memory, before any Factory or beta store access.
-                if (
-                    factory is None
-                    or not factory.may_be_enabled()
-                    or not factory.enabled_for(existing.user_id)
-                ):
-                    raise FactoryManagerDisabledError()
             if loses_session and desired_target is not None:
                 if fields.get("session_mode", existing.session_mode) != "continue":
                     raise OmnigentError(
@@ -2815,7 +2810,11 @@ def create_scheduled_tasks_router(
                         "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
                     )
                 preparation = asyncio.ensure_future(
-                    manager_executor.run(prepare_reset, existing, replace(existing, **fields))
+                    manager_executor.run(
+                        prepare_reset,
+                        existing,
+                        replace(existing, **(fields | {"prompt": manager_prompt})),
+                    )
                 )
                 try:
                     prepared_manager_session = await asyncio.shield(preparation)

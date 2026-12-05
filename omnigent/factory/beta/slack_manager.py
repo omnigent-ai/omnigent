@@ -216,7 +216,7 @@ def pause_unbound_manager(
             if has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
                 reason = "This Slack manager is shared; remove sharing before resuming it."
             elif binding.payload.get("manager_task_id") == task.id:
-                if not task.session_id or _usable_manager_session(factory, task) is not None:
+                if task.session_id and _usable_manager_session(factory, task) is not None:
                     return None
                 reason = (
                     "This Slack manager's session needs repair. Remove sharing first if needed, "
@@ -278,12 +278,8 @@ def prepare_manager_reset(
 ) -> PreparedManagerSession | None:
     """Prepare a private replacement before Automations swaps a continuation."""
     target = factory_target(desired.prompt)
-    if target is None:
+    if target is None or not factory.may_be_enabled() or not factory.enabled_for(previous.user_id):
         return None
-    if not factory.may_be_enabled() or not factory.enabled_for(previous.user_id):
-        from omnigent.factory.slack_trigger import FactoryManagerDisabledError
-
-        raise FactoryManagerDisabledError()
     project_id, binding_id = target
     project = factory.project(project_id)
     if project is None or project.user_id != previous.user_id or not factory.beta_open(project_id):
