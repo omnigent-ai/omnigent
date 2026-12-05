@@ -8,6 +8,7 @@ from pathlib import Path as _Path
 from omnigent.automations_availability import ACCEPTED_TOOL_GROUPS_HEADER, MCP_PIN_HEADER
 from omnigent.mcp_selection import MCP_SELECTION_HEADER
 from omnigent.resources import assistant as assistant_resources
+from omnigent.runner.identity import SESSION_CREDENTIALS_CAPABILITY_HEADER
 from omnigent.server.app import _tar_gz_dir
 from omnigent.server.bundles import bundle_pins_inherited_mcp
 from tests.server.assistant_support import build_app, fake_session_create, person
@@ -26,6 +27,7 @@ async def test_a_runner_without_the_pin_is_refused_otto_and_one_with_it_gets_the
         runner = {
             MCP_SELECTION_HEADER: "1",
             ACCEPTED_TOOL_GROUPS_HEADER: "assistant,spaces",
+            SESSION_CREDENTIALS_CAPABILITY_HEADER: "1",
         }
         without_pin = await alice.get(f"/v1/sessions/{session_id}/agent/contents", headers=runner)
         with_pin = await alice.get(

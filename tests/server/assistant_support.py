@@ -16,11 +16,17 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import _ensure_default_agents, create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+from omnigent.server.session_credentials import (
+    derive_session_credential,
+    session_credential_secret,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.assistant_mail_store import AssistantMailStore
@@ -142,6 +148,31 @@ def fake_session_create(
         return SimpleNamespace(id=conversation.id)
 
     app.state.project_session_create = create
+
+
+def issued_session_credential(conversations: SqlAlchemyConversationStore, session_id: str) -> str:
+    """The credential the server issues *session_id*'s runner for its current binding.
+
+    A runner that holds session credentials sends it on every request it makes as that
+    session. Read it after the last bind, since a new binding changes it.
+    """
+    state = conversations.session_credential_state(session_id)
+    assert state is not None and state.runner_id, f"session {session_id} has no runner"
+    return derive_session_credential(
+        session_credential_secret(),
+        workspace_id=current_workspace_id(),
+        session_id=session_id,
+        runner_id=state.runner_id,
+        epoch=state.epoch,
+    )
+
+
+def bind_runner(
+    conversations: SqlAlchemyConversationStore, session_id: str, runner_token: str
+) -> str:
+    """Bind *session_id* to the runner *runner_token* proves, and return its credential."""
+    conversations.set_runner_id(session_id, token_bound_runner_id(runner_token))
+    return issued_session_credential(conversations, session_id)
 
 
 @asynccontextmanager

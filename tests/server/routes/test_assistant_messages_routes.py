@@ -14,17 +14,20 @@ import pytest_asyncio
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
+    SESSION_CREDENTIAL_HEADER,
 )
 from omnigent.server.assistant_messages import TELL_REFS_MAX, TELL_TEXT_MAX_CHARS
 from omnigent.server.assistant_sessions import ASSISTANT_TELL_ORIGIN
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.assistant_support import build_app, fake_session_create
+from tests.server.assistant_support import bind_runner, build_app, fake_session_create
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 RUNNER_TOKEN = "otto-test-runner-token"
+# The credential a capable runner holds for each session it was bound to. A source it
+# never held a credential for sends none, as such a runner would.
+_ISSUED_CREDENTIALS: dict[str, str] = {}
 TELL = "/v1/assistant/agent/tell"
 PROPOSE = "/v1/assistant/agent/propose"
 
@@ -46,7 +49,15 @@ def _as(user: str, source: str | None = None) -> dict[str, str]:
     if source is not None:
         headers[ORCHESTRATION_SOURCE_HEADER] = source
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = RUNNER_TOKEN
+        if source in _ISSUED_CREDENTIALS:
+            headers[SESSION_CREDENTIAL_HEADER] = _ISSUED_CREDENTIALS[source]
     return headers
+
+
+def _bind_runner(app: Any, session_id: str) -> None:
+    _ISSUED_CREDENTIALS[session_id] = bind_runner(
+        app.state.test_conversations, session_id, RUNNER_TOKEN
+    )
 
 
 @pytest_asyncio.fixture
@@ -58,12 +69,12 @@ async def otto_chat(db_uri: str, tmp_path: Path) -> AsyncIterator[SimpleNamespac
     ) as client:
         opened = await client.get("/v1/assistant", headers=_as(ALICE))
         otto = opened.json()["session_id"]
-        app.state.test_conversations.set_runner_id(otto, token_bound_runner_id(RUNNER_TOKEN))
+        _bind_runner(app, otto)
         other = app.state.test_conversations.create_conversation(title="Alice's chat").id
         permissions = SqlAlchemyPermissionStore(db_uri)
         permissions.ensure_user(ALICE)
         permissions.grant(ALICE, other, LEVEL_OWNER)
-        app.state.test_conversations.set_runner_id(other, token_bound_runner_id(RUNNER_TOKEN))
+        _bind_runner(app, other)
         yield SimpleNamespace(app=app, client=client, otto=otto, other=other)
 
 

@@ -29,7 +29,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
+    SESSION_CREDENTIAL_HEADER,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_session_scope import AgentSource, require_automation_scope
@@ -52,6 +52,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
+from tests.server.assistant_support import bind_runner
 from tests.server.routes.test_factory_identity_sessions import (
     AGENT_SPECS,
     IDENTITY_AGENT_ID,
@@ -158,11 +159,12 @@ def _move_otto(db_uri: str, owner: str, session_id: str) -> None:
 def _runner_headers(db_uri: str, session_id: str, owner: str) -> dict[str, str]:
     """Headers of a verified request from *session_id*, bound to its runner."""
     token = f"runner-{uuid.uuid4().hex}"
-    SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, token_bound_runner_id(token))
+    credential = bind_runner(SqlAlchemyConversationStore(db_uri), session_id, token)
     return {
         "X-Forwarded-Email": owner,
         ORCHESTRATION_SOURCE_HEADER: session_id,
         RUNNER_TUNNEL_TOKEN_HEADER: token,
+        SESSION_CREDENTIAL_HEADER: credential,
     }
 
 
@@ -250,10 +252,16 @@ async def test_a_token_alone_never_counts(world: Any) -> None:
     assert assistant_source(_connection(world.app, headers)) is None
 
 
-async def test_the_source_must_verify_through_the_runner_token(world: Any) -> None:
+async def test_the_source_must_verify_through_its_runner(world: Any) -> None:
+    """Without the runner's token and the session's credential, the source isn't Otto, and
+    the token alone, which every session on that runner holds, isn't enough."""
     headers = _runner_headers(world.db_uri, world.alice_otto, ALICE)
-    del headers[RUNNER_TUNNEL_TOKEN_HEADER]
-    assert assistant_source(_connection(world.app, headers)) is None
+    token_only = {**headers}
+    del token_only[SESSION_CREDENTIAL_HEADER]
+    no_proof = {**token_only}
+    del no_proof[RUNNER_TUNNEL_TOKEN_HEADER]
+    assert assistant_source(_connection(world.app, no_proof)) is None
+    assert assistant_source(_connection(world.app, token_only)) is None
 
 
 async def test_someone_elses_otto_is_not_yours(world: Any) -> None:

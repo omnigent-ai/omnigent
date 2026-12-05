@@ -19,15 +19,18 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
+    SESSION_CREDENTIAL_HEADER,
 )
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.assistant_support import build_app, fake_session_create
+from tests.server.assistant_support import bind_runner, build_app, fake_session_create
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 RUNNER_TOKEN = "otto-test-runner-token"
+# The credential a capable runner holds for each session it was bound to. A source it
+# never held a credential for sends none, as such a runner would.
+_ISSUED_CREDENTIALS: dict[str, str] = {}
 AGENT_PROJECTS_PATH = "/v1/assistant/agent/projects"
 AGENT_TICKETS_PATH = "/v1/assistant/agent/tickets"
 PROJECTS_PATH = "/v1/projects"
@@ -51,11 +54,15 @@ def _as(user: str | None, source: str | None = None) -> dict[str, str]:
     if source is not None:
         headers[ORCHESTRATION_SOURCE_HEADER] = source
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = RUNNER_TOKEN
+        if source in _ISSUED_CREDENTIALS:
+            headers[SESSION_CREDENTIAL_HEADER] = _ISSUED_CREDENTIALS[source]
     return headers
 
 
 def _bind_runner(app: Any, session_id: str) -> None:
-    app.state.test_conversations.set_runner_id(session_id, token_bound_runner_id(RUNNER_TOKEN))
+    _ISSUED_CREDENTIALS[session_id] = bind_runner(
+        app.state.test_conversations, session_id, RUNNER_TOKEN
+    )
 
 
 async def _writes(db_uri: str, tmp_path: Path, features: str) -> AsyncIterator[Writes]:

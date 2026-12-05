@@ -27,7 +27,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
+    SESSION_CREDENTIAL_HEADER,
 )
 from omnigent.server.assistant_metrics import (
     FLAG_DISMISSED,
@@ -47,12 +47,15 @@ from omnigent.server.routes._assistant_authority import assistant_feature_gate
 from omnigent.stores.assistant_mail_store import AssistantMailStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
-from tests.server.assistant_support import build_app, fake_session_create
+from tests.server.assistant_support import bind_runner, build_app, fake_session_create
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 CAROL = "carol@example.com"
 RUNNER_TOKEN = "otto-test-runner-token"
+# The credential a capable runner holds for each session it was bound to. A source it
+# never held a credential for sends none, as such a runner would.
+_ISSUED_CREDENTIALS: dict[str, str] = {}
 NOW = 1_800_000_000
 SETTINGS_PATH = "/v1/assistant/notifications"
 NEEDS_YOU_PATH = "/v1/assistant/needs-you"
@@ -80,11 +83,15 @@ def _as(user: str | None, source: str | None = None) -> dict[str, str]:
     if source is not None:
         headers[ORCHESTRATION_SOURCE_HEADER] = source
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = RUNNER_TOKEN
+        if source in _ISSUED_CREDENTIALS:
+            headers[SESSION_CREDENTIAL_HEADER] = _ISSUED_CREDENTIALS[source]
     return headers
 
 
 def _bind_runner(app: Any, session_id: str) -> None:
-    app.state.test_conversations.set_runner_id(session_id, token_bound_runner_id(RUNNER_TOKEN))
+    _ISSUED_CREDENTIALS[session_id] = bind_runner(
+        app.state.test_conversations, session_id, RUNNER_TOKEN
+    )
 
 
 @pytest_asyncio.fixture
