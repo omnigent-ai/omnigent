@@ -2257,6 +2257,21 @@ describe("the toolbar's changes by language", () => {
     expect(document.activeElement).not.toBe(lineCounts());
   });
 
+  it("keeps the viewed ring's total while filters narrow the list", async () => {
+    const user = userEvent.setup();
+    render(<DiffReview {...review()} />);
+    const ring = () => screen.getByRole("progressbar", { name: /files viewed$/ });
+    expect(ring()).toHaveAccessibleName("0 of 3 files viewed");
+    await user.click(screen.getByRole("button", { name: "Skip test files" }));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent("2 files");
+    expect(listed()).not.toContain(PY_TEST);
+    expect(ring()).toHaveAccessibleName("0 of 3 files viewed");
+    await user.click(lineCounts());
+    await user.click(row("TypeScript"));
+    expect(listed()).toEqual([TS_A, TS_B]);
+    expect(ring()).toHaveAccessibleName("0 of 3 files viewed");
+  });
+
   it("can't open while the filters leave no file listed", async () => {
     const user = userEvent.setup();
     render(<DiffReview {...review({ files: [files[2]!] })} />);
