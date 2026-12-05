@@ -929,7 +929,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -941,6 +942,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -6104,6 +6106,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
