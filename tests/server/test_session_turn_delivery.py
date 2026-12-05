@@ -395,6 +395,61 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["shutdown", "enqueue"])
+async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Guard shutdown and late saves while a completed database read is waiting to resume."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    loop = asyncio.get_running_loop()
+    read_ready, release_read = asyncio.Event(), threading.Event()
+    list_pending = conversations.list_pending_inputs
+    reads = 0
+    sent: list[str] = []
+
+    def pause_final_read(session_id: str):
+        nonlocal reads
+        items = list_pending(session_id)
+        reads += 1
+        if reads == 2:
+            loop.call_soon_threadsafe(read_ready.set)
+            release_read.wait()
+        return items
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    inputs.dispatch = dispatch
+    assert await inputs.deliver_pending(app, session.id)
+    drain = next(iter(inputs._drains.values()))[0]
+    drains = {drain}
+    try:
+        await read_ready.wait()
+        if action == "shutdown":
+            await inputs.shutdown()
+            assert drain.done()
+        else:
+            assert await deliver_turn(
+                app, inputs, session, "Two", user_id=None, stable_id="b" * 32
+            )
+            drains.update(task for task, _wake in inputs._drains.values())
+            release_read.set()
+            await asyncio.gather(*drains)
+            assert sent == ["Two"]
+            assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        release_read.set()
+        await inputs.shutdown()
+        await asyncio.gather(*drains, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("automatic", [None, "ticket_update"])
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
