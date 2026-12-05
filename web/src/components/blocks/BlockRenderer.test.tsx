@@ -2982,6 +2982,7 @@ describe("BlockRenderer dispatch", () => {
       ["an angle-bracket autolink of a long URL", `<${longAlertUrl}>`],
       ["a link to a long non-http(s) URL", `[x](file:///${"a".repeat(10_000)})`],
       ["an image with a long data URL", `![x](data:image/png;base64,${"A".repeat(10_000)})`],
+      ["an emphasis flood beside a long link", `[L](${longAlertUrl})\n\n${"*a".repeat(2_001)}`],
       ["a link whose text is a long unbroken run", `[${"B".repeat(10_000)}](https://example.com)`],
     ])("still falls back for %s", (_label, text) => {
       const { container } = renderText(text);

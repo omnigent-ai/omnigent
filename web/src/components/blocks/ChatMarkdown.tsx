@@ -964,6 +964,8 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
+const MAX_PARSED_LINK_TAILS = 200;
+const MAX_PARSED_DELIMITERS = 2_000;
 
 /**
  * Longest run of consecutive non-whitespace characters in `text`. ASCII
@@ -995,8 +997,15 @@ function isPathologicalText(text: string): boolean {
   if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
   // Parsing crafted markdown of this size can take seconds, so only parse when
   // cutting every `](http…` tail, link or not, could bring the runs under the limit.
-  const linkTailsCut = text.replace(/\]\(https?:\/\/[^\s)]*\)?/gi, "");
+  let linkTails = 0;
+  const linkTailsCut = text.replace(/\]\(https?:\/\/[^\s)[\]]*\)?/gi, () => {
+    linkTails += 1;
+    return "";
+  });
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
+  // Bracket, emphasis, `<` and tiny-link floods make the parse superlinear (>100ms past these).
+  if (linkTails > MAX_PARSED_LINK_TAILS) return true;
+  if ((linkTailsCut.match(/[[\]*_`~<]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
   try {
     return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
   } catch {
