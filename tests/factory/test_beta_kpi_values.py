@@ -1561,6 +1561,8 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
             session=root.id,
         )
         runtime.tickets.link_session(project, identifier, root.id)
+    # Reuse a cached event query compiled with a larger page, as full dialect runs do.
+    runtime.tickets.list_events(project, identifier, limit=100)
     runtime.beta.add_to_totals(
         project,
         "cost_day",
