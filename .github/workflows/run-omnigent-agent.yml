@@ -60,17 +60,33 @@ jobs:
             echo "Using Omnigent native provider discovery"
           fi
 
-      - name: Setup SSH Debug Session
+      - name: Interactive Terminal Session
         if: ${{ inputs.enable_ssh }}
-        uses: owenthereal/action-upterm@v1
+        uses: mxschmitt/action-tmate@v3
         with:
-          limit-access-to-actor: false
-          limit-access-to-users: ""
+          detached: true
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+
+      - name: Show Connection Info
+        if: ${{ inputs.enable_ssh }}
+        run: |
+          echo ""
+          echo "=============================================="
+          echo "  INTERACTIVE TERMINAL READY"
+          echo "=============================================="
+          echo ""
+          echo "  Run 'omnigent setup' to configure your API keys"
+          echo ""
+          echo "  Session will stay open for 30 minutes."
+          echo "  Check the step above for connection details."
+          echo ""
+          echo "=============================================="
+          echo ""
+          sleep 1800
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
