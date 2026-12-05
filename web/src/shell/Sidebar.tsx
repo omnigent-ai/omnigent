@@ -106,6 +106,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  RotateCwIcon,
   SearchIcon,
   Settings2Icon,
   ShareIcon,
@@ -222,6 +223,7 @@ import {
   setConversationPinned,
   useRenameConversation,
   useAutomationsEnabled,
+  useRestartPending,
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -5680,6 +5682,7 @@ export function ConversationMenuItems({
   sharingOff,
   isSingleUser,
   canStop,
+  restartPending,
   canMarkUnread,
   currentProject,
   onTogglePinned,
@@ -5693,6 +5696,7 @@ export function ConversationMenuItems({
   setAutomationOpen,
   setIsEditing,
   setStopOpen,
+  setRestartOpen,
   setDeleteOpen,
   setLeaveOpen,
   setMenuOpen,
@@ -5717,6 +5721,8 @@ export function ConversationMenuItems({
   // with), rather than disabling it like sharingOff does.
   isSingleUser: boolean;
   canStop: boolean;
+  /** A Restart is in flight for this session; hold Stop and Restart until it settles. */
+  restartPending: boolean;
   // Whether "Mark as unread" applies: any row not already showing the
   // unread dot (the active thread and running sessions included).
   canMarkUnread: boolean;
@@ -5733,6 +5739,8 @@ export function ConversationMenuItems({
   setAutomationOpen: (open: boolean) => void;
   setIsEditing: (editing: boolean) => void;
   setStopOpen: (open: boolean) => void;
+  /** Opens the restart confirmation; offered wherever Stop is (same gate). */
+  setRestartOpen: (open: boolean) => void;
   setDeleteOpen: (open: boolean) => void;
   setLeaveOpen: (open: boolean) => void;
   // Closes the controlled kebab after a project pick; a no-op for the
@@ -6108,6 +6116,7 @@ export function ConversationMenuItems({
             className="mobile-touch-target"
             data-testid="stop-conversation"
             variant="destructive"
+            disabled={restartPending}
             onSelect={() => setStopOpen(true)}
           >
             <CircleStopIcon className="size-3.5" />
@@ -6125,6 +6134,36 @@ export function ConversationMenuItems({
             </TooltipTrigger>
             <TooltipContent side="left">
               Only the session owner can stop this session
+            </TooltipContent>
+          </Tooltip>
+        ))}
+      {/* Restart session — rides Stop's gate (a restart stops first, so it
+        applies exactly where Stop does). Owner-gated like Stop: non-owners
+        see it disabled with an explanatory tooltip. */}
+      {canStop &&
+        (isOwner ? (
+          <C.Item
+            className="mobile-touch-target"
+            data-testid="restart-conversation"
+            variant="destructive"
+            disabled={restartPending}
+            onSelect={() => setRestartOpen(true)}
+          >
+            <RotateCwIcon className="size-3.5" />
+            Restart session
+          </C.Item>
+        ) : (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div>
+                <C.Item className="mobile-touch-target" data-testid="restart-conversation" disabled>
+                  <RotateCwIcon className="size-3.5" />
+                  Restart session
+                </C.Item>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="left">
+              Only the session owner can restart this session
             </TooltipContent>
           </Tooltip>
         ))}
@@ -6704,9 +6743,9 @@ function ConversationRowImpl({
   const isSingleUser = isSingleUserMode(serverInfo);
   // Gates the kebab's "Stop session" item. `false` = runner known-offline
   // (already stopped — hide the destructive control); `undefined` = not yet
-  // observed, don't block. Non-sticky Stop: no "Resume" affordance — the
-  // next message relaunches the runner on a live host.
+  // observed, don't block.
   const runnerOnline = useSessionRunnerOnline(conversation.id);
+  const restartPending = useRestartPending(conversation.id);
   const canStop =
     isSessionStoppable({
       labels: conversation.labels,
@@ -6760,6 +6799,7 @@ function ConversationRowImpl({
     setForkOpen,
     setAutomationOpen,
     setStopOpen,
+    setRestartOpen,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
@@ -6994,6 +7034,7 @@ function ConversationRowImpl({
     sharingOff,
     isSingleUser,
     canStop,
+    restartPending,
     canMarkUnread,
     currentProject,
     onTogglePinned,
@@ -7007,6 +7048,7 @@ function ConversationRowImpl({
     setAutomationOpen,
     setIsEditing,
     setStopOpen,
+    setRestartOpen,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,

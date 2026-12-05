@@ -13,12 +13,14 @@ import { SessionActionsProvider, useSessionActions } from "./useSessionActions";
 const leave = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
 const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
 const stop = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
+const restart = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),
   useLeaveSession: () => leave,
   useArchiveConversation: () => idle,
   useStopAndDeleteConversation: () => idle,
   useStopSession: () => stop,
+  useRestartSession: () => restart,
 }));
 
 const toasts = vi.hoisted(() => [] as string[]);
@@ -108,6 +110,8 @@ beforeEach(() => {
   );
   stop.mutate.mockReset();
   stop.mutateAsync.mockReset();
+  restart.mutate.mockReset();
+  restart.mutateAsync.mockReset();
 });
 afterEach(cleanup);
 
@@ -191,6 +195,49 @@ function StopRow() {
   useEffect(() => setStopOpen(true), [setStopOpen]);
   return actions.dialogs;
 }
+
+// The row menu's path: no special after-unmount reporting. The stop re-flows
+// grouped sidebars and moves kanban cards mid-restart, so the failure must be
+// reported even though the row that asked for it is gone by then.
+function RestartRow() {
+  const actions = useSessionActions({
+    conversation: SHARED,
+    label: "Session A",
+    viewerId: "viewer@example.com",
+    serverInfo: "loading",
+    componentIdPrefix: "test.conversation",
+  });
+  const { setRestartOpen } = actions;
+  useEffect(() => setRestartOpen(true), [setRestartOpen]);
+  return actions.dialogs;
+}
+
+describe("useSessionActions Restart, reporting after its row unmounts", () => {
+  it("says the Restart failed once its row has gone", async () => {
+    let failRestart: (error: Error) => void = () => {};
+    restart.mutateAsync.mockReturnValue(
+      new Promise<void>((_resolve, reject) => {
+        failRestart = reject;
+      }),
+    );
+    const view = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <SessionActionsProvider>
+            <RestartRow />
+          </SessionActionsProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Restart session" }));
+    expect(restart.mutateAsync).toHaveBeenCalledWith("conv_a");
+    // The dialog closes immediately rather than blocking on the stop+relaunch.
+    expect(screen.queryByTestId("restart-session-confirm")).toBeNull();
+    view.unmount();
+    await act(async () => failRestart(new Error("host offline")));
+    expect(toasts).toEqual(["Couldn't restart the session: host offline"]);
+  });
+});
 
 describe("useSessionActions Stop, reporting after its caller unmounts", () => {
   it("says the Stop failed once its row has gone", async () => {
