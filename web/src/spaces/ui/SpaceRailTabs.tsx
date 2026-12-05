@@ -33,7 +33,7 @@ import { scrollTabIntoView } from "@/shell/WorkspaceTabsScroller";
 import { type Space, type SpaceContent, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
 import { SPACE_START_PARAM, sessionIdFromPath } from "@/spaces/host/spacePages";
-import { beginBuildSpace, ensureOpenSpace, failBuildSpace } from "@/spaces/host/spaceTelemetry";
+import { ensureOpenSpace } from "@/spaces/host/spaceTelemetry";
 import {
   mayHaveBeenDelivered,
   openSpaceSession,
@@ -210,11 +210,7 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     const abandoned = unfinished.current;
     unfinished.current = null;
     if (abandoned && !abandoned.maybeDelivered) {
-      // The build has failed once its draft is gone, not when its deletion is merely asked for.
-      void deleteSpace(abandoned.space.id).then(
-        () => failBuildSpace(abandoned.space.id),
-        () => undefined,
-      );
+      void deleteSpace(abandoned.space.id).catch(() => undefined);
     }
   };
   const build = async (description: string) => {
@@ -225,18 +221,13 @@ function SpaceDraftPane({ sessionId, view }: { sessionId: string; view: SpaceTab
     }
     const run = ++runs.run;
     const cancelled = () => run !== runs.run;
-    const startedAt = Date.now();
     let space = unfinished.current?.description === description ? unfinished.current.space : null;
     if (space === null) {
       // The description changed since the failed try: its space is not this one.
       dropUnfinished();
       const created = await createSpace(spaceNameFrom(description));
-      beginBuildSpace(created.id, startedAt);
       if (cancelled()) {
-        void deleteSpace(created.id).then(
-          () => failBuildSpace(created.id),
-          () => undefined,
-        );
+        void deleteSpace(created.id).catch(() => undefined);
         return;
       }
       space = created;
@@ -722,16 +713,13 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
-  // A space tab the panel shows is a page view, once each time it becomes the shown tab, and its
-  // open is timed unless a link or list already started it. On a phone the tab shows in the
-  // drawer, which is open only while the space is full screen.
+  // A space tab the panel shows is a page view, once each time it becomes the shown tab. On a phone
+  // the tab shows in the drawer, which is open only while the space is full screen.
   const railSpaceId = selected === null ? null : spaceIdFromRailKey(selected);
   const spaceTabShown = (mobile ? mobileOpen : showing && panelOpen) && railSpaceId !== null;
   useEffect(() => {
-    if (!spaceTabShown || railSpaceId === null) return;
-    emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
-    ensureOpenSpace(railSpaceId, "session_panel");
-  }, [conversationId, railSpaceId, spaceTabShown]);
+    if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
+  }, [conversationId, selected, spaceTabShown]);
   const newItems = useMemo<SpaceRailNewItem[]>(() => {
     const create: SpaceRailNewItem[] =
       readOnly || spaces === undefined
@@ -768,6 +756,9 @@ export function useSpaceRailTabState(
       clearSpaceRailRequest();
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
+      // Selecting another space tab opens that space. A tab already selected is not an open.
+      const spaceId = spaceIdFromRailKey(key);
+      if (spaceId !== null && key !== selected) ensureOpenSpace(spaceId, "session_panel");
     },
     close: (key) => {
       clearSpaceRailRequest();

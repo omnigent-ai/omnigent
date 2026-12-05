@@ -17,7 +17,7 @@ import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceCompo
 import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
-import { beginOpenSpace, cancelOpenSpace } from "./spaceTelemetry";
+import { cancelOpenSpace } from "./spaceTelemetry";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
@@ -124,7 +124,6 @@ export async function openSpaceInSession(
   navigate: SpaceNavigate,
   options: { handlesActions?: boolean } = {},
 ): Promise<void> {
-  beginOpenSpace(appId, "session_panel");
   // The side panel lists only the spaces linked to the session, so link it first. A failed link
   // still opens the session; the space stays on its own page.
   await showSpaceInSession(appId, sessionId, options).catch(() => undefined);
@@ -249,13 +248,10 @@ async function deliverMessage(
   sessionId: string,
   message: string,
   actionId?: string,
-  onAccepted?: () => void,
 ): Promise<void> {
   const result = await sendUserMessage(sessionId, message);
   // A refused message is answered like an accepted one, with `denied` set.
   if (result?.denied) throw new DeliveryRefused("A policy in that session refused the request.");
-  // The session has the message; recording the delivery below is bookkeeping, not delivery.
-  onAccepted?.();
   if (actionId) {
     // The message reached the session, so it isn't sent again; a record that still fails is
     // kept and tried again instead.
@@ -415,11 +411,11 @@ export async function acknowledgeStartedSpaceInput(
   };
   if (left.messages.length > 0) pendingStarts.set(appId, left);
   else pendingStarts.delete(appId);
-  // The session has these messages; recording them is bookkeeping, so callers hear first.
+  const failed = await recordSpaceDeliveries(appId, sessionId, sent);
   for (const { message, callback } of started.onDelivered) {
     if (carried(message)) callback(sessionId);
   }
-  return recordSpaceDeliveries(appId, sessionId, sent);
+  return failed;
 }
 
 /** Whether `sessionId` is a created session's ID, not the temporary one New session shows first. */
@@ -450,15 +446,12 @@ export async function openSpaceSession(
     reveal = true,
     railSessionId,
     onDelivered,
-    onAccepted,
     signal,
   }: {
     deliver: boolean;
     actionId?: string;
     reveal?: boolean;
     railSessionId?: string;
-    /** Called once a session has the message, before its delivery is recorded. */
-    onAccepted?: () => void;
     /**
      * Cancels a call whose message hasn't left: checked after each lookup, before anything is
      * sent, queued as pending or navigated to.
@@ -498,7 +491,7 @@ export async function openSpaceSession(
   if (target !== undefined) {
     if (deliver) {
       try {
-        await deliverMessage(app.id, target, message, actionId, onAccepted);
+        await deliverMessage(app.id, target, message, actionId);
       } catch (error) {
         throw deliveryError("This session", error);
       }
@@ -510,7 +503,7 @@ export async function openSpaceSession(
   if (sessionId !== null) {
     try {
       if (deliver) {
-        await deliverMessage(app.id, sessionId, message, actionId, onAccepted);
+        await deliverMessage(app.id, sessionId, message, actionId);
       }
       if (show) {
         await openSpaceInSession(app.id, sessionId, navigate);
@@ -543,8 +536,6 @@ export async function requestSpaceAction(
   navigate: SpaceNavigate,
   railSessionId?: string,
   signal?: AbortSignal,
-  /** Called once a request left in New session reaches a session. */
-  onDelivered?: () => void,
 ): Promise<Record<string, unknown>> {
   if (!app.permissions.publish) {
     throw new BridgeError(
@@ -567,14 +558,12 @@ export async function requestSpaceAction(
   if (entry.delivered) {
     // The same request is still open in a session (or this is a retry of one that reached it),
     // so nothing is sent again.
-    onDelivered?.();
     return { actionId: entry.id, delivery: entry.merged ? "merged" : "sent" };
   }
   const gotIt = unrecordedSession(app.id, entry.id);
   if (gotIt !== null) {
     // A session already got this request but its delivery wasn't recorded: record it, and
     // don't send the message again.
-    onDelivered?.();
     await recordUnrecordedDeliveries(gotIt);
     return { actionId: entry.id, delivery: entry.merged ? "merged" : "sent" };
   }
@@ -589,8 +578,6 @@ export async function requestSpaceAction(
     reveal: false,
     railSessionId,
     signal,
-    onDelivered: onDelivered ? () => onDelivered() : undefined,
-    onAccepted: onDelivered ? () => onDelivered() : undefined,
   });
   return { actionId: entry.id, delivery };
 }

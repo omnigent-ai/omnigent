@@ -3,16 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OmnigentAnalyticsEvent } from "@/lib/host";
 import { setOmnigentHostConfig } from "@/lib/host";
 import {
-  beginBuildSpace,
   beginOpenSpace,
   cancelOpenSpace,
-  ensureOpenSpace,
-  completeBuildSpace,
   completeOpenSpace,
-  failBuildSpace,
+  ensureOpenSpace,
   forgetSpaceTelemetry,
   noteOpenSpaceCache,
-  timeSpaceAction,
 } from "./spaceTelemetry";
 
 let events: OmnigentAnalyticsEvent[];
@@ -99,104 +95,5 @@ describe("open_space", () => {
     completeOpenSpace("app-1");
 
     expect(interactions("open_space")).toHaveLength(1);
-  });
-});
-
-describe("build_space", () => {
-  it("completes successfully when the first revision renders, with no timeout", () => {
-    vi.useFakeTimers();
-    beginBuildSpace("space-1", Date.now());
-    vi.advanceTimersByTime(3 * 60 * 60 * 1000);
-    completeBuildSpace("space-1");
-
-    expect(interactions("build_space")).toMatchObject([
-      { phase: "start" },
-      { phase: "complete", status: "success" },
-    ]);
-  });
-
-  it("fails when the draft is discarded", () => {
-    beginBuildSpace("space-1");
-    failBuildSpace("space-1");
-
-    expect(interactions("build_space").at(-1)).toMatchObject({
-      phase: "complete",
-      status: "failure",
-    });
-  });
-
-  it("leaves a build with neither outcome open, and is not reported as failed", () => {
-    beginBuildSpace("space-1");
-
-    expect(interactions("build_space")).toHaveLength(1);
-  });
-
-  it("does nothing for a space with no build", () => {
-    completeBuildSpace("space-2");
-    failBuildSpace("space-2");
-
-    expect(events).toEqual([]);
-  });
-});
-
-describe("space_action", () => {
-  it("is delivered at once when the request reached a session", async () => {
-    const outcome = await timeSpaceAction(async () => ({ actionId: "a1", delivery: "sent" }));
-
-    expect(outcome.delivery).toBe("sent");
-    expect(interactions("space_action")).toMatchObject([
-      { phase: "start" },
-      { phase: "complete", status: "success", name: "delivered" },
-    ]);
-  });
-
-  it("is not delivered while the request waits in New session, and is once a session takes it", async () => {
-    let onDelivered: () => void = () => {};
-    const pending = timeSpaceAction(async (callback) => {
-      onDelivered = callback;
-      return { actionId: "a1", delivery: "starting" };
-    });
-    await pending;
-
-    expect(interactions("space_action")).toHaveLength(1);
-    onDelivered();
-    expect(interactions("space_action").at(-1)).toMatchObject({
-      phase: "complete",
-      status: "success",
-      name: "delivered",
-    });
-  });
-
-  it("stays open for a request that never reaches a session", async () => {
-    await timeSpaceAction(async () => ({ actionId: "a1", delivery: "starting" }));
-
-    expect(interactions("space_action")).toHaveLength(1);
-  });
-
-  it("is not refused when the viewer cancels the request, or its delivery may have reached the session", async () => {
-    const cancelled = Object.assign(new Error("The call was cancelled."), { code: "CANCELLED" });
-    const aborted = new DOMException("The call was aborted.", "AbortError");
-    const uncertain = Object.assign(new Error("The session may not have got it"), {
-      notSent: false,
-    });
-
-    const outcomes = [cancelled, aborted, uncertain].map((failure) =>
-      expect(timeSpaceAction(() => Promise.reject(failure))).rejects.toBe(failure),
-    );
-    await Promise.all(outcomes);
-
-    expect(interactions("space_action").filter((event) => event.phase === "complete")).toEqual([]);
-  });
-
-  it("is refused when the request fails, and rethrows the failure", async () => {
-    const failure = new Error("Needs edit access.");
-
-    await expect(timeSpaceAction(() => Promise.reject(failure))).rejects.toBe(failure);
-
-    expect(interactions("space_action").at(-1)).toMatchObject({
-      phase: "complete",
-      status: "failure",
-      name: "refused",
-    });
   });
 });

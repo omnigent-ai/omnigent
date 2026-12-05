@@ -104,7 +104,7 @@ import {
   isFrameErrorReportFor,
   type FrameErrorReporter,
 } from "./spaceFrameErrors";
-import { completeBuildSpace, completeOpenSpace, timeSpaceAction } from "./spaceTelemetry";
+import { completeOpenSpace } from "./spaceTelemetry";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -579,25 +579,21 @@ export function SpaceFrame({
   );
 
   const requestAction = useCallback(
-    async (request: SpaceActionRequest, signal: AbortSignal) =>
-      // Timed from the accepted request to its delivery or refusal, the refusal for want of a
-      // click included; the timing names only the outcome.
-      timeSpaceAction((onDelivered) => {
-        if (!claimGesture()) {
-          throw new BridgeError(
-            "PERMISSION_DENIED",
-            "Omnigent runs an action only right after a click in the space.",
-          );
-        }
-        return requestSpaceAction(
-          latestRef.current.app,
-          request,
-          goTo,
-          latestRef.current.sessionId,
-          signal,
-          onDelivered,
+    async (request: SpaceActionRequest, signal: AbortSignal) => {
+      if (!claimGesture()) {
+        throw new BridgeError(
+          "PERMISSION_DENIED",
+          "Omnigent runs an action only right after a click in the space.",
         );
-      }),
+      }
+      return requestSpaceAction(
+        latestRef.current.app,
+        request,
+        goTo,
+        latestRef.current.sessionId,
+        signal,
+      );
+    },
     [claimGesture, goTo],
   );
 
@@ -947,8 +943,6 @@ export function SpaceFrame({
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
         completeOpenSpace(latest.app.id);
-        // The published revision is on screen: a build of this space, if any, is done.
-        completeBuildSpace(latest.app.id);
       }
       frameWindow.postMessage(
         { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: mount.frameId, nonce: mount.nonce },

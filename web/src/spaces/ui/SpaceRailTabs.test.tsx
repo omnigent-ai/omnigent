@@ -1019,54 +1019,6 @@ describe("New space tab", () => {
     await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
   });
 
-  it.each([
-    ["is deleted", () => vi.mocked(deleteSpace).mockResolvedValue(undefined), true],
-    [
-      "fails to delete",
-      () => vi.mocked(deleteSpace).mockRejectedValue(new Error("Delete failed")),
-      false,
-    ],
-  ])(
-    "reports its build failed only once its draft %s when the build is cancelled",
-    async (_label, setDelete, failed) => {
-      const events: OmnigentAnalyticsEvent[] = [];
-      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-      try {
-        const created = spaceFixture({
-          id: "3",
-          name: "Incident tracker",
-          published_revision: null,
-        });
-        vi.mocked(createSpace).mockResolvedValue(created);
-        setDelete();
-        vi.mocked(linkSpaceToSession).mockRejectedValueOnce(new Error("Link failed"));
-        renderWithSpaces(<Rail conversationId="conv_1" />);
-        fireEvent.click(await screen.findByRole("button", { name: "Space" }));
-        const content = await screen.findByRole("region", { name: "content" });
-        fireEvent.change(within(content).getByRole("textbox", { name: "Describe the space" }), {
-          target: { value: "An incident tracker for my team" },
-        });
-        fireEvent.click(within(content).getByRole("button", { name: "Build" }));
-        expect(await within(content).findByText("Link failed")).toBeVisible();
-        fireEvent.click(within(content).getByRole("button", { name: "Cancel" }));
-        await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
-        await act(async () => {});
-
-        const buildEnds = events.filter(
-          (event) =>
-            event.type === "interaction_phase" &&
-            event.interactionKind === "build_space" &&
-            event.phase === "complete",
-        );
-        expect(
-          buildEnds.map((event) => event.type === "interaction_phase" && event.status),
-        ).toEqual(failed ? ["failure"] : []);
-      } finally {
-        setOmnigentHostConfig({});
-      }
-    },
-  );
-
   it("times a space the viewer opens in the panel, as a session-panel open", async () => {
     const events: OmnigentAnalyticsEvent[] = [];
     forgetSpaceTelemetry();
@@ -1087,58 +1039,6 @@ describe("New space tab", () => {
       setOmnigentHostConfig({});
     }
   });
-
-  it.each([
-    ["is deleted", () => vi.mocked(deleteSpace).mockResolvedValue(undefined), true],
-    [
-      "cannot be deleted",
-      () => vi.mocked(deleteSpace).mockRejectedValue(new Error("Failed")),
-      false,
-    ],
-  ])(
-    "reports a cancelled panel build failed only once its draft %s, though its create was pending",
-    async (_label, setDelete, failed) => {
-      const events: OmnigentAnalyticsEvent[] = [];
-      forgetSpaceTelemetry();
-      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-      try {
-        const created = spaceFixture({
-          id: "3",
-          name: "Incident tracker",
-          published_revision: null,
-        });
-        let finishCreate: (space: typeof created) => void = () => {};
-        vi.mocked(createSpace).mockReturnValue(
-          new Promise((resolve) => {
-            finishCreate = resolve;
-          }),
-        );
-        setDelete();
-        renderWithSpaces(<Rail conversationId="conv_1" />);
-        fireEvent.click(await screen.findByRole("button", { name: "Space" }));
-        const content = await screen.findByRole("region", { name: "content" });
-        fireEvent.change(within(content).getByRole("textbox", { name: "Describe the space" }), {
-          target: { value: "An incident tracker for my team" },
-        });
-        fireEvent.click(within(content).getByRole("button", { name: "Build" }));
-        await waitFor(() => expect(createSpace).toHaveBeenCalled());
-        fireEvent.click(within(content).getByRole("button", { name: "Cancel" }));
-        finishCreate(created);
-        await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
-        await act(async () => {});
-
-        const buildPhases = events
-          .filter(
-            (event) =>
-              event.type === "interaction_phase" && event.interactionKind === "build_space",
-          )
-          .map((event) => (event.type === "interaction_phase" ? event.phase : ""));
-        expect(buildPhases).toEqual(failed ? ["start", "complete"] : ["start"]);
-      } finally {
-        setOmnigentHostConfig({});
-      }
-    },
-  );
 
   it.each([
     ["Cancel", "cancel"],

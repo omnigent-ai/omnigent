@@ -48,12 +48,9 @@ export type OmnigentComponentKind =
  *     send to the first AI message, split by where the session runs (managed
  *     sandbox vs the user's computer host); host kind is baked into the kind so
  *     the host can name/segment the two without a queryable sub-dimension.
- *   - `open_space`     — opening a space in a session's side panel or full screen, until its
- *     frame connects. The completing `name` is `<entry>.<cache>` (for example `link.hit`).
- *   - `build_space`    — building a space from a description, until its first revision renders
- *     (success) or its draft is discarded (failure). It has no timeout.
- *   - `space_action`   — an action a space requested, until it reached the viewer's session
- *     (`name` `delivered`) or was refused (`name` `refused`).
+ *   - `open_space`     — opening a space from the spaces menu, or selecting it in a session's
+ *     side panel, until its frame first connects. The completing `name` is `<entry>.<cache>`
+ *     (for example `link.hit`).
  */
 export type OmnigentInteractionKind =
   | "agent_run"
@@ -64,9 +61,7 @@ export type OmnigentInteractionKind =
   | "create_session_sandbox"
   | "create_session_computer"
   | "create_scheduled_task"
-  | "open_space"
-  | "build_space"
-  | "space_action";
+  | "open_space";
 
 /** Terminal outcome of an interaction, set on the `complete` phase. */
 export type OmnigentInteractionStatus = "success" | "failure" | "cancelled" | "timed_out";

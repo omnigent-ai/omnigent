@@ -29,7 +29,7 @@ import {
 } from "../sdk/spaceProtocol";
 import * as spaceApi from "../api/spaceApi";
 import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
-import { beginBuildSpace, beginOpenSpace, forgetSpaceTelemetry } from "./spaceTelemetry";
+import { beginOpenSpace, forgetSpaceTelemetry } from "./spaceTelemetry";
 import {
   type OmnigentAnalyticsEvent,
   setEmbedRoot,
@@ -538,29 +538,6 @@ describe("SpaceFrame", () => {
       fireEvent.pointerDown(getByText("Composer"));
 
       expect(await requestAction("r1")).toContain("only right after a click in the space");
-    });
-
-    it("times an action refused for want of a click as refused", async () => {
-      const events: OmnigentAnalyticsEvent[] = [];
-      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-      try {
-        const { requestAction, getByText } = connectFrame();
-        render(<button type="button">Composer</button>);
-        fireEvent.pointerDown(getByText("Composer"));
-
-        await requestAction("r1");
-
-        expect(
-          events.filter(
-            (event) =>
-              event.type === "interaction_phase" &&
-              event.interactionKind === "space_action" &&
-              event.phase === "complete",
-          ),
-        ).toMatchObject([{ status: "failure", name: "refused" }]);
-      } finally {
-        setOmnigentHostConfig({});
-      }
     });
 
     it("takes one action per click inside the space", async () => {
@@ -1759,26 +1736,6 @@ describe("frame error reports and open timing", () => {
     report(frame, { category: "script_error", detail: "TypeError" });
 
     expect(reported()).not.toHaveBeenCalled();
-  });
-
-  it("completes a pending build when the frame connects, and not before", () => {
-    const events: OmnigentAnalyticsEvent[] = [];
-    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-    const buildEnds = () =>
-      events.filter(
-        (event) =>
-          event.type === "interaction_phase" &&
-          event.interactionKind === "build_space" &&
-          event.phase === "complete",
-      );
-    const { frame, frameWindow } = renderWithCapabilities();
-    beginBuildSpace("app-1");
-
-    // Content on screen is not enough: the frame has not connected yet.
-    expect(buildEnds()).toHaveLength(0);
-    greet(frameWindow(), { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
-
-    expect(buildEnds()).toMatchObject([{ status: "success" }]);
   });
 
   it("completes the open of the space when its frame connects, labelled by entry and cache", () => {

@@ -1,7 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import { useNavigate } from "@/lib/routing";
 import {
   type Space,
@@ -128,51 +127,6 @@ describe("New space", () => {
     await buildThenLeave({ ...SPACES_INFO, space_drafts: false });
     await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("new-1"));
   });
-
-  it.each([
-    ["is deleted", () => vi.mocked(deleteSpace).mockResolvedValue(undefined), true],
-    [
-      "cannot be deleted",
-      () => vi.mocked(deleteSpace).mockRejectedValue(new Error("Failed")),
-      false,
-    ],
-  ])(
-    "reports a cancelled build failed only once its draft %s, though its create was pending",
-    async (_label, setDelete, failed) => {
-      const events: OmnigentAnalyticsEvent[] = [];
-      setOmnigentHostConfig({ analytics: (event) => events.push(event) });
-      try {
-        let finishCreate: (space: Space) => void = () => {};
-        vi.mocked(createSpace).mockReturnValue(
-          new Promise<Space>((resolve) => {
-            finishCreate = resolve;
-          }),
-        );
-        setDelete();
-        renderWithSpaces(<SpaceStartDialog open onOpenChange={vi.fn()} />, { path: "/space" });
-        const dialog = screen.getByRole("dialog", { name: "New space" });
-        fireEvent.change(within(dialog).getByRole("textbox", { name: "Describe the space" }), {
-          target: { value: "A reading list" },
-        });
-        fireEvent.click(within(dialog).getByRole("button", { name: "Build" }));
-        await waitFor(() => expect(createSpace).toHaveBeenCalled());
-        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-        finishCreate(CREATED);
-        await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("new-1"));
-        await act(async () => {});
-
-        const buildPhases = events
-          .filter(
-            (event) =>
-              event.type === "interaction_phase" && event.interactionKind === "build_space",
-          )
-          .map((event) => (event.type === "interaction_phase" ? event.phase : ""));
-        expect(buildPhases).toEqual(failed ? ["start", "complete"] : ["start"]);
-      } finally {
-        setOmnigentHostConfig({});
-      }
-    },
-  );
 
   it("refreshes the list only after a space whose create finished after Cancel is deleted", async () => {
     let finishCreate: (space: Space) => void = () => {};
