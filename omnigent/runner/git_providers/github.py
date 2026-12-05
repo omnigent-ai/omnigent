@@ -48,7 +48,7 @@ _CAPABILITIES = ProviderCapabilities(
 
 def _auth(info: Mapping[str, Any]) -> PullRequestAuth:
     """Build ``auth`` from the legacy top-level fields, which the payload keeps."""
-    return {
+    auth: PullRequestAuth = {
         # @deprecated, remove in 0.19.0: the top-level ``authenticated`` field.
         "authenticated": bool(info.get("authenticated")),
         # The panel shows GitHub's own sign-in guidance.
@@ -60,6 +60,9 @@ def _auth(info: Mapping[str, Any]) -> PullRequestAuth:
         # @deprecated, remove in 0.19.0: the top-level ``selected_account`` field.
         "selected_account": info.get("selected_account"),
     }
+    if info.get("selected_account_signed_in") is False:
+        auth["selected_account_signed_in"] = False
+    return auth
 
 
 def _with_provider_fields(info: dict[str, Any]) -> dict[str, Any]:

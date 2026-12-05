@@ -16,7 +16,7 @@ import pytest
 
 from omnigent.runner import github_resource as github
 from omnigent.runner import github_search
-from omnigent.runner.pull_request_errors import PullRequestError
+from omnigent.runner.pull_request_errors import PullRequestError, SignedOutAccountError
 
 REPOSITORY = "example-org/example-repo"
 GHES = "code.example.com"
@@ -481,17 +481,16 @@ _AMBIENT_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_EN
     [
         pytest.param("no-saved-account", ["api"], id="no-saved-account"),
         pytest.param("sandbox", ["api"], id="sandbox"),
-        pytest.param("unreadable-token", ["auth", "api"], id="unreadable-token"),
     ],
 )
-def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
+def test_without_a_saved_account_or_in_a_sandbox_the_list_runs_as_ghs_active_one(
     tmp_path: Path,
     fake: FakeGh,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     gh_commands: list[str],
 ) -> None:
-    """A sandbox has one broker identity, and a saved account gh can't sign in as is skipped."""
+    """A sandbox has one broker identity, whatever account is saved."""
     if case != "no-saved-account":
         monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
     if case == "sandbox":
@@ -499,8 +498,6 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
         # A stray token in the sandbox's own environment must not reach gh either.
         for name in _AMBIENT_TOKENS:
             monkeypatch.setenv(name, "ambient-token")
-    if case == "unreadable-token":
-        fake.token_exit_code = 1
     root = _checkout(tmp_path, origin=f"https://github.com/{REPOSITORY}")
     fake.listed = [_entry(7)]
 
@@ -515,6 +512,21 @@ def test_without_a_readable_saved_account_the_list_runs_as_ghs_active_one(
         assert [name for name in _AMBIENT_TOKENS if name in list_env] == []
     else:
         assert fake.envs == [None] * len(gh_commands)
+
+
+def test_a_saved_account_gh_cant_sign_in_as_refuses_the_list(
+    tmp_path: Path, fake: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list never runs as gh's active account in place of the repository's chosen one."""
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
+    fake.token_exit_code = 1
+    root = _checkout(tmp_path, origin=f"https://github.com/{REPOSITORY}")
+    fake.listed = [_entry(7)]
+
+    with pytest.raises(SignedOutAccountError, match="account octocat isn't signed in"):
+        github_search.branch_pull_requests(root, branch="feature/login")
+
+    assert [call[0] for call in fake.calls] == ["auth"]
 
 
 @pytest.mark.parametrize("failure", ["exit", "not-json"])

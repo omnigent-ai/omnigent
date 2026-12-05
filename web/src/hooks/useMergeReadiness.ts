@@ -40,6 +40,7 @@ export function sessionMergeReadinessTarget(
       provider: normalized?.provider,
       prHost: githubPullRequestLocation(url)?.host,
       selectedAccount: normalized?.auth?.selected_account,
+      selectedAccountSignedIn: normalized?.auth?.selected_account_signed_in,
     }),
     headSha: headSha ?? null,
   };

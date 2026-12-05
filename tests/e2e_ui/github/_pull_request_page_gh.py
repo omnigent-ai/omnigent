@@ -97,13 +97,28 @@ def graphql_query():
     return ""
 
 
+# The accounts gh is still signed in to; `sign_out` takes one away.
+signed_in = [
+    login
+    for login in [config["login"], *config.get("other_logins", [])]
+    if login not in state.get("signed_out", [])
+]
 if args[:2] == ["auth", "status"]:
     account = {"login": config["login"], "active": True, "state": "success"}
+    # More accounts gh is signed in to on github.com, none of them active.
+    inactive = [
+        {"login": login, "active": False, "state": "success"}
+        for login in config.get("other_logins", [])
+        if login in signed_in
+    ]
     if "--json" in args:
-        answer({"hosts": {"github.com": [account]}})
+        answer({"hosts": {"github.com": [account, *inactive]}})
     finish(0, text=f"github.com\n  Logged in to github.com account {config['login']}\n")
 # A write runs as the active account, so the host reads its token first.
 if args[:2] == ["auth", "token"]:
+    user = args[args.index("--user") + 1] if "--user" in args else None
+    if user is not None and user not in signed_in:
+        finish(1, err=f"no oauth token found for github.com account {user}")
     finish(0, text="gho_example_token\n")
 # The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
 branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
@@ -188,6 +203,13 @@ def fake_state(binary: Path) -> dict[str, Any]:
     return json.loads(state.read_text()) if state.exists() else {}
 
 
+def sign_out(binary: Path, login: str) -> None:
+    """From now on, gh isn't signed in to ``login``: it isn't listed and has no token."""
+    state = fake_state(binary)
+    signed_out = [*state.get("signed_out", []), login]
+    (binary / "pending.json").write_text(json.dumps({**state, "signed_out": signed_out}))
+
+
 def take_pull_request_off_branch(binary: Path) -> None:
     """From now on, the checkout's branch has no PR; it can still be read by number."""
     state = fake_state(binary)
@@ -207,6 +229,7 @@ def pull_request_config(
     draft: bool = False,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    other_logins: list[str] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -214,11 +237,13 @@ def pull_request_config(
     :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
+    :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
     """
     pr = _overview(repo, number, title, draft=draft, branch="feature")
     return {
         "repo": repo,
         "login": login,
+        "other_logins": list(other_logins or []),
         "pr": pr,
         "others": [
             _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")

@@ -324,12 +324,14 @@ def _state(entry: dict[str, Any]) -> str | None:
 
 
 def _repository_token(root: str, host: str, repository: str) -> str | None:
-    """The token of the account chosen for ``repository``, or ``None`` for gh's active one."""
-    if github._in_sandbox():
-        return None
+    """The token of the account chosen for ``repository``, or ``None`` for gh's active one.
+
+    :raises PullRequestError: When the chosen account is signed out, so the search never
+        runs as another account.
+    """
     # Saved under the repository as a pull request URL names it, which is lower-cased.
-    login = github._config.github_account_preference(f"{host}/{repository.lower()}")
-    return github._gh_auth_token(root, login, host) if login else None
+    scope = github.AccountScope(key=f"{host}/{repository.lower()}", host=host)
+    return github._token_or_refuse(github._chosen_account(root, scope))
 
 
 def branch_pull_requests(root: str, *, branch: str) -> dict[str, Any]:

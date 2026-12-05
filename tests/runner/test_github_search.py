@@ -15,7 +15,11 @@ import pytest
 
 from omnigent.runner import github_resource as github
 from omnigent.runner import github_search
-from omnigent.runner.pull_request_errors import InvalidPullRequestInput, PullRequestError
+from omnigent.runner.pull_request_errors import (
+    InvalidPullRequestInput,
+    PullRequestError,
+    SignedOutAccountError,
+)
 from omnigent.runner.session_prs import PullRequestRef
 
 REPOSITORY = "example-org/example-repo"
@@ -228,18 +232,17 @@ def test_a_search_runs_as_the_account_saved_for_the_repository(
     assert all(env is not None and env["GH_TOKEN"] == TOKEN for env in api_envs)
 
 
-def test_a_saved_account_whose_token_cant_be_read_searches_as_ghs_active_one(
+def test_a_saved_account_whose_token_cant_be_read_refuses_rather_than_search_as_another(
     tmp_path: Path, fake: FakeGraphQL, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As the reviewer picker's read: a read falls back rather than fail outright."""
+    """A search never runs as gh's active account in place of the repository's chosen one."""
     monkeypatch.setattr(github._config, "github_account_preference", lambda _key: "octocat")
     fake.token_exit_code = 1
 
-    github_search.search_reviewers(str(tmp_path), _reference(), text="a", page_size=0)
+    with pytest.raises(SignedOutAccountError, match="account octocat isn't signed in"):
+        github_search.search_reviewers(str(tmp_path), _reference(), text="a", page_size=0)
 
-    api_envs = [env for call, env in zip(fake.calls, fake.envs, strict=True) if call[0] == "api"]
-    assert len(api_envs) == 2
-    assert all(env is None or "GH_TOKEN" not in env for env in api_envs)
+    assert [call for call in fake.calls if call[0] == "api"] == []
 
 
 def test_a_pr_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(

@@ -94,7 +94,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
+from typing import Any, Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 from omnigent.runner.session_prs import PullRequestRef
 
@@ -372,6 +372,8 @@ class PullRequestAuth(TypedDict):
     ``accounts`` lists the accounts the user can choose among (GitHub: ``login``,
     ``active``, ``state``, ``host``), or is null when none were listed.
     ``selected_account`` is the account the provider acts as, when known.
+    ``selected_account_signed_in`` is false when ``selected_account`` is a chosen
+    account the provider can't sign in as, so nothing runs; absent otherwise.
     """
 
     authenticated: bool
@@ -379,6 +381,7 @@ class PullRequestAuth(TypedDict):
     cli: CliStatus | None
     accounts: list[dict[str, Any]] | None
     selected_account: str | None
+    selected_account_signed_in: NotRequired[bool]
 
 
 @dataclass(frozen=True)

@@ -145,17 +145,20 @@ export function PullRequestAccountTrigger({
   // Read again each render, as the menu opens, and at the choice: other stores hold writes too.
   const held = stateHeld || repositoryWritesUnresolved(queryClient, prUrl);
   const login = shownLogin(info.auth.selected_account);
+  // A chosen account the host can't sign in as is named, but never as the account in use.
+  const signedOut = shownLogin(info.auth.unavailable_account);
   const accounts = (info.auth.accounts ?? []).filter((option) => shownLogin(option.login));
   const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
-  const name = login ? `Changes as @${login}` : `Changes as an account not known yet`;
+  const name = signedOut
+    ? `@${signedOut} isn’t signed in on this host`
+    : login
+      ? `Changes as @${login}`
+      : `Changes as an account not known yet`;
+  const tone = signedOut ? "text-warning" : "text-muted-foreground";
   if (!switchable) {
     return (
-      <span
-        title={name}
-        aria-label={name}
-        className={cn(ACCOUNT_TRIGGER_CLASS, "text-muted-foreground")}
-      >
-        <AccountTriggerFace login={login} fit={fit} menu={false} />
+      <span title={name} aria-label={name} className={cn(ACCOUNT_TRIGGER_CLASS, tone)}>
+        <AccountTriggerFace login={signedOut ?? login} fit={fit} menu={false} />
       </span>
     );
   }
@@ -183,10 +186,11 @@ export function PullRequestAccountTrigger({
         title={name}
         className={cn(
           ACCOUNT_TRIGGER_CLASS,
-          "text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-[state=open]:bg-muted data-[state=open]:text-foreground",
+          tone,
+          "hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-[state=open]:bg-muted data-[state=open]:text-foreground",
         )}
       >
-        <AccountTriggerFace login={login} fit={fit} menu />
+        <AccountTriggerFace login={signedOut ?? login} fit={fit} menu />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className={DESCRIBED_MENU_CONTENT_CLASS}>
         <DropdownMenuLabel className="text-xs font-normal whitespace-normal">

@@ -70,6 +70,17 @@ describe("pullRequestFastTrackAccount", () => {
       expect(pullRequestFastTrackAccount(input)).toBeNull();
     }
   });
+
+  it("has no account when the host can't sign in as the chosen one", () => {
+    expect(
+      pullRequestFastTrackAccount({
+        provider: "github",
+        prHost: "github.com",
+        selectedAccount: "octo_data",
+        selectedAccountSignedIn: false,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("queryGitHubFastTrack", () => {

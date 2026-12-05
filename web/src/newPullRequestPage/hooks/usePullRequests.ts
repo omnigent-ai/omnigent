@@ -37,6 +37,7 @@
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
+import { withSignedOutAccountGated } from "@/lib/signedOutAccount";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
@@ -354,6 +355,10 @@ export interface PullRequestAuth {
   accounts: PullRequestAccount[] | null;
   /** The account the host uses for this workspace. */
   selected_account: string | null;
+  /** False when the chosen account isn't signed in on the host, which then runs nothing. */
+  selected_account_signed_in?: boolean;
+  /** That chosen account, once {@link normalizePullRequestInfo} has taken it from `selected_account`. */
+  unavailable_account?: string | null;
 }
 
 /** Optional panel features the provider supports. */
@@ -472,6 +477,8 @@ export interface PullRequestInfo {
   /** The login gh runs as for this workspace.
    *  @deprecated Legacy GitHub field; read `auth.selected_account`. Removal in 0.19.0. */
   selected_account?: string | null;
+  /** False when `selected_account` is a chosen account the host can't sign in as. */
+  selected_account_signed_in?: boolean;
   /** What the host's lookup for the branch's PR needs the user to see, if anything. */
   branch_discovery?: BranchDiscoveryNotice;
   /** The host's branch lookup answered, so no PR the session info inferred applies. */
@@ -500,7 +507,8 @@ const GITHUB_CAPABILITIES: PullRequestCapabilities = {
  * Idempotent, so readers can apply it to data of either shape.
  */
 export function normalizePullRequestInfo(raw: PullRequestInfo): NormalizedPullRequestInfo {
-  return {
+  // A chosen account the host can't sign in as is never treated as the one in use.
+  return withSignedOutAccountGated({
     ...raw,
     // Older hosts can leave a removed branch PR selected despite an empty registry.
     ...(raw.tracking_available &&
@@ -512,7 +520,7 @@ export function normalizePullRequestInfo(raw: PullRequestInfo): NormalizedPullRe
     provider: raw.provider === undefined ? "github" : raw.provider,
     auth: raw.auth ?? legacyPullRequestAuth(raw),
     capabilities: raw.capabilities ?? GITHUB_CAPABILITIES,
-  };
+  });
 }
 
 /** @deprecated Maps the legacy GitHub fields; remove with them in 0.19.0. */
@@ -3071,6 +3079,19 @@ export function accountSwitchingOffered(
 ): boolean {
   return (
     changeServed && !!info.capabilities.account_switching && (info.auth.accounts?.length ?? 0) > 1
+  );
+}
+
+/**
+ * Whether a signed-out choice can be replaced here: by any account gh lists on the host, even
+ * the only one, since the chosen account isn't among them.
+ */
+export function accountRecoveryOffered(
+  info: Pick<NormalizedPullRequestInfo, "auth" | "capabilities">,
+  changeServed: boolean,
+): boolean {
+  return (
+    changeServed && !!info.capabilities.account_switching && (info.auth.accounts?.length ?? 0) > 0
   );
 }
 

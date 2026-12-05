@@ -189,6 +189,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     usePullRequestCommentReactionWrite: original.usePullRequestCommentReactionWrite,
     pullRequestCommentControls: original.pullRequestCommentControls,
     accountSwitchingOffered: original.accountSwitchingOffered,
+    accountRecoveryOffered: original.accountRecoveryOffered,
     pullRequestEditCapabilities: original.pullRequestEditCapabilities,
     mergeSectionShown: original.mergeSectionShown,
     usePullRequestCommentComposer: original.usePullRequestCommentComposer,
@@ -2690,6 +2691,31 @@ describe("PullRequestPanel", () => {
     }
   });
 
+  it.each([true, false])(
+    "says the chosen account isn't signed in, with the menu to choose another only where switching is offered (%s)",
+    (switching) => {
+      const info = state.info!.data!;
+      info.pr = null;
+      info.selected_account = "gone";
+      info.selected_account_signed_in = false;
+      // The chosen account isn't listed, so gh's one remaining account is still a choice.
+      info.accounts = [{ login: "work", active: true, state: "success", host: "github.com" }];
+      info.capabilities = {
+        account_switching: switching,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+      };
+      renderPanel();
+      const emptyState = screen.getByText("@gone isn’t signed in on this host").parentElement;
+      expect(emptyState).toHaveTextContent("Nothing is read or changed as another account.");
+      const account = screen.queryByRole("combobox", { name: "GitHub account" });
+      if (switching) expect(emptyState).toContainElement(account);
+      else expect(account).toBeNull();
+      expect(screen.getByRole("button", { name: "Check again" })).toBeInTheDocument();
+    },
+  );
+
   it("hides the account selector when the provider can't switch accounts", () => {
     const info = state.info!.data!;
     info.repo = null;
@@ -4713,6 +4739,19 @@ describe("derivePullRequestPanelState", () => {
     error: null as unknown,
     data: undefined as PullRequestInfo | undefined,
     ...over,
+  });
+
+  it("says a chosen account the host can't sign in as is signed out, naming it", () => {
+    const signedOut = {
+      ...ready,
+      pr: null,
+      selected_account: "gone",
+      selected_account_signed_in: false,
+    } as PullRequestInfo;
+    expect(derivePullRequestPanelState(q({ data: signedOut }))).toEqual({
+      kind: "account-signed-out",
+      login: "gone",
+    });
   });
 
   it("orders transient states ahead of data", () => {

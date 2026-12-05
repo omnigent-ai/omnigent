@@ -160,6 +160,24 @@ describe("the header's account", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it("names a signed-out choice as not signed in, never as the account changes use", async () => {
+    renderTrigger(
+      account({
+        selected_account: null,
+        unavailable_account: "gone",
+        selected_account_signed_in: false,
+      }),
+    );
+    const trigger = screen.getByRole("button", {
+      name: "@gone isn’t signed in on this host. Change",
+    });
+    expect(trigger).toHaveTextContent("@gone");
+    expect(trigger).toHaveClass("text-warning");
+    expect(screen.queryByText(/Changes as @gone/)).toBeNull();
+    await userEvent.click(trigger);
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+
   it("switches through the session that changes the PR, saying the choice is the repository's", async () => {
     renderTrigger(account());
     await userEvent.click(screen.getByRole("button", { name: "Changes as @octo. Change" }));

@@ -1124,7 +1124,8 @@ def merge_pr_as(
     """Merge like :func:`merge_pr`, as ``account``, the account the user confirmed.
 
     The merge runs as ``account`` even when the panel's view of the saved account
-    is stale, and ``account`` becomes the PR's account for later requests.
+    is stale, and ``account`` becomes the PR's account for later requests, once the
+    provider has checked it; a refused account is never saved.
 
     :raises ValueError: Also on a missing account, or when the provider can't
         merge as a chosen account. It never merges as the saved account instead.
@@ -1140,7 +1141,10 @@ def merge_pr_as(
         and isinstance(facet, AccountMergeFacet)
     ):
         raise ValueError("This provider can't merge as a chosen account.")
-    facet.set_preference(root, reference, account=account, remote=None)
+    # The provider's setter checks the account before saving it. A sandbox runs as its own
+    # identity, which the merge itself checks, and keeps no choice.
+    if not in_managed_sandbox():
+        facet.set_preference(root, reference, account=account, remote=None)
     return facet.merge_as(
         root, reference, merge_method=method, expected_head=head, account=account
     )

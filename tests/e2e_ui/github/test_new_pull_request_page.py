@@ -41,6 +41,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    sign_out,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -95,6 +96,8 @@ def _pull_request_stack(
     features: str = _FEATURES,
     others: dict[int, str] | None = None,
     stats: dict[int, dict[str, Any]] | None = None,
+    login: str = "contributor",
+    other_logins: list[str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -103,6 +106,8 @@ def _pull_request_stack(
     :param features: The server's ``OMNIGENT_FEATURES``.
     :param others: Titles by number of more open PRs in the repository, linked too.
     :param stats: What the list's stats read answers, by PR number.
+    :param login: gh's active github.com account on the host.
+    :param other_logins: More github.com accounts gh is signed in to, not active.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -128,10 +133,11 @@ def _pull_request_stack(
         repo=_REPO,
         number=_NUMBER,
         title=_TITLE,
-        login="contributor",
+        login=login,
         draft=draft,
         others=others,
         stats=stats,
+        other_logins=other_logins,
     )
     write_fake_gh(binary, {**config, "revisions": _REVISIONS})
     server_env = {
@@ -483,6 +489,55 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.fixture
+def two_account_pull_request_session(
+    built_spa: None, tmp_path: Path
+) -> Iterator[PullRequestSession]:
+    """The linked PR, on a host whose gh is signed in to `work` (active) and `personal`."""
+    with _pull_request_stack(tmp_path, login="work", other_logins=["personal"]) as session:
+        yield session
+
+
+def _open_linked_pull_request(page: Page, session: PullRequestSession) -> Locator:
+    """Open the linked PR's page from the session's Pull Requests list; return the sidebar."""
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    return sidebar
+
+
+def test_a_signed_out_account_refuses_the_pr_and_offers_another(
+    page: Page, two_account_pull_request_session: PullRequestSession
+) -> None:
+    """The PR's chosen account signs out of gh on the host: the page refuses to read the PR as
+    another account, says which account it is, and choosing another account loads the PR."""
+    session = two_account_pull_request_session
+    sidebar = _open_linked_pull_request(page, session)
+    choice = sidebar.get_by_role("button", name="Changes as @work. Change")
+    expect(choice).to_be_visible(timeout=60_000)
+    choice.click()
+    page.get_by_role("menuitemradio", name=re.compile(r"@personal\b")).click()
+    expect(sidebar.get_by_role("button", name="Changes as @personal. Change")).to_be_visible(
+        timeout=60_000
+    )
+
+    sign_out(session.gh_binary, "personal")
+    page.reload()
+    refused = sidebar.get_by_text("@personal isn’t signed in on this host")
+    expect(refused).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_text("Nothing is read or changed as another account.")).to_be_visible()
+    # Nothing on the page names the signed-out account as the one in use.
+    expect(sidebar.get_by_text("Changes as @personal")).to_have_count(0)
+
+    # gh's one remaining account is still a choice, and choosing it loads the PR as it.
+    sidebar.get_by_role("combobox", name="GitHub account").click()
+    page.get_by_role("option", name=re.compile(r"^work")).click()
+    expect(sidebar.get_by_label("Changes as @work", exact=True)).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
+    expect(refused).to_have_count(0)
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(

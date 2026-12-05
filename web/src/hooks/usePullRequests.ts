@@ -1,5 +1,6 @@
 import { createComment, type Comment } from "./useComments";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
+import { withSignedOutAccountGated } from "@/lib/signedOutAccount";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 // Serves every git provider. Runtime names (query keys, routes, test ids) keep
@@ -215,6 +216,10 @@ export interface PullRequestAuth {
   accounts: PullRequestAccount[] | null;
   /** The account the host uses for this workspace. */
   selected_account: string | null;
+  /** False when the chosen account isn't signed in on the host, which then runs nothing. */
+  selected_account_signed_in?: boolean;
+  /** That chosen account, once {@link normalizePullRequestInfo} has taken it from `selected_account`. */
+  unavailable_account?: string | null;
 }
 
 /** Optional panel features the provider supports. */
@@ -319,6 +324,8 @@ export interface PullRequestInfo {
   /** The login gh runs as for this workspace.
    *  @deprecated Legacy GitHub field; read `auth.selected_account`. Removal in 0.19.0. */
   selected_account?: string | null;
+  /** False when `selected_account` is a chosen account the host can't sign in as. */
+  selected_account_signed_in?: boolean;
 }
 
 /** Info with the provider fields filled in by {@link normalizePullRequestInfo}. */
@@ -343,7 +350,8 @@ const GITHUB_CAPABILITIES: PullRequestCapabilities = {
  * Idempotent, so readers can apply it to data of either shape.
  */
 export function normalizePullRequestInfo(raw: PullRequestInfo): NormalizedPullRequestInfo {
-  return {
+  // A chosen account the host can't sign in as is never treated as the one in use.
+  return withSignedOutAccountGated({
     ...raw,
     // Older hosts can leave a removed branch PR selected despite an empty registry.
     ...(raw.tracking_available &&
@@ -355,7 +363,7 @@ export function normalizePullRequestInfo(raw: PullRequestInfo): NormalizedPullRe
     provider: raw.provider === undefined ? "github" : raw.provider,
     auth: raw.auth ?? legacyPullRequestAuth(raw),
     capabilities: raw.capabilities ?? GITHUB_CAPABILITIES,
-  };
+  });
 }
 
 /** @deprecated Maps the legacy GitHub fields; remove with them in 0.19.0. */

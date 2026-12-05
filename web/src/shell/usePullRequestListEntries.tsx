@@ -426,6 +426,7 @@ export function usePullRequestListEntries(
                 provider: data.provider,
                 prHost: association.host,
                 selectedAccount: data.auth.selected_account,
+                selectedAccountSignedIn: data.auth.selected_account_signed_in,
               })
             : null;
         if (!account) return [];

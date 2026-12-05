@@ -11382,6 +11382,35 @@ async def test_github_set_preference_falls_back_to_host_when_runner_offline(
     assert captured["params"] == {"account": "octocat", "remote": None}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-www-form-urlencoded"])
+async def test_github_set_preference_refuses_a_body_not_sent_as_json(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str | None,
+) -> None:
+    """A choice of account arrives only as JSON, so a form or plain-text POST changes nothing."""
+    from omnigent.server.routes import _host_filesystem
+
+    written: list[str] = []
+
+    async def _fake_write(**kwargs: Any) -> dict[str, Any]:
+        written.append(str(kwargs["op"]))
+        return {"object": "session.github.info", "available": True}
+
+    monkeypatch.setattr(_host_filesystem, "write_workspace_from_host", _fake_write)
+    headers = {"Content-Type": content_type} if content_type else {}
+
+    resp = await offline_env_client.post(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/github/preferences",
+        content=b'{"account": "octocat"}',
+        headers=headers,
+    )
+
+    assert resp.status_code == 415, resp.text
+    assert written == []
+
+
 # ── Workspace-file gzip (GZipFileContentRoute) ───────────────────
 #
 # These exercise the real routes through the real router, because the whole

@@ -222,6 +222,7 @@ import {
   usePullRequestDiff,
   usePullRequestInfo,
   pullRequestCommentControls,
+  accountRecoveryOffered,
   accountSwitchingOffered,
   mergeSectionShown,
   usePullRequestReviewThreadComposer,
@@ -395,6 +396,7 @@ import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
+import { shownLogin } from "@/pullRequestPage/pullRequestAccountScope";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
@@ -486,13 +488,19 @@ function codeSpans(text: string): React.ReactNode {
 function GithubAccountSelector({
   conversationId,
   info,
+  recovering = false,
 }: {
   conversationId: string;
   info: NormalizedPullRequestInfo;
+  /** The chosen account is signed out, so even gh's only account is a choice. */
+  recovering?: boolean;
 }) {
   const setPref = useSetPullRequestPreference(conversationId);
   const changeServed = usePullRequestMethodServed(conversationId, "setPullRequestAccount");
-  if (!accountSwitchingOffered(info, changeServed)) return null;
+  const offered = recovering
+    ? accountRecoveryOffered(info, changeServed)
+    : accountSwitchingOffered(info, changeServed);
+  if (!offered) return null;
   const accounts = info.auth.accounts ?? [];
 
   const selectedAccount = info.auth.selected_account ?? undefined;
@@ -559,6 +567,8 @@ export type PullRequestPanelState =
   | { kind: "not-a-git-repo" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
+  /** The account chosen for the PR isn't signed in on the host, so nothing is read as another. */
+  | { kind: "account-signed-out"; login: string | null }
   | { kind: "repo-unresolved" }
   | { kind: "no-pr"; branch: string | undefined }
   /** `updateFailed`: a read after the details loaded failed; they keep showing, and say so. */
@@ -627,6 +637,9 @@ export function derivePullRequestPanelState(info: {
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
+  }
+  if (auth.selected_account_signed_in === false) {
+    return { kind: "account-signed-out", login: shownLogin(auth.unavailable_account) };
   }
   // Not signed in, or signed in but the upstream repo can't be resolved —
   // both point the user at the provider's sign-in check.
@@ -3051,6 +3064,7 @@ export function PullRequestPanelDetails({
     provider: info.data ? normalizePullRequestInfo(info.data).provider : null,
     prHost: prLocation?.host,
     selectedAccount: info.data?.auth?.selected_account,
+    selectedAccountSignedIn: info.data?.auth?.selected_account_signed_in,
   });
   // Where this shell reads neither way, the session's host lists them once it serves both reads.
   const editsServed = usePullRequestEditsServed(conversationId);
@@ -3818,6 +3832,28 @@ export function PullRequestPanelDetails({
           }
         >
           {emptyStateAction}
+        </PullRequestEmptyState>
+      );
+    case "account-signed-out":
+      return (
+        <PullRequestEmptyState
+          icon={KeyRoundIcon}
+          title={
+            panelState.login
+              ? `@${panelState.login} isn’t signed in on this host`
+              : "The chosen GitHub account isn’t signed in on this host"
+          }
+          hint={codeSpans(
+            "Nothing is read or changed as another account. Sign in to it on the host with `gh auth login`, or choose another account.",
+          )}
+        >
+          {normalized && (
+            <GithubAccountSelector conversationId={conversationId} info={normalized} recovering />
+          )}
+          <Button size="sm" variant="outline" disabled={info.isFetching} onClick={checkAgain}>
+            {info.isFetching && <Loader2Icon className="size-3.5 animate-spin" aria-hidden />}
+            Check again
+          </Button>
         </PullRequestEmptyState>
       );
     case "repo-unresolved": {

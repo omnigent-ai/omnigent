@@ -36,6 +36,12 @@ class SandboxAccountError(PullRequestError):
         super().__init__(SANDBOX_ACCOUNT_MESSAGE)
 
 
+class SignedOutAccountError(PullRequestError):
+    """The account chosen for the work isn't signed in on the host; nothing ran as another."""
+
+    reason = "account_signed_out"
+
+
 class PullRequestChangedError(PullRequestError):
     """The pull request's head moved since the user saw it; nothing was written."""
 

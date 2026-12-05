@@ -312,6 +312,8 @@ def test_a_selected_account_without_a_token_never_runs_as_another(
     def gh(argv: list[str], *, cwd: str, token: str | None = None) -> tuple[int, str, str]:
         assert cwd == "/workspace"
         calls.append((argv, token))
+        if argv == LIST_ACCOUNTS:
+            return 0, json.dumps(_listed("work", "personal")), ""
         # Only `work` lacks a token, so falling back to `personal` would succeed.
         if argv[:4] == ["auth", "token", "--user", "personal"]:
             return 0, "token-personal\n", ""
@@ -334,7 +336,9 @@ def test_a_selected_account_without_a_token_never_runs_as_another(
         else:
             github._disable_auto_merge("/workspace", reference)
 
-    assert calls == [(["auth", "token", "--user", "work", "-h", "github.com"], None)]
+    lookups = [(["auth", "token", "--user", "work", "-h", "github.com"], None)]
+    # A confirmed account is checked against gh's own accounts before its token is read.
+    assert calls == ([(LIST_ACCOUNTS, None)] if operation == "merge as" else []) + lookups
 
 
 def test_without_a_selected_account_gh_runs_as_its_active_account(
@@ -393,12 +397,30 @@ def test_invalid_merges_never_reach_github(
         pr_resource.merge_pr(tracked, session_id="session", **request)  # type: ignore[arg-type]
 
 
+LIST_ACCOUNTS = ["auth", "status", "--json", "hosts"]
+
+
+def _listed(*logins: str) -> dict[str, object]:
+    """``gh auth status --json hosts`` for ``logins`` on github.com, the first one active."""
+    return {
+        "hosts": {
+            "github.com": [
+                {"login": login, "active": index == 0, "state": "success", "host": "github.com"}
+                for index, login in enumerate(logins)
+            ]
+        }
+    }
+
+
 def _account_gh(calls: list[GhCall]) -> Callable[..., tuple[int, str, str]]:
-    """A ``_gh`` that hands each login a distinct token and records every call."""
+    """A ``_gh`` that lists `work` and `personal`, hands each login a distinct token, and
+    records every call."""
 
     def gh(argv: list[str], *, cwd: str, token: str | None = None) -> tuple[int, str, str]:
         del cwd
         calls.append((argv, token))
+        if argv == LIST_ACCOUNTS:
+            return 0, json.dumps(_listed("work", "personal")), ""
         if argv[:2] == ["auth", "token"]:
             return 0, f"token-{argv[3]}\n", ""
         return 0, "", ""
@@ -440,8 +462,14 @@ def test_a_merge_as_the_confirmed_account_saves_it_then_runs_as_it(
     _merge_as(account_workspace, "work")
 
     assert github._config.github_account_preference("github.com/acme/widgets") == "work"
-    assert calls == [
+    # Checked before it's saved, and again by the merge that runs as it.
+    checked = [
+        (LIST_ACCOUNTS, None),
         (["auth", "token", "--user", "work", "-h", "github.com"], None),
+    ]
+    assert calls == [
+        *checked,
+        *checked,
         (
             [
                 "pr",

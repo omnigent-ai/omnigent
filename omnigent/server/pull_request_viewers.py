@@ -61,7 +61,11 @@ def info_for_viewer(info: dict[str, Any], viewer: PullRequestViewer) -> dict[str
     """
     if viewer is PullRequestViewer.OWNER:
         return info
-    hidden = {"accounts"} | ({"selected_account"} if viewer is PullRequestViewer.VIEWER else set())
+    hidden = {"accounts"} | (
+        {"selected_account", "selected_account_signed_in"}
+        if viewer is PullRequestViewer.VIEWER
+        else set()
+    )
     shown: dict[str, Any] = {key: value for key, value in info.items() if key not in hidden}
     shown["owner_only_changes"] = True
     auth = info.get("auth")

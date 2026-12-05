@@ -69,8 +69,11 @@ export function pullRequestFastTrackAccount(input: {
   provider: string | null | undefined;
   prHost: string | null | undefined;
   selectedAccount: string | null | undefined;
+  /** False when the host can't sign in as the chosen account; then there's none to use. */
+  selectedAccountSignedIn?: boolean;
 }): GitHubFastTrackAccount | null {
   if (input.provider !== "github" || !input.prHost || !input.selectedAccount) return null;
+  if (input.selectedAccountSignedIn === false) return null;
   return { host: input.prHost.toLowerCase(), login: input.selectedAccount };
 }
 

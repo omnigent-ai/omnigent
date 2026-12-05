@@ -12009,8 +12009,13 @@ def test_github_merge_on_host_runs_as_the_confirmed_account(
     monkeypatch.delenv("IS_SANDBOX", raising=False)
     calls: list[tuple[list[str], object]] = []
 
+    listed = {"hosts": {"github.com": [{"login": "personal", "active": True, "state": "success"}]}}
+
     def gh(argv: list[str], **kwargs: object) -> tuple[int, str, str]:
         calls.append((argv, kwargs.get("token")))
+        # The confirmed account must be one gh lists on the host.
+        if argv == ["auth", "status", "--json", "hosts"]:
+            return 0, json.dumps(listed), ""
         if argv[:2] == ["auth", "token"]:
             return 0, f"token-{argv[3]}", ""
         return 0, "", ""
@@ -12039,6 +12044,45 @@ def test_github_merge_on_host_runs_as_the_confirmed_account(
     assert argv[:2] == ["pr", "merge"]
     assert argv[-3:] == ["--rebase", "--match-head-commit", "a" * 40]
     assert token == "token-personal"
+
+
+@pytest.mark.parametrize("account", ["someone-else", "a" * 40, "per\nsonal"])
+def test_github_set_preference_on_host_saves_only_an_account_gh_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account: str
+) -> None:
+    """A tunneled account choice goes through the same allow-list; a refused one saves nothing."""
+    from omnigent import config
+    from omnigent.host.frames import HostFsWriteFrame
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+    listed = {"hosts": {"github.com": [{"login": "personal", "active": True, "state": "success"}]}}
+
+    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if argv == ["auth", "status", "--json", "hosts"]:
+            return 0, json.dumps(listed), ""
+        if argv[:2] == ["auth", "token"]:
+            return 0, f"token-{argv[3]}", ""
+        return 0, "", ""
+
+    host, url = _host_with_tracked_pr(tmp_path, monkeypatch, gh)
+    try:
+        chosen = host._handle_fs_write(
+            HostFsWriteFrame(
+                request_id="choose",
+                op="github_set_preference",
+                workspace=str(tmp_path),
+                session_id="session",
+                params={"pr_url": url, "account": account, "session_id": "session"},
+            )
+        )
+    finally:
+        _cleanup_host(host)
+
+    assert chosen.status == "error", chosen
+    assert "Choose an account gh is signed in to" in str(chosen.error)
+    repository = url.split("://", 1)[1].rsplit("/pull/", 1)[0]
+    assert config.github_account_preference(repository) is None
 
 
 def test_github_merge_ops_are_served_on_host(

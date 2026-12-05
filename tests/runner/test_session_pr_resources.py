@@ -24,6 +24,7 @@ from filelock import Timeout as FileLockTimeout
 
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
+from omnigent.runner.pull_request_errors import PullRequestError
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 from omnigent.runner.slow_io import run_slow_io
 from omnigent.workspace_fs import WorkspaceReader
@@ -374,12 +375,15 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
     monkeypatch.setattr(github, "_run", run)
     token = github._gh_deadline.set(12.0)
     timeout_token = github._gh_timed_out.set(False)
+    reference = PullRequestRef.from_url(A.replace("github.com", "github.example.org"))
     try:
-        result = github._pr_json(
-            str(tmp_path),
-            PullRequestRef.from_url(A.replace("github.com", "github.example.org")),
-            "title",
-        )
+        if command_seconds == 0.6:
+            result = github._pr_json(str(tmp_path), reference, "title")
+        else:
+            # The deadline cut the account's token lookup, so nothing reads as another account.
+            with pytest.raises(PullRequestError, match="didn't answer in time"):
+                github._pr_json(str(tmp_path), reference, "title")
+            result = None
         timed_out = github._gh_timed_out.get()
     finally:
         github._gh_timed_out.reset(timeout_token)

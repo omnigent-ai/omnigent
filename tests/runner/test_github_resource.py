@@ -727,6 +727,7 @@ def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: st
         }
     }
     monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: "/ws/x")
+    monkeypatch.setattr(github_resource, "_workspace_host", lambda _root: "github.com")
     monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: saved)
 
     def fake_gh(
@@ -734,6 +735,8 @@ def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: st
     ) -> tuple[int, str, str]:
         if list(argv[:4]) == ["auth", "status", "--json", "hosts"]:
             return (0, json.dumps(hosts), "")
+        if list(argv[:3]) == ["auth", "token", "--user"] and argv[3] in {"alice", "bob"}:
+            return (0, f"tok-{argv[3]}\n", "")
         return (1, "", "no access")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
@@ -855,7 +858,10 @@ def test_github_info_runs_gh_as_preferred_account(
         "github_account_preference",
         lambda key: "bob" if key == "/ws/omnigent" else None,
     )
-    monkeypatch.setattr(github_resource, "_gh_auth_token", lambda _root, login: f"tok-{login}")
+    monkeypatch.setattr(github_resource, "_workspace_host", lambda _root: "github.com")
+    monkeypatch.setattr(
+        github_resource, "_gh_auth_token", lambda _root, login, _host="github.com": f"tok-{login}"
+    )
     seen: dict[str, str | None] = {}
 
     def fake_gh(
@@ -1644,17 +1650,25 @@ def test_set_github_preference_sets_default_and_account(
         lambda key, login, *a, **k: saved.update({"key": key, "login": login}),
     )
     monkeypatch.setattr(pr_resource, "pr_info", lambda _root, **_kwargs: {"stub": True})
+    monkeypatch.setattr(github_resource, "_workspace_host", lambda _root: "github.com")
+    listed = {"hosts": {"github.com": [{"login": "Bob", "active": True, "state": "success"}]}}
 
     def fake_gh(
         argv: Sequence[str], *, cwd: str, token: str | None = None
     ) -> tuple[int, str, str]:
         calls.append(tuple(argv))
+        if list(argv) == ["auth", "status", "--json", "hosts"]:
+            return (0, json.dumps(listed), "")
+        if list(argv[:4]) == ["auth", "token", "--user", "Bob"]:
+            return (0, "tok-bob\n", "")
         return (0, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     out = github_resource.set_github_preference(str(repo), account="bob", remote="fork")
-    assert ("repo", "set-default", "fork") in calls
-    assert saved == {"key": "/ws/omnigent", "login": "bob"}
+    # After `--`, a remote can't be read as one of gh's flags.
+    assert ("repo", "set-default", "--", "fork") in calls
+    # Saved as gh spells the login.
+    assert saved == {"key": "/ws/omnigent", "login": "Bob"}
     assert out == {"stub": True}
 
 

@@ -9,6 +9,7 @@ import pytest
 
 from omnigent.runner import github_resource as github
 from omnigent.runner import github_stack
+from omnigent.runner.pull_request_errors import SignedOutAccountError
 from omnigent.runner.session_prs import PullRequestRef
 
 PR_URL = "https://github.com/example-org/example-repo/pull/{number}"
@@ -160,17 +161,17 @@ def test_every_list_runs_as_the_account_looked_up_once(monkeypatch: pytest.Monke
     assert len(graph.tokens) > 1 and set(graph.tokens) == {TOKEN}
 
 
-def test_with_the_account_s_token_unreadable_every_call_runs_as_the_active_account(
+def test_with_the_account_s_token_unreadable_nothing_runs_as_the_active_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     graph = StackGraph(monkeypatch, _chain(4), current=2)
     graph.token_readable = False
 
-    stack = github_stack.pull_request_stack("/workspace", _reference(2))
+    with pytest.raises(SignedOutAccountError):
+        github_stack.pull_request_stack("/workspace", _reference(2))
 
-    assert _numbers(stack) == [1, 2, 3, 4]
     assert graph.token_lookups == 1
-    assert len(graph.tokens) > 1 and set(graph.tokens) == {None}
+    assert graph.tokens == []
 
 
 def test_a_cycle_marks_the_stack_truncated_instead_of_looping(
