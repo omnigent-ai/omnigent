@@ -10,6 +10,7 @@ import { PageScroll } from "@/components/PageScroll";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
 import { withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
+import { beginOpenSpace } from "@/spaces/host/spaceTelemetry";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenEntry, spaceOpenKeepsSidebar } from "./spaceNavigation";
 import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
@@ -36,6 +37,11 @@ export function SpaceOpenPage() {
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
 
+  // Timed from the page's own open, before the space's metadata loads.
+  useEffect(() => {
+    beginOpenSpace(spaceId, entry);
+  }, [spaceId, entry]);
+
   const data = space.data;
   useEffect(() => {
     if (data === undefined) return undefined;
@@ -44,13 +50,13 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    openSpaceFullScreen(data, open, { keepSidebar, entry }).catch((error: unknown) => {
+    openSpaceFullScreen(data, open, { keepSidebar }).catch((error: unknown) => {
       if (!cancelled) setOpenError(error);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, entry, go, keepSidebar, attempt]);
+  }, [data, go, keepSidebar, attempt]);
 
   const error = space.isError ? space.error : openError;
   if (error === undefined) {

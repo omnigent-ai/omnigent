@@ -11,7 +11,7 @@ import { CommentsPanel } from "@/shell/CommentsPanel";
 import { type Space, type SpaceContent, getSpaceContent } from "@/spaces/api/spaceApi";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
-import { completeBuildSpace, noteOpenSpaceCache } from "@/spaces/host/spaceTelemetry";
+import { noteOpenSpaceCache } from "@/spaces/host/spaceTelemetry";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
@@ -124,12 +124,6 @@ function PublishedSpace({
   useEffect(() => {
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
-  // The viewer sees a published revision: a build started for this space, if any, is done.
-  const revisionRendered = shownContent !== undefined;
-  const spaceId = space.id;
-  useEffect(() => {
-    if (revisionRendered) completeBuildSpace(spaceId);
-  }, [revisionRendered, spaceId]);
 
   // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
   if (content.isError && usedContent === undefined) {

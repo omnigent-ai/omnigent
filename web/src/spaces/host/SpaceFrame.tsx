@@ -104,7 +104,7 @@ import {
   isFrameErrorReportFor,
   type FrameErrorReporter,
 } from "./spaceFrameErrors";
-import { completeOpenSpace, timeSpaceAction } from "./spaceTelemetry";
+import { completeBuildSpace, completeOpenSpace, timeSpaceAction } from "./spaceTelemetry";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -947,6 +947,8 @@ export function SpaceFrame({
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
         completeOpenSpace(latest.app.id);
+        // The published revision is on screen: a build of this space, if any, is done.
+        completeBuildSpace(latest.app.id);
       }
       frameWindow.postMessage(
         { type: SPACE_CONNECT_MESSAGE_TYPE, frameId: mount.frameId, nonce: mount.nonce },

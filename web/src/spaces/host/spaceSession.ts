@@ -17,7 +17,7 @@ import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceCompo
 import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
-import { beginOpenSpace, cancelOpenSpace, type SpaceOpenEntry } from "./spaceTelemetry";
+import { beginOpenSpace, cancelOpenSpace } from "./spaceTelemetry";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
@@ -141,13 +141,8 @@ export async function openSpaceInSession(
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  {
-    keepSidebar = false,
-    entry = keepSidebar ? "sidebar" : "link",
-  }: { keepSidebar?: boolean; entry?: SpaceOpenEntry } = {},
+  { keepSidebar = false }: { keepSidebar?: boolean } = {},
 ): Promise<void> {
-  // Timed from the open, whichever page shows the space: its session's, or New session's.
-  beginOpenSpace(app.id, entry);
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
     : null;

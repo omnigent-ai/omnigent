@@ -972,8 +972,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal).catch(
         (error: unknown) => {
-          // A server answer that refused or failed the call; a cancel or deadline is not one.
-          if (error instanceof SpaceApiError) {
+          // A failed call, whether the server refused it or the request never got an answer. A
+          // call the frame cancelled or the deadline ended is not a failure to report.
+          if (!controller.signal.aborted) {
             const code = toWireError(error).code;
             if (code !== "REVISION_CHANGED") onRpcFailed?.(code);
           }

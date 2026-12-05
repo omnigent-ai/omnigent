@@ -2,6 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import { SpaceApiError, getSpace, getSpaceShelf } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceOpenPage } from "./SpaceOpenPage";
@@ -31,9 +32,30 @@ function StateProbe() {
   );
 }
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  setOmnigentHostConfig({});
+});
 
 describe("a space's link", () => {
+  it("starts timing the open before the space's metadata loads", () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    // The metadata never arrives: the open is timed from the page, not from the metadata.
+    vi.mocked(getSpace).mockReturnValue(new Promise(() => {}));
+
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "interaction_phase",
+        interactionKind: "open_space",
+        phase: "start",
+        name: "link",
+      }),
+    );
+  });
+
   it("opens the space full screen in the viewer's space session", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
@@ -47,7 +69,6 @@ describe("a space's link", () => {
     );
     expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
       keepSidebar: false,
-      entry: "link",
     });
   });
 
@@ -69,7 +90,6 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
-        entry: "sidebar",
       }),
     );
     // The session's page is a new entry, so it carries the decision on.
@@ -101,7 +121,6 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
-        entry: "sidebar",
       }),
     );
   });
