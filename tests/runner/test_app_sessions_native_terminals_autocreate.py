@@ -2525,7 +2525,10 @@ async def test_claude_launch_metadata_envelope_never_calls_server() -> None:
                 "model_override": "claude-opus-4-7",
                 "terminal_launch_args": ["--verbose"],
                 "external_session_id": "claude-session-id",
-                "labels": {"omnigent.fork.carry_history": "1"},
+                "labels": {
+                    "omnigent.fork.carry_history": "1",
+                    "omnigent.scheduled_task_origin": "task_nightly",
+                },
             },
         }
     )
@@ -2541,6 +2544,7 @@ async def test_claude_launch_metadata_envelope_never_calls_server() -> None:
     assert metadata.terminal_launch_args == ["--verbose"]
     assert metadata.external_session_id == "claude-session-id"
     assert metadata.fork_carry_history is True
+    assert metadata.scheduled_task_session is True
 
 
 def test_agent_os_env_from_spec_unwraps_resolved_and_handles_none() -> None:
@@ -7805,12 +7809,22 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
         ("interactive", {}, None),
         ("scheduled_run", {"omnigent.scheduled_task_origin": "task_nightly"}, None),
         (
+            "scheduled_run_with_carried_history",
+            {"omnigent.scheduled_task_origin": "task_nightly", "omnigent.fork.carry_history": "1"},
+            None,
+        ),
+        (
             "resumed_scheduled_session",
             {"omnigent.scheduled_task_origin": "task_nightly"},
             "5d1e8f0a-2b3c-4d5e-8f9a-0b1c2d3e4f5a",
         ),
     ],
-    ids=["interactive", "scheduled_run", "resumed_scheduled_session"],
+    ids=[
+        "interactive",
+        "scheduled_run",
+        "scheduled_run_with_carried_history",
+        "resumed_scheduled_session",
+    ],
 )
 async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_default(
     session: str,
@@ -7826,10 +7840,15 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     cannot honor it must still bring the session back: it takes the Default
     launch (the fresh catalog's ``isDefault`` row), clears the persisted pick,
     and tells the session which model it now runs. A scheduled run's first
-    launch fails instead, keeping the pick, since no one would see the notice.
+    launch fails instead, keeping the pick, since no one would see the notice;
+    its retry still refuses, even after carried history was rebuilt.
     """
+    from omnigent.harnesses.claude_native import main as claude_native
+
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
 
     monkeypatch.setattr(
@@ -7860,19 +7879,25 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
 
     patches: list[dict[str, Any]] = []
     notices: list[dict[str, Any]] = []
+    persisted = {"external_session_id": external_session_id}
 
     def _handle_request(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
             patches.append(json.loads(request.content))
+            if "external_session_id" in patches[-1]:
+                persisted["external_session_id"] = patches[-1]["external_session_id"]
         if request.method == "POST" and request.url.path.endswith("/events"):
             notices.append(json.loads(request.content)["data"]["item_data"])
+        if request.url.path.endswith("/items"):
+            carried = {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Summarize the day."}],
+            }
+            return httpx.Response(200, json={"data": [carried], "has_more": False})
         return httpx.Response(
             200,
-            json={
-                "model_override": "gpt-5.4",
-                "labels": labels,
-                "external_session_id": external_session_id,
-            },
+            json={"model_override": "gpt-5.4", "labels": labels, **persisted},
         )
 
     fake_client = httpx.AsyncClient(
@@ -7892,17 +7917,22 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
             resolve_launch_config=_resolve,
         )
 
-    if session == "scheduled_run":
-        with pytest.raises(OmnigentError) as refused:
-            await _launch()
-        assert refused.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
-        assert refused.value.message == (
-            "gpt-5.4 isn't available on this host, so this automation run stopped instead "
-            "of using another model. Change the automation's model and run it again."
-        )
+    if session.startswith("scheduled_run"):
+        # The prompt dispatch ensures the terminal again after the start refusal.
+        for _attempt in range(2):
+            with pytest.raises(OmnigentError) as refused:
+                await _launch()
+            assert refused.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+            assert refused.value.message == (
+                "gpt-5.4 isn't available on this host, so this automation run stopped instead "
+                "of using another model. Change the automation's model and run it again."
+            )
         assert "spec" not in captured
         assert [body for body in patches if "model_override" in body] == []
+        assert persisted["external_session_id"] is None
         assert notices == []
+        rebuilt = list((tmp_path / "projects").rglob("*.jsonl"))
+        assert bool(rebuilt) == (session == "scheduled_run_with_carried_history")
     else:
         await _launch()
         args = captured["spec"].args

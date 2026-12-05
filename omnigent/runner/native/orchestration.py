@@ -9909,6 +9909,8 @@ async def _auto_create_claude_terminal(
     # transcript that doesn't exist. See
     # designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
     resume_external_session_id: str | None = None
+    # A fork's minted Claude session id, persisted once the launch passes the model gate.
+    synthesized_external_session_id: str | None = None
     # Byte length of the resume transcript this launch synthesized, measured
     # BEFORE Claude starts. The forwarder seeds its cursor from this rather than
     # from a live end-offset: resolving the transcript path needs Claude's first
@@ -10010,25 +10012,9 @@ async def _auto_create_claude_terminal(
             # Measured with the boundary already inside the clone, so the
             # forwarder starts past it and never posts it back as a new item.
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
-            # Record the assigned id now so Omnigent reflects the clone's own
-            # Claude session immediately, and a later relaunch resumes it
-            # via the normal cold-resume path (this branch is gated on
-            # external_session_id being unset). Best-effort.
-            if server_client is not None:
-                try:
-                    await server_client.patch(
-                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                        json={"external_session_id": our_uuid},
-                        params={"include_usage": "false"},
-                        timeout=10.0,
-                    )
-                except httpx.HTTPError:
-                    _logger.warning(
-                        "Could not pre-set external_session_id for forked clone %s; "
-                        "relying on hook capture",
-                        session_id,
-                        exc_info=True,
-                    )
+            # Recorded below so a later relaunch resumes the clone via the normal
+            # cold-resume path (this branch is gated on external_session_id being unset).
+            synthesized_external_session_id = our_uuid
     if (
         server_client is not None
         and fork_carry_history
@@ -10071,23 +10057,7 @@ async def _auto_create_claude_terminal(
         if _built is not None:
             resume_external_session_id = our_uuid
             resume_prefix_bytes = _measured_prefix_bytes(_built)
-            # Record the assigned id so Omnigent reflects the clone's own Claude
-            # session and a later relaunch resumes it via the cold-resume
-            # path above. Best-effort, mirroring the clone branch.
-            try:
-                await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"external_session_id": our_uuid},
-                    params={"include_usage": "false"},
-                    timeout=10.0,
-                )
-            except httpx.HTTPError:
-                _logger.warning(
-                    "Could not pre-set external_session_id for forked clone %s; "
-                    "relying on hook capture",
-                    session_id,
-                    exc_info=True,
-                )
+            synthesized_external_session_id = our_uuid
     _logger.info(
         "Claude terminal cold-resume decision: session=%s external_session_id_set=%s "
         "fork_source_set=%s resume_enabled=%s",
@@ -10333,6 +10303,23 @@ async def _auto_create_claude_terminal(
                         str(catalog_default.get("model") or catalog_default.get("id") or "")
                         or None
                     )
+    if server_client is not None and synthesized_external_session_id is not None:
+        # Persisting it before the gate would make a refused first launch read as
+        # resumed on its next attempt. Best-effort: the hook captures it too.
+        try:
+            await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"external_session_id": synthesized_external_session_id},
+                params={"include_usage": "false"},
+                timeout=10.0,
+            )
+        except httpx.HTTPError:
+            _logger.warning(
+                "Could not pre-set external_session_id for forked clone %s; "
+                "relying on hook capture",
+                session_id,
+                exc_info=True,
+            )
     # Claude Code sizes the context window client-side from the model id and caps
     # a bare custom gateway id at 200K; the [1m] marker opts a 1M-capable
     # Opus/Sonnet launch into its real 1M window.
