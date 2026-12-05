@@ -116,6 +116,7 @@ import {
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
@@ -417,7 +418,13 @@ import {
   readOpenInDesktopApp,
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
-import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  readOpenLinksInApp,
+  readOpenPullRequestLinksInSidebar,
+  writeOpenLinksInApp,
+  writeOpenPullRequestLinksInSidebar,
+} from "@/lib/linkOpenPreferences";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -2084,6 +2091,32 @@ function OpenLinksInAppControl() {
   );
 }
 
+/** Plain clicks on a chat's PR links show them in its sidebar; on by default. */
+function OpenPullRequestLinksInSidebarControl() {
+  const [enabled, setEnabled] = useState(readOpenPullRequestLinksInSidebar);
+  const toggle = useCallback((next: boolean) => {
+    setEnabled(next);
+    writeOpenPullRequestLinksInSidebar(next);
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="open-pull-request-links-in-sidebar-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.open_pull_request_links_in_sidebar"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Whether a conversation link opened in this browser moves to the running
  * desktop app. Ordinary browsers only; off until the user accepts the page's offer.
@@ -2302,6 +2335,7 @@ function GeneralSection() {
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const pullRequestsV2 = usePullRequestsV2();
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2334,9 +2368,10 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
-        {supportsBrowser() && (
+        {(supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
-            <OpenLinksInAppControl />
+            {supportsBrowser() && <OpenLinksInAppControl />}
+            {pullRequestsV2 && <OpenPullRequestLinksInSidebarControl />}
           </SettingsGroup>
         )}
         {desktopAppHandoffSupported() && (

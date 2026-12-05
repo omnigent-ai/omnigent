@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { createContext, useContext, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -82,7 +82,10 @@ import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/cod
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
-import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import {
+  openPullRequestClickInSidebar,
+  useChatPullRequestLinkBehavior,
+} from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
   type PlainReferenceLook,
   PullRequestReferenceLink,
@@ -680,11 +683,15 @@ interface ChatPullRequestReferenceLook {
   written?: React.ReactNode;
 }
 
+/** Set by chat text that links its PR references; tool output and plans keep plain links. */
+const ChatLinksPullRequestsContext = createContext(false);
+
 /**
  * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
  * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
  * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
- * side chat's links act for the side chat's own session.
+ * side chat's links act for the side chat's own session; a plain click in the chat's own text
+ * shows the PR in the sidebar on screen.
  */
 function WithChatPullRequestMenu({
   href,
@@ -696,10 +703,11 @@ function WithChatPullRequestMenu({
   /** The PR as the session's own stored PR has it, for a reference resolved from one. */
   resolved?: CodeHostPullRequest | null;
   reference?: ChatPullRequestReferenceLook;
-  children: React.ReactElement;
+  children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const viewerConversationId = useFileViewerConversationId();
+  const linksPullRequests = useContext(ChatLinksPullRequestsContext);
   const pullRequestsV2 = usePullRequestsV2();
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
@@ -711,9 +719,18 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
+  // A side chat's links reach the sidebar on screen through the opener its menu registers.
+  const showInSidebarFirst =
+    (onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined) =>
+    (event: React.MouseEvent<HTMLAnchorElement>) => {
+      if (linksPullRequests && openPullRequestClickInSidebar(event, sessionId, pullRequest)) {
+        return;
+      }
+      onClick?.(event);
+    };
   const plainLink = (
     <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
-      {children}
+      {cloneElement(children, { onClick: showInSidebarFirst(children.props.onClick) })}
     </ChatPullRequestLinkMenu>
   );
   if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
@@ -723,7 +740,13 @@ function WithChatPullRequestMenu({
       hostSession={referenceScope.hostSession}
       pullRequest={pullRequest}
       href={href}
-      reference={reference}
+      reference={{
+        ...reference,
+        linkProps: {
+          ...reference.linkProps,
+          onClick: showInSidebarFirst(reference.linkProps.onClick),
+        },
+      }}
     />
   );
 }
@@ -1247,19 +1270,21 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={leadingCommand}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <ChatLinksPullRequestsContext.Provider value={linkPullRequestRefs}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render needs a fresh tree.
+          key={leadingCommand}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+      </ChatLinksPullRequestsContext.Provider>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}

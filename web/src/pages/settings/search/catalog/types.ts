@@ -196,6 +196,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
+  pullRequestsV2: boolean;
 }
 
 export interface SettingsEntry {

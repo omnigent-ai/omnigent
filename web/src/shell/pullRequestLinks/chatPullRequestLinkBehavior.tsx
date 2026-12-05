@@ -1,11 +1,13 @@
 // What a PR link in a session's chat adds as a PR reference: its menu (with ⌘K while focused)
-// around the link, and its hover card's one action. The same commands back both.
+// around the link, a plain click that shows it in the chat's sidebar when the user keeps that
+// setting on, and its hover card's one action. The same commands back all three.
 
 import { ChevronRightIcon } from "lucide-react";
-import { type ReactElement, useMemo } from "react";
+import { type MouseEvent, type ReactElement, useMemo } from "react";
 
 import { Button } from "@/components/ui/button";
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import { readOpenPullRequestLinksInSidebar } from "@/lib/linkOpenPreferences";
 import type { PullRequestReferenceLinkBehavior } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 
 import { PULL_REQUEST_COMMAND_ICONS } from "../pullRequestCommands/icons";
@@ -14,6 +16,28 @@ import { runPullRequestCommand } from "../pullRequestCommands/runPullRequestComm
 import { ChatPullRequestLinkMenu } from "./ChatPullRequestLinkMenu";
 import { openChatPullRequestInSidebar, useShowsPullRequestTabsFor } from "./linkRequests";
 import { chatPullRequestTarget } from "./model";
+
+type LinkClick = Pick<
+  MouseEvent,
+  "defaultPrevented" | "button" | "shiftKey" | "altKey" | "metaKey" | "ctrlKey" | "preventDefault"
+>;
+
+/**
+ * Show a plain click's PR in the chat's sidebar, where the setting is on and the chat shows PR
+ * tabs; true when it did. Modified clicks and anything else keep the link's own meaning.
+ */
+export function openPullRequestClickInSidebar(
+  event: LinkClick,
+  sessionId: string | undefined,
+  pullRequest: CodeHostPullRequest,
+): boolean {
+  if (event.defaultPrevented || event.button !== 0) return false;
+  if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return false;
+  if (!sessionId || !readOpenPullRequestLinksInSidebar()) return false;
+  if (!openChatPullRequestInSidebar(sessionId, pullRequest.url)) return false;
+  event.preventDefault();
+  return true;
+}
 
 /**
  * What a PR link's hover card offers, from the commands its menu has: Open in Sidebar where the

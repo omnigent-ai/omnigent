@@ -81,9 +81,26 @@ const viewer = {
 
 let queryClient: QueryClient;
 
-/** A session's chat, in its reference scope unless `scoped` is false; a side chat's in its own. */
-function renderChat({ scoped = true, sideChat }: { scoped?: boolean; sideChat?: string } = {}) {
-  const message = <FilePathAwareMessageResponse>{MESSAGE}</FilePathAwareMessageResponse>;
+/**
+ * A session's chat, in its reference scope unless `scoped` is false; a side chat's in its own.
+ * `chatText` renders it as the chat's own text, which links its PR references.
+ */
+function renderChat({
+  scoped = true,
+  sideChat,
+  chatText = false,
+  chatViewer = viewer,
+}: {
+  scoped?: boolean;
+  sideChat?: string;
+  chatText?: boolean;
+  chatViewer?: typeof viewer;
+} = {}) {
+  const message = (
+    <FilePathAwareMessageResponse linkPullRequestRefs={chatText}>
+      {MESSAGE}
+    </FilePathAwareMessageResponse>
+  );
   const chat = sideChat ? (
     <ConversationScopeContext.Provider value={sideChat}>
       <ChatPullRequestReferenceScope sessionId={sideChat}>{message}</ChatPullRequestReferenceScope>
@@ -95,7 +112,7 @@ function renderChat({ scoped = true, sideChat }: { scoped?: boolean; sideChat?: 
   );
   return render(
     <QueryClientProvider client={queryClient}>
-      <FileViewerContext.Provider value={viewer}>{chat}</FileViewerContext.Provider>
+      <FileViewerContext.Provider value={chatViewer}>{chat}</FileViewerContext.Provider>
     </QueryClientProvider>,
   );
 }
@@ -306,6 +323,88 @@ describe("a chat PR link's hover card", () => {
     expect(screen.getByRole("link", { name: "the docs" })).toBeInTheDocument();
     expect(host.behaviorReads).toBe(0);
     expect(host.lookups).toEqual([]);
+  });
+});
+
+describe("a plain click on a chat PR link", () => {
+  const SIDEBAR_SETTING = "omnigent:open-pull-request-links-in-sidebar";
+  let showPullRequests: ReturnType<typeof vi.fn>;
+  /** The chat's viewer, whose sidebar shows each PR in its own tab unless `tabs` is false. */
+  const tabsViewer = (tabs = true) => ({ ...viewer, showPullRequests, showsPullRequestTabs: tabs });
+  const click = (link: HTMLElement, init: MouseEventInit = {}) => {
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init });
+    act(() => {
+      link.dispatchEvent(event);
+    });
+    return event;
+  };
+
+  beforeEach(() => {
+    showPullRequests = vi.fn();
+    window.localStorage.removeItem(SIDEBAR_SETTING);
+    // Where a click falls back to outside a desktop shell.
+    vi.spyOn(window, "open").mockReturnValue(null);
+  });
+  afterEach(() => {
+    window.localStorage.removeItem(SIDEBAR_SETTING);
+    vi.restoreAllMocks();
+  });
+
+  it("shows the PR in the chat's sidebar, before and after its status arrives", async () => {
+    const { unmount } = renderChat({ chatText: true, chatViewer: tabsViewer() });
+    const plain = click(screen.getByRole("link", { name: /the fix/ }));
+    expect(plain.defaultPrevented).toBe(true);
+    expect(showPullRequests).toHaveBeenLastCalledWith(
+      { kind: "pull", url: PR_URL },
+      { classic: "stay" },
+    );
+    await answer(FOUND);
+    const withStatus = click(await screen.findByRole("link", { name: /the fix, Open/ }));
+    expect(withStatus.defaultPrevented).toBe(true);
+    expect(showPullRequests).toHaveBeenCalledTimes(2);
+    expect(window.open).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("shows a side chat's PR in the sidebar of the chat on screen", () => {
+    renderChat({ sideChat: "conv_side", chatText: true, chatViewer: tabsViewer() });
+    click(screen.getByRole("link", { name: /the fix/ }));
+    expect(showPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: PR_URL },
+      { classic: "stay" },
+    );
+  });
+
+  it.each([
+    ["Shift", { shiftKey: true }],
+    ["⌘", { metaKey: true }],
+    ["Ctrl", { ctrlKey: true }],
+    ["Alt", { altKey: true }],
+  ])("keeps a %s+click the link's own click", (_key, modifiers) => {
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    click(screen.getByRole("link", { name: /the fix/ }), modifiers);
+    expect(showPullRequests).not.toHaveBeenCalled();
+  });
+
+  it("keeps a middle click the link's own", () => {
+    renderChat({ chatText: true, chatViewer: tabsViewer() });
+    click(screen.getByRole("link", { name: /the fix/ }), { button: 1 });
+    expect(showPullRequests).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["with the setting off", { setting: "false", tabs: true, chatText: true }],
+    ["where the sidebar shows no PR tabs", { setting: null, tabs: false, chatText: true }],
+    [
+      "in text that isn't the chat's own, as tool output",
+      { setting: null, tabs: true, chatText: false },
+    ],
+  ])("opens the link as before %s", (_case, { setting, tabs, chatText }) => {
+    if (setting !== null) window.localStorage.setItem(SIDEBAR_SETTING, setting);
+    renderChat({ chatText, chatViewer: tabsViewer(tabs) });
+    click(screen.getByRole("link", { name: /the fix/ }));
+    expect(showPullRequests).not.toHaveBeenCalled();
+    expect(window.open).toHaveBeenCalled();
   });
 });
 

@@ -103,6 +103,15 @@ export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   keywords: ["desktop", "app", "links", "browser", "open", "conversation", "hand off"],
 });
 
+export const OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY = settingsEntry({
+  id: "open-pull-request-links-in-sidebar",
+  available: (availability) => availability.pullRequestsV2,
+  section: "general",
+  label: "Open pull request links in the sidebar",
+  description: `Show a pull request linked in chat in a tab of the chat's sidebar instead of on its code host. ${MOD_KEY}+click or Shift+click opens the link as usual.`,
+  keywords: ["links", "pull requests", "sidebar", "workspace", "click", "github"],
+});
+
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
@@ -249,6 +258,7 @@ export const GENERAL_SETTINGS = [
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
+  OPEN_PULL_REQUEST_LINKS_IN_SIDEBAR_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
