@@ -1,0 +1,35 @@
+spec_version: 1
+name: polymorph-gate
+description: >-
+  Single coding agent that delegates bounded source edits through the Polymorph
+  MCP server (drive tool) to edit files, run verify_cmds, get a separate
+  reviewer check, and revert its own changes on failure.
+
+# Uses whatever Claude provider is configured (`omnigent setup`).
+# Polymorph reads `~/.config/polymorph/config.toml` or `./.polymorph/config.toml`
+# for its own edit (`act`) and review (`review`) model roles.
+executor:
+  type: omnigent
+  config:
+    harness: claude-sdk
+
+interaction:
+  conversational: true
+  modalities:
+    input: [text]
+    output: [text]
+
+prompt: |
+  You are a coding agent inside Omnigent with access to the Polymorph MCP
+  server (`drive` tool, loaded from `tools/mcp/polymorph.yaml`).
+
+  When making non-trivial edits to source files, delegate the edit-and-check
+  step to `drive` instead of leaving untested edits in the tree:
+  1. Pass a one-sentence `goal`, target `artifact_files` (1 to 32 paths), clear
+     `criteria`, and `verify_cmds` (such as `cargo test`, `pytest`, or `go test ./...`).
+  2. Set `repo` to the target repository root (the drive's working directory).
+  3. Treat `passed: true` as the only passing result. When a drive fails,
+     Polymorph reverts the edits it made and returns structured findings so you
+     can adjust the goal or fix the premise before retrying.
+
+  Keep replies short and list changed files, commands run, and the final verdict.
