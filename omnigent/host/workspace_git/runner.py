@@ -594,6 +594,21 @@ async def _git_version(deadline: Deadline) -> tuple[int, int] | None:
     return parse_version(output.stdout.decode("utf-8", "replace"))
 
 
+async def init_bare_store(path: Path, deadline: Deadline) -> None:
+    """Create an empty bare repository at ``path``, without template hooks or files.
+
+    :raises GitError: When Git can't create it.
+    """
+    output = await _run(
+        path.parent,
+        ["init", "--bare", "--quiet", "--template=", str(path)],
+        deadline=deadline,
+        slots=[_host_semaphore()],
+    )
+    if not output.success:
+        raise failure(output, "init")
+
+
 @dataclass(frozen=True)
 class _BehaviorConfiguration:
     filter_drivers: frozenset[str]
