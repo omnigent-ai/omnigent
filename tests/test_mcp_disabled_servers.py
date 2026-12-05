@@ -681,6 +681,28 @@ def test_thread_writers_do_not_lose_updates():
     assert all(is_disabled(key) for key in keys)
 
 
+def test_writer_waits_for_the_shared_file_lock(config_home):
+    import threading
+
+    from filelock import FileLock
+
+    from omnigent.config import global_config_path
+
+    key = ServerKey("claude", "lock_fixture")
+    lock_path = (global_config_path().parent / FILENAME).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(lock_path):
+        writer = threading.Thread(target=set_disabled, args=(key, True))
+        writer.start()
+        writer.join(timeout=0.5)
+        # Another holder of the lock file keeps the writer waiting.
+        assert writer.is_alive()
+        assert not is_disabled(key)
+    writer.join(timeout=10)
+    assert not writer.is_alive()
+    assert is_disabled(key)
+
+
 def _process_write(config_home, barrier, index):
     import os
 
@@ -690,7 +712,7 @@ def _process_write(config_home, barrier, index):
         set_disabled(ServerKey("codex", f"process_{index}_{suffix}"), True)
 
 
-def test_posix_writers_do_not_lose_updates(tmp_path):
+def test_process_writers_do_not_lose_updates(tmp_path):
     import multiprocessing
 
     context = multiprocessing.get_context("spawn")
