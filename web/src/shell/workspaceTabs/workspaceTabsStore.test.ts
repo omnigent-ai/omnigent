@@ -1733,6 +1733,62 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expectInvariant(store);
   });
 
+  it("lets a lone tab take a fresh sidebar New tab's place while Switch app's is in a pane", async () => {
+    const { store } = makeStore({ initial: initial([files], "F") });
+    await store.close("F", { newTabInPlace: true });
+    const newTab = store.selectedTabId()!;
+    const release = store.setShownElsewhere((tabId) => tabId === newTab);
+    // The sidebar is never empty: with its last tab in a pane, it gets a fresh New tab.
+    const refill = await store.open(
+      { place: NEW_TAB_PAGE },
+      { opener: "restore", disposition: "new", position: "end" },
+    );
+    expect(refill.ok && store.findTab(refill.tabId)?.place).toEqual(NEW_TAB_PAGE);
+
+    const reopened = store.reopenClosed();
+    const sidebar = store.tabs().filter((each) => each.id !== newTab);
+    expect(sidebar.map((each) => each.id)).toEqual([reopened]);
+    expect(store.findTab(newTab)?.place).toEqual(NEW_TAB_PAGE);
+    expectInvariant(store);
+    release();
+  });
+
+  it("puts the tab back in Switch app's New tab when it's picked from that tab's Recent", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
+    await store.close("P", { newTabInPlace: true });
+    const newTab = store.selectedTabId()!;
+
+    const result = store.openRecent(newTab, placeIdentity(pulls.place)!);
+    expect(result.ok).toBe(true);
+    const reopened = result.ok ? result.tabId : "";
+    expect(ids(store)).toEqual(["F", reopened, "C"]);
+    expect(store.findTab(reopened)?.place).toEqual({ kind: "pulls" });
+    expect(store.selectedTabId()).toBe(reopened);
+    expectInvariant(store);
+  });
+
+  it("puts the tab back in Switch app's spot when it's picked from another New tab's Recent", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
+    await store.close("P", { newTabInPlace: true });
+    const switched = store.selectedTabId()!;
+    const other = await store.open(
+      { place: NEW_TAB_PAGE },
+      { opener: "user", disposition: "new", position: "end" },
+    );
+    const otherTab = other.ok ? other.tabId : "";
+    expect(ids(store)).toEqual(["F", switched, "C", otherTab]);
+
+    // Switch app's New tab gives the tab its spot back, and the one it was picked from goes as
+    // a picked New tab always does: the strip is as it was before Switch app.
+    const result = store.openRecent(otherTab, placeIdentity(pulls.place)!);
+    const reopened = result.ok ? result.tabId : "";
+    expect(ids(store)).toEqual(["F", reopened, "C"]);
+    expect(store.findTab(switched)).toBeUndefined();
+    expect(store.findTab(otherTab)).toBeUndefined();
+    expect(store.selectedTabId()).toBe(reopened);
+    expectInvariant(store);
+  });
+
   it("leaves the New tab in its pane when Reopen brings the tab back", async () => {
     const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
     await store.close("P", { newTabInPlace: true });

@@ -1040,8 +1040,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       tabs = tabs.filter((each) => each.id !== replacement.id);
       recentlySelected = recentlySelected.filter((id) => id !== replacement.id);
       history.removeTab(replacement.id);
-    } else if (!replacement) {
-      // Reopening after the last tab closed takes the empty sidebar's place.
+    } else if (!replacement || isShownElsewhere(replacement.id)) {
+      // Reopening after the last tab closed takes the empty sidebar's place, as it does while
+      // Switch app's New tab is in a pane and the sidebar holds only a fresh one.
       takeEmptyNewTabsPlace();
     }
     const at = Math.min(anchor, tabs.length);
