@@ -55,6 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.slack_trigger import PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -279,6 +280,13 @@ class FactoryRuntime:
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
         self.slack_manager_permissions: Any = None
+        self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
+        self.slack_manager_create_session: (
+            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+        ) = None
+        self.slack_manager_prepare_reset: (
+            Callable[[ScheduledTask, ScheduledTask], PreparedManagerSession | None] | None
+        ) = None
         self.slack_manager_preflight: (
             Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
         ) = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from types import SimpleNamespace
@@ -37,8 +38,11 @@ from tests.server.test_factory_beta import make as make
 
 
 @pytest_asyncio.fixture
-async def manager(make: Any, db_uri: str) -> Any:
+async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from tests.server.test_factory_beta_slack_link import _connect_manager_host
+
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _connect_manager_host(app, db_uri, monkeypatch)
     source = (await create_test_session(client))["id"]
     router = (await create_test_session(client))["id"]
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -782,7 +786,9 @@ async def test_server_created_manager_associates_on_first_forward(
         )
     project = env.app.state.factory.project(env.project)
     agent_id = env.conversations.get_conversation(env.source).agent_id
-    linked = ensure_manager(env.app.state.factory, project, binding["id"], agent_id)
+    linked = await asyncio.to_thread(
+        ensure_manager, env.app.state.factory, project, binding["id"], agent_id
+    )
     new_source = (await create_test_session(env.client))["id"]
     task_id = linked["manager_task_id"]
     env.tasks.update(task_id, session_id=new_source)
@@ -840,7 +846,8 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     if replacement in ("paused_shared_automatic", "retire-fails"):
         from omnigent.server.auth import LEVEL_READ
 
-        automatic = ensure_manager(
+        automatic = await asyncio.to_thread(
+            ensure_manager,
             env.app.state.factory,
             env.app.state.factory.project(env.project),
             env.binding,
@@ -879,7 +886,8 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
                 env.app.state.factory.beta, "cleanup_claim_metadata", refuse_binding_restore
             )
         with pytest.raises(OmnigentError, match="Replacement failed"):
-            ensure_manager(
+            await asyncio.to_thread(
+                ensure_manager,
                 env.app.state.factory,
                 env.app.state.factory.project(env.project),
                 env.binding,
@@ -909,7 +917,8 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
             raise OmnigentError("Retirement failed", code=ErrorCode.CONFLICT)
 
         monkeypatch.setattr(env.tasks, "delete", refuse_retirement)
-    result = ensure_manager(
+    result = await asyncio.to_thread(
+        ensure_manager,
         env.app.state.factory,
         env.app.state.factory.project(env.project),
         env.binding,
@@ -924,7 +933,7 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         if replacement == "retire-fails":
             assert "retire" in caplog.text
     created = env.tasks.get(result["manager_task_id"])
-    assert created.session_id is None and created.session_mode == "continue"
+    assert created.session_id is not None and created.session_mode == "continue"
     assert created.state == ("active" if replacement == "active_manual" else "paused")
 
 
@@ -942,7 +951,9 @@ async def test_manual_association_stops_displaced_automatic_manager(
     env = manager
     project = env.app.state.factory.project(env.project)
     agent_id = env.tasks.get(env.task_id).agent_id
-    automatic = ensure_manager(env.app.state.factory, project, env.binding, agent_id)
+    automatic = await asyncio.to_thread(
+        ensure_manager, env.app.state.factory, project, env.binding, agent_id
+    )
     automatic_id = automatic["manager_task_id"]
     old_session = (await create_test_session(env.client))["id"]
     env.conversations.set_labels(

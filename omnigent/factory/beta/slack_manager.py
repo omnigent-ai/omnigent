@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -20,6 +21,7 @@ from omnigent.factory.beta.slack_link import (
 )
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.slack_trigger import ManagerHostUnavailableError, PreparedManagerSession
 from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
 
 if TYPE_CHECKING:
@@ -177,10 +179,10 @@ def manager_state(
         )
     if not scope_matches or has_scheduled_task_grants(factory.slack_manager_permissions, task.id):
         return "needs_repair"
+    if task.session_id is None or _usable_manager_session(factory, task) is None:
+        return "needs_repair"
     if task.state == "paused":
         return "paused"
-    if task.session_id is not None and _usable_manager_session(factory, task) is None:
-        return "needs_repair"
     if lead_started is None:
         lead_started = manager_lead_started(factory, project)
     if not lead_started:
@@ -217,8 +219,8 @@ def pause_unbound_manager(
                 if not task.session_id or _usable_manager_session(factory, task) is not None:
                     return None
                 reason = (
-                    "This Slack manager's session needs repair. If shared, remove sharing first, "
-                    "then repair or resume it."
+                    "This Slack manager's session needs repair. Remove sharing first if needed, "
+                    "then Repair, then Resume from Automations."
                 )
             elif not task.session_id:
                 # One bootstrap fire creates the session and origin needed for association.
@@ -269,6 +271,45 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
     ):
         return None
     return source.id
+
+
+def prepare_manager_reset(
+    factory: FactoryRuntime, previous: ScheduledTask, desired: ScheduledTask
+) -> PreparedManagerSession | None:
+    """Prepare a private replacement before Automations swaps a continuation."""
+    target = factory_target(desired.prompt)
+    if target is None or not factory.enabled_for(previous.user_id):
+        return None
+    project_id, binding_id = target
+    project = factory.project(project_id)
+    if project is None or project.user_id != previous.user_id or not factory.beta_open(project_id):
+        raise OmnigentError("The Slack link is unavailable", code=ErrorCode.CONFLICT)
+    binding = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
+    if binding is None or binding.payload.get("v") != 1:
+        raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+    prepared = _prepare_manager_session(
+        factory, desired, target, associated=binding.payload.get("manager_task_id") == previous.id
+    )
+    return replace(
+        prepared,
+        guard=lambda current: _require_snapshot(current, previous, previous.state),
+    )
+
+
+def _prepare_manager_session(
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    target: tuple[str, str],
+    *,
+    associated: bool = True,
+) -> PreparedManagerSession:
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+    create = factory.slack_manager_create_session
+    if create is None:
+        raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
+    labels = {MANAGER_TARGET_LABEL: ":".join(target)} if associated else {}
+    return create(task, labels)
 
 
 MANAGER_GRANT_PAGE_SIZE = 100
@@ -404,8 +445,9 @@ def ensure_manager(
             if tasks and payload.get("manager_task_id")
             else None
         )
+        paused: list[ScheduledTask] = []
         try:
-            result = _ensure_manager(factory, project, binding_id, agent_id)
+            result = _ensure_manager(factory, project, binding_id, agent_id, paused=paused)
             if (
                 tasks
                 and previous
@@ -469,12 +511,10 @@ def ensure_manager(
                                 raise OmnigentError(
                                     "The Slack link changed during repair", code=ErrorCode.CONFLICT
                                 )
-                        current_task = tasks.get(previous.id)
-                        if current_task is not None and current_task.state != previous.state:
-                            tasks.update(
-                                previous.id,
-                                state=previous.state,
-                                guard=lambda task: _require_owner(task, project.user_id),
+                        if paused:
+                            restored = factory.beta.get_doc(project.id, BINDING_KIND, binding_id)
+                            restore_manager(
+                                tasks, paused[0], restored.payload if restored else None
                             )
                 except (
                     OmnigentError,
@@ -490,7 +530,12 @@ def ensure_manager(
 
 
 def _ensure_manager(
-    factory: FactoryRuntime, project: Project, binding_id: str, agent_id: str
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    agent_id: str,
+    *,
+    paused: list[ScheduledTask],
 ) -> dict[str, Any]:
     tasks = factory.slack_manager_tasks()
     if tasks is None:
@@ -529,9 +574,12 @@ def _ensure_manager(
             expected_metadata={"manager_task_id": task.id},
         ):
             raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
-        stop_manager(
-            tasks, project.id, {**payload, "created_manager_task_id": None}, actor=project.user_id
+        tasks.update(
+            task.id,
+            state="paused",
+            guard=lambda current: _require_snapshot(current, task, task.state),
         )
+        paused.append(task)
         record(
             store,
             project.id,
@@ -574,7 +622,7 @@ def _ensure_manager(
                 "UTC",
                 session_mode=configuration["session_mode"],
                 kind=configuration["kind"],
-                state=state,
+                state="paused",
             )
             created_here = True
         except IntegrityError:
@@ -588,22 +636,73 @@ def _ensure_manager(
                 raise
         action = "manager_created"
     else:
+        action = "manager_changed"
+    snapshot = tasks.get(task_id)
+    if snapshot is None:
+        raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+    # A usable continuation needs only a guarded configuration write. A replacement
+    # is prepared while paused, so even an older executor cannot create a public session.
+    if task is not None:
+        _require_snapshot(snapshot, task, task.state)
+    prepared = None
+    attached = False
+    try:
+        if session_id is None:
+            if snapshot.state != "paused":
+                tasks.update(
+                    task_id,
+                    state="paused",
+                    guard=lambda current: _require_snapshot(current, snapshot, snapshot.state),
+                )
+                paused.append(snapshot)
+                snapshot = tasks.get(task_id)
+            desired = replace(
+                snapshot,
+                prompt=configuration["prompt"],
+                session_mode="continue",
+                agent_id=agent_id,
+                session_id=None,
+                host_id=None if discard_routing else snapshot.host_id,
+                workspace=None if discard_routing else snapshot.workspace,
+                base_branch=None if discard_routing else snapshot.base_branch,
+                project_id=None,
+            )
+            try:
+                prepared = _prepare_manager_session(factory, desired, (project.id, binding_id))
+            except ManagerHostUnavailableError as error:
+                record(
+                    store,
+                    project.id,
+                    "manager_paused",
+                    actor=project.user_id,
+                    binding_id=binding_id,
+                    manager_task_id=task_id,
+                    reason=error.message,
+                )
+                return _link_json(binding_id, payload | {"manager_task_id": task_id})
+            session_id = prepared.session_id
         tasks.update(
             task_id,
             prompt=configuration["prompt"],
-            rrule=configuration["rrule"] if task.state == "completed" else task.rrule,
-            agent_id=task.agent_id if session_id is not None else agent_id,
+            rrule=(
+                configuration["rrule"]
+                if task is not None and task.state == "completed"
+                else snapshot.rrule
+            ),
+            agent_id=snapshot.agent_id if prepared is None else agent_id,
             state=state,
             session_mode=configuration["session_mode"],
             session_id=session_id,
-            # Omitted placement uses the scheduler's existing owner-host and home resolver.
-            host_id=None if discard_routing else task.host_id,
-            workspace=None if discard_routing else task.workspace,
-            base_branch=None if discard_routing else task.base_branch,
+            host_id=None if discard_routing else snapshot.host_id,
+            workspace=None if discard_routing else snapshot.workspace,
+            base_branch=None if discard_routing else snapshot.base_branch,
             project_id=None,
-            guard=lambda current: _require_owner(current, project.user_id),
+            guard=lambda current: _require_snapshot(current, snapshot, snapshot.state),
         )
-        action = "manager_changed"
+        attached = True
+    finally:
+        if prepared is not None and not attached:
+            prepared.discard()
     current = store.get_doc(project.id, BINDING_KIND, binding_id)
     if current is None or current.payload.get("manager_task_id") != task_id:
         if created_here:

@@ -18,6 +18,9 @@ beside the Automations heading reopens it.
   with its schedule and prompt: a Slack bot answering product questions, a
   first look at new PagerDuty incidents, and a daily Dependabot merge. Back
   returns to the step the viewer left; Done dismisses the guide.
+- `slack-manager`: linking a Factory project's Slack channel creates an owner-private
+  manager in Automations. Its trigger-based editor preserves the Factory target
+  and hides the server-owned polling schedule.
 - `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.

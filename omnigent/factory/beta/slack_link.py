@@ -307,6 +307,7 @@ def _audit_json(event: Event) -> dict[str, Any]:
         "channel_id": payload.get("channel_id"),
         "took_over": payload.get("took_over") is True,
         **({"code": payload["code"]} if "code" in payload else {}),
+        **({"reason": payload["reason"]} if "reason" in payload else {}),
         **(
             {"manager_task_id": payload["manager_task_id"]} if "manager_task_id" in payload else {}
         ),

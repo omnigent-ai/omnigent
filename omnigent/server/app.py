@@ -3062,6 +3062,50 @@ def create_app(
     if app.state.factory is not None:
         app.state.factory.slack_manager_tasks = lambda: app.state.scheduled_task_store
         app.state.factory.slack_manager_permissions = permission_store
+
+        from omnigent.entities import ScheduledTask
+        from omnigent.factory.slack_trigger import PreparedManagerSession
+
+        def create_manager_session(
+            task: ScheduledTask, labels: dict[str, str]
+        ) -> PreparedManagerSession:
+            from omnigent.server.scheduled.fire import (
+                FireDeps,
+                _discard_session,
+                prepare_private_manager_session,
+            )
+
+            deps = FireDeps(
+                scheduled_task_store=app.state.scheduled_task_store,
+                agent_store=agent_store,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                host_store=app.state.host_store,
+                host_registry=app.state.host_registry,
+                agent_cache=agent_cache,
+                artifact_store=artifact_store,
+                file_store=file_store,
+                app_state=app.state,
+                project_store=project_store,
+            )
+            loop = app.state.factory.slack_manager_loop
+            try:
+                caller_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                caller_loop = None
+            if loop is None or not loop.is_running() or loop is caller_loop:
+                raise RuntimeError("Manager preparation requires a worker and the server loop")
+            # Host RPC queues and replies belong to the server's event loop.
+            conv = asyncio.run_coroutine_threadsafe(
+                prepare_private_manager_session(deps, task, labels), loop
+            ).result()
+
+            def discard() -> None:
+                asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result()
+
+            return PreparedManagerSession(conv.id, discard, lambda _current: None)
+
+        app.state.factory.slack_manager_create_session = create_manager_session
     # Saved inputs are delivered with the session access projects confer, as requests are.
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

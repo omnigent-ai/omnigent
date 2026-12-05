@@ -36,7 +36,9 @@ from tests.server.test_factory_beta import make as _beta_make
 
 
 @pytest_asyncio.fixture
-async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
+async def make(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
     from tests.server.helpers import create_test_session
 
@@ -46,6 +48,7 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
             app, client, project, session = await _base(*args, **kwargs)
             app.state.factory.start_beta_hooks()
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
+            _connect_manager_host(app, db_uri, monkeypatch)
             seeded = await create_test_session(client)
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
@@ -61,6 +64,35 @@ BOB_HEADERS = {"X-Forwarded-Email": BOB}
 
 def test_link_lookup_budget_covers_the_binding_quota() -> None:
     assert kinds.DOC_KINDS[slack_link.BINDING_KIND].cap <= slack_link.LINK_LOOKUP_LIMIT
+
+
+def _connect_manager_host(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Use the existing host fixture and stub only its filesystem RPC."""
+    from omnigent.server.routes import _workspace_validation
+    from omnigent.stores.host_store import HostStore
+    from tests.server.integration.test_scheduled_tasks_routes import _register_host
+    from tests.server.scheduled.test_fire import FakeHostRegistry
+
+    host_id = uuid.uuid4().hex
+    app.state.host_store = HostStore(db_uri)
+    _register_host(app, host_id, ALICE)
+    app.state.host_registry = FakeHostRegistry({host_id})
+
+    import asyncio
+
+    owner_loop = asyncio.get_running_loop()
+
+    async def stat(**fields: Any) -> dict[str, Any]:
+        assert asyncio.get_running_loop() is owner_loop
+        path = fields["path"]
+        return {
+            "exists": True,
+            "type": "directory",
+            "canonical_path": "/home/owner" if path == "~" else path,
+        }
+
+    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", stat)
+    return host_id
 
 
 def _links(project: str) -> str:
@@ -496,7 +528,13 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     task = tasks.get(binding["manager_task_id"])
     assert task.user_id == ALICE and task.project_id is None
     assert app.state.agent_store.get(task.agent_id).name == "slack-default"
-    assert task.session_mode == "continue" and task.session_id is None
+    assert task.session_mode == "continue" and task.session_id is not None
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+    assert _usable_manager_session(app.state.factory, task) == task.session_id
+    source = app.state.factory.conversation_store.get_conversation(task.session_id)
+    assert source.labels[MANAGER_TARGET_LABEL] == f"{project}:{binding['id']}"
     assert task.rrule == f"FREQ=MINUTELY;INTERVAL={SLACK_MANAGER_INTERVAL_MINUTES}"
     assert factory_target(task.prompt) == (project, binding["id"])
     config = trigger_config(task.prompt)
@@ -576,7 +614,8 @@ async def test_manager_drift_is_visible_and_repairable(
     elif drift in ("missing-session", "offline-host", "failed-update"):
         tasks.update(task_id, session_id=uuid.uuid4().hex)
         if drift == "offline-host":
-            offline_host, online_host = uuid.uuid4().hex, uuid.uuid4().hex
+            offline_host = uuid.uuid4().hex
+            online_host = app.state.host_store.list_hosts(ALICE)[0].host_id
             tasks.update(task_id, host_id=offline_host, workspace="/old/home", base_branch="HEAD")
     else:
         from omnigent.server.auth import LEVEL_OWNER
@@ -679,9 +718,9 @@ async def test_manager_drift_is_visible_and_repairable(
         await fire.build_on_fire(deps, launch_dispatch=launch)(task.workspace_id, task.id)
         await _drain()
         assert len(launched) == 1
-        assert launched[0][1].host_id == online_host
-        assert launched[0][1].workspace == "/home/owner"
-        assert fired.runs[0]["status"] == "running"
+        assert launched[0][0].host_id == online_host
+        assert launched[0][0].workspace == "/home/owner"
+        assert fired.runs[0]["status"] == "succeeded"
 
 
 @pytest.mark.asyncio
@@ -1117,3 +1156,334 @@ def test_server_manager_prompt_matches_editor_fixture() -> None:
         )
         == 14
     )
+
+
+def _mount_automations(app: FastAPI) -> None:
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
+
+    count = len(app.router.routes)
+    app.include_router(
+        create_scheduled_tasks_router(
+            app.state.scheduled_task_store,
+            agent_store=app.state.agent_store,
+            conversation_store=app.state.factory.conversation_store,
+            permission_store=app.state.permission_store,
+            auth_provider=UnifiedAuthProvider(source="header"),
+        ),
+        prefix="/v1",
+    )
+    app.router.routes[:] = app.router.routes[count:] + app.router.routes[:count]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair_fails", [False, True])
+async def test_owner_pause_wins_during_repair(
+    make: Any, monkeypatch: pytest.MonkeyPatch, repair_fails: bool
+) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    original = tasks.get(task_id)
+    # The owner's pause lands between the repair's read and its guarded write.
+    tasks.update(task_id, prompt=original.prompt.replace(CHANNEL, "C0OTHER"))
+    import asyncio
+    import threading
+
+    update = tasks.update
+    reached, release = threading.Event(), threading.Event()
+
+    def pause_before_repair_write(key: str, **fields: Any) -> Any:
+        if "prompt" in fields:
+            reached.set()
+            assert release.wait(30), "Repair was not released"
+            if repair_fails:
+                raise OmnigentError("Repair failed", code=ErrorCode.CONFLICT)
+        return update(key, **fields)
+
+    monkeypatch.setattr(tasks, "update", pause_before_repair_write)
+    repairing = asyncio.create_task(client.post(f"{_links(project)}/{binding['id']}/repair"))
+    try:
+        assert await asyncio.to_thread(reached.wait, 30)
+        pause = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"state": "paused"})
+        assert pause.status_code == 200, pause.text
+    finally:
+        release.set()
+        result = await repairing
+    assert result.status_code == 409, result.text
+    saved = tasks.get(task_id)
+    assert saved.state == "paused"
+    assert saved.session_id == original.session_id
+    # The current continuation remains private when there was one.
+    if original.session_id:
+        assert _usable_manager_session(app.state.factory, saved) == original.session_id
+
+
+@pytest.mark.asyncio
+async def test_privacy_repair_keeps_paused_until_owner_resumes(make: Any) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session, pause_unbound_manager
+    from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(binding["manager_task_id"])
+    assert task.session_id is not None
+    app.state.permission_store.ensure_user(RESERVED_USER_PUBLIC)
+    app.state.permission_store.grant(RESERVED_USER_PUBLIC, task.session_id, LEVEL_READ)
+    reason = pause_unbound_manager(app.state.factory, tasks, task, (project, binding["id"]))
+    assert "Repair, then Resume" in reason
+    assert (await client.get(_links(project))).json()["data"][0]["manager_state"] == "needs_repair"
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    saved = tasks.get(repaired.json()["manager_task_id"])
+    assert saved.state == "paused"
+    assert saved.session_id != task.session_id
+    assert _usable_manager_session(app.state.factory, saved) == saved.session_id
+    resumed = await client.patch(f"/v1/scheduled-tasks/{saved.id}", json={"state": "active"})
+    assert resumed.status_code == 200, resumed.text
+    assert tasks.get(saved.id).state == "active"
+    assert _usable_manager_session(app.state.factory, tasks.get(saved.id)) == saved.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["none", "pause", "failure"])
+async def test_automation_reset_prepares_private_session_before_swap(
+    make: Any, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    app.state.default_public_sessions = lambda: "all"
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    original = tasks.get(binding["manager_task_id"])
+    assert original.session_id is not None
+    update = tasks.update
+    writes = []
+
+    def old_executor_can_claim(key: str, **fields: Any) -> Any:
+        if "session_id" in fields:
+            # An old executor may read immediately before or after this atomic write.
+            before = tasks.get(key)
+            assert _usable_manager_session(app.state.factory, before) == before.session_id
+            assert fields["session_id"] is not None
+            writes.append(fields["session_id"])
+            if race == "pause":
+                update(key, state="paused")
+            elif race == "failure":
+                raise OmnigentError("Reset failed", code=ErrorCode.CONFLICT)
+        result = update(key, **fields)
+        if "session_id" in fields:
+            assert _usable_manager_session(app.state.factory, result) == result.session_id
+        return result
+
+    monkeypatch.setattr(tasks, "update", old_executor_can_claim)
+    response = await client.patch(f"/v1/scheduled-tasks/{original.id}", json={"session_id": None})
+    current = tasks.get(original.id)
+    if race != "none":
+        assert response.status_code == 409, response.text
+        assert current.state == ("paused" if race == "pause" else "active")
+        assert current.session_id == original.session_id
+        assert len(writes) == 1
+        assert app.state.factory.conversation_store.get_conversation(writes[0]) is None
+        assert app.state.permission_store.list_direct_for_session(writes[0], limit=2)[0] == []
+    else:
+        assert response.status_code == 200, response.text
+        assert current.state == "active"
+        assert writes == [current.session_id]
+        assert current.session_id != original.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "reset", "repair"])
+async def test_old_executor_reuses_provisioned_private_manager(
+    make: Any, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+    from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC
+    from omnigent.server.scheduled import fire
+    from tests.server.scheduled.test_fire import _deps, _drain
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    app.state.default_public_sessions = lambda: "all"
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    if operation == "reset":
+        response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"session_id": None})
+        assert response.status_code == 200, response.text
+    elif operation == "repair":
+        tasks.update(task_id, session_id=uuid.uuid4().hex)
+        response = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert response.status_code == 200, response.text
+    task = tasks.get(task_id)
+    assert task.session_id is not None
+    launched, made_public = [], []
+
+    async def old_public_grant(deps: Any, current: Any, conversation_id: str) -> None:
+        # Before this PR, default-public=all applied even to Factory targets.
+        made_public.append(conversation_id)
+        deps.permission_store.ensure_user(RESERVED_USER_PUBLIC)
+        deps.permission_store.grant(RESERVED_USER_PUBLIC, conversation_id, LEVEL_READ)
+
+    async def launch(conv: Any, current: Any) -> None:
+        assert conv.id == task.session_id
+        assert _usable_manager_session(app.state.factory, tasks.get(task_id)) == conv.id
+        launched.append(conv.id)
+
+    deps = _deps(
+        tasks,
+        agent_store=app.state.agent_store,
+        conversation_store=app.state.factory.conversation_store,
+        permission_store=app.state.permission_store,
+    )
+    # Old executors have neither the Factory preflight nor its default-public exemption.
+    deps.app_state = SimpleNamespace(default_public_sessions=lambda: "all")
+    monkeypatch.setattr(fire, "_grant_default_public", old_public_grant)
+    await fire.build_on_fire(deps, launch_dispatch=launch)(task.workspace_id, task.id)
+    await _drain()
+    assert launched == [task.session_id]
+    assert made_public == []
+    assert _usable_manager_session(app.state.factory, tasks.get(task_id)) == task.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["grant", "attach"])
+async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
+    make: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    conversations = app.state.factory.conversation_store
+    created = []
+    create = conversations.create_conversation
+    update = app.state.scheduled_task_store.update
+    grant = app.state.permission_store.grant
+
+    def remember(**fields: Any) -> Any:
+        conv = create(**fields)
+        created.append(conv.id)
+        return conv
+
+    def refuse_grant(*args: Any, **fields: Any) -> Any:
+        if args[1] in created:
+            raise OmnigentError("Grant failed", code=ErrorCode.CONFLICT)
+        return grant(*args, **fields)
+
+    def refuse_attachment(*args: Any, **fields: Any) -> Any:
+        if fields.get("session_id") in created:
+            raise OmnigentError("Attachment failed", code=ErrorCode.CONFLICT)
+        return update(*args, **fields)
+
+    monkeypatch.setattr(conversations, "create_conversation", remember)
+    if failure == "grant":
+        monkeypatch.setattr(app.state.permission_store, "grant", refuse_grant)
+    else:
+        monkeypatch.setattr(app.state.scheduled_task_store, "update", refuse_attachment)
+    result = await _link(client, project)
+    assert result.status_code == 409, result.text
+    tasks = app.state.scheduled_task_store.list(owner_user_id=ALICE)
+    assert len(tasks) == 1
+    assert tasks[0].state == "paused" and tasks[0].session_id is None
+    assert len(created) == 1
+    assert conversations.get_conversation(created[0]) is None
+    assert app.state.permission_store.list_direct_for_session(created[0], limit=2)[0] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bypass", ["flag-off", "ordinary"])
+async def test_automation_reset_skips_manager_hook_without_beta_reads(
+    make: Any, db_uri: str, bypass: str
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    task_id = binding["manager_task_id"]
+    if bypass == "flag-off":
+        app.state.factory._may_be_enabled = lambda: False
+    else:
+        tasks.update(task_id, prompt="An ordinary task")
+
+    def unexpected(*args: Any) -> None:
+        pytest.fail("Manager preparation must not run")
+
+    app.state.factory.slack_manager_prepare_reset = unexpected
+    with _statements([get_or_create_engine(db_uri)]) as statements:
+        response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"session_id": None})
+    assert response.status_code == 200, response.text
+    assert tasks.get(task_id).session_id is None
+    assert not [statement for statement in statements if "beta_factory" in statement]
+
+
+@pytest.mark.asyncio
+async def test_link_without_host_waits_for_repair_and_explicit_resume(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    registry = app.state.host_registry
+    host_id = next(iter(registry.online))
+    registry.online.clear()
+    conversations = app.state.factory.conversation_store
+    create = conversations.create_conversation
+    grant = app.state.permission_store.grant
+    created, granted = [], []
+
+    def remember_creation(**fields: Any) -> Any:
+        source = create(**fields)
+        created.append(source.id)
+        return source
+
+    def remember_grant(*args: Any, **fields: Any) -> Any:
+        granted.append(args)
+        return grant(*args, **fields)
+
+    monkeypatch.setattr(conversations, "create_conversation", remember_creation)
+    monkeypatch.setattr(app.state.permission_store, "grant", remember_grant)
+    response = await _link(client, project)
+    assert created == [] and granted == []
+    assert response.status_code == 200, response.text
+    binding = response.json()
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(binding["manager_task_id"])
+    assert task.state == "paused" and task.session_id is None
+    assert binding["manager_state"] == "needs_repair"
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    assert audit[-1]["reason"] == "Connect a host, then Repair, then Resume from Automations."
+    registry.online.add(host_id)
+    repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert repaired.status_code == 200, repaired.text
+    saved = tasks.get(task.id)
+    assert saved.state == "paused"
+    assert _usable_manager_session(app.state.factory, saved) == saved.session_id
+    source = app.state.factory.conversation_store.get_conversation(saved.session_id)
+    assert created == [source.id]
+    assert len(granted) == 1
+    assert (source.host_id, source.workspace) == (host_id, "/home/owner")
+    resumed = await client.patch(f"/v1/scheduled-tasks/{task.id}", json={"state": "active"})
+    assert resumed.status_code == 200, resumed.text
+    assert tasks.get(task.id).state == "active"
+
+
+@pytest.mark.asyncio
+async def test_reset_without_host_preserves_the_private_continuation(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    binding = (await _link(client, project)).json()
+    tasks = app.state.scheduled_task_store
+    previous = tasks.get(binding["manager_task_id"])
+    app.state.host_registry.online.clear()
+    response = await client.patch(f"/v1/scheduled-tasks/{previous.id}", json={"session_id": None})
+    assert response.status_code == 409, response.text
+    assert "Connect a host" in response.text
+    assert tasks.get(previous.id) == previous

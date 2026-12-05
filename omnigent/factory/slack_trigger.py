@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
+
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
 
 _HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
@@ -36,3 +43,21 @@ def factory_target(prompt: str) -> tuple[str, str] | None:
     if parse_id(project) != project or parse_id(binding) != binding:
         return None
     return project, binding
+
+
+@dataclass(frozen=True)
+class PreparedManagerSession:
+    """A private continuation that its caller must attach or discard."""
+
+    session_id: str
+    discard: Callable[[], None]
+    guard: Callable[[ScheduledTask], None]
+
+
+class ManagerHostUnavailableError(OmnigentError):
+    """Leave a manager paused until its owner can prepare it on an online host."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Connect a host, then Repair, then Resume from Automations.", code=ErrorCode.CONFLICT
+        )

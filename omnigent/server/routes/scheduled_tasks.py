@@ -2716,7 +2716,11 @@ def create_scheduled_tasks_router(
         # Rechecked under the task's lock, so a grant made meanwhile counts.
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
+        prepared_manager_session = None
+
         def guard(locked: ScheduledTask) -> None:
+            if prepared_manager_session is not None:
+                prepared_manager_session.guard(locked)
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2754,6 +2758,33 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
+            # Prepare before the atomic swap: older executors must always see a session.
+            from omnigent.factory.slack_trigger import factory_target
+
+            factory = getattr(request.app.state, "factory", None)
+            prepare_reset = getattr(factory, "slack_manager_prepare_reset", None)
+            if (
+                fields.get("session_id", existing.session_id) is None
+                and ("session_id" in fields or fields.get("state") == "active")
+                and fields.get("session_mode", existing.session_mode) == "continue"
+                and factory_target(fields.get("prompt", existing.prompt)) is not None
+                and prepare_reset is not None
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
+                preparation = asyncio.ensure_future(
+                    asyncio.to_thread(prepare_reset, existing, replace(existing, **fields))
+                )
+                try:
+                    prepared_manager_session = await asyncio.shield(preparation)
+                except asyncio.CancelledError:
+                    await await_cleanup_task(preparation)
+                    prepared = preparation.result()
+                    if prepared is not None:
+                        await asyncio.to_thread(prepared.discard)
+                    raise
+                if prepared_manager_session is not None:
+                    fields["session_id"] = prepared_manager_session.session_id
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(
@@ -2774,6 +2805,8 @@ def create_scheduled_tasks_router(
             if updated is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         except Exception as exc:
+            if prepared_manager_session is not None:
+                await asyncio.to_thread(prepared_manager_session.discard)
             # The task never bound the copy, so nothing else uses it.
             if new_copy is not None:
                 agent_store.delete(new_copy.id)

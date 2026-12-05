@@ -2255,6 +2255,39 @@ def _session_labels(
     return labels
 
 
+async def prepare_private_manager_session(
+    deps: FireDeps, task: ScheduledTask, labels: dict[str, str]
+) -> Conversation:
+    """Prepare a trusted continuation without applying the default-public policy.
+
+    Only internal Factory wiring calls this adapter. It uses the scheduler's
+    ordinary agent and workspace validation and session creation, but grants
+    access only to the task's owner before returning the session for attachment.
+    """
+    from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
+
+    if factory_target(task.prompt) is None or task.session_mode != "continue":
+        raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
+    try:
+        task = await _resolve_effective_task(deps, task)
+    except _CannotLaunchScheduledFire as error:
+        if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
+            raise ManagerHostUnavailableError() from error
+        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
+    problem = await _validate_fire_session_inputs(deps, task, validate_workspace=True)
+    if problem is not None:
+        raise OmnigentError(problem[0], code=problem[1])
+    conv = await _create_session(
+        deps, task, labels={**_session_labels(task), **labels}, workflow=None
+    )
+    try:
+        await _grant_owner(deps, task, conv.id)
+    except BaseException:
+        await _discard_session(deps, conv)
+        raise
+    return conv
+
+
 async def _create_session(
     deps: FireDeps,
     task: ScheduledTask,
