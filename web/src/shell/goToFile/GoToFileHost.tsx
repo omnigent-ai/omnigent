@@ -77,6 +77,12 @@ export function GoToFileHost({
       if (sessionId) requestTextSearch(sessionId, { toggle });
     },
   });
+  // A request belongs to the session it came for: one that leaves, even for a moment, drops it.
+  const [openedFor, setOpenedFor] = useState(sessionId);
+  if (openedFor !== sessionId) {
+    setOpenedFor(sessionId);
+    setOpened(null);
+  }
   if (!opened || !sessionId) return null;
   const modes = finderModes(textSearch);
   // A tab this host can't serve, such as Text where nothing is searchable, shows the first one.

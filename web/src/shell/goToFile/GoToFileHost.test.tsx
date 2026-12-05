@@ -115,21 +115,24 @@ function renderHost(sessionId: string | null = SESSION, { textSearch = true } = 
   const openFile = vi.fn();
   const showTextSearch = vi.fn();
   const queryClient = new QueryClient();
-  render(
+  const host = (hosted: string | null) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <TooltipProvider>
           <GoToFileHost
-            sessionId={sessionId}
+            sessionId={hosted}
             openFile={openFile}
             showTextSearch={showTextSearch}
             textSearch={textSearch}
           />
         </TooltipProvider>
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { openFile, showTextSearch, queryClient };
+  const { rerender } = render(host(sessionId));
+  /** Hosts another session, or none, in place, as the shell does when file access changes. */
+  const rehost = (hosted: string | null) => rerender(host(hosted));
+  return { openFile, showTextSearch, queryClient, rehost };
 }
 
 const input = () => screen.queryByTestId("go-to-file-input");
@@ -403,6 +406,19 @@ describe("GoToFileHost", () => {
     // Go to File still opens, without a Text tab.
     act(() => void requestFileFinder(SESSION));
     expect(screen.queryByRole("tab", { name: /Text/ })).toBeNull();
+  });
+
+  it("stays closed when the session's files come back after going away while it was open", async () => {
+    const { rehost } = renderHost();
+    act(() => void requestFileFinder(SESSION));
+    expect(await screen.findByTestId("go-to-file-input")).toBeInTheDocument();
+    rehost(null);
+    expect(input()).toBeNull();
+    rehost(SESSION);
+    expect(input()).toBeNull();
+    // A new request still opens it.
+    act(() => void requestFileFinder(SESSION));
+    expect(await screen.findByTestId("go-to-file-input")).toBeInTheDocument();
   });
 
   it("hosts nothing without a session, so every entry point says it's unavailable", () => {
