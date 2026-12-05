@@ -106,13 +106,13 @@ def _install_error_handler(app: FastAPI) -> None:
 def _multi_user_app(
     stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
     *,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
     artifact_store: LocalArtifactStore | None = None,
 ) -> FastAPI:
     """Build a multi-user app (header auth + real permission store).
 
     :param stores: The shared store fixture.
-    :param runner_tunnel_tokens: Optional server tunnel-token
+    :param runner_tunnel_runner_ids: Optional server tunnel-token
         allow-list, e.g. ``frozenset({"pool-token"})``.
     :param artifact_store: Optional artifact store, required only by
         the multipart bundled-create test.
@@ -128,7 +128,7 @@ def _multi_user_app(
     app.state.agent_session_scope = AgentSessionScope(
         conversation_store, permission_store=permission_store, auth_provider=auth_provider
     )
-    app.state.runner_tunnel_tokens = runner_tunnel_tokens
+    app.state.runner_tunnel_runner_ids = runner_tunnel_runner_ids
     app.include_router(
         create_sessions_router(
             conversation_store=conversation_store,
@@ -136,7 +136,7 @@ def _multi_user_app(
             artifact_store=artifact_store,
             auth_provider=auth_provider,
             permission_store=permission_store,
-            runner_tunnel_tokens=runner_tunnel_tokens,
+            runner_tunnel_runner_ids=runner_tunnel_runner_ids,
         ),
         prefix="/v1",
     )
@@ -367,7 +367,9 @@ def test_allowlisted_pool_token_authorizes_plan_write(
     proof is allow-list membership (the same trust model as the tunnel
     route), not a token-bound id match."""
     conversation_store = stores[0]
-    app = _multi_user_app(stores, runner_tunnel_tokens=frozenset({"pool-token"}))
+    app = _multi_user_app(
+        stores, runner_tunnel_runner_ids=frozenset({token_bound_runner_id("pool-token")})
+    )
     # Stable id: deliberately NOT derived from any token.
     conv_id = _seed_session(stores, runner_id="runner_stable_pool_1")
 
@@ -879,7 +881,9 @@ def test_agent_call_cannot_seed_subagent_id_even_with_allowlisted_token(
     runner; only the agent-call refusal rejects this top-level create.
     """
     caller_id = _agent_caller(stores, _POOL_TOKEN)
-    app = _multi_user_app(stores, runner_tunnel_tokens=frozenset({_POOL_TOKEN}))
+    app = _multi_user_app(
+        stores, runner_tunnel_runner_ids=frozenset({token_bound_runner_id(_POOL_TOKEN)})
+    )
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_orchestration"})
 
     resp = TestClient(app).post(
@@ -922,7 +926,9 @@ def test_allowlisted_pool_token_seeds_subagent_id(
     """A server allow-listed pool token proves any runner, as on the PATCH gate."""
     conversation_store = stores[0]
     parent_id = _seed_session(stores, owner=ALICE, runner_id=token_bound_runner_id(_RUNNER_TOKEN))
-    app = _multi_user_app(stores, runner_tunnel_tokens=frozenset({_POOL_TOKEN}))
+    app = _multi_user_app(
+        stores, runner_tunnel_runner_ids=frozenset({token_bound_runner_id(_POOL_TOKEN)})
+    )
 
     resp = TestClient(app).post(
         "/v1/sessions",
@@ -960,12 +966,12 @@ def test_single_user_server_skips_subagent_id_proof(
         (False, None, None, True, True),
         (False, "forged-token", None, True, True),
         (False, _RUNNER_TOKEN, None, True, False),
-        (False, _POOL_TOKEN, frozenset({_POOL_TOKEN}), True, False),
+        (False, _POOL_TOKEN, frozenset({token_bound_runner_id(_POOL_TOKEN)}), True, False),
         # Single-user servers skip the proof, but an agent call is always refused.
         (False, None, None, False, False),
         (True, None, None, False, True),
         (True, _RUNNER_TOKEN, None, True, True),
-        (True, _POOL_TOKEN, frozenset({_POOL_TOKEN}), True, True),
+        (True, _POOL_TOKEN, frozenset({token_bound_runner_id(_POOL_TOKEN)}), True, True),
     ],
 )
 def test_subagent_label_authority_branches(
@@ -984,7 +990,7 @@ def test_subagent_label_authority_branches(
         "agent_call": agent_call,
         "tunnel_token": tunnel_token,
         "inherited_runner_id": token_bound_runner_id(_RUNNER_TOKEN),
-        "allowed_tunnel_tokens": allowed_tokens,
+        "allowed_tunnel_runner_ids": allowed_tokens,
         "multi_user": multi_user,
     }
     if refused:
@@ -1005,6 +1011,6 @@ def test_subagent_label_authority_ignores_ordinary_creates() -> None:
         agent_call=True,
         tunnel_token=None,
         inherited_runner_id=None,
-        allowed_tunnel_tokens=None,
+        allowed_tunnel_runner_ids=None,
         multi_user=True,
     )

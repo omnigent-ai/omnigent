@@ -82,6 +82,7 @@ from omnigent.runner.handoff import RunnerHandoff, read_handoff_fd
 from omnigent.runner.identity import (
     RUNNER_ID_ENV_VAR,
     RUNNER_PARENT_PID_ENV_VAR,
+    RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
     token_bound_runner_id,
@@ -2324,10 +2325,10 @@ def test_server_command_reads_tunnel_token_and_does_not_spawn_runner(
     """``omnigent server`` is a pure state server — no embedded runner.
 
     The server reads ``OMNIGENT_RUNNER_TUNNEL_TOKEN`` from the
-    environment and passes it as ``runner_tunnel_tokens`` to
+    environment and passes it as ``runner_tunnel_runner_ids`` to
     ``create_app`` so the caller (``_start_local_server``) can spawn
     a sibling runner whose tunnel the server accepts. Without the env
-    var, ``runner_tunnel_tokens`` is ``None`` (accept any token —
+    var, ``runner_tunnel_runner_ids`` is ``None`` (accept any token —
     the deployed-server posture).
 
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -2371,7 +2372,10 @@ def test_server_command_reads_tunnel_token_and_does_not_spawn_runner(
     _original_create_app = app_module.create_app
     monkeypatch.setattr(app_module, "create_app", _spy_create_app)
     monkeypatch.setattr(uvicorn.server.Server, "run", _fake_server_run)
-    monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "test-tunnel-token-abc")
+    monkeypatch.setenv(
+        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+        token_bound_runner_id("test-tunnel-token-abc"),
+    )
 
     # On a loopback bind the `server` command reuses an already-running
     # local server (and registers itself in ~/.omnigent/local_server.pid).
@@ -2426,8 +2430,8 @@ def test_server_command_reads_tunnel_token_and_does_not_spawn_runner(
         captured["uvicorn_kwargs"]["log_config"]["formatters"]["access"]["()"]
         == "omnigent.server.performance_metrics.RequestDurationAccessFormatter"
     )
-    assert captured["create_app_kwargs"]["runner_tunnel_tokens"] == frozenset(
-        {"test-tunnel-token-abc"}
+    assert captured["create_app_kwargs"]["runner_tunnel_runner_ids"] == frozenset(
+        {token_bound_runner_id("test-tunnel-token-abc")}
     )
     assert captured["create_app_kwargs"]["server_config"] == {
         "session_title_instructions": "Prefix titles with the current date."

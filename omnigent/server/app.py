@@ -2084,7 +2084,7 @@ def create_app(
     conversation_store: ConversationStore,
     artifact_store: ArtifactStore,
     agent_cache: AgentCache,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
     comment_store: CommentStore | None = None,
     policy_store: PolicyStore | None = None,
     permission_store: PermissionStore | None = None,
@@ -2158,7 +2158,7 @@ def create_app(
         registering explicit agent bundles; skip a second refresh at startup.
     :param suppressed_agent_names: With ``default_agents_seeded``, the packaged
         built-ins the CLI's refresh suppressed; startup computes its own otherwise.
-    :param runner_tunnel_tokens: Optional allow-list of binding
+    :param runner_tunnel_runner_ids: Optional allow-list of binding
         tokens accepted by the runner WebSocket tunnel route, e.g.
         ``frozenset({"uA6Zz..."})``. ``None`` accepts any
         token-bound runner id, which is the shared remote-server
@@ -3107,7 +3107,7 @@ def create_app(
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
-    app.state.runner_tunnel_tokens = runner_tunnel_tokens
+    app.state.runner_tunnel_runner_ids = runner_tunnel_runner_ids
 
     def _admit_host_launch(
         host_id: str,
@@ -5058,7 +5058,7 @@ def create_app(
             comment_store=comment_store,
             # Same allow-list the tunnel router gets: authorizes runner
             # writes to the policy-owned cost_control.* session labels.
-            runner_tunnel_tokens=runner_tunnel_tokens,
+            runner_tunnel_runner_ids=runner_tunnel_runner_ids,
             # Lets the session snapshot surface a crashed runner's cause
             # (host.runner_exited) as last_task_error so a reload still
             # renders the error banner after the live push is gone.
@@ -6788,7 +6788,7 @@ def create_app(
     app.include_router(
         create_runner_tunnel_router(
             tunnel_registry,
-            allowed_tunnel_tokens=runner_tunnel_tokens,
+            allowed_tunnel_runner_ids=runner_tunnel_runner_ids,
             on_runner_disconnect=_on_runner_disconnect,
             on_runner_connect=_on_runner_connect,
             auth_provider=auth_provider,

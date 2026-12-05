@@ -98,7 +98,9 @@ def shared_runner(db_uri: str) -> SimpleNamespace:
         permissions.grant(_ALICE, session.id, LEVEL_OWNER)
     conversations.mark_requires_session_credential(target.id)
     app = SimpleNamespace(
-        state=SimpleNamespace(runner_tunnel_tokens=None, tunnel_registry=None, project_store=None)
+        state=SimpleNamespace(
+            runner_tunnel_runner_ids=None, tunnel_registry=None, project_store=None
+        )
     )
     target_credential = _credential(conversations, target.id)
     # The target's credential before its runner was last bound.
@@ -312,7 +314,7 @@ def _runner_owned_label(world: SimpleNamespace, headers: dict[str, str]) -> bool
             agent_call=False,
             tunnel_token=headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
             bound_runner_id=_RUNNER,
-            allowed_tunnel_tokens=None,
+            allowed_tunnel_runner_ids=None,
             multi_user=True,
             credential=check_session_credential(request, world.target, world.conversations),
         )
@@ -329,7 +331,7 @@ def _subagent_create(world: SimpleNamespace, headers: dict[str, str]) -> bool:
             agent_call=False,
             tunnel_token=headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
             inherited_runner_id=_RUNNER,
-            allowed_tunnel_tokens=None,
+            allowed_tunnel_runner_ids=None,
             multi_user=True,
             parent_credential=check_session_credential(request, world.target, world.conversations),
         )

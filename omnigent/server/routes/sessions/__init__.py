@@ -822,7 +822,7 @@ def create_sessions_router(
     mcp_pool: ServerMcpPool | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
     comment_store: CommentStore | None = None,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     host_registry: HostRegistry | None = None,
     project_store: ProjectStore | None = None,
@@ -885,7 +885,7 @@ def create_sessions_router(
         can refresh its comment list when another user or the agent
         mutates comments. ``None`` (e.g. in focused tests or servers
         without comments wired) emits the no-comments shape.
-    :param runner_tunnel_tokens: The server's runner tunnel-token
+    :param runner_tunnel_runner_ids: The server's runner tunnel-token
         allow-list (same value the tunnel router receives), used to
         authorize runner writes to the policy-owned ``cost_control.*``
         labels on ``PATCH /v1/sessions/{id}``. ``None`` when the
@@ -938,7 +938,7 @@ def create_sessions_router(
         agent_cache=agent_cache,
         liveness_lookup=liveness_lookup,
         comment_store=comment_store,
-        runner_tunnel_tokens=runner_tunnel_tokens,
+        runner_tunnel_runner_ids=runner_tunnel_runner_ids,
         runner_exit_reports=runner_exit_reports,
         host_registry=host_registry,
         project_store=project_store,
@@ -1021,7 +1021,7 @@ def create_sessions_router(
         runner_exit_reports=runner_exit_reports,
         host_registry=host_registry,
         background_title_coordinator=background_title_coordinator,
-        runner_tunnel_tokens=runner_tunnel_tokens,
+        runner_tunnel_runner_ids=runner_tunnel_runner_ids,
         register_runner_ingest=register_runner_ingest,
         register_startup_dispatch=register_startup_dispatch,
         register_project_session_delete=register_project_session_delete,

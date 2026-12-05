@@ -47,6 +47,7 @@ from omnigent.cli import _build_resume_parts
 from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.inner.databricks_executor import DatabricksCredentials
 from omnigent.models.model_resolver import ModelResolutionError
+from omnigent.runner.identity import RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR, token_bound_runner_id
 from omnigent.session_host import SessionRoutingTransport, get_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec import validate as validate_spec
@@ -619,16 +620,16 @@ def test_start_local_server_spawns_runner_as_sibling(
         "127.0.0.1",
     ]
     assert server_popen_calls[0].args[-2:] == ["--agent", str(tmp_path)]
-    # Server receives the tunnel token, not RUNNER_ID_ENV_VAR.
-    assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" in server_popen_calls[0].env
+    # Server receives only the runner id derived from the binding token, never the token.
+    server_env = server_popen_calls[0].env
+    assert "OMNIGENT_RUNNER_TUNNEL_TOKEN" not in server_env
+    assert server_env[RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR] == token_bound_runner_id(
+        runner_calls[0]["tunnel_token"]
+    )
 
     # Runner was spawned as a sibling via _start_cli_runner_process.
     assert len(runner_calls) == 1
     assert runner_calls[0]["server_url"] == "http://127.0.0.1:8765"
-    assert (
-        runner_calls[0]["tunnel_token"]
-        == server_popen_calls[0].env["OMNIGENT_RUNNER_TUNNEL_TOKEN"]
-    )
     assert runner_calls[0]["isolate_session"] is True
 
     # LocalServer exposes both runner_id and runner_proc.

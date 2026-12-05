@@ -11,7 +11,7 @@ This test exercises both fixes in the tunnel loopback bypass:
 1. ``_start_cli_runner_process`` derives ``runner_id`` from
    ``token_bound_runner_id(binding_token)`` so the path and
    header agree.
-2. The server's tunnel route skips the ``allowed_tunnel_tokens``
+2. The server's tunnel route skips the ``allowed_tunnel_runner_ids``
    allow-list for loopback clients so an external runner's token
    (not in the server's own allow-list) is accepted.
 

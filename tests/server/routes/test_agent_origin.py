@@ -93,16 +93,20 @@ _TOKEN_REFUSED = "an authorized runner token"
 _BOUND = "the source session's bound runner"
 CASES = [
     Case("bound-token"),
-    Case("allow-listed-token", bound="stable", allowed=frozenset({_TOKEN})),
+    Case("allow-listed-token", bound="stable", allowed=frozenset({token_bound_runner_id(_TOKEN)})),
     Case("loopback-without-token", bound="stable", token=None, loopback=True),
     Case(
         "loopback-without-token-despite-allow-list",
         bound="stable",
         token=None,
-        allowed=frozenset({_TOKEN}),
+        allowed=frozenset({token_bound_runner_id(_TOKEN)}),
         loopback=True,
     ),
-    Case("loopback-token-off-allow-list", allowed=frozenset({_OTHER_TOKEN}), loopback=True),
+    Case(
+        "loopback-token-off-allow-list",
+        allowed=frozenset({token_bound_runner_id(_OTHER_TOKEN)}),
+        loopback=True,
+    ),
     Case("auth-off", auth=False, grant=None, optional=None),
     _refused("unowned-source", _OWNED, grant=None),
     _refused("read-only-source", _OWNED, grant=LEVEL_READ),
@@ -111,19 +115,29 @@ CASES = [
     _refused("source-on-another-runner", _BOUND, bound="other"),
     _refused("token-for-another-runner", _BOUND, token=_OTHER_TOKEN),
     _refused("unbound-source", _BOUND, bound=None),
-    _refused("unbound-source-allow-listed-token", _BOUND, bound=None, allowed=frozenset({_TOKEN})),
+    _refused(
+        "unbound-source-allow-listed-token",
+        _BOUND,
+        bound=None,
+        allowed=frozenset({token_bound_runner_id(_TOKEN)}),
+    ),
     _refused("token-runner-source-without-token", _BOUND, token=None, loopback=True),
     _refused("source-without-token", _TOKEN_REFUSED, token=None),
     _refused("empty-token", _TOKEN_REFUSED, token=""),
     # Ownership is checked before the token, so when both fail, the refusal names ownership.
     _refused("unowned-source-and-empty-token", _OWNED, grant=None, token=""),
-    _refused("token-off-allow-list", _TOKEN_REFUSED, bound="stable", allowed=frozenset({"x"})),
+    _refused(
+        "token-off-allow-list",
+        _TOKEN_REFUSED,
+        bound="stable",
+        allowed=frozenset({token_bound_runner_id("x")}),
+    ),
     _refused(
         "allow-list-without-token",
         _TOKEN_REFUSED,
         bound="stable",
         token=None,
-        allowed=frozenset({_TOKEN}),
+        allowed=frozenset({token_bound_runner_id(_TOKEN)}),
     ),
     Case(
         "auth-off-source-on-another-runner",
@@ -158,14 +172,18 @@ CASES = [
     Case(
         "token-only-loopback-off-allow-list",
         source=None,
-        allowed=frozenset({_OTHER_TOKEN}),
+        allowed=frozenset({token_bound_runner_id(_OTHER_TOKEN)}),
         loopback=True,
         optional=None,
         required="a source session",
     ),
     _unverified_token("token-only-without-owned-sessions", bound="other"),
-    _unverified_token("token-only-allow-listed", allowed=frozenset({_TOKEN})),
-    _unverified_token("token-only-off-allow-list", allowed=frozenset({_OTHER_TOKEN})),
+    _unverified_token(
+        "token-only-allow-listed", allowed=frozenset({token_bound_runner_id(_TOKEN)})
+    ),
+    _unverified_token(
+        "token-only-off-allow-list", allowed=frozenset({token_bound_runner_id(_OTHER_TOKEN)})
+    ),
     _unverified_token("token-only-empty-token", token=""),
     Case(
         "no-runner-headers",
@@ -190,7 +208,7 @@ def _connection(
         "type": "websocket" if websocket else "http",
         "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()],
         "client": ("127.0.0.1" if loopback else "192.0.2.10", 12345),
-        "app": SimpleNamespace(state=SimpleNamespace(runner_tunnel_tokens=allowed)),
+        "app": SimpleNamespace(state=SimpleNamespace(runner_tunnel_runner_ids=allowed)),
     }
     return HTTPConnection(scope) if websocket else Request(scope)
 

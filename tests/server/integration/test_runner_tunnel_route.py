@@ -139,14 +139,14 @@ async def _connect_route(
 
 def _tunnel_route_app(
     *,
-    allowed_tunnel_tokens: frozenset[str] | None = None,
+    allowed_tunnel_runner_ids: frozenset[str] | None = None,
     auth_provider: AuthProvider | None = None,
     resolve_managed_runner_owner: Callable[[str], str | None] | None = None,
     admit_managed_runner: Callable[[str], bool] | None = None,
 ) -> TunnelRouteApp:
     """Create a minimal app containing only the runner tunnel route.
 
-    :param allowed_tunnel_tokens: Optional token allow-list passed to
+    :param allowed_tunnel_runner_ids: Optional token allow-list passed to
         the route, e.g. ``frozenset({"current-token"})``.
     :param auth_provider: Optional auth provider wired into the route.
         ``None`` keeps the no-auth single-user posture; a provider
@@ -162,7 +162,7 @@ def _tunnel_route_app(
     app.include_router(
         create_runner_tunnel_router(
             registry,
-            allowed_tunnel_tokens=allowed_tunnel_tokens,
+            allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
             auth_provider=auth_provider,
             resolve_managed_runner_owner=resolve_managed_runner_owner,
             admit_managed_runner=admit_managed_runner,
@@ -974,7 +974,7 @@ async def test_ws_tunnel_allowlist_requires_token_for_remote_client() -> None:
     :returns: None.
     """
     route_app = _tunnel_route_app(
-        allowed_tunnel_tokens=frozenset({"current-token"}),
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id("current-token")}),
     )
     communicator = ApplicationCommunicator(
         route_app.app,
@@ -1004,7 +1004,7 @@ async def test_ws_tunnel_allowlist_rejects_stale_remote_token() -> None:
     :returns: None.
     """
     route_app = _tunnel_route_app(
-        allowed_tunnel_tokens=frozenset({"current-token"}),
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id("current-token")}),
     )
     stale_token = "stale-token"
     stale_runner_id = token_bound_runner_id(stale_token)
@@ -1046,7 +1046,9 @@ async def test_ws_tunnel_allowlist_accepts_current_server_token() -> None:
     """
     token = "current-token"
     runner_id = "runner_local_stable"
-    route_app = _tunnel_route_app(allowed_tunnel_tokens=frozenset({token}))
+    route_app = _tunnel_route_app(
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id(token)})
+    )
     communicator = await _connect_route(
         route_app.app,
         f"/v1/runners/{runner_id}/tunnel",
@@ -1083,7 +1085,7 @@ async def test_ws_tunnel_loopback_bypasses_allowlist() -> None:
     external_token = "external-runner-token"
     external_runner_id = token_bound_runner_id(external_token)
     route_app = _tunnel_route_app(
-        allowed_tunnel_tokens=frozenset({"server-own-token"}),
+        allowed_tunnel_runner_ids=frozenset({token_bound_runner_id("server-own-token")}),
     )
     communicator = await _connect_route(
         route_app.app,

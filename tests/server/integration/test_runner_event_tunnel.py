@@ -125,7 +125,7 @@ async def test_lost_ack_replays_without_duplicate_item(
             file_store=SqlAlchemyFileStore(db_uri),
             artifact_store=artifact_store,
             agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-            runner_tunnel_tokens=frozenset({"remote-runner-token"}),
+            runner_tunnel_runner_ids=frozenset({token_bound_runner_id("remote-runner-token")}),
         )
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
         store.set_conversation_project(session_id, "a" * 32)

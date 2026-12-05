@@ -200,7 +200,7 @@ def auth_app(
         comment_store=SqlAlchemyCommentStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=True),
-        runner_tunnel_tokens=getattr(request, "param", None),
+        runner_tunnel_runner_ids=getattr(request, "param", None),
     )
 
 
@@ -349,7 +349,15 @@ async def test_post_event_uses_runner_supplied_created_by(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "auth_app",
-    [None, frozenset({_RUNNER_BINDING_TOKEN, "different-runner-token"})],
+    [
+        None,
+        frozenset(
+            {
+                token_bound_runner_id(_RUNNER_BINDING_TOKEN),
+                token_bound_runner_id("different-runner-token"),
+            }
+        ),
+    ],
     indirect=True,
     ids=["no-global-token", "global-token"],
 )

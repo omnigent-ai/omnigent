@@ -15,7 +15,11 @@ import httpx
 
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.runner.handoff import RunnerHandoff, open_handoff_pipe
-from omnigent.runner.identity import RUNNER_HANDOFF_FD_ENV_VAR, token_bound_runner_id
+from omnigent.runner.identity import (
+    RUNNER_HANDOFF_FD_ENV_VAR,
+    RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+    token_bound_runner_id,
+)
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests._helpers.compat import (
     compat_runner_cwd,
@@ -194,7 +198,10 @@ class ServerRunner:
                 *self._server_args,
             ],
             self.server_home,
-            {"OMNIGENT_RUNNER_TUNNEL_TOKEN": self._token, **self._server_env},
+            {
+                RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR: token_bound_runner_id(self._token),
+                **self._server_env,
+            },
             cwd=self._server_cwd,
         )
         if wait_ready:

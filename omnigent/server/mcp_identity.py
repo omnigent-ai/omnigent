@@ -21,10 +21,10 @@ def runner_authorized(request: Request, conversation: Conversation) -> bool:
     if credential is CredentialCheck.PROVEN:
         return True
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
+    allowed = getattr(request.app.state, "runner_tunnel_runner_ids", None)
     return bool(token) and (
         token_bound_runner_id(token) == conversation.runner_id
-        or (allowed is not None and token in allowed)
+        or (allowed is not None and token_bound_runner_id(token) in allowed)
     )
 
 

@@ -881,7 +881,7 @@ def register_core_routes(
     agent_cache: AgentCache | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
     comment_store: CommentStore | None = None,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     host_registry: HostRegistry | None = None,
     project_store: ProjectStore | None = None,
@@ -2387,7 +2387,7 @@ def register_core_routes(
                     user_id=user_id,
                     permission_store=permission_store,
                     liveness_lookup=liveness_lookup,
-                    runner_tunnel_tokens=runner_tunnel_tokens,
+                    runner_tunnel_runner_ids=runner_tunnel_runner_ids,
                     file_store=file_store,
                     artifact_store=artifact_store,
                     background_title_coordinator=background_title_coordinator,
@@ -2805,7 +2805,7 @@ def register_core_routes(
             agent_call=ORCHESTRATION_SOURCE_HEADER in request.headers,
             tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
             inherited_runner_id=inherited_runner_id,
-            allowed_tunnel_tokens=runner_tunnel_tokens,
+            allowed_tunnel_runner_ids=runner_tunnel_runner_ids,
             multi_user=permission_store is not None,
             parent_credential=(
                 await asyncio.to_thread(
@@ -4895,7 +4895,7 @@ def register_core_routes(
                     bound_runner_id=(
                         _conv_for_reserved.runner_id if _conv_for_reserved is not None else None
                     ),
-                    allowed_tunnel_tokens=runner_tunnel_tokens,
+                    allowed_tunnel_runner_ids=runner_tunnel_runner_ids,
                     multi_user=permission_store is not None,
                     credential=_label_credential,
                 )
@@ -4913,7 +4913,7 @@ def register_core_routes(
                         if _conv_for_runner_owned is not None
                         else None
                     ),
-                    allowed_tunnel_tokens=runner_tunnel_tokens,
+                    allowed_tunnel_runner_ids=runner_tunnel_runner_ids,
                     multi_user=permission_store is not None,
                     credential=_label_credential,
                 )

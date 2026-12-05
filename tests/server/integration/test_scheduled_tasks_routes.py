@@ -416,8 +416,8 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
     elif mode in {"loopback", "missing-token", "loopback-missing-bound-token"}:
         headers.pop(RUNNER_TUNNEL_TOKEN_HEADER)
     if mode in {"allow-listed", "invalid-allow-listed-token"}:
-        auth_app.state.runner_tunnel_tokens = frozenset(
-            {token if mode == "allow-listed" else "another-token"}
+        auth_app.state.runner_tunnel_runner_ids = frozenset(
+            {token_bound_runner_id(token if mode == "allow-listed" else "another-token")}
         )
     peer = "127.0.0.1" if mode.startswith("loopback") else "192.0.2.10"
     transport = httpx.ASGITransport(app=auth_app, client=(peer, 12345))

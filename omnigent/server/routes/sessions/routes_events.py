@@ -1133,7 +1133,7 @@ def register_events_routes(
     runner_exit_reports: RunnerExitReports | None = None,
     host_registry: HostRegistry | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
     register_runner_ingest: Callable[[Callable[..., Awaitable[EventAckFrame]]], None]
     | None = None,
     register_startup_dispatch: Callable[[StartupDispatch], None] | None = None,
@@ -1190,16 +1190,6 @@ def register_events_routes(
     async def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
-        if isinstance(request, _RunnerEventContext):
-            return await _has_bound_runner_authority(request, conv)
-        token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-        if (
-            token
-            and runner_tunnel_tokens is not None
-            and token in runner_tunnel_tokens
-            and await _session_credential(request, conv) is not CredentialCheck.REFUSED
-        ):
-            return True
         return await _has_bound_runner_authority(request, conv)
 
     async def _authorized_conversation(

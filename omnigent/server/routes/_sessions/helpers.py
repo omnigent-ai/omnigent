@@ -12192,7 +12192,7 @@ def _require_cost_control_label_authority(
     reserved_keys: Sequence[str],
     tunnel_token: str | None,
     bound_runner_id: str | None,
-    allowed_tunnel_tokens: frozenset[str] | None,
+    allowed_tunnel_runner_ids: frozenset[str] | None,
     multi_user: bool,
     credential: CredentialCheck | None = None,
 ) -> None:
@@ -12213,7 +12213,7 @@ def _require_cost_control_label_authority(
         request header, or ``None`` when absent.
     :param bound_runner_id: The session's current ``runner_id``, or
         ``None`` when no runner is bound.
-    :param allowed_tunnel_tokens: The server's tunnel-token allow-list,
+    :param allowed_tunnel_runner_ids: The server's tunnel-token allow-list,
         or ``None`` when not configured.
     :param multi_user: ``True`` when the server enforces per-user
         permissions (a permission store is configured).
@@ -12228,7 +12228,7 @@ def _require_cost_control_label_authority(
         or _runner_tunnel_proves_bound_runner(
             tunnel_token=tunnel_token,
             bound_runner_id=bound_runner_id,
-            allowed_tunnel_tokens=allowed_tunnel_tokens,
+            allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
         )
     ):
         return
@@ -12245,7 +12245,7 @@ def _runner_tunnel_proves_bound_runner(
     *,
     tunnel_token: str | None,
     bound_runner_id: str | None,
-    allowed_tunnel_tokens: frozenset[str] | None,
+    allowed_tunnel_runner_ids: frozenset[str] | None,
 ) -> bool:
     """
     Return whether a runner tunnel token proves the session's bound runner.
@@ -12255,13 +12255,16 @@ def _runner_tunnel_proves_bound_runner(
 
     :param tunnel_token: The ``X-Omnigent-Runner-Tunnel-Token`` header, or ``None``.
     :param bound_runner_id: The session's ``runner_id``, or ``None`` if unbound.
-    :param allowed_tunnel_tokens: The server's allow-list, or ``None``.
+    :param allowed_tunnel_runner_ids: The server's allow-list, or ``None``.
     :returns: ``True`` only when the token is present and proves the runner.
     """
     token = (tunnel_token or "").strip()
     if not token:
         return False
-    if allowed_tunnel_tokens is not None and token in allowed_tunnel_tokens:
+    if (
+        allowed_tunnel_runner_ids is not None
+        and token_bound_runner_id(token) in allowed_tunnel_runner_ids
+    ):
         return True
     return bound_runner_id is not None and token_bound_runner_id(token) == bound_runner_id
 
@@ -12272,7 +12275,7 @@ def _require_runner_owned_label_authority(
     agent_call: bool,
     tunnel_token: str | None,
     bound_runner_id: str | None,
-    allowed_tunnel_tokens: frozenset[str] | None,
+    allowed_tunnel_runner_ids: frozenset[str] | None,
     multi_user: bool,
     credential: CredentialCheck | None = None,
 ) -> None:
@@ -12292,7 +12295,7 @@ def _require_runner_owned_label_authority(
         header, i.e. it is an agent's named call.
     :param tunnel_token: Value of the ``X-Omnigent-Runner-Tunnel-Token`` header.
     :param bound_runner_id: The session's current ``runner_id``, or ``None``.
-    :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
+    :param allowed_tunnel_runner_ids: The server's tunnel-token allow-list, or ``None``.
     :param multi_user: ``True`` when the server enforces per-user permissions.
     :param credential: The request's session-credential check for this session. A
         proven credential proves the bound runner; a refused one is refused.
@@ -12311,7 +12314,7 @@ def _require_runner_owned_label_authority(
         or _runner_tunnel_proves_bound_runner(
             tunnel_token=tunnel_token,
             bound_runner_id=bound_runner_id,
-            allowed_tunnel_tokens=allowed_tunnel_tokens,
+            allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
         )
     ):
         return
@@ -12332,7 +12335,7 @@ def _require_subagent_label_authority(
     agent_call: bool,
     tunnel_token: str | None,
     inherited_runner_id: str | None,
-    allowed_tunnel_tokens: frozenset[str] | None,
+    allowed_tunnel_runner_ids: frozenset[str] | None,
     multi_user: bool,
     parent_credential: CredentialCheck | None = None,
 ) -> None:
@@ -12350,7 +12353,7 @@ def _require_subagent_label_authority(
     :param tunnel_token: Value of the ``X-Omnigent-Runner-Tunnel-Token`` header.
     :param inherited_runner_id: The runner the new session is bound to through its
         parent, e.g. ``"runner_abc123"``, or ``None``.
-    :param allowed_tunnel_tokens: The server's tunnel-token allow-list, or ``None``.
+    :param allowed_tunnel_runner_ids: The server's tunnel-token allow-list, or ``None``.
     :param multi_user: ``True`` when the server enforces per-user permissions.
     :param parent_credential: The request's credential check for the dispatching parent
         session; a refused one is refused. It never stands in for the token here.
@@ -12367,7 +12370,7 @@ def _require_subagent_label_authority(
             and not _runner_tunnel_proves_bound_runner(
                 tunnel_token=tunnel_token,
                 bound_runner_id=inherited_runner_id,
-                allowed_tunnel_tokens=allowed_tunnel_tokens,
+                allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
             )
         )
     ):

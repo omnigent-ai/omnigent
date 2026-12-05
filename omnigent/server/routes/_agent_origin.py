@@ -215,16 +215,16 @@ def _token_runner(connection: HTTPConnection) -> str | None:
     if isinstance(authenticated_runner, str):
         return authenticated_runner
     is_loopback = connection.client is not None and bind_host_is_loopback(connection.client.host)
-    allowed_tokens = connection.app.state.runner_tunnel_tokens
+    allowed_runner_ids = connection.app.state.runner_tunnel_runner_ids
     try:
         expected_runner_id = _expected_runner_id_from_headers(
-            connection.headers, allowed_tunnel_tokens=allowed_tokens
+            connection.headers, allowed_tunnel_runner_ids=allowed_runner_ids
         )
     except ValueError:
         if not is_loopback:
             raise
         expected_runner_id = _expected_runner_id_from_headers(connection.headers)
-    if expected_runner_id is None and allowed_tokens is None and not is_loopback:
+    if expected_runner_id is None and allowed_runner_ids is None and not is_loopback:
         raise ValueError("runner tunnel token is required")
     return expected_runner_id
 

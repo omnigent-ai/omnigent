@@ -103,12 +103,14 @@ def policy():
     app = SimpleNamespace(
         state=SimpleNamespace(
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
-            runner_tunnel_tokens=None,
+            runner_tunnel_runner_ids=None,
         )
     )
 
     def connection(actor):
-        app.state.runner_tunnel_tokens = {"mixed"} if actor == "allowed" else None
+        app.state.runner_tunnel_runner_ids = (
+            {token_bound_runner_id("mixed")} if actor == "allowed" else None
+        )
         headers = {}
         if actor != "person":
             runner = {

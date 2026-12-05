@@ -4032,7 +4032,10 @@ def _start_local_server(
     # so we close our parent-side handle immediately after spawn —
     # explicit close beats GC ordering for fd lifetime management.
     from omnigent.cli import _start_cli_runner_process
-    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR,
+        token_bound_runner_id,
+    )
 
     # Generate a binding token and derive the runner_id from it.
     # Both the server and runner receive the token so the server's
@@ -4040,9 +4043,9 @@ def _start_local_server(
     binding_token = secrets.token_urlsafe(32)
     runner_id = token_bound_runner_id(binding_token)
 
-    # Build the server's child environment. The tunnel token lets the
-    # server restrict its runner-tunnel allowlist to the sibling runner
-    # we spawn below (read by server() via OMNIGENT_RUNNER_TUNNEL_TOKEN).
+    # Build the server's child environment. The server's allow-list names only
+    # the token-derived id of the sibling runner spawned below, so the binding
+    # token itself never enters the server's environment.
     #
     # Accounts opt-in: when the parent shell selects accounts mode
     # (OMNIGENT_AUTH_PROVIDER=accounts), inject the per-spawn
@@ -4055,7 +4058,7 @@ def _start_local_server(
     # an agent spec and no --server flag goes through here.)
     child_env = {
         **os.environ,
-        "OMNIGENT_RUNNER_TUNNEL_TOKEN": binding_token,
+        RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR: runner_id,
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         # Single-user loopback runtime — see ensure_local_omnigent_server for why
         # this lets the host tunnel re-own this machine's host_id across an

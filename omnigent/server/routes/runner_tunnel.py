@@ -194,7 +194,7 @@ def _resolve_tunnel_owner(
 def _expected_runner_id_from_headers(
     headers: Mapping[str, str],
     *,
-    allowed_tunnel_tokens: frozenset[str] | None = None,
+    allowed_tunnel_runner_ids: frozenset[str] | None = None,
 ) -> str | None:
     """Return the runner id authorized by WebSocket tunnel headers.
 
@@ -204,7 +204,7 @@ def _expected_runner_id_from_headers(
     may omit the token for legacy local development flows.
 
     :param headers: WebSocket handshake headers.
-    :param allowed_tunnel_tokens: Optional set of accepted binding
+    :param allowed_tunnel_runner_ids: Optional set of accepted binding
         tokens, e.g. ``frozenset({"uA6Zz..."})``.
     :returns: Expected token-bound runner id, or ``None`` when the
         token directly authorizes the path runner id.
@@ -213,14 +213,14 @@ def _expected_runner_id_from_headers(
     """
     token = headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
     if token is None:
-        if allowed_tunnel_tokens is not None:
+        if allowed_tunnel_runner_ids is not None:
             raise ValueError("runner tunnel token is required")
         return None
     stripped = token.strip()
     if not stripped:
         raise ValueError("runner tunnel token must not be empty")
-    if allowed_tunnel_tokens is not None:
-        if stripped not in allowed_tunnel_tokens:
+    if allowed_tunnel_runner_ids is not None:
+        if token_bound_runner_id(stripped) not in allowed_tunnel_runner_ids:
             raise ValueError("runner tunnel token is not authorized")
         return None
     return token_bound_runner_id(stripped)
@@ -229,7 +229,7 @@ def _expected_runner_id_from_headers(
 def create_runner_tunnel_router(
     registry: TunnelRegistry,
     *,
-    allowed_tunnel_tokens: frozenset[str] | None = None,
+    allowed_tunnel_runner_ids: frozenset[str] | None = None,
     on_runner_disconnect: Callable[[str, RunnerSession], Awaitable[None]] | None = None,
     on_runner_connect: Callable[[str, RunnerSession], Awaitable[None]] | None = None,
     auth_provider: AuthProvider | None = None,
@@ -246,7 +246,7 @@ def create_runner_tunnel_router(
     :param registry: The server's :class:`TunnelRegistry` instance.
         Shared with the :class:`WSTunnelTransport` that routes
         requests through registered runners.
-    :param allowed_tunnel_tokens: Optional set of accepted binding
+    :param allowed_tunnel_runner_ids: Optional set of accepted binding
         tokens, e.g. ``frozenset({"uA6Zz..."})``. ``None`` keeps
         shared remote-server behavior by accepting any token-bound
         runner id.
@@ -448,7 +448,7 @@ def create_runner_tunnel_router(
         try:
             expected_runner_id = _expected_runner_id_from_headers(
                 ws.headers,
-                allowed_tunnel_tokens=allowed_tunnel_tokens,
+                allowed_tunnel_runner_ids=allowed_tunnel_runner_ids,
             )
         except ValueError as exc:
             if not is_loopback:
@@ -464,9 +464,9 @@ def create_runner_tunnel_router(
             # kicks in instead of rejecting.
             expected_runner_id = _expected_runner_id_from_headers(
                 ws.headers,
-                allowed_tunnel_tokens=None,
+                allowed_tunnel_runner_ids=None,
             )
-        if expected_runner_id is None and allowed_tunnel_tokens is None and not is_loopback:
+        if expected_runner_id is None and allowed_tunnel_runner_ids is None and not is_loopback:
             await ws.accept()
             await ws.close(
                 code=RUNNER_ID_MISMATCH_CLOSE_CODE,
@@ -489,7 +489,7 @@ def create_runner_tunnel_router(
         # exposes before ``accept()``.
         #
         # The token-binding gate above only proves the peer knows *a*
-        # token; in no-allowlist mode (``allowed_tunnel_tokens is None``,
+        # token; in no-allowlist mode (``allowed_tunnel_runner_ids is None``,
         # the standard deployed posture — see ``cli.py``) any
         # attacker-chosen non-empty token derives a valid runner id and
         # clears that gate. It never establishes a user identity.

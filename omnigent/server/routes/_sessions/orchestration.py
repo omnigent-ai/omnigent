@@ -13599,7 +13599,7 @@ async def _create_session_from_existing_agent(
     ) = None,
     identity_source_session_id: str | None = None,
     conversation_id: str | None = None,
-    runner_tunnel_tokens: frozenset[str] | None = None,
+    runner_tunnel_runner_ids: frozenset[str] | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -14176,7 +14176,7 @@ async def _create_session_from_existing_agent(
         agent_call=ORCHESTRATION_SOURCE_HEADER in request.headers,
         tunnel_token=request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER),
         inherited_runner_id=inherited_runner_id,
-        allowed_tunnel_tokens=runner_tunnel_tokens,
+        allowed_tunnel_runner_ids=runner_tunnel_runner_ids,
         multi_user=permission_store is not None,
         parent_credential=(
             await asyncio.to_thread(

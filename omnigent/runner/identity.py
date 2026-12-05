@@ -71,6 +71,9 @@ RUNNER_INTERACTIVE_SHELLS_ENV_VAR = "OMNIGENT_RUNNER_INTERACTIVE_SHELLS"
 # runner, so env filters further down admit them to harness processes.
 RUNNER_SESSION_ENV_NAMES_ENV_VAR = "OMNIGENT_RUNNER_SESSION_ENV_NAMES"
 RUNNER_TUNNEL_TOKEN_HEADER = "X-Omnigent-Runner-Tunnel-Token"
+# Server-side allow-list: the token-derived runner id of the one local runner the
+# server accepts. Carries the derived id, never the binding token.
+RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_ALLOWED_RUNNER_ID"
 # Sentinel ``Origin`` header that the project's own non-browser WebSocket
 # clients (runner -> server tunnel, host/daemon -> server tunnel,
 # terminal-attach) set on their handshakes so the server's CSWSH origin

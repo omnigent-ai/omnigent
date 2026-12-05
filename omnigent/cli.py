@@ -5158,15 +5158,17 @@ def server(
 
     telemetry.init("omni-server")
 
-    # Read a pre-shared tunnel token from the environment if the
-    # caller (e.g. _start_local_server) spawns the runner externally
-    # and needs the server to accept exactly that runner's tunnel.
+    from omnigent.runner.identity import RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR
+
+    # Read the token-derived runner id of the one local runner the caller spawns,
+    # so the server accepts exactly that runner's tunnel. The id is not the
+    # binding token, so no secret sits in this process's environment.
     # When unset the server accepts any token-bound runner
-    # (runner_tunnel_tokens=None) — the standard posture for deployed
+    # (runner_tunnel_runner_ids=None) — the standard posture for deployed
     # servers where runners authenticate via Databricks OAuth.
-    _tunnel_token = os.environ.get("OMNIGENT_RUNNER_TUNNEL_TOKEN")
-    _runner_tunnel_tokens: frozenset[str] | None = (
-        frozenset({_tunnel_token}) if _tunnel_token else None
+    _allowed_runner_id = os.environ.get(RUNNER_TUNNEL_ALLOWED_RUNNER_ID_ENV_VAR)
+    _runner_tunnel_runner_ids: frozenset[str] | None = (
+        frozenset({_allowed_runner_id}) if _allowed_runner_id else None
     )
 
     # Refresh built-ins first so explicit --agent bundles take precedence.
@@ -5311,7 +5313,7 @@ def server(
         agent_cache=agent_cache,
         default_agents_seeded=bool(agent_dirs),
         suppressed_agent_names=suppressed_agent_names,
-        runner_tunnel_tokens=_runner_tunnel_tokens,
+        runner_tunnel_runner_ids=_runner_tunnel_runner_ids,
         permission_store=permission_store,
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
