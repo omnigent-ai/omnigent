@@ -114,6 +114,9 @@ def test_a_runner_request_outside_any_sessions_work_is_reported_once(
         with acting_for_session("own"):
             send("/v1/sessions/own/policies/evaluate")
         send("/v1/runners/runner-1/status")
+        # Ids in a path fold into one shape.
+        send("/v1/sessions/own/items/msg_101")
+        send("/v1/sessions/own/items/msg_202")
 
     reported = [
         record
@@ -122,11 +125,20 @@ def test_a_runner_request_outside_any_sessions_work_is_reported_once(
     ]
     assert [(record.getMessage(), record.attributes) for record in reported] == [
         (
-            "Runner request to POST /v1/sessions/{id}/events sent outside any session's work "
+            f"Runner request to POST {route} sent outside any session's work "
             "carries no session credential",
-            {"route": "/v1/sessions/{id}/events"},
+            {"route": route},
         )
+        for route in ("/v1/sessions/{id}/events", "/v1/sessions/{id}/items/{id}")
     ]
+
+    # The set is capped, so a runner's traffic can't grow it without bound.
+    monkeypatch.setattr(session_credentials, "_UNSCOPED_ROUTES_MAX", 2)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=session_credentials.__name__):
+        send("/v1/sessions/own/hooks/route-turn")
+    assert not caplog.records
+    assert len(session_credentials._unscoped_routes) == 2
 
 
 async def test_a_native_launch_and_the_work_it_leaves_running_act_for_its_session(

@@ -34,8 +34,11 @@ _acting_session: ContextVar[str | None] = ContextVar("omnigent_acting_session", 
 _watchers: dict[str, dict[str, Callable[[str], object]]] = {}
 
 _logger = logging.getLogger(__name__)
-# Route shapes a runner reached with no session acting, so each is reported once.
+# Route shapes a runner reached with no session acting, so each is reported once. Ids in
+# a path are folded into ``{id}`` and the set is capped, so it can't grow with traffic.
 _unscoped_routes: set[str] = set()
+_UNSCOPED_ROUTES_MAX = 64
+_ID_SEGMENT = re.compile(r"/[^/]*\d[^/]*")
 _SESSION_ROUTE = re.compile(r"^/v1/sessions/(?P<session>[^/]+)(?P<rest>/.*)?$")
 _MCP_ROUTE = re.compile(r"^/v1/mcp/[^/]+$")
 
@@ -153,12 +156,13 @@ def _report_unscoped_request(request: httpx.Request) -> None:
     path = request.url.path
     session = _SESSION_ROUTE.match(path)
     if session is not None:
-        shape, session_id = "/v1/sessions/{id}" + (session["rest"] or ""), session["session"]
+        rest = _ID_SEGMENT.sub("/{id}", session["rest"] or "")
+        shape, session_id = "/v1/sessions/{id}" + rest, session["session"]
     elif _MCP_ROUTE.match(path):
         shape, session_id = path, request.headers.get("X-Omnigent-Session-Id")
     else:
         return
-    if shape in _unscoped_routes:
+    if shape in _unscoped_routes or len(_unscoped_routes) >= _UNSCOPED_ROUTES_MAX:
         return
     _unscoped_routes.add(shape)
     _logger.warning(
