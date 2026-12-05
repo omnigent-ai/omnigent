@@ -30,6 +30,7 @@ import {
   useAppPaneTitles,
   openTabAsPane,
   resetAppPanes,
+  setAppPaneHidden,
   setAppPaneHost,
   usePendingAppPaneDrop,
 } from "../appPanes";
@@ -155,7 +156,9 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
   };
 });
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
-  BrowserPane: () => <div data-testid="browser-pane-stub" />,
+  BrowserPane: ({ active }: { active?: boolean }) => (
+    <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
@@ -2433,6 +2436,26 @@ describe("dragging a tab onto the session's panes", () => {
       setAppPaneHost(conversationId, tabId, host);
     });
   }
+
+  it("detaches a browser tab's page while its pane is hidden, as behind a maximized pane", async () => {
+    const conversationId = "s-browser-pane-hidden";
+    renderPanels([{ conversationId, appPaneAgentKey: PANE_AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "web", url: "https://example.com" } }, { opener: "user" });
+    });
+    const tabId = store.snapshot().selectedTabId!;
+    showAsPane(conversationId, tabId);
+    const page = await screen.findByTestId("browser-pane-stub");
+    // On screen beside the chat, though the sidebar shows another tab.
+    expect(page).toHaveAttribute("data-active", "true");
+
+    act(() => setAppPaneHidden(conversationId, tabId, true));
+    expect(page).toHaveAttribute("data-active", "false");
+
+    act(() => setAppPaneHidden(conversationId, tabId, false));
+    expect(page).toHaveAttribute("data-active", "true");
+  });
 
   it("reorders the strip by a drag while another tab shows as a pane", async () => {
     const conversationId = "s-drag-reorder-with-pane";
