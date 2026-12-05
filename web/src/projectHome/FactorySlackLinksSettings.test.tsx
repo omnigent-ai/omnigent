@@ -24,6 +24,7 @@ interface Recorded {
 
 interface Link {
   manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -525,10 +526,19 @@ describe("Slack manager states", () => {
     ["needs_repair", "Needs repair"],
     ["lead_not_started", "Lead not started"],
   ] as const)("shows %s and offers repair only for drift", async (state, label) => {
-    const current = { ...slackLink("link_state", "C0STATE", "demo"), manager_state: state };
+    // Deferred setup reasons must survive the API-to-settings journey.
+    const reason = ["needs_repair", "lead_not_started"].includes(state)
+      ? "The project Lead has not started yet"
+      : undefined;
+    const current = {
+      ...slackLink("link_state", "C0STATE", "demo"),
+      manager_state: state,
+      manager_reason: reason,
+    };
     const requests = serve({ initial: [current] });
     renderSettings();
     expect(await screen.findByText(label)).toBeInTheDocument();
+    if (reason) expect(screen.getByText(reason)).toBeInTheDocument();
     if (state === "paused") {
       expect(screen.getByText(/Resume from Automations/)).toBeInTheDocument();
     }

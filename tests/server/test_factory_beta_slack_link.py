@@ -19,7 +19,6 @@ from fastapi import FastAPI
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlHost, current_workspace_id
-from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background
@@ -602,15 +601,15 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     "drift",
     [
         "paused",
+        "worktree",
         "scope",
         "deleted",
         "completed",
         "new-mode",
         "missing-session",
+        "moved-continuation",
         "offline-host",
         "failed-update",
-        "edit-before-pause",
-        "edit-before-restore",
         "lost-binding",
     ],
 )
@@ -645,7 +644,7 @@ async def test_manager_drift_is_visible_and_repairable(
             failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
         assert failed.status_code == 409, failed.text
         assert tasks.get(task_id) is not None
-        assert tasks.get(task_id).state == "paused"
+        assert tasks.get(task_id).state == "active"
         assert len(tasks.list_runs(task_id)[0]) == 1
         return
     if drift == "deleted":
@@ -659,12 +658,36 @@ async def test_manager_drift_is_visible_and_repairable(
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
     elif drift == "new-mode":
         tasks.update(task_id, session_mode="new")
+    elif drift == "moved-continuation":
+        before_move = tasks.get(task_id)
+        app.state.factory.conversation_store.set_host_id(
+            before_move.session_id, uuid.uuid4().hex, workspace="/moved/workspace"
+        )
+    elif drift == "worktree":
+        from omnigent.server.routes._host_worktree import (
+            WORKTREE_ROOT_LABEL_KEY,
+            worktree_root_fingerprint,
+        )
+        from omnigent.stores.conversation_store import SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY
+
+        original = tasks.get(task_id)
+        source_id, kept_host = original.session_id, original.host_id
+        conversations = app.state.factory.conversation_store
+        conversations.set_host_id(
+            source_id, kept_host, workspace="/repo-worktrees/kept", git_branch="kept"
+        )
+        conversations.set_labels(
+            source_id,
+            {
+                WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint("/repo-worktrees/kept"),
+                SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY: worktree_root_fingerprint("/repo"),
+            },
+        )
+        tasks.update(task_id, state="paused", workspace="/repo", base_branch="HEAD")
     elif drift in (
         "missing-session",
         "offline-host",
         "failed-update",
-        "edit-before-pause",
-        "edit-before-restore",
     ):
         tasks.update(task_id, session_id=uuid.uuid4().hex)
         if drift == "offline-host":
@@ -685,6 +708,9 @@ async def test_manager_drift_is_visible_and_repairable(
         kept_host = uuid.uuid4().hex
         _register_host(app, kept_host, ALICE)
         app.state.host_registry.online.add(kept_host)
+        app.state.factory.conversation_store.set_host_id(
+            source_id, kept_host, workspace="/kept/home"
+        )
         tasks.update(
             task_id,
             state="paused",
@@ -692,7 +718,7 @@ async def test_manager_drift_is_visible_and_repairable(
             host_id=kept_host,
             workspace="/kept/home",
         )
-    if drift == "paused":
+    if drift in ("paused", "worktree"):
         original_agent_id = tasks.get(task_id).agent_id
         original_agent = app.state.agent_store.get(original_agent_id)
         app.state.agent_store.create(
@@ -702,29 +728,14 @@ async def test_manager_drift_is_visible_and_repairable(
             app.state.picker_curation, default_agent_name="changed-default"
         )
     visible = (await client.get(_links(project))).json()["data"][0]
-    assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
-    if drift == "edit-before-pause":
-        update = tasks.update
-
-        def edit_before_pause(key: str, **fields: Any) -> Any:
-            if fields.get("state") == "paused":
-                update(key, prompt="The owner's changed instructions")
-            return update(key, **fields)
-
-        with monkeypatch.context() as fault:
-            fault.setattr(tasks, "update", edit_before_pause)
-            failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
-        assert failed.status_code == 409, failed.text
-        assert tasks.get(task_id).state == "active"
-        assert tasks.get(task_id).prompt == "The owner's changed instructions"
-        return
-    if drift in ("failed-update", "edit-before-restore"):
+    assert visible["manager_state"] == (
+        "paused" if drift in ("paused", "worktree") else "needs_repair"
+    )
+    if drift == "failed-update":
         update = tasks.update
 
         def refuse_configuration(task_id: str, **kwargs: Any) -> Any:
             if "prompt" in kwargs:
-                if drift == "edit-before-restore":
-                    update(task_id, prompt="The owner's changed instructions")
                 raise OmnigentError("Configuration failed", code=ErrorCode.CONFLICT)
             return update(task_id, **kwargs)
 
@@ -732,27 +743,30 @@ async def test_manager_drift_is_visible_and_repairable(
             fault.setattr(tasks, "update", refuse_configuration)
             failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
         assert failed.status_code == 409, failed.text
-        if drift == "edit-before-restore":
-            assert "Configuration failed" in failed.text
-            assert tasks.get(task_id).state == "paused"
-            assert tasks.get(task_id).prompt == "The owner's changed instructions"
-            return
         assert tasks.get(task_id).state == "active"
         assert (await client.get(_links(project))).json()["data"][0][
             "manager_state"
         ] == "needs_repair"
     repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert repaired.status_code == 200, repaired.text
-    assert repaired.json()["manager_state"] == ("paused" if drift == "paused" else "active")
+    assert repaired.json()["manager_state"] == (
+        "paused" if drift in ("paused", "worktree") else "active"
+    )
     task = tasks.get(repaired.json()["manager_task_id"])
-    assert task.state == ("paused" if drift == "paused" else "active")
+    assert task.state == ("paused" if drift in ("paused", "worktree") else "active")
     assert task.session_mode == "continue"
-    if drift == "paused":
+    if drift in ("paused", "worktree"):
         assert task.session_id == source_id
         assert task.agent_id == original_agent_id
-        assert (task.host_id, task.workspace) == (kept_host, "/kept/home")
+        assert (task.host_id, task.workspace) == (
+            kept_host,
+            "/repo" if drift == "worktree" else "/kept/home",
+        )
     assert factory_target(task.prompt) == (project, binding["id"])
     assert CHANNEL in task.prompt
+    if drift == "moved-continuation":
+        assert task.session_id != before_move.session_id
+        assert task.host_id == before_move.host_id
     if drift == "completed":
         assert task.rrule == "FREQ=MINUTELY;INTERVAL=60"
     if drift == "offline-host":
@@ -1222,7 +1236,10 @@ async def test_link_retries_a_failed_initial_manager_creation(
         return create(task_id, *args, **kwargs)
 
     monkeypatch.setattr(tasks, "create", fail_once)
-    assert (await _link(client, project)).status_code == 409
+    first = await _link(client, project)
+    assert first.status_code == 200, first.text
+    assert first.json()["manager_state"] == "needs_repair"
+    assert first.json()["manager_reason"] == "Try linking again"
     retried = await _link(client, project)
     assert retried.status_code == 200, retried.text
     assert attempted == [retried.json()["manager_task_id"]] * 2
@@ -1272,50 +1289,71 @@ def _mount_automations(app: FastAPI) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("repair_fails", [False, True])
+@pytest.mark.parametrize("owner_action", ["pause", "reset", "edit"])
 async def test_owner_pause_wins_during_repair(
-    make: Any, monkeypatch: pytest.MonkeyPatch, repair_fails: bool
+    make: Any, monkeypatch: pytest.MonkeyPatch, owner_action: str
 ) -> None:
-    from omnigent.factory.beta.slack_manager import _usable_manager_session
+    """A real owner action during replacement must survive; same-value pauses escaped review."""
+    import asyncio
+
+    from omnigent.server.routes import _workspace_validation
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
-    task_id = binding["manager_task_id"]
-    original = tasks.get(task_id)
-    # The owner's pause lands between the repair's read and its guarded write.
-    tasks.update(task_id, prompt=original.prompt.replace(CHANNEL, "C0OTHER"))
-    import asyncio
-    import threading
+    original = tasks.get(binding["manager_task_id"])
+    app.state.factory.conversation_store.update_conversation(original.session_id, archived=True)
+    before_grants = {
+        grant.conversation_id for grant in app.state.permission_store.list_for_user(ALICE)
+    }
+    reached, release = asyncio.Event(), asyncio.Event()
+    original_stat = _workspace_validation._ask_host_stat
+    blocked = False
 
-    update = tasks.update
-    reached, release = threading.Event(), threading.Event()
-
-    def pause_before_repair_write(key: str, **fields: Any) -> Any:
-        if "prompt" in fields:
+    async def slow_host(**fields: Any) -> Any:
+        nonlocal blocked
+        if not blocked:
+            blocked = True
             reached.set()
-            assert release.wait(30), "Repair was not released"
-            if repair_fails:
-                raise OmnigentError("Repair failed", code=ErrorCode.CONFLICT)
-        return update(key, **fields)
+            await asyncio.wait_for(release.wait(), 30)
+        return await original_stat(**fields)
 
-    monkeypatch.setattr(tasks, "update", pause_before_repair_write)
+    # The external host filesystem reply holds preparation while the owner acts.
+    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", slow_host)
     repairing = asyncio.create_task(client.post(f"{_links(project)}/{binding['id']}/repair"))
+    winner = None
     try:
-        assert await asyncio.to_thread(reached.wait, 30)
-        pause = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"state": "paused"})
-        assert pause.status_code == 200, pause.text
+        await asyncio.wait_for(reached.wait(), 30)
+        changed = await client.patch(
+            f"/v1/scheduled-tasks/{original.id}",
+            json=(
+                {"state": "paused"}
+                if owner_action == "pause"
+                else {"session_id": None}
+                if owner_action == "reset"
+                else {"prompt": original.prompt + "\nThe owner changed these instructions."}
+            ),
+        )
+        assert changed.status_code == 200, changed.text
+        winner = tasks.get(original.id)
     finally:
         release.set()
         result = await repairing
-    assert result.status_code == 409, result.text
-    saved = tasks.get(task_id)
-    assert saved.state == "paused"
-    assert saved.session_id == original.session_id
-    # The current continuation remains private when there was one.
-    if original.session_id:
-        assert _usable_manager_session(app.state.factory, saved) == original.session_id
+    saved = tasks.get(original.id)
+    if owner_action == "pause":
+        assert result.status_code in (200, 409), result.text
+        assert saved.state == "paused"
+    else:
+        assert result.status_code == 409, result.text
+        assert "The automation changed while it was being repaired; try again" in result.text
+        assert saved == winner
+        after_grants = {
+            grant.conversation_id for grant in app.state.permission_store.list_for_user(ALICE)
+        }
+        assert after_grants - before_grants == (
+            {winner.session_id} if owner_action == "reset" else set()
+        )
 
 
 @pytest.mark.asyncio
@@ -1553,7 +1591,12 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
     else:
         monkeypatch.setattr(app.state.scheduled_task_store, "update", refuse_attachment)
     result = await _link(client, project)
-    assert result.status_code == 409, result.text
+    assert result.status_code == 200, result.text
+    assert result.json()["manager_state"] == "needs_repair"
+    assert result.json()["manager_reason"] == (
+        "Grant failed" if failure == "grant" else "Attachment failed"
+    )
+    assert len((await client.get(_links(project))).json()["data"]) == 1
     tasks = app.state.scheduled_task_store.list(owner_user_id=ALICE)
     assert len(tasks) == 1
     assert tasks[0].state == "paused" and tasks[0].session_id is None
@@ -1677,63 +1720,55 @@ async def test_manager_discovery_counts_only_eligible_hosts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome",
+    ("operation", "placement"),
     [
-        "not-started",
-        "offline",
-        "remote",
-        "sandbox",
-        "sandbox-repair",
-        "sandbox-pinned-repair",
-        "sandbox-pinned-reset",
-        "two-hosts",
-        "foreign",
-    ],
+        (op, place)
+        for op in ("link", "repair", "reset")
+        for place in ("local", "remote", "offline", "sandbox", "not-started")
+    ]
+    + [("link", "foreign")],
 )
 async def test_manager_placement_follows_the_lead(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, outcome: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, operation: str, placement: str
 ) -> None:
-    """Record-only sandbox setup looked active; refusals must preserve every resource."""
+    """Old clients need saved links; setup failures must preserve the saved resources."""
+    from omnigent.factory.beta.slack_manager import _usable_manager_session
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.server.routes import _host_launch
-    from tests.server.integration.test_scheduled_tasks_routes import _sandbox_deployment
-
-    app, client, project, _ = await make(
-        "factory", opted_in=True, people=True, lead_started=outcome != "not-started"
+    from tests.server.integration.test_scheduled_tasks_routes import (
+        _register_host,
+        _sandbox_deployment,
     )
-    source = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
-    host_id = next(iter(app.state.host_registry.online))
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
     conversations = app.state.factory.conversation_store
-    before_tasks = []
-    saved_binding = None
-    if outcome == "sandbox-repair":
-        conversations.update_conversation(source.active_session_id, archived=True)
+    lead = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
+    host_id = next(iter(app.state.host_registry.online))
+    tasks = app.state.scheduled_task_store
+    binding = None
+    if operation == "repair":
+        conversations.update_conversation(lead.active_session_id, archived=True)
         deferred = await _link(client, project)
         assert (
             deferred.status_code == 200 and deferred.json()["manager_state"] == "lead_not_started"
         )
-        saved_binding = deferred.json()
-        conversations.update_conversation(source.active_session_id, archived=False)
-    elif outcome in ("sandbox-pinned-repair", "sandbox-pinned-reset"):
+        binding = deferred.json()
+        conversations.update_conversation(lead.active_session_id, archived=False)
+    elif operation == "reset":
         linked = await _link(client, project)
         assert linked.status_code == 200, linked.text
-        saved_binding = linked.json()
-        _mount_automations(app)
-        before_tasks = app.state.scheduled_task_store.list(owner_user_id=ALICE)
-
-    if outcome == "two-hosts":
-        other_host = uuid.uuid4().hex
-        app.state.host_store.upsert_on_connect(other_host, "another-host", ALICE)
-        app.state.host_registry.online.add(other_host)
-    elif outcome == "foreign":
-        with get_or_create_engine(db_uri).begin() as conn:
-            conn.execute(sa.update(SqlHost).where(SqlHost.host_id == host_id).values(user_id=BOB))
-    elif outcome in ("offline", "remote"):
+        binding = linked.json()
+    if placement == "local":
+        other = uuid.uuid4().hex
+        app.state.host_store.upsert_on_connect(other, "another-host", ALICE)
+        app.state.host_registry.online.add(other)
+    elif placement in ("remote", "offline"):
         monkeypatch.setattr(_host_launch, "_host_sharded", True)
         app.state.host_registry.online.clear()
-        if outcome == "offline":
+        if placement == "offline":
             app.state.host_store.set_offline(host_id)
-    elif "sandbox" in outcome:
+    elif placement == "sandbox":
         sandbox_host = uuid.uuid4().hex
         app.state.host_store.register_managed_host(
             host_id=sandbox_host,
@@ -1744,88 +1779,76 @@ async def test_manager_placement_follows_the_lead(
             sandbox_id=uuid.uuid4().hex,
             token_expires_at=now_epoch() + 3600,
         )
-        # A real remote sandbox must not lead to an active record-only manager.
-        monkeypatch.setattr(_host_launch, "_host_sharded", True)
-        with get_or_create_engine(db_uri).begin() as conn:
-            conn.execute(
-                sa.update(SqlHost)
-                .where(SqlHost.host_id == sandbox_host)
-                .values(status=encode_host_status("online"), updated_at=now_epoch())
-            )
-        app.state.factory.conversation_store.set_host_id(source.active_session_id, sandbox_host)
+        conversations.set_host_id(lead.active_session_id, sandbox_host)
         app.state.sandbox_config = _sandbox_deployment()
+    elif placement == "not-started":
+        conversations.update_conversation(lead.active_session_id, archived=True)
+    else:
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(sa.update(SqlHost).where(SqlHost.host_id == host_id).values(user_id=BOB))
+    before_tasks = tasks.list(owner_user_id=ALICE)
     before_links = (await client.get(_links(project))).json()["data"]
     with _statements([get_or_create_engine(db_uri)]) as statements:
-        if outcome in ("sandbox-repair", "sandbox-pinned-repair"):
-            response = await client.post(f"{_links(project)}/{saved_binding['id']}/repair")
-        elif outcome == "sandbox-pinned-reset":
+        if operation == "link":
+            # This is the old request shape, with no slice key or retry transport.
+            response = await client.post(_links(project), json={"channel_id": CHANNEL})
+        elif operation == "repair":
+            response = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        else:
             response = await client.patch(
-                f"/v1/scheduled-tasks/{saved_binding['manager_task_id']}",
-                json={"session_id": None},
+                f"/v1/scheduled-tasks/{binding['manager_task_id']}", json={"session_id": None}
             )
-        else:
-            response = await _link(client, project)
-    if outcome == "not-started":
-        assert response.status_code == 200, response.text
-        assert response.json()["manager_state"] == "lead_not_started"
-        assert "manager_task_id" not in response.json()
-        assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
-        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-        from tests.server.helpers import create_test_session
-
-        started = (await create_test_session(client))["id"]
-        conversations = app.state.factory.conversation_store
-        conversations.set_conversation_project(started, project)
-        conversations.set_host_id(started, host_id, workspace="/home/owner")
-        conversations.set_labels(started, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
-        assert app.state.factory.identities.set_active_session(
-            project, LEAD_IDENTITY_UUID, started
-        )
-        repaired = await client.post(f"{_links(project)}/{response.json()['id']}/repair")
-        assert repaired.status_code == 200, repaired.text
-        task = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
-        assert task.state == "active" and task.host_id == host_id and task.session_id is not None
-    elif outcome == "two-hosts":
-        assert response.status_code == 200, response.text
-        task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
-        assert task.host_id == host_id
-    elif outcome.startswith("sandbox"):
-        assert response.status_code == 409, response.text
-        assert (
-            response.json()["error"]["message"]
-            == "The Slack manager can't run yet when the Lead runs in a managed sandbox"
-        )
-        assert not [
-            sql
-            for sql in statements
-            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
-        ]
-        assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == before_tasks
-        links = (await client.get(_links(project))).json()["data"]
-        if saved_binding is None:
-            assert links == []
-            assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
-        else:
-            assert len(links) == 1 and links == before_links
-
-    else:
-        assert response.status_code == (400 if outcome == "remote" else 409), response.text
-        if outcome == "remote":
+    strict_failure = operation != "link" and placement in ("remote", "offline", "sandbox")
+    if strict_failure:
+        assert response.status_code == (400 if placement == "remote" else 409), response.text
+        if placement == "remote":
             assert response.json()["error"]["code"] == "wrong_replica"
             assert response.json()["error"]["slice_key"] == host_id
         else:
-            assert (
-                "Lead's host is offline"
-                if outcome == "offline"
-                else "The Lead runs on a host you don't own"
-                if outcome == "foreign"
-                else "can't place"
-            ) in response.text
+            assert ("offline" if placement == "offline" else "managed sandbox") in response.text
         assert not [
             sql
             for sql in statements
             if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
         ]
+        assert tasks.list(owner_user_id=ALICE) == before_tasks
+        assert (await client.get(_links(project))).json()["data"] == before_links
+        return
+    assert response.status_code == 200, response.text
+    links = (await client.get(_links(project))).json()["data"]
+    assert len(links) == 1
+    deferred = (operation == "link" and placement != "local") or (
+        operation == "repair" and placement == "not-started"
+    )
+    if deferred:
+        assert tasks.list(owner_user_id=ALICE) == []
+        assert "manager_task_id" not in links[0]
+        assert response.json()["manager_state"] == (
+            "lead_not_started" if placement == "not-started" else "needs_repair"
+        )
+        reason = response.json().get("manager_reason", "")
+        assert {
+            "remote": "replica",
+            "offline": "offline",
+            "sandbox": "managed sandbox",
+            "not-started": "Lead",
+            "foreign": "don't own",
+        }[placement] in reason
+        if operation == "link" and placement in ("remote", "offline", "not-started"):
+            app.state.host_registry.online.add(host_id)
+            _register_host(app, host_id, ALICE)
+            conversations.update_conversation(lead.active_session_id, archived=False)
+            repaired = await client.post(f"{_links(project)}/{links[0]['id']}/repair")
+            assert repaired.status_code == 200, repaired.text
+            task = tasks.get(repaired.json()["manager_task_id"])
+            assert task.state == "active" and task.host_id == host_id
+            assert _usable_manager_session(app.state.factory, task) == task.session_id
+    else:
+        task = tasks.list(owner_user_id=ALICE)[0]
+        assert task.host_id == host_id and task.state == "active"
+        assert _usable_manager_session(app.state.factory, task) == task.session_id
+        if operation == "reset":
+            assert task.session_id != before_tasks[0].session_id
 
 
 @pytest.mark.asyncio
@@ -1906,65 +1929,6 @@ async def test_manager_placement_does_not_settle_pending_lead(
     after = conversations.get_conversation(identity.active_session_id)
     assert after.archived == before.archived
     assert after.labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] == "1"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["offline", "another-replica"])
-async def test_link_without_host_waits_for_repair_and_explicit_resume(
-    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, location: str
-) -> None:
-    from omnigent.factory.beta.slack_manager import _usable_manager_session
-    from omnigent.server.routes import _host_launch
-    from tests.server.integration.test_scheduled_tasks_routes import _register_host
-
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
-    _mount_automations(app)
-    monkeypatch.setattr(_host_launch, "_host_sharded", True)
-    registry = app.state.host_registry
-    host_id = next(iter(registry.online))
-    registry.online.clear()
-    if location == "offline":
-        app.state.host_store.set_offline(host_id)
-    tasks = app.state.scheduled_task_store
-    with _statements([get_or_create_engine(db_uri)]) as statements:
-        response = await _link(client, project)
-    assert not [
-        sql
-        for sql in statements
-        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
-    ]
-    assert tasks.list(owner_user_id=ALICE) == []
-    assert (await client.get(_links(project))).json()["data"] == []
-    assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
-    if location == "another-replica":
-        assert response.status_code == 400, response.text
-        assert response.json()["error"]["code"] == "wrong_replica"
-        assert response.json()["error"]["slice_key"] == host_id
-    else:
-        assert response.status_code == 409, response.text
-        assert "The Lead's host is offline" in response.text
-    registry.online.add(host_id)
-    _register_host(app, host_id, ALICE)
-    linked = await _link(client, project)
-    assert linked.status_code == 200, linked.text
-    binding = linked.json()
-    task = tasks.get(binding["manager_task_id"])
-    assert task.state == "active" and task.host_id == host_id
-    assert _usable_manager_session(app.state.factory, task) == task.session_id
-    # Repair must perform the same read-only check before any pause or marker write.
-    registry.online.clear()
-    if location == "offline":
-        app.state.host_store.set_offline(host_id)
-    with _statements([get_or_create_engine(db_uri)]) as statements:
-        repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    assert repaired.status_code == response.status_code, repaired.text
-    assert repaired.json()["error"]["code"] == response.json()["error"]["code"]
-    assert not [
-        sql
-        for sql in statements
-        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
-    ]
-    assert tasks.get(task.id) == task
 
 
 @pytest.mark.asyncio

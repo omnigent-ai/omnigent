@@ -175,6 +175,9 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
                   </p>
                 )}
+                {current.manager_reason && (
+                  <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
+                )}
                 {current.manager_state === "paused" && (
                   <p className="text-muted-foreground text-xs">Resume from Automations.</p>
                 )}

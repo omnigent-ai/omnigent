@@ -3092,6 +3092,17 @@ def create_app(
         from omnigent.entities import ScheduledTask
         from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 
+        def manager_session_placement(
+            task: ScheduledTask, source: "Conversation"
+        ) -> tuple[str, str] | None:
+            from omnigent.server.scheduled.fire import continued_session_placement_problem
+
+            return continued_session_placement_problem(
+                task, source, host_store=app.state.host_store
+            )
+
+        app.state.factory.slack_manager_session_placement = manager_session_placement
+
         def manager_session_deps() -> Any:
             from omnigent.server.scheduled.fire import FireDeps
 

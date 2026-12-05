@@ -295,6 +295,9 @@ class FactoryRuntime:
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None
+        self.slack_manager_session_placement: (
+            Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
+        ) = None
         self.slack_manager_prepare_reset: (
             Callable[[ScheduledTask, ScheduledTask], PreparedManagerSession | None] | None
         ) = None

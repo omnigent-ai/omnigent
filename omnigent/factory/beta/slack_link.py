@@ -432,15 +432,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page = await asyncio.to_thread(
             list_links, beta(request), caller.project.id, after=after, limit=limit
         )
-        from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
+        from omnigent.factory.beta.slack_manager import manager_state
 
-        lead_started = (
-            await asyncio.to_thread(
-                manager_lead_started, request.app.state.factory, caller.project
-            )
-            if page.items
-            else False
-        )
+        reason = None
+        lead_started = False
+        if page.items:
+            try:
+                placement = await check_manager_host(request, caller, None)
+                lead_started = placement is not None
+                if placement is None:
+                    reason = "Start the Lead, then use Repair to set up its Slack manager"
+            except OmnigentError as error:
+                lead_started = True
+                reason = error.message
         for found in page.items:
             found["manager_state"] = await asyncio.to_thread(
                 manager_state,
@@ -449,6 +453,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 found,
                 lead_started=lead_started,
             )
+            if found["manager_state"] in ("needs_repair", "lead_not_started"):
+                found["manager_reason"] = reason or "Use Repair to restore this Slack manager"
         return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
 
     @router.post(base + "/links")
@@ -460,9 +466,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         channel_id, team_id, channel_name = _cleaned(body)
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
-        previous = await asyncio.to_thread(_link_for, beta(request), caller.project.id, channel_id)
-        placement = await check_manager_host(request, caller, previous)
-        agent_id = await manager_agent(request, caller) if placement is not None else None
         found = await asyncio.to_thread(
             link,
             beta(request),
@@ -472,28 +475,44 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             channel_name=channel_name,
             actor=caller.user_id,
         )
-        # Repeating a successful link never overwrites edits in Automations.
-        tasks = request.app.state.factory.slack_manager_tasks()
-        saved_task = (
-            await asyncio.to_thread(tasks.get, found["manager_task_id"])
-            if tasks is not None and found.get("manager_task_id")
-            else None
-        )
-        if saved_task is None and placement is not None:
-            assert agent_id is not None
-            found = await request.app.state.factory.slack_manager_executor.run(
-                ensure_manager,
-                request.app.state.factory,
-                caller.project,
-                found["id"],
-                agent_id,
-                placement=placement,
+        # Saving the authorized link does not depend on manager placement or a new client.
+        try:
+            tasks = request.app.state.factory.slack_manager_tasks()
+            saved_task = (
+                await asyncio.to_thread(tasks.get, found["manager_task_id"])
+                if tasks is not None and found.get("manager_task_id")
+                else None
             )
-        if found.get("manager_task_id"):
-            await sync_manager(request, found["manager_task_id"])
-        found["manager_state"] = await asyncio.to_thread(
-            manager_state, request.app.state.factory, caller.project, found
-        )
+            if saved_task is None:
+                placement = await check_manager_host(request, caller, found)
+                if placement is None:
+                    found["manager_state"] = "lead_not_started"
+                    found["manager_reason"] = (
+                        "Start the Lead, then use Repair to set up its Slack manager"
+                    )
+                    return found
+                agent_id = await manager_agent(request, caller)
+                found = await request.app.state.factory.slack_manager_executor.run(
+                    ensure_manager,
+                    request.app.state.factory,
+                    caller.project,
+                    found["id"],
+                    agent_id,
+                    placement=placement,
+                )
+            if found.get("manager_task_id"):
+                await sync_manager(request, found["manager_task_id"])
+            found["manager_state"] = await asyncio.to_thread(
+                manager_state, request.app.state.factory, caller.project, found
+            )
+            return found
+        except OmnigentError as error:
+            reason = error.message
+        except Exception as error:  # noqa: BLE001 - Preserve the committed link.
+            _logger.warning("Slack manager setup deferred (%s)", type(error).__name__)
+            reason = "Slack manager setup is temporarily unavailable; use Repair to try again"
+        found["manager_state"] = "needs_repair"
+        found["manager_reason"] = reason
         return found
 
     @router.delete(base + "/links/{binding_id}")
@@ -591,6 +610,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
             binding["manager_state"] = "lead_not_started"
+            binding["manager_reason"] = (
+                "Start the Lead, then use Repair to set up its Slack manager"
+            )
             return binding
         agent_id = await manager_agent(request, caller)
         found = await request.app.state.factory.slack_manager_executor.run(

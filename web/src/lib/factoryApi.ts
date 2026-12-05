@@ -280,6 +280,7 @@ export const factoryKeys = {
 export interface SlackLink {
   manager_task_id?: string;
   manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;

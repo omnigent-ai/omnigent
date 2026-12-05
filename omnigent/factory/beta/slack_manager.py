@@ -282,6 +282,9 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
         or source.agent_id != task.agent_id
     ):
         return None
+    placement = factory.slack_manager_session_placement
+    if placement is not None and placement(task, source) is not None:
+        return None
     permissions = factory.slack_manager_permissions
     if permissions is None:
         return source.id if task.user_id is None else None
@@ -370,9 +373,21 @@ def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: st
             "execution_target",
             "workspace",
             "base_branch",
+            "project_id",
         )
     ):
         raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+
+
+def _require_repair_snapshot(current: ScheduledTask, previous: ScheduledTask) -> None:
+    """Guard corrected fields while preserving the owner's current active/paused state."""
+    try:
+        _require_snapshot(current, previous, current.state)
+    except OmnigentError as error:
+        raise OmnigentError(
+            "The automation changed while it was being repaired; try again",
+            code=ErrorCode.CONFLICT,
+        ) from error
 
 
 def restore_manager(
@@ -687,22 +702,14 @@ def _ensure_manager(
     snapshot = tasks.get(task_id)
     if snapshot is None:
         raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
-    # A usable continuation needs only a guarded configuration write. A replacement
-    # is prepared while paused, so even an older executor cannot create a public session.
+    # Kept tasks retain their current state. A new continuation is prepared before
+    # its guarded attachment; newly allocated tasks stay paused until that handoff.
     if task is not None:
-        _require_snapshot(snapshot, task, task.state)
+        _require_repair_snapshot(snapshot, task)
     prepared = None
     attached = False
     try:
         if session_id is None:
-            if snapshot.state != "paused":
-                tasks.update(
-                    task_id,
-                    state="paused",
-                    guard=lambda current: _require_snapshot(current, snapshot, snapshot.state),
-                )
-                paused.append(snapshot)
-                snapshot = tasks.get(task_id)
             desired = replace(
                 snapshot,
                 prompt=configuration["prompt"],
@@ -729,7 +736,7 @@ def _ensure_manager(
                 )
                 return _link_json(binding_id, payload | {"manager_task_id": task_id})
             session_id = prepared.session_id
-        tasks.update(
+        saved = tasks.update(
             task_id,
             prompt=configuration["prompt"],
             rrule=(
@@ -738,7 +745,6 @@ def _ensure_manager(
                 else snapshot.rrule
             ),
             agent_id=snapshot.agent_id if prepared is None else agent_id,
-            state=state,
             session_mode=configuration["session_mode"],
             session_id=session_id,
             host_id=prepared.host_id if prepared is not None else placement.host_id,
@@ -746,8 +752,18 @@ def _ensure_manager(
             workspace=None if discard_routing else snapshot.workspace,
             base_branch=None if discard_routing else snapshot.base_branch,
             project_id=None,
-            guard=lambda current: _require_snapshot(current, snapshot, snapshot.state),
+            guard=(
+                (lambda current: _require_snapshot(current, snapshot, snapshot.state))
+                if task is None
+                else (lambda current: _require_repair_snapshot(current, snapshot))
+            ),
+            state=state if task is None else None,
         )
+        if saved is None:
+            raise OmnigentError(
+                "The automation changed while it was being repaired; try again",
+                code=ErrorCode.CONFLICT,
+            )
         attached = True
     finally:
         if prepared is not None and not attached:
@@ -762,8 +778,8 @@ def _ensure_manager(
                 actor=project.user_id,
                 permissions=factory.slack_manager_permissions,
             )
-        else:
-            pause_manager(tasks, {"manager_task_id": task_id}, actor=project.user_id)
+        # A kept task's state belongs to its owner. Fire-time preflight refuses
+        # an unbound manager before polling, without a Repair state write here.
         raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
     record(
         store,
