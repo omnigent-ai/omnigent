@@ -190,8 +190,7 @@ function openNewSession(app: SpaceInfo, navigate: SpaceNavigate): void {
 
 /**
  * After a reopen has opened the remembered session, moves the viewer to the session the server
- * names, unless it names the opened one (the pointer already does, so nothing is written) or the
- * viewer has navigated away meanwhile.
+ * names, shown only, unless it names the opened one or the viewer has navigated away meanwhile.
  */
 async function correctOpenedSession(
   app: SpaceInfo,
@@ -211,9 +210,11 @@ async function correctOpenedSession(
     openNewSession(app, navigateLater);
     return;
   }
+  // The lookup already names this session, so it is only shown: the pointer is not written again.
   const opened = await linkAndOpen(app, answer, navigateLater, {
     keepSidebar,
     mayOpen: stillOpened,
+    handlesActions: false,
   });
   if (!opened && stillOpened()) openNewSession(app, navigateLater);
 }

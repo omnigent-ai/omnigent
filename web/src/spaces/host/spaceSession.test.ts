@@ -305,8 +305,11 @@ describe("space session", () => {
         linkHandled();
         return res(ctx.json({ items: [] }));
       }),
-      rest.put(`${API}/app-1/sessions/s_2`, (_req, res, ctx) => {
-        pointer = "s_2";
+      rest.put(`${API}/app-1/sessions/s_2`, async (req, res, ctx) => {
+        const body = (await (req as { json: () => Promise<unknown> }).json()) as {
+          handles_actions?: boolean;
+        };
+        if (body.handles_actions !== false) pointer = "s_2";
         return res(ctx.json({ items: [] }));
       }),
     );
@@ -321,6 +324,44 @@ describe("space session", () => {
     expect(router.navigateTo.mock.calls.map(([url]) => url)).toEqual(["/c/s_1", "/c/s_2"]);
     expect(pointer).toBe("s_2");
     expect(remember).toHaveBeenCalledWith("s_2");
+  });
+
+  it("shows the corrected session without re-registering it over a newer one", async () => {
+    // The lookup names S2. Its correction is held, and meanwhile another tab registers S3 as the
+    // space session. The correction only shows S2, so S3 must survive it.
+    let pointer = "s_2";
+    let releaseCorrection: () => void = () => undefined;
+    const correctionReleased = new Promise<void>((resolve) => {
+      releaseCorrection = resolve;
+    });
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: pointer, version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+      rest.put(`${API}/app-1/sessions/s_2`, async (req, res, ctx) => {
+        await correctionReleased;
+        const body = (await (req as { json: () => Promise<unknown> }).json()) as {
+          handles_actions?: boolean;
+        };
+        if (body.handles_actions !== false) pointer = "s_2";
+        return res(ctx.json({ items: [] }));
+      }),
+    );
+    const router = fakeRouter();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember: vi.fn(), isOnSession: router.isOnSession },
+    });
+    await waitForRequest("put", `${API}/app-1/sessions/s_2`);
+    pointer = "s_3";
+    releaseCorrection();
+
+    await waitFor(() => expect(router.navigateTo).toHaveBeenCalledTimes(2));
+    expect(router.navigateTo.mock.calls.map(([url]) => url)).toEqual(["/c/s_1", "/c/s_2"]);
+    expect(pointer).toBe("s_3");
+    const [correction] = server.requests("put", `${API}/app-1/sessions/s_2`);
+    expect(await correction.json()).toEqual({ linked: true, handles_actions: false });
   });
 
   it("moves to the session the server names, once that session is linked", async () => {
