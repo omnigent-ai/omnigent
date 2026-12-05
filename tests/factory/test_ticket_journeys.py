@@ -1,0 +1,615 @@
+"""Ticket journeys through HTTP, project access, the service and the database."""
+
+import time
+import uuid
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import pytest_asyncio
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+
+from omnigent.factory import ticket_store, tickets
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server import github_pr_status
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+
+# Reuse the existing ASGI server fixtures.
+from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
+from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
+from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
+from tests.server.conftest import mock_llm as mock_llm
+from tests.server.conftest import runtime_init as runtime_init
+from tests.server.routes.test_factory_routes import (
+    AS_ALICE,
+    AS_BOB,
+    _from_agent,
+    _project,
+    _share,
+    _token_only,
+)
+from tests.server.routes.test_factory_routes import server as server
+from tests.server.test_project_access_provider import ALICE, BOB
+
+FINAL = (
+    "The login page now works for people on slow connections. The fix preserves their "
+    "work when a request fails and lets them continue without starting again. The linked "
+    "pull request contains the evidence, and no further action is needed from the user."
+)
+SECRET = "gh" + "p_" + "Example0123456789abcdef"
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def board(server: Any, db_uri: str) -> Any:
+    client, _, app = await server("factory")
+    project = await _project(client, db_uri)
+    path = f"/v1/projects/{project}/tickets"
+
+    async def request(
+        method: str, suffix: str = "", *, user: Any = AS_ALICE, status: int = 200, **body: Any
+    ) -> Any:
+        response = await client.request(
+            method,
+            path + suffix,
+            headers=user,
+            json=body if method in ("POST", "PATCH", "PUT") else None,
+        )
+        assert response.status_code == status, response.text
+        return response.json() if response.content else None
+
+    return SimpleNamespace(
+        request=request, client=client, factory=app.state.factory, project=project, path=path
+    )
+
+
+async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri: str) -> None:
+    """Guards critical access grids across HTTP, source identity, sharing and disabled flags."""
+    call = board.request
+    ticket = "/" + (await call("POST", title="Shared work"))["id"]
+    await call("POST", title="Missing source", user=_token_only(ALICE), status=403)
+    done = "/" + (await call("POST", title="Finished", stage_id="done"))["id"]
+    session_path = ticket + "/sessions/" + uuid.uuid4().hex
+    output = {"type": "pull_request", "url": "https://github.com/example/repo/pull/1"}
+    for method, suffix, body in (
+        ("POST", "", {"title": "Refused", "unknown": True}),
+        ("PATCH", ticket, {"final": "false"}),
+        ("POST", ticket + "/comments", {"text": ""}),
+        ("PATCH", ticket, {"outputs": [{**output, "type": "link"}]}),
+        ("PATCH", ticket, {"outputs": [output] * 11}),
+    ):
+        await call(method, suffix, status=422, **body)
+    for suffix in (
+        "?limit=101",
+        ticket + "/events?since_position=-1",
+        "/lanes?group=other",
+        "/counts?group=owner&" + "&".join(f"value=lane{number}" for number in range(9)),
+    ):
+        await call("GET", suffix, status=422)
+    missing = "/" + uuid.uuid4().hex
+    for method, suffix, body in (
+        ("GET", missing, {}),
+        ("PATCH", missing, {"title": "Missing"}),
+        ("POST", missing + "/comments", {"text": "Missing"}),
+        ("GET", missing + "/events", {}),
+        ("GET", missing + "/sessions", {}),
+        ("GET", missing + "/related", {}),
+        ("GET", missing + "/pull-requests", {}),
+    ):
+        await call(method, suffix, status=404, **body)
+    await call("GET", ticket, user=AS_BOB, status=404)
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        _share(db_uri, board.project, level)
+        await call("GET", ticket, user=AS_BOB)
+        expected = 403 if level == LEVEL_READ else 200
+        for method, suffix, body in (
+            ("POST", "", {"title": "Filed by a collaborator"}),
+            ("POST", ticket + "/comments", {"text": "Ready"}),
+            ("PATCH", ticket, {"title": "Updated"}),
+            ("PATCH", ticket, {}),
+            ("PUT", session_path, {}),
+            ("POST", done + "/comments", {"text": FINAL, "final": True}),
+        ):
+            await call(method, suffix, user=AS_BOB, status=expected, **body)
+        response = await board.client.put(
+            f"/v1/projects/{board.project}/factory", headers=AS_BOB, json={"enabled": False}
+        )
+        assert response.status_code == 404
+    for key in ("product-ok", "risk-ok", "push-ok", "owner-ok", "approved"):
+        value = "a" * 40 if key in ("owner-ok", "approved") else ""
+        label = {"key": key, "value": value}
+        await call("PATCH", ticket, add_labels=[label], user=_token_only(ALICE), status=403)
+        assert label in (await call("PATCH", ticket, add_labels=[label]))["labels"]
+    await call("POST", ticket + "/seen", position=0)
+    await call("POST", ticket + "/seen", user=_from_agent(db_uri, ALICE), position=0, status=403)
+    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
+    await call("GET", ticket, status=404)
+    _share(db_uri, board.project, LEVEL_READ)
+    await call("POST", ":delete-all?dry_run=true", user=AS_BOB, status=403)
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    before = board.factory.tickets.count_project_tickets(board.project)
+    preview = await call("POST", ":delete-all?dry_run=true", user=AS_BOB)
+    assert preview == {"deleted": 0, "removed_rows": 0, "remaining": before}
+    assert board.factory.tickets.count_project_tickets(board.project) == before
+    await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
+    assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
+
+
+async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:
+    """Guards the role and ticket lifecycle across routes, settings and stored activity."""
+    call = board.request
+    identity_path = f"/v1/projects/{board.project}/identities"
+    created = await board.client.post(identity_path, headers=AS_ALICE, json={"name": "Builder"})
+    assert created.status_code == 200
+    role = created.json()["id"]
+    labels = [{"key": "assignee", "value": "  bUiLdEr "}, {"key": "area", "value": "UI"}]
+    filed = await call("POST", title="  Ship the fix  ", stage_id="review", labels=labels)
+    ticket = "/" + filed["id"]
+    assert filed["title"] == "Ship the fix"
+    assert filed["stage_id"] == "review" and filed["labels"][0]["identity_id"] == role
+    await call("POST", title="Invalid stage", stage_id="missing", status=400)
+    await call("PATCH", ticket, stage_id="missing", status=400)
+    session = uuid.uuid4().hex
+    await call("PUT", ticket + "/sessions/" + session, involvement="Implemented")
+    for removed in (True, False):
+        assert await call("DELETE", ticket + "/sessions/" + session) == {"removed": removed}
+    await call("PATCH", ticket, final=True, status=400)
+    await call("PATCH", ticket, comment=FINAL, final=True, status=400)
+    await call("PATCH", ticket, add_labels=[{"key": "size", "value": "small"}])
+    edited = await call(
+        "PATCH", ticket, add_labels=[{"key": "kind", "value": "fix"}], remove_labels=["area"]
+    )
+    assert [label["key"] for label in edited["labels"]] == ["assignee", "size", "kind"]
+    assert edited["latest_update"] == "Updated the ticket"
+    replaced = await call("PATCH", ticket, add_labels=[{"key": "size", "value": "large"}])
+    assert [label for label in replaced["labels"] if label["key"] == "size"] == [
+        {"key": "size", "value": "large"}
+    ]
+    renamed = await board.client.patch(
+        identity_path + "/" + role, headers=AS_ALICE, json={"name": "Maintainer"}
+    )
+    assert renamed.status_code == 200
+    assert (await call("GET", ticket))["labels"][0]["value"] == "Maintainer"
+    for changes in (
+        {"add_labels": [{"key": f"key{number}"} for number in range(19)]},
+        {"add_labels": [{"key": "kind"}], "remove_labels": ["kind"]},
+        {"add_labels": [{"key": "duplicate"}, {"key": "duplicate"}]},
+    ):
+        await call("PATCH", ticket, status=400, **changes)
+    await call("POST", ticket + "/comments", text=FINAL, final=True, status=400)
+    done = await call("PATCH", ticket, stage_id="done", comment=FINAL, final=True)
+    assert done["stage_id"] == "done"
+
+    summary = await call("GET", "/summary")
+    assert {stage["id"]: stage["count"] for stage in summary["stages"]} == {
+        "open": 0,
+        "in_progress": 0,
+        "review": 0,
+        "done": 1,
+    }
+    await call("POST", ticket + "/comments", text="Too short", final=True, status=400)
+    await call("POST", ticket + "/comments", text=FINAL, final=True)
+    events = (await call("GET", ticket + "/events"))["data"]
+    assert events[-1]["payload"]["final"] is True
+    assert events[-1]["payload"]["audience"] == "human"
+    moves = [
+        event
+        for event in events
+        if event["kind"] == "updated" and "stage_id" in event["payload"]["changes"]
+    ]
+    assert moves[-1]["payload"]["changes"] == {"stage_id": "done"}
+    reopened = await call("PATCH", ticket, stage_id="open")
+    assert reopened["stage_id"] == "open" and reopened["latest_update"] == "Moved to Open"
+    retired = await board.client.post(
+        identity_path + "/" + role + "/retire", headers=AS_ALICE, json={"reason": "Finished"}
+    )
+    assert retired.status_code == 200
+    assert (await call("GET", ticket))["labels"][0]["retired"] is True
+    await call(
+        "POST",
+        title="Cannot assign retired work",
+        labels=[{"key": "assignee", "value": "Maintainer"}],
+        status=400,
+    )
+    await call(
+        "POST",
+        title="Retired ID",
+        labels=[{"key": "assignee", "value": "identity:" + role}],
+        status=400,
+    )
+    restored = await board.client.post(identity_path + "/" + role + "/restore", headers=AS_ALICE)
+    assert restored.status_code == 200
+    assigned = await call(
+        "POST", title="Restored role", labels=[{"key": "assignee", "value": "identity:" + role}]
+    )
+    assert assigned["labels"][0]["identity_id"] == role
+    assert (
+        await board.client.delete(identity_path + "/" + role, headers=AS_ALICE)
+    ).status_code == 200
+    assert (await call("GET", ticket))["labels"][0]["removed"] is True
+
+
+async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
+    board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Guards the critical actor-by-surface privacy grid through HTTP and real storage."""
+    caplog.set_level("INFO", logger=tickets.__name__)
+    call = board.request
+    agent = _from_agent(db_uri, ALICE)
+    filed = await call(
+        "POST",
+        user=agent,
+        title="Rotate " + SECRET,
+        description=SECRET,
+        labels=[{"key": "source", "value": SECRET}, {"key": "needs-human", "value": SECRET}],
+    )
+    ticket = "/" + filed["id"]
+    assert SECRET not in repr(filed) and "[REDACTED]" in filed["title"]
+    posted = await call(
+        "POST", ticket + "/comments", user=agent, text="Replaced " + SECRET, audience="human"
+    )
+    assert SECRET not in repr(posted) and posted["comment"]["payload"]["redacted"]
+    assert any(label["key"] == "needs-human" for label in posted["ticket"]["labels"])
+    for key in ("product-ok", "risk-ok", "push-ok", "owner-ok", "approved"):
+        value = "a" * 40 if key in ("owner-ok", "approved") else ""
+        await call(
+            "PATCH", ticket, user=agent, add_labels=[{"key": key, "value": value}], status=403
+        )
+    edited = await call(
+        "PATCH",
+        ticket,
+        user=agent,
+        add_labels=[{"key": "clean", "value": "ok"}, {"key": "note", "value": SECRET}],
+    )
+    audit = (await call("GET", ticket + "/events"))["data"][-1]["payload"]["redacted"]
+    assert audit == [{"field": "label:1", "rules": ["github_token"]}]
+    assert SECRET not in repr(edited)
+    changed = await call("PATCH", ticket, user=agent, title=SECRET, description=SECRET)
+    assert SECRET not in repr(changed)
+    _share(db_uri, board.project, LEVEL_EDIT)
+    refreshed = await call(
+        "PATCH",
+        ticket,
+        user=agent,
+        add_labels=[{"key": "needs-human", "value": SECRET + "?"}],
+        comment=f"@{BOB} please review.",
+    )
+    assert refreshed["ask"]["responders"] == [BOB]
+    assert refreshed["ask"] == (await call("GET", ticket))["ask"]
+    events = (await call("GET", ticket + "/events"))["data"]
+    assert SECRET not in repr(events) and events[0]["payload"]["redacted"]
+    updates = [event for event in events if event["kind"] == "updated"]
+    assert updates and all(event["payload"].get("redacted") for event in updates)
+    session = uuid.uuid4().hex
+    await call("PUT", ticket + "/sessions/" + session, involvement="x" * 501, status=422)
+    await call("PUT", ticket + "/sessions/" + session, user=agent, involvement="Used " + SECRET)
+    links = (await call("GET", ticket + "/sessions"))["data"]
+    assert links[0]["involvement"] == "Used [REDACTED]"
+    assert "Stored redacted ticket involvement" in caplog.text and SECRET not in caplog.text
+    assert all(
+        "github_token" in record.getMessage()
+        for record in caplog.records
+        if "Stored redacted ticket involvement" in record.getMessage()
+    )
+    committed = caplog.text.count("Stored redacted ticket involvement")
+    await call(
+        "PUT",
+        "/" + uuid.uuid4().hex + "/sessions/" + session,
+        user=agent,
+        involvement=SECRET,
+        status=404,
+    )
+    assert caplog.text.count("Stored redacted ticket involvement") == committed
+    mixed = "Ab" * 12 + "0123456789"
+    for secret in (SECRET, mixed):
+        output = [
+            {"type": "pull_request", "url": f"https://git.example.com/group/{secret}/pull/7"}
+        ]
+        for method, suffix, body in (
+            ("PATCH", ticket, {"outputs": output}),
+            ("POST", ticket + "/comments", {"text": "Opened", "outputs": output}),
+        ):
+            await call(method, suffix, user=agent, status=400, **body)
+    assert mixed.lower() not in repr((await call("GET", ticket + "/events"))["data"])
+    human = await call("POST", ticket + "/comments", text=SECRET)
+    assert human["comment"]["payload"]["text"] == SECRET
+    patched = await call(
+        "PATCH", ticket, user=agent, comment="Changed " + SECRET, audience="human"
+    )
+    event = (await call("GET", ticket + "/events"))["data"][-1]
+    assert event["payload"]["redacted"] and SECRET not in repr(patched)
+    await call(
+        "PATCH", ticket, user=agent, stage_id="done", comment=FINAL + " " + SECRET, final=True
+    )
+    final = (await call("GET", ticket + "/events"))["data"][-1]["payload"]
+    assert final["final"] is True and final["audience"] == "human" and final["redacted"]
+    human_ticket = await call(
+        "POST", title=SECRET, description=SECRET, labels=[{"key": "source", "value": SECRET}]
+    )
+    assert (
+        human_ticket["title"]
+        == human_ticket["description"]
+        == human_ticket["labels"][0]["value"]
+        == SECRET
+    )
+    human_path = "/" + human_ticket["id"]
+    url = f"https://github.com/example/{SECRET}/pull/1"
+    await call("PATCH", human_path, outputs=[{"type": "pull_request", "url": url}])
+    assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
+
+
+async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
+    """Guards public search and paging; request parsing and database continuation interact."""
+    call = board.request
+    for index in range(101):
+        await call("POST", title=f"Login fix {index}", description="Slow connections")
+    one = await call("GET", "?limit=1")
+    assert len(one["data"]) == 1 and one["next_cursor"]
+    page = await call("GET", "?limit=100")
+    assert len(page["data"]) == 100 and page["next_cursor"]
+    last = await call("GET", "?limit=100&after=" + page["next_cursor"])
+    assert len(last["data"]) == 1 and last["next_cursor"] is None
+    assert page["data"][0]["id"] != last["data"][0]["id"]
+    assert len((await call("GET", "/search?q=login+connections&limit=100"))["data"]) == 100
+    assert (await call("GET", "/search?q=login+missing"))["data"] == []
+    described = "/" + (await call("POST", title="Different", description="UPPERCASE clue"))["id"]
+    distractor = (
+        "/"
+        + (await call("POST", title="Label only", labels=[{"key": "note", "value": "UPPERCASE"}]))[
+            "id"
+        ]
+    )
+    await call("POST", distractor + "/comments", text="UPPERCASE")
+    matches = (await call("GET", "/search?q=UPPERCASE"))["data"]
+    assert [item["id"] for item in matches] == [described[1:]]
+    assert matches[0]["match"] == {"field": "description", "snippet": "UPPERCASE clue"}
+    await call("GET", "/search?q=%20%20", status=400)
+    narrow = await call("GET", "/search?q=login&limit=1")
+    assert len(narrow["data"]) == 1 and narrow["next_cursor"]
+    owner = await call("GET", "?owner=" + ALICE + "&limit=100")
+    assert len(owner["data"]) == 100 and owner["next_cursor"]
+    assert (await call("GET", "?owner=missing"))["data"] == []
+    await call("GET", "?owner=missing&after=" + owner["next_cursor"], status=400)
+    await call("GET", "/search?q=login&after=x:y", status=400)
+    await call("GET", "/lanes?group=owner&after=" + "x" * 1401, status=422)
+
+
+async def test_activity_capacity_preserves_stage_moves_and_final_updates(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards cap exceptions; final updates and stage reserves cross transaction paths."""
+    call = board.request
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 8)
+    monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 3)
+    ticket = "/" + (await call("POST", title="Busy ticket"))["id"]
+    for index in range(4):
+        await call("POST", ticket + "/comments", text=f"Progress {index}")
+    await call("POST", ticket + "/comments", text="Too much", status=409)
+    await call("PATCH", ticket, stage_id="review", title="Mixed edit", status=409)
+    await call("PATCH", ticket, stage_id="done", comment="An ordinary note", status=409)
+    done = await call("PATCH", ticket, stage_id="done", comment=FINAL, final=True)
+    assert done["stage_id"] == "done" and done["latest_update"] == FINAL
+    assert (await call("PATCH", ticket, stage_id="review"))["stage_id"] == "review"
+    await call("PATCH", ticket, stage_id="done", status=409)
+    assert (await call("GET", ticket))["stage_id"] == "review"
+
+
+async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directions(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards viewer access and credentials as a critical security grid through GitHub."""
+    call = board.request
+    ticket = "/" + (await call("POST", title="Link the work"))["id"]
+    pr = "https://github.com/example/repo/pull/1"
+    other = pr + "1"
+    outputs = [{"type": "pull_request", "url": url} for url in (pr, pr + "/files", other)]
+    await call("POST", ticket + "/comments", text="Opened the fix", outputs=outputs)
+
+    viewer = ALICE
+
+    async def credential(_state: Any, user_id: str | None) -> tuple[str, str]:
+        assert user_id == viewer, "GitHub credentials must belong to the viewer"
+        return f"user:{user_id}", f"token:{user_id}"
+
+    async def statuses(urls: list[str], *, scope: str, token: str | None) -> list[Any]:
+        for user, url, state in ((ALICE, pr, "MERGED"), (BOB, other, "OPEN")):
+            if scope == f"user:{user}" and token == f"token:{user}" and urls == [other, pr]:
+                return [{"url": url, "state": state}]
+        return []
+
+    monkeypatch.setattr(github_pr_status, "viewer_credential", credential)
+    monkeypatch.setattr(github_pr_status, "pull_request_statuses", statuses)
+    await call(
+        "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
+    )
+    assert (await call("GET", ticket + "/pull-requests/status"))["data"] == [
+        {"url": pr, "state": "MERGED"}
+    ]
+    viewer = BOB
+    await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
+    _share(db_uri, board.project, LEVEL_READ)
+    assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == [
+        {"url": other, "state": "OPEN"}
+    ]
+    events = (await call("GET", ticket + "/events"))["data"]
+    assert [event["kind"] for event in events] == ["created", "comment", "output", "output"]
+    assert (await call("GET", ticket + "/pull-requests"))["data"] == [{"url": other}, {"url": pr}]
+    forward = await call("GET", ticket + "/events?limit=1")
+    assert forward["next_cursor"] and forward["data"][0]["position"] == 0
+    after = await call("GET", ticket + "/events?since_position=0&limit=1")
+    assert after["data"][0]["position"] == 1 and after["next_cursor"]
+    resumed = await call("GET", ticket + "/events?after=" + after["next_cursor"])
+    assert [event["position"] for event in resumed["data"]] == [2, 3]
+    reverse = await call("GET", ticket + "/events?newest_first=true&limit=1")
+    assert reverse["data"][0]["position"] == 3 and reverse["next_cursor"]
+    resumed = await call(
+        "GET",
+        ticket
+        + "/events?newest_first=true&since_position=0&limit=1&after="
+        + reverse["next_cursor"],
+    )
+    assert [event["position"] for event in resumed["data"]] == [2]
+    monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
+    linked = await call("PATCH", ticket, outputs=[{"type": "pull_request", "url": pr + "2"}])
+    assert linked["latest_update"] == "Linked a pull request"
+    links = await call("GET", ticket + "/pull-requests")
+    assert links["next_cursor"]
+    assert (await call("GET", ticket + "/pull-requests?after=" + links["next_cursor"]))["data"]
+    children = [(await call("POST", title=f"Related {index}"))["id"] for index in range(2)]
+    await call("PATCH", ticket, related_ids=[*children, uuid.uuid4().hex])
+    await call("GET", ticket + "/related?after=bad", status=400)
+    cursor, found = None, []
+    for _ in range(3):
+        suffix = ticket + "/related?limit=1" + ("&after=" + cursor if cursor else "")
+        page = await call("GET", suffix)
+        assert len(page["data"]) <= 1
+        found += [item["id"] for item in page["data"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(found) == sorted(children) and cursor is None
+    await call("PATCH", ticket, related_ids=[])
+    assert (await call("GET", ticket + "/related"))["data"] == []
+
+
+async def test_cleanup_keeps_committed_batches(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards cleanup recovery; HTTP must preserve independently committed database batches."""
+    ticket = (await board.request("POST", title="Interrupted cleanup"))["id"]
+    for _ in range(3):
+        await board.request("POST", "/" + ticket + "/comments", text="History")
+    store = board.factory.tickets
+    batches = 0
+
+    def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal batches
+        if (
+            sql.lstrip().upper().startswith("SELECT")
+            and "FROM project_tickets" in sql
+            and "ORDER BY project_tickets.id" in sql
+        ):
+            batches += 1
+            if batches == 2:
+                raise RuntimeError("Interrupted cleanup")
+
+    with monkeypatch.context() as limits:
+        limits.setattr(ticket_store, "DELETE_BATCH", 2)
+        sa.event.listen(store._engine, "before_cursor_execute", interrupted)
+        try:
+            with pytest.raises(RuntimeError, match="Interrupted cleanup"):
+                await board.request("POST", ":delete-all")
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+    assert len(store.list_events(board.project, ticket).items) == 2
+    assert (await board.request("POST", ":delete-all")) == {
+        "deleted": 1,
+        "removed_rows": 3,
+        "remaining": 0,
+    }
+    assert store.get_ticket(board.project, ticket) is None
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_storage_errors_keep_status_retry_advice_and_private_text_separate(
+    board: Any, caplog: Any, unavailable: bool, wrapped: bool
+) -> None:
+    """Guards HTTP storage-failure privacy; driver errors cross several translation layers."""
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+
+    def fail(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "FROM project_tickets" in sql:
+            error = (EnvelopeCipherUnavailableError if unavailable else EnvelopeDecodeError)(
+                "private stored content and key-service details"
+            )
+            if wrapped:
+                raise sa.exc.StatementError(
+                    "private parameters", sql, {"secret": "private"}, error
+                )
+            raise error
+
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", fail)
+    try:
+        response = await board.client.get(board.path, headers=AS_ALICE)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail)
+    assert response.status_code == (503 if unavailable else 500)
+    assert response.json()["error"]["code"] == (
+        "storage_unavailable" if unavailable else "stored_content_unreadable"
+    )
+    assert response.headers.get("retry-after") == ("1" if unavailable else None)
+    assert "private" not in response.text and "private" not in caplog.text
+
+
+async def test_filter_routes_bind_capabilities_lanes_and_counts(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards the filter journey; HTTP value parsing must preserve stored owner distinctions."""
+    call = board.request
+    settings_path = f"/v1/projects/{board.project}/factory"
+    settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
+    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
+    _share(db_uri, board.project, LEVEL_EDIT)
+    for user in (AS_ALICE, AS_ALICE, AS_BOB):
+        await call("POST", title="Owned", user=user)
+    unowned = board.factory.tickets.create_ticket(
+        board.project,
+        title="Unowned",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    assert [item["id"] for item in (await call("GET", "?owner="))["data"]] == [unowned.id]
+    _share(db_uri, board.project, LEVEL_READ)
+    monkeypatch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+    first = await call("GET", "/lanes?group=owner", user=AS_BOB)
+    assert first["lanes"] == [{"value": ALICE}] and first["has_more"]
+    last = await call("GET", "/lanes?group=owner&after=" + first["next_cursor"], user=AS_BOB)
+    assert (
+        last["lanes"] == [{"value": BOB}, {"value": "", "no_value": True}]
+        and last["next_cursor"] is None
+    )
+    counts = await call("GET", "/counts?group=owner&value=" + ALICE + "&value=", user=AS_BOB)
+    assert [lane["value"] for lane in counts["lanes"]] == [ALICE, ""]
+    assert [lane["stages"][0] for lane in counts["lanes"]] == [
+        {"id": "open", "count": 2, "more": False},
+        {"id": "open", "count": 1, "more": False},
+    ]
+
+
+@pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER, None])
+async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) -> None:
+    """Guards ticket watches against agent requests, a critical security grid."""
+    client, _shares, app = await server("factory")
+    project = await _project(client, db_uri, opted_in=False)
+    runtime = app.state.factory
+    runtime.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+    ticket = runtime.tickets.create_ticket(
+        project,
+        title="Watch",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    headers = {**AS_ALICE, **({header: "present"} if header else {})}
+    listeners, allowed = len(runtime._ticket_listeners), header is None
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
+        with recorded_statements(db_uri) as statements:
+            socket.send_json(
+                {
+                    "type": "watch",
+                    "session_ids": [],
+                    "tickets": [{"project_id": project, "ticket_id": ticket.id}],
+                }
+            )
+            socket.send_json({"type": "watch", "session_ids": []})
+            snapshots, deadline = 0, time.monotonic() + 5
+            while snapshots < 2:
+                snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
+            assert len(runtime._ticket_listeners) == listeners + int(allowed)
+            assert any("FROM project_tickets" in sql for sql in statements) is allowed
+    assert len(runtime._ticket_listeners) == listeners
