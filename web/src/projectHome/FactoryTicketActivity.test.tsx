@@ -19,6 +19,7 @@ import {
 import type * as FactoryApi from "@/lib/factoryApi";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { ApiError } from "@/lib/sessionsApi";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 
 vi.mock("@/lib/factoryApi", async (original) => ({
@@ -684,7 +685,7 @@ describe("Factory activity paging", () => {
           .map((item) => item.dataset.ticketEventPosition),
       ).toEqual(["2", "3", "4", "5"]);
       expect(screen.queryByText("Show newer activity")).not.toBeInTheDocument();
-      // Historical outputs do not refetch either listing.
+      // Older pages' outputs are already reflected in both listings.
       expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(false);
       expect(readAttachments).not.toHaveBeenCalled();
       const fileOutput: TicketEvent = {
@@ -708,6 +709,45 @@ describe("Factory activity paging", () => {
         pageParams: [null],
       });
       expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+
+  it("does not retry an unsupported attachment listing for newer output", async () => {
+    let includeOutput = false;
+    const output: TicketEvent = {
+      ...entry(6),
+      kind: "output",
+      payload: { type: "file", file_id: "new-file" },
+    };
+    fetchEvents.mockImplementation(async () => ({
+      data: includeOutput ? [output, entry(5)] : [entry(5)],
+      next_cursor: null,
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const attachments = factoryKeys.ticketAttachments("project", "ticket");
+    const readAttachments = vi.fn().mockRejectedValue(new ApiError("Not Found", 404, null));
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: attachments,
+      queryFn: readAttachments,
+      initialPageParam: null as string | null,
+      getNextPageParam: () => null,
+    });
+    const stop = observer.subscribe(() => {});
+    try {
+      await waitFor(() => expect(readAttachments).toHaveBeenCalledOnce());
+      await waitFor(() => expect(client.getQueryState(attachments)?.status).toBe("error"));
+      open({ queryClient: client });
+      await screen.findByText("Comment 5");
+      includeOutput = true;
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.ticket("project", "ticket"), "events"],
+        });
+      });
+      await waitFor(() => expect(fetchEvents).toHaveBeenCalledTimes(2));
+      expect(readAttachments).toHaveBeenCalledOnce();
     } finally {
       stop();
     }
