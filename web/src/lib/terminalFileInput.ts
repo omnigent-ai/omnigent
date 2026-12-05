@@ -50,25 +50,30 @@ function textNamesFiles(text: string, names: readonly string[]): boolean {
     end: match.index + match[0].length,
   }));
   entryEnds.push({ start: text.length, end: text.length });
-  const longestSpan = Math.max(...names.map((name) => name.split("\n").length));
-  const settled = new Map<number, boolean>();
-  const restNamesFiles = (position: number, firstEnd: number): boolean => {
-    if (position >= text.length) return true;
-    const known = settled.get(position);
-    if (known !== undefined) return known;
-    let found = false;
-    const lastEnd = Math.min(entryEnds.length, firstEnd + longestSpan);
-    for (let index = firstEnd; index < lastEnd && !found; index += 1) {
-      const ending = entryEnds[index];
-      const entry = text.slice(position, ending.start);
-      found =
-        (entry.trim() === "" || entryNamesFile(entry, names)) &&
-        restNamesFiles(ending.end, index + 1);
+  const longestSpan = names.reduce(
+    (longest, name) => Math.max(longest, name.split("\n").length),
+    1,
+  );
+  // namesRest[k]: whether the text from boundary k on names files. Boundary 0 is the text's start
+  // and boundary k the end of line ending k - 1; filled from the last boundary back, with no
+  // recursion, so a paste of many short lines can't overflow the stack.
+  const namesRest = new Array<boolean>(entryEnds.length + 1).fill(false);
+  for (let boundary = entryEnds.length; boundary >= 0; boundary -= 1) {
+    const position = boundary === 0 ? 0 : entryEnds[boundary - 1].end;
+    if (position >= text.length) {
+      namesRest[boundary] = true;
+      continue;
     }
-    settled.set(position, found);
-    return found;
-  };
-  return restNamesFiles(0, 0);
+    const lastEnd = Math.min(entryEnds.length, boundary + longestSpan);
+    for (let index = boundary; index < lastEnd; index += 1) {
+      const entry = text.slice(position, entryEnds[index].start);
+      if (namesRest[index + 1] && (entry.trim() === "" || entryNamesFile(entry, names))) {
+        namesRest[boundary] = true;
+        break;
+      }
+    }
+  }
+  return namesRest[0];
 }
 
 /**

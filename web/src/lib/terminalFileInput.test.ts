@@ -124,6 +124,15 @@ describe("terminalPastedFiles on long text", () => {
     expect(terminalPastedFiles(clipboard([file("notes.txt")], long))).toEqual([]);
   });
 
+  // Thousands of short lines under the size cap: answered without running out of stack.
+  it("answers a name followed by 20,000 blank lines and other text", () => {
+    const text = `notes.txt${"\n".repeat(20_000)}x`;
+    expect(() => terminalPastedFiles(clipboard([file("notes.txt")], text))).not.toThrow();
+    expect(terminalPastedFiles(clipboard([file("notes.txt")], text))).toEqual([]);
+    const blankTail = `notes.txt${"\n".repeat(20_000)}`;
+    expect(terminalPastedFiles(clipboard([file("notes.txt")], blankTail))).toHaveLength(1);
+  });
+
   it("claims a copy of many files quickly", () => {
     const files = Array.from({ length: 500 }, (_, index) => file(`f${index}.png`));
     const text = files.map((item) => `/tmp/${item.name}`).join("\n");
