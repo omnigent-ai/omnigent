@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.host.workspace_git import files as files_module
+from omnigent.host.workspace_git import runner as runner_module
 from omnigent.host.workspace_git.files import WorkspaceFiles, workspace_files
 from omnigent.host.workspace_git.runner import Deadline, GitError
 from tests._helpers.polling import poll_until_async
@@ -181,6 +182,24 @@ async def test_a_slow_walk_is_reused_for_longer_than_a_quick_one(
     await files.list_files(Deadline(10))
 
     assert _walks(tmp_path) == 1
+
+
+async def test_slow_walks_leave_the_repository_slots_to_the_searches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workspaces in one repository walk at once; their searches still list tracked files."""
+    root = _slow_untracked_git(tmp_path, monkeypatch, 5)
+    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.1)
+    # Each lister walks on its own, as the workspaces of several sessions in one checkout do.
+    for _ in range(runner_module._REPOSITORY_CONCURRENCY):
+        await WorkspaceFiles(root).list_files(Deadline(10))
+    await poll_until_async(lambda: _walks(tmp_path) == runner_module._REPOSITORY_CONCURRENCY)
+
+    started = time.monotonic()
+    listing = await WorkspaceFiles(root).list_files(Deadline(2))
+
+    assert listing is not None and listing.tracked == ["a.txt"]
+    assert time.monotonic() - started < 1.0
 
 
 async def test_a_failed_untracked_walk_is_not_retried_until_due(

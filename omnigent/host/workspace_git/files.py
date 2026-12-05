@@ -272,6 +272,8 @@ class WorkspaceFiles:
                 deadline=Deadline(_UNTRACKED_LISTING_S),
                 stdout_bytes=LISTING_OUTPUT_BYTES,
                 allow_partial=True,
+                # A walk can run for minutes; the searches' own Git calls mustn't wait behind it.
+                background=True,
             )
         except GitError:
             output = None
