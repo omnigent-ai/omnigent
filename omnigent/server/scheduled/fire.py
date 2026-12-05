@@ -303,6 +303,15 @@ class _CannotLaunchScheduledFire(RuntimeError):
         self.error_code = error_code
 
 
+class _PromptRefused(RuntimeError):
+    """The session took the prompt into a failed turn; the message says why."""
+
+
+def _dispatch_failure_reason(exc: Exception) -> str:
+    """The run's error for a failed dispatch: the session's own refusal, else a generic one."""
+    return str(exc) if isinstance(exc, _PromptRefused) else "runner launch/dispatch failed"
+
+
 @dataclass
 class FireDeps:
     """The server dependencies the fire path needs, captured at wiring time.
@@ -1139,7 +1148,7 @@ async def _run_fire_for_task(
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
         await dispatch(conv, effective)
-    except Exception:
+    except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
         _logger.exception(
@@ -1150,7 +1159,7 @@ async def _run_fire_for_task(
         await recorder.finish(
             "failed",
             conversation_id=conv.id,
-            error="runner launch/dispatch failed",
+            error=_dispatch_failure_reason(exc),
             error_code="launch_failed",
         )
         return
@@ -1440,7 +1449,7 @@ async def _continue_session(
         await recorder.finish(
             "failed",
             conversation_id=session_id,
-            error="runner launch/dispatch failed",
+            error=_dispatch_failure_reason(exc),
             error_code="launch_failed",
         )
         return
@@ -3029,6 +3038,8 @@ async def _send_prompt(
             if task.kind == "timer":
                 # The timer's run must say its wake never went in; nothing resends it.
                 raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
+    if result.rejected is not None:
+        raise _PromptRefused(result.rejected)
 
 
 def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:

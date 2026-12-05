@@ -9449,6 +9449,8 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: A scheduled task's run created the session and pinned its model; forks drop this.
+    scheduled_task_session: bool = False
 
 
 def _claude_launch_metadata_from_envelope(
@@ -9459,6 +9461,7 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9484,6 +9487,7 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        scheduled_task_session=bool(snapshot.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)),
     )
 
 
@@ -9497,6 +9501,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9555,6 +9560,7 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        scheduled_task_session=bool(labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -9903,6 +9909,8 @@ async def _auto_create_claude_terminal(
     # transcript that doesn't exist. See
     # designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
     resume_external_session_id: str | None = None
+    # A fork's minted Claude session id, persisted once the launch passes the model gate.
+    synthesized_external_session_id: str | None = None
     # Byte length of the resume transcript this launch synthesized, measured
     # BEFORE Claude starts. The forwarder seeds its cursor from this rather than
     # from a live end-offset: resolving the transcript path needs Claude's first
@@ -10004,25 +10012,9 @@ async def _auto_create_claude_terminal(
             # Measured with the boundary already inside the clone, so the
             # forwarder starts past it and never posts it back as a new item.
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
-            # Record the assigned id now so Omnigent reflects the clone's own
-            # Claude session immediately, and a later relaunch resumes it
-            # via the normal cold-resume path (this branch is gated on
-            # external_session_id being unset). Best-effort.
-            if server_client is not None:
-                try:
-                    await server_client.patch(
-                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                        json={"external_session_id": our_uuid},
-                        params={"include_usage": "false"},
-                        timeout=10.0,
-                    )
-                except httpx.HTTPError:
-                    _logger.warning(
-                        "Could not pre-set external_session_id for forked clone %s; "
-                        "relying on hook capture",
-                        session_id,
-                        exc_info=True,
-                    )
+            # Recorded below so a later relaunch resumes the clone via the normal
+            # cold-resume path (this branch is gated on external_session_id being unset).
+            synthesized_external_session_id = our_uuid
     if (
         server_client is not None
         and fork_carry_history
@@ -10065,23 +10057,7 @@ async def _auto_create_claude_terminal(
         if _built is not None:
             resume_external_session_id = our_uuid
             resume_prefix_bytes = _measured_prefix_bytes(_built)
-            # Record the assigned id so Omnigent reflects the clone's own Claude
-            # session and a later relaunch resumes it via the cold-resume
-            # path above. Best-effort, mirroring the clone branch.
-            try:
-                await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"external_session_id": our_uuid},
-                    params={"include_usage": "false"},
-                    timeout=10.0,
-                )
-            except httpx.HTTPError:
-                _logger.warning(
-                    "Could not pre-set external_session_id for forked clone %s; "
-                    "relying on hook capture",
-                    session_id,
-                    exc_info=True,
-                )
+            synthesized_external_session_id = our_uuid
     _logger.info(
         "Claude terminal cold-resume decision: session=%s external_session_id_set=%s "
         "fork_source_set=%s resume_enabled=%s",
@@ -10170,6 +10146,7 @@ async def _auto_create_claude_terminal(
     # A pick the provider cannot serve is dropped only once the fallback
     # terminal is actually up, so a failed launch never loses it.
     reset_pick_after_launch = False
+    unserved_pick: str | None = None
     # Explicit launches (model-flows design §4): consult the shared catalog
     # only when it can change the outcome — to validate an explicit request,
     # or to resolve a Default launch that would otherwise pass no ``--model``
@@ -10268,7 +10245,16 @@ async def _auto_create_claude_terminal(
                     offered = ", ".join(
                         str(row.get("id") or row.get("model") or "") for row in launch_catalog
                     )
-                    if fresh_rows:
+                    # A scheduled run's first launch has no one to see a fallback,
+                    # so it fails rather than doing the work on another model.
+                    refuse_scheduled_run = bool(
+                        fresh_rows
+                        and launch_metadata.scheduled_task_session
+                        and session_external_id is None
+                    )
+                    if refuse_scheduled_run:
+                        outcome = "refusing the scheduled run's launch"
+                    elif fresh_rows:
                         reset_pick_after_launch = True
                         outcome = (
                             "launching on the provider default and resetting the pick to Default"
@@ -10288,7 +10274,15 @@ async def _auto_create_claude_terminal(
                         outcome,
                         extra={"session_id": session_id},
                     )
+                    if refuse_scheduled_run:
+                        raise OmnigentError(
+                            f"{pick} isn't available on this host, so this automation run "
+                            "stopped instead of using another model. Change the automation's "
+                            "model and run it again.",
+                            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                        )
                     launch_model = unpinned_launch_model
+                    unserved_pick = pick
         if launch_model is None and launch_catalog:
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
@@ -10309,6 +10303,23 @@ async def _auto_create_claude_terminal(
                         str(catalog_default.get("model") or catalog_default.get("id") or "")
                         or None
                     )
+    if server_client is not None and synthesized_external_session_id is not None:
+        # Persisting it before the gate would make a refused first launch read as
+        # resumed on its next attempt. Best-effort: the hook captures it too.
+        try:
+            await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"external_session_id": synthesized_external_session_id},
+                params={"include_usage": "false"},
+                timeout=10.0,
+            )
+        except httpx.HTTPError:
+            _logger.warning(
+                "Could not pre-set external_session_id for forked clone %s; "
+                "relying on hook capture",
+                session_id,
+                exc_info=True,
+            )
     # Claude Code sizes the context window client-side from the model id and caps
     # a bare custom gateway id at 200K; the [1m] marker opts a 1M-capable
     # Opus/Sonnet launch into its real 1M window.
@@ -10672,6 +10683,16 @@ async def _auto_create_claude_terminal(
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
+    if unserved_pick is not None:
+        await _post_native_launch_notice(
+            session_id=session_id,
+            server_client=server_client,
+            code="claude_native_model_unavailable",
+            notice=(
+                f"{unserved_pick} isn't available on this host; "
+                f"using {launch_model or 'the default model'}."
+            ),
+        )
     # Surface the terminal on the live SSE stream so an already-connected
     # web UI enables the Terminal toggle immediately. The required-terminal
     # launch helper registers the resource and starts the activity watcher but

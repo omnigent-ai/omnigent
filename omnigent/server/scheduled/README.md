@@ -969,7 +969,7 @@ not have the new delivery correlation.
 | `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds` |
 | `scheduled_run_prompt_dispatch_started` | The server begins a direct send or processes a saved input through normal dispatch. A competing saved-input worker may lose the claim and send nothing. | `session_id`, `dispatch_id`, saved `input_id` when applicable |
 | `scheduled_run_prompt_sent` | Dispatch returned explicit runner acceptance, before saved-input housekeeping. Failures inside dispatch after acceptance can suppress this event (see below). Handled native startup refusals do not count. | `session_id`, `dispatch_id`, `input_id` when saved, `prompt_delay_seconds`, `target`, `session_mode` |
-| `scheduled_run_prompt_not_accepted` | Direct dispatch returns a handled refusal. Logs the non-delivery without raising or changing the existing run-status flow. | `session_id`, `dispatch_id`, `failure_stage=prompt_send`, `outcome=not_sent` |
+| `scheduled_run_prompt_not_accepted` | Direct dispatch returns a handled refusal. Logs the non-delivery; a native startup refusal then fails the run with the session's reason. | `session_id`, `dispatch_id`, `failure_stage=prompt_send`, `outcome=not_sent` |
 | `scheduled_run_stage_started` | A fire enters a new stage, before potentially blocking/failing work. Consecutive nested entries into the same stage are suppressed per run. Gives the last observed boundary when a process dies. | `fire_stage` |
 | `scheduled_run_stage_failed` | Runner startup, prompt dispatch, managed launch, or post-delivery bookkeeping failed. | `failure_stage`, `exception_type` or `error_code`; saved-input failures also include `input_id`, `dispatch_id`, `outcome` |
 | `scheduled_run_stage_interrupted` | A direct runner startup or prompt send was cancelled. | `failure_stage`, `outcome=uncertain` |
@@ -1059,9 +1059,8 @@ Check that the sandbox's `startup_ended` can precede `prompt_sent`, and that onl
 `prompt_sent` reports delivery latency. Repeat with a continued-session automation,
 then a refused input: continuation should emit a sent event; refusal should emit
 a stage failure (raised errors) or `prompt_not_accepted` (handled direct refusal),
-with no sent event for that dispatch. Handled native refusals preserve the
-existing normal-return path and session failure persistence; telemetry does not
-force a new scheduled-run status. The automated restart and
+with no sent event for that dispatch. A handled native refusal keeps its session
+failure and fails the run with the same reason. The automated restart and
 competing-worker scenarios live in `test_managed_startup_inputs.py`.
 
 ### Adoption and creation funnel

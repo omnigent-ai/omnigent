@@ -456,9 +456,12 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
         assert refusal.attributes["run_id"] == claimed.lease.run.id
         assert refusal.attributes["failure_stage"] == "prompt_send"
         assert refusal.attributes["outcome"] == "not_sent"
-        # A native refusal persists its own failure item; dispatch still returns normally.
-        assert _runs(store, claimed.task)[0].status == (
-            "running" if session_mode == "new" else "succeeded"
+        # The refusal's session failure item is the run's outcome too.
+        [run] = _runs(store, claimed.task)
+        assert (run.status, run.error, run.error_code) == (
+            "failed",
+            "terminal failed",
+            "launch_failed",
         )
     started = [
         r
