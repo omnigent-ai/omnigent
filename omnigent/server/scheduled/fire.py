@@ -903,12 +903,38 @@ async def _run_fire_for_task(
     the legacy caller logs them, and persistent dispatch leaves the claimed run
     for recovery.
     """
+    from omnigent.factory.slack_trigger import factory_target
+
+    target = factory_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    if target is not None and factory is not None and not factory.may_be_enabled():
+        await recorder.finish(
+            "skipped",
+            error="Factory is disabled; this run was skipped.",
+            error_code="factory_disabled",
+        )
+        return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
         return
+    preflight = getattr(factory, "slack_manager_preflight", None)
+    if (
+        target is not None
+        and factory is not None
+        and preflight is not None
+        and factory.may_be_enabled()
+    ):
+        await recorder.check()
+        problem = await asyncio.to_thread(preflight, deps.scheduled_task_store, task, target)
+        if problem is not None:
+            _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
+            await recorder.finish(
+                "skipped", error=problem, error_code="factory_slack_binding_unavailable"
+            )
+            return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
         if skip is not None:
@@ -2236,6 +2262,39 @@ def _session_labels(
     return labels
 
 
+async def prepare_private_manager_session(
+    deps: FireDeps, task: ScheduledTask, labels: dict[str, str]
+) -> Conversation:
+    """Prepare a trusted continuation without applying the default-public policy.
+
+    Only internal Factory wiring calls this adapter. It uses the scheduler's
+    ordinary agent and workspace validation and session creation, but grants
+    access only to the task's owner before returning the session for attachment.
+    """
+    from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
+
+    if factory_target(task.prompt) is None or task.session_mode != "continue":
+        raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
+    try:
+        task = await _resolve_effective_task(deps, task)
+    except _CannotLaunchScheduledFire as error:
+        if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
+            raise ManagerHostUnavailableError() from error
+        raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
+    problem = await _validate_fire_session_inputs(deps, task, validate_workspace=True)
+    if problem is not None:
+        raise OmnigentError(problem[0], code=problem[1])
+    conv = await _create_session(
+        deps, task, labels={**_session_labels(task), **labels}, workflow=None
+    )
+    try:
+        await _grant_owner(deps, task, conv.id)
+    except BaseException:
+        await _discard_session(deps, conv)
+        raise
+    return conv
+
+
 async def _create_session(
     deps: FireDeps,
     task: ScheduledTask,
@@ -2631,8 +2690,12 @@ async def _grant_default_public(deps: FireDeps, task: ScheduledTask, conversatio
     """
     if deps.permission_store is None or deps.app_state is None:
         return
+    from omnigent.factory.slack_trigger import factory_target
     from omnigent.server.sharing_settings import new_session_starts_public
 
+    # Slack managers may read private channels before their first delivery.
+    if factory_target(task.prompt) is not None:
+        return
     managed = is_managed_run_session(task, task.host_id, deps.host_registry)
     if not new_session_starts_public(deps.app_state, managed=managed, workspace=task.workspace):
         return

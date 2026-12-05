@@ -425,11 +425,20 @@ async def test_beta_hooks_join_whatever_the_gates_and_only_once(
 ) -> None:
     app, _, _, _ = await make("", opted_in=False)
     runtime = app.state.factory
+    assert runtime.slack_manager_preflight is None
+    assert runtime.slack_manager_prepare_reset is None
     runtime.start_beta_hooks()
+    preflight = runtime.slack_manager_preflight
+    reset = runtime.slack_manager_prepare_reset
+    assert callable(preflight) and callable(reset)
     runtime.start_beta_hooks()
+    assert runtime.slack_manager_preflight is preflight
+    assert runtime.slack_manager_prepare_reset is reset
     assert _registered(runtime) == (1, 1, True)
     # Closing stops them, and a restarted server joins them again, once.
     runtime.close()
+    assert runtime.slack_manager_preflight is None
+    assert runtime.slack_manager_prepare_reset is None
     assert _registered(runtime) == (0, 0, False)
     runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)
@@ -670,7 +679,13 @@ async def test_a_closed_background_gate_stops_the_purge_and_the_sweep(
 ) -> None:
     runs: list[str] = []
     monkeypatch.setattr(workers, "run_purge", lambda _store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", lambda _store, holder: runs.append("sweep") or 0)
+
+    def sweep(store: Any, holder: str, *, before_delete: Callable[[str], None]) -> int:
+        assert callable(before_delete)
+        runs.append("sweep")
+        return 0
+
+    monkeypatch.setattr(workers, "run_sweep", sweep)
     handed: list[Callable[[], bool]] = []
     start = FactoryRuntime.start_beta_retention
 

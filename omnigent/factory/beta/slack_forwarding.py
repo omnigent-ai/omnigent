@@ -6,8 +6,6 @@ side of the association stops delivery until the owner associates it again.
 
 from __future__ import annotations
 
-import json
-import re
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -18,37 +16,14 @@ from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
 )
-from omnigent.factory.ticket_store import parse_id
+from omnigent.factory.slack_trigger import factory_target
+from omnigent.factory.slack_trigger import trigger_config as trigger_config
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
-
-_HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
-
-
-def factory_target(prompt: str) -> tuple[str, str] | None:
-    """Read the project and binding ids from the persisted trigger configuration."""
-    match = _HEADER.match(prompt)
-    if match is None:
-        return None
-    try:
-        config = json.loads(match[1])
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(config, dict) or config.get("source") != "slack":
-        return None
-    target = config.get("factoryTarget")
-    if not isinstance(target, dict):
-        return None
-    project, binding = target.get("projectId"), target.get("bindingId")
-    if not isinstance(project, str) or not isinstance(binding, str):
-        return None
-    if parse_id(project) != project or parse_id(binding) != binding:
-        return None
-    return project, binding
 
 
 def project_router(factory: FactoryRuntime, project: Project) -> ProjectIdentity | None:
@@ -105,7 +80,7 @@ def forwarding_destination(
         or task.project_id is not None
         or source.project_id is not None
         or task.session_id != source.id
-        or marked != ":".join(target)
+        or (marked is not None and marked != ":".join(target))
     ):
         refuse()
     assert task is not None and target is not None
@@ -124,6 +99,49 @@ def forwarding_destination(
     if binding is None:
         refuse()
     assert binding is not None
+    from omnigent.factory.beta.slack_manager import matches
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
+    from omnigent.server.session_orchestration import require_owned_session
+
+    if not matches(
+        task,
+        project.id,
+        {**binding, "id": binding_id},
+        manual_association=marked is not None
+        and binding.get("created_manager_task_id") != task.id,
+    ):
+        refuse()
+    conversations = factory.conversation_store
+    if conversations is None:
+        refuse()
+    assert conversations is not None
+    permissions = factory.slack_manager_permissions
+    if has_scheduled_task_grants(permissions, task.id):
+        refuse()
+    if permissions is not None:
+        require_owned_session(
+            source.id,
+            task.user_id or RESERVED_USER_LOCAL,
+            conversations,
+            permissions,
+            private=True,
+        )
+    elif task.user_id is not None:
+        refuse()
+    if marked is None:
+        # Only an owner-created link may bootstrap its task's first manager session.
+        if binding.get("created_manager_task_id") != task.id:
+            refuse()
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
+        record(
+            factory.beta,
+            project.id,
+            "manager_associated",
+            actor=task.user_id,
+            binding_id=binding_id,
+            manager_task_id=task.id,
+        )
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
     if router is None or not input_available:

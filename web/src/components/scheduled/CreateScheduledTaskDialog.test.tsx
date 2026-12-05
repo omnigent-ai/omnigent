@@ -1,3 +1,4 @@
+import factorySlackManager from "./__fixtures__/factorySlackManager.json";
 import { testAgent } from "@/test/agentFixtures";
 // Tests for the manual create dialog: submit stays disabled until the required
 // fields are filled, the workspace-without-host pairing rule surfaces inline,
@@ -3890,6 +3891,34 @@ describe("CreateScheduledTaskDialog session mode", () => {
 });
 
 describe("automation trigger type", () => {
+  it("keeps a server-written Factory target on edit and hides its polling schedule", async () => {
+    expect(decodeTriggerPrompt(factorySlackManager.prompt)).not.toBeNull();
+    render(
+      dialog({
+        editingTask: scheduledTask({
+          prompt: factorySlackManager.prompt,
+          rrule: factorySlackManager.rrule,
+          sessionMode: "continue",
+          sessionId: "manager-session",
+        }),
+      }),
+    );
+    fireEvent.change(screen.getByTestId("task-name-input"), {
+      target: { value: "Renamed manager" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input.name).toBe("Renamed manager");
+    expect(hasTriggerHeader(input.prompt)).toBe(true);
+    expect(decodeTriggerPrompt(input.prompt)).toMatchObject({
+      factoryTarget: { projectId: "1".repeat(32), bindingId: "2".repeat(32) },
+    });
+    expect(input.rrule).toBe(factorySlackManager.rrule);
+    expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-ending-trigger")).not.toBeInTheDocument();
+  });
+
   function dialog(
     props: Partial<React.ComponentProps<typeof CreateScheduledTaskDialog>> = {},
     info: Partial<typeof SERVER_INFO_OFFLINE_FALLBACK> = {},

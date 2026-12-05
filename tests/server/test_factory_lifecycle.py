@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch as mock_patch
@@ -574,9 +574,16 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 async def test_retention_asks_the_gate_before_each_run(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.factory.beta import workers
+    from omnigent.factory.beta import slack_manager, workers
 
     runs: list[str] = []
+    cleaned: list[tuple[FactoryRuntime, str]] = []
+    project_id = uuid.uuid4().hex
+    monkeypatch.setattr(
+        slack_manager,
+        "stop_deleted_project_managers",
+        lambda runtime, project: cleaned.append((runtime, project)),
+    )
     gate_checked, swept = asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()
     gate = {"on": False}
@@ -585,7 +592,8 @@ async def test_retention_asks_the_gate_before_each_run(
         loop.call_soon_threadsafe(gate_checked.set)
         return gate["on"]
 
-    def sweep(store: Any, holder: str) -> int:
+    def sweep(store: Any, holder: str, *, before_delete: Callable[[str], None]) -> int:
+        before_delete(project_id)
         runs.append("sweep")
         loop.call_soon_threadsafe(swept.set)
         return 0
@@ -607,6 +615,7 @@ async def test_retention_asks_the_gate_before_each_run(
             await task
         runtime.close()
     assert runs[:2] == ["purge", "sweep"]
+    assert cleaned and all(item == (runtime, project_id) for item in cleaned)
 
 
 @pytest.mark.asyncio

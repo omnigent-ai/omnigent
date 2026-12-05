@@ -32,7 +32,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -55,6 +55,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.slack_trigger import PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
@@ -76,6 +77,7 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
+from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -91,6 +93,7 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 _ROLE_LINEAGE_MAX = 32
@@ -278,6 +281,21 @@ class FactoryRuntime:
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
+        self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        self.slack_manager_permissions: Any = None
+        self.slack_manager_executor = DedicatedExecutor(
+            max_workers=4, thread_name_prefix="factory-slack-manager"
+        )
+        self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
+        self.slack_manager_create_session: (
+            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+        ) = None
+        self.slack_manager_prepare_reset: (
+            Callable[[ScheduledTask, ScheduledTask], PreparedManagerSession | None] | None
+        ) = None
+        self.slack_manager_preflight: (
+            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
+        ) = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -1580,7 +1598,13 @@ class FactoryRuntime:
 
         try:
             run_purge(self.beta, holder=holder)
-            run_sweep(self.beta, holder=holder)
+            from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+
+            run_sweep(
+                self.beta,
+                holder=holder,
+                before_delete=lambda project: stop_deleted_project_managers(self, project),
+            )
         except Exception:
             _logger.exception("Factory beta retention run failed")
 
@@ -1602,6 +1626,7 @@ class FactoryRuntime:
         # After the hook workers have stopped, and before the beta pool closes.
         if cost_buffer is not None:
             cost_buffer.close()
+        self.slack_manager_executor.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()

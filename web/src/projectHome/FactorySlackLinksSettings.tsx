@@ -19,6 +19,7 @@ import {
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
+  repairSlackManager,
   unlinkSlackChannel,
   writeErrorMessage,
   type FactorySettings,
@@ -98,6 +99,16 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     },
     onSettled: refresh,
   });
+  const repair = useMutation({
+    mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
+    onSettled: refresh,
+  });
+  const stateLabels = {
+    active: "Active",
+    paused: "Paused",
+    needs_repair: "Needs repair",
+    lead_not_started: "Lead not started",
+  };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
   const channelId = draft.channel_id.trim();
   const submit = () => {
@@ -124,10 +135,14 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         </h3>
         <p className="text-muted-foreground text-sm">
           Link channels that should belong to this project. A channel can belong to only one
-          project. Link and unlink changes save immediately, independently of the project form.
+          project. Linking sets up a private Slack manager automation; unlinking stops it. Changes
+          save immediately, independently of the project form.
         </p>
       </div>
 
+      <p className="text-muted-foreground text-sm">
+        Manage the automation in Automations. Start the Lead to receive requests.
+      </p>
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
           <Spinner className="size-4" /> Loading linked channels…
@@ -160,17 +175,43 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
                   </p>
                 )}
+                {current.manager_state === "paused" && (
+                  <p className="text-muted-foreground text-xs">Resume from Automations.</p>
+                )}
+                {current.manager_state === "needs_repair" && (
+                  <p className="text-xs text-muted-foreground">
+                    Connect a host, then Repair, then Resume from Automations if paused. Remove
+                    sharing first if needed.
+                  </p>
+                )}
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={unlink.isPending}
-                onClick={() => unlink.mutate(current.id)}
-                aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
-              >
-                Unlink
-              </Button>
+              <div className="flex items-center gap-2">
+                {current.manager_state && (
+                  <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
+                )}
+                {current.manager_state === "needs_repair" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={repair.isPending || unlink.isPending}
+                    onClick={() => repair.mutate(current.id)}
+                    aria-label={`Repair ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                  >
+                    Repair
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unlink.isPending || repair.isPending}
+                  onClick={() => unlink.mutate(current.id)}
+                  aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                >
+                  Unlink
+                </Button>
+              </div>
             </li>
           ))}
         </ul>
@@ -195,6 +236,11 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
             Try again
           </Button>
         </div>
+      )}
+      {repair.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(repair.error)}
+        </p>
       )}
       {unlink.isError && (
         <p role="alert" className="text-destructive text-sm">

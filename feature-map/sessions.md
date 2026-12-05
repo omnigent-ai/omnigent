@@ -219,7 +219,15 @@ the header menu), and each place is a separate entry point.
   or unlink a channel immediately. The server remains authoritative for owner
   access and channel uniqueness; conflicts and failures preserve the form and
   current list. Disabled Factory or beta storage, non-owners and older servers
-  make no Slack-link requests
+  make no Slack-link requests.
+  Linking also creates one private continuing Slack manager automation for the channel.
+  Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
+  for managers that need repair; paused managers show "Resume from Automations." Repair
+  preserves a usable continuation session and never resumes a paused manager.
+  Sessions stay private even when new sessions are public by default. Unlink stops
+  the automation before removing the link.
+  Automations keeps its Factory target on edits and hides its server-owned polling schedule.
+  Remove sharing before resuming a manager paused for privacy, and start the Lead to receive requests.
   (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode

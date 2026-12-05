@@ -1030,11 +1030,37 @@ class SqlAlchemyBetaFactoryStore:
         many prefixes the range spans, each page is one read of a primary-key range.
         """
         project, limit = _project(project_id), _limit(limit)
-        spec = _doc_kind(kind, project)
+        _doc_kind(kind, project)
         if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
             raise BetaStoreError("a key prefix holds only characters keys may hold")
         if not self._gate(project):
             return Page([])
+        return self.list_docs_after_gate(
+            project,
+            kind,
+            prefix=prefix,
+            first_prefix=first_prefix,
+            last_prefix=last_prefix,
+            after=after,
+            limit=limit,
+        )
+
+    def list_docs_after_gate(
+        self,
+        project_id: str,
+        kind: str,
+        *,
+        prefix: str = "",
+        first_prefix: str = "",
+        last_prefix: str = "",
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[Doc]:
+        """Read a bounded document page after a caller has checked access or deletion."""
+        project, limit = _project(project_id), _limit(limit)
+        spec = _doc_kind(kind, project)
+        if not all(_KEY_PREFIX.fullmatch(text) for text in (prefix, first_prefix, last_prefix)):
+            raise BetaStoreError("a key prefix holds only characters keys may hold")
         key = SqlBetaFactoryDoc.doc_key
         stmt = (
             select(*_DOC_COLUMNS)
@@ -1199,8 +1225,57 @@ class SqlAlchemyBetaFactoryStore:
         metadata: dict[str, Any],
         *,
         claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Update an existing holder without changing its channel or recreating it."""
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=True,
+        )
+
+    def cleanup_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any],
+    ) -> bool:
+        """Release or roll back acquired metadata without consuming another write token.
+
+        Cleanup only changes an existing holder after checking its expected metadata.
+        Like deleting a holder, it remains available when the write quota is exhausted.
+        """
+        if not expected_metadata:
+            raise BetaStoreError("Claim cleanup requires expected metadata")
+        return self._update_claim_metadata(
+            project_id,
+            kind,
+            key,
+            metadata,
+            claim_kind=claim_kind,
+            expected_metadata=expected_metadata,
+            take_quota=False,
+        )
+
+    def _update_claim_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None,
+        take_quota: bool,
+    ) -> bool:
         project = _project(project_id)
         pair = _pair(kind, project, claim_kind)
         if pair.key_field in metadata or "v" in metadata:
@@ -1209,12 +1284,17 @@ class SqlAlchemyBetaFactoryStore:
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, kind, pair.holder)
+        if take_quota:
+            self._take_write(workspace, project, kind, pair.holder)
         pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
 
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
+                return False
+            if expected_metadata is not None and any(
+                current.get(key) != value for key, value in expected_metadata.items()
+            ):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)
