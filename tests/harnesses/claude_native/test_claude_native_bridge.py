@@ -30,7 +30,7 @@ from itertools import pairwise
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import httpx
 import pytest
@@ -101,6 +101,12 @@ def _trust_tmp_bridge_parent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
 
 # The clear sent to a one-row input box: two Ctrl+K, then two Ctrl+U (CSI-u).
 _CLEAR_ONE_ROW_COMPOSER = "\x1b[107;5u" * 2 + "\x1b[117;5u" * 2
+
+
+def _mock_tmux_commands(monkeypatch: pytest.MonkeyPatch, run: Callable[..., Any]) -> None:
+    """Use one caller-owned tmux fake for read probes and mutating clients."""
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux_client", run)
 
 
 def _composer_pane(draft: str = "") -> str:
@@ -5732,7 +5738,7 @@ def test_inject_user_message_pastes_content_then_submits(
         captured.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content=content)
 
     # Refocus, clear the composer, paste, and submit in order.
@@ -5927,7 +5933,7 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
             tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
 
     inject_user_message(bridge_dir, content="/help")
     assert loaded_payloads[0].startswith(b" /help")
@@ -6016,7 +6022,7 @@ def _run_unknown_command_injection(
                 tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content=content)
     return loaded_payloads
 
@@ -6135,7 +6141,7 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
             tui["pane"] = stale + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="/my-skill retry after typo fix")
     assert len(loaded_payloads) == 1, (
         f"A stale rejection must not trigger escaped re-delivery; "
@@ -6223,7 +6229,7 @@ def test_inject_user_message_raises_on_tmux_failure(
             stderr="no server running on /tmp/example/tmux.sock",
         )
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with pytest.raises(RuntimeError, match="no server running"):
         inject_user_message(bridge_dir, content="hi")
 
@@ -6285,7 +6291,7 @@ def test_inject_user_message_waits_for_claude_prompt_before_typing(
         send_keys.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="hello")
 
     # Gate polled until the third capture (prompt present), then the
@@ -6468,7 +6474,7 @@ def test_inject_user_message_verifies_submit_after_transient_capture_loss(
                 tui["pane"] = _composer_pane()  # submitted — input box clears
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="fix the flaky test")
 
     assert len(enters) == (1 if accept_first else 2)
@@ -6533,7 +6539,7 @@ def test_inject_user_message_retries_enter_for_a_draft_below_the_prompt_row(
                 tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
 
     assert tui["pane"] == _composer_pane(), "The draft was left unsent in the input box."
@@ -6614,7 +6620,7 @@ def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
                 tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     if recovered_draft:
         monkeypatch.setattr(
             claude_native_bridge,
@@ -6709,7 +6715,7 @@ def test_inject_user_message_sends_no_extra_enter_after_an_accepted_submit(
             tui["pane"] = after_submit()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
 
     assert tui["enters"] == 1, f"Expected one submit Enter, got {tui['enters']}."
@@ -6767,7 +6773,7 @@ def test_inject_user_message_retries_enter_for_a_draft_with_invisible_characters
                 tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="\ufeff\ufeffTask: ship the fix")
 
     assert tui["pane"] == _composer_pane(), "The draft was left unsent in the input box."
@@ -6827,7 +6833,7 @@ def test_inject_user_message_ignores_rows_below_an_unclosed_input_box(
             tui["pane"] = unclosed_after_submit
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="Task: ship the paste submit fix")
 
     assert tui["enters"] == 1, f"Expected one submit Enter, got {tui['enters']}."
@@ -6885,7 +6891,7 @@ def test_inject_user_message_raises_when_draft_never_submits(
             tui["enters"] += 1
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     error_message = "could not be confirmed" if capture_lost else "message was not delivered"
     with pytest.raises(RuntimeError, match=error_message) as caught:
         inject_user_message(bridge_dir, content="fix the flaky test")
@@ -6949,7 +6955,7 @@ def test_inject_user_message_backs_off_enter_retries_on_stalled_tui(
             enters.append(time.monotonic())
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with pytest.raises(RuntimeError, match="message was not delivered"):
         inject_user_message(bridge_dir, content="fix the flaky test")
 
@@ -7015,7 +7021,7 @@ def test_inject_user_message_outlasts_slow_submit_acceptance(
             tui["pane"] = _composer_pane()  # submitted — input box clears
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with caplog.at_level("WARNING", logger="omnigent.harnesses.claude_native.bridge"):
         inject_user_message(bridge_dir, content="fix the flaky test")
 
@@ -7077,7 +7083,7 @@ def test_inject_slash_command_outlasts_slow_submit_acceptance(
             tui["pane"] = _composer_pane()  # submitted — input box clears
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with caplog.at_level("WARNING", logger="omnigent.harnesses.claude_native.bridge"):
         claude_native_bridge.inject_slash_command(bridge_dir, command="/effort high")
 
@@ -7126,7 +7132,7 @@ def test_inject_interrupt_sends_escape_keystroke(
         captured.append(cmd)
         return _FakeCompleted()
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_interrupt(bridge_dir)
 
     # One tmux call: send Escape (no literal flag). If 2+, a stray
@@ -7195,7 +7201,7 @@ def test_inject_interrupt_raises_on_tmux_failure(
         del cmd, kwargs
         return _FakeCompleted()
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with pytest.raises(RuntimeError, match="no server running"):
         inject_interrupt(bridge_dir)
 
@@ -7242,7 +7248,7 @@ def test_kill_session_issues_kill_session_on_target(
         captured.append(cmd)
         return _FakeCompleted()
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     kill_session(bridge_dir)
 
     # Exactly one tmux call: kill-session on the advertised target.
@@ -7331,7 +7337,7 @@ def test_kill_session_raises_on_unexpected_tmux_failure(
         del cmd, kwargs
         return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with pytest.raises(RuntimeError, match="permission denied"):
         kill_session(bridge_dir)
 
@@ -7361,7 +7367,7 @@ def test_expected_close_marks_the_pane_before_the_kill(
         marked_at_kill.append(pane_closed_by_omnigent(private_dir))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     kill_session(bridge_dir, expected_close=True)
 
     assert marked_at_kill == [True]
@@ -7386,7 +7392,7 @@ def test_failed_expected_close_kill_leaves_no_marker(
         del cmd, kwargs
         return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     with pytest.raises(RuntimeError, match="permission denied"):
         kill_session(bridge_dir, expected_close=True)
 
@@ -7408,9 +7414,8 @@ def test_kill_session_without_expected_close_leaves_no_marker(
         tmux_target="main",
     )
 
-    monkeypatch.setattr(
-        "subprocess.run",
-        lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    _mock_tmux_commands(
+        monkeypatch, lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr="")
     )
     kill_session(bridge_dir)
 
@@ -7457,7 +7462,7 @@ def test_inject_slash_command_clears_draft_pastes_literal_then_enter(
             result.stdout = _composer_pane()
         return result
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
     claude_native_bridge.inject_slash_command(bridge_dir, command="/effort high")
 
@@ -7742,7 +7747,7 @@ def test_set_permission_mode_cycles_until_target_renders(
         tmux_target="claude:0.0",
     )
     fake = _FakeModeCycleTmux(["default", "acceptEdits", "plan", "auto"])
-    monkeypatch.setattr("subprocess.run", fake.run)
+    _mock_tmux_commands(monkeypatch, fake.run)
 
     got = claude_native_bridge.set_permission_mode(bridge_dir, mode=target, timeout_s=5.0)
 
@@ -7774,7 +7779,7 @@ def test_set_permission_mode_waits_out_a_stale_mode_footer(
         ["default", "acceptEdits", "plan", "auto"],
         stale_reads=2,
     )
-    monkeypatch.setattr("subprocess.run", fake.run)
+    _mock_tmux_commands(monkeypatch, fake.run)
 
     got = claude_native_bridge.set_permission_mode(bridge_dir, mode="auto", timeout_s=5.0)
 
@@ -7829,7 +7834,7 @@ def test_set_permission_mode_raises_when_target_not_in_cycle(
     )
     # No ``auto`` in this session's cycle.
     fake = _FakeModeCycleTmux(["default", "acceptEdits", "plan"])
-    monkeypatch.setattr("subprocess.run", fake.run)
+    _mock_tmux_commands(monkeypatch, fake.run)
 
     with pytest.raises(RuntimeError, match="not available in this session's cycle"):
         claude_native_bridge.set_permission_mode(bridge_dir, mode="auto", timeout_s=5.0)
@@ -7865,7 +7870,7 @@ def test_set_permission_mode_leaves_a_bypass_launched_pane(
         ["bypassPermissions", "auto", "default", "acceptEdits", "plan"],
         start="bypassPermissions",
     )
-    monkeypatch.setattr("subprocess.run", fake.run)
+    _mock_tmux_commands(monkeypatch, fake.run)
 
     got = claude_native_bridge.set_permission_mode(bridge_dir, mode=target, timeout_s=5.0)
 
@@ -7898,7 +7903,7 @@ def test_set_permission_mode_leaves_a_dont_ask_launched_pane(
         tmux_target="claude:0.0",
     )
     fake = _FakeModeCycleTmux(["dontAsk", "default", "acceptEdits", "plan"], start="dontAsk")
-    monkeypatch.setattr("subprocess.run", fake.run)
+    _mock_tmux_commands(monkeypatch, fake.run)
 
     got = claude_native_bridge.set_permission_mode(bridge_dir, mode=target, timeout_s=5.0)
 
@@ -12787,6 +12792,7 @@ def test_cancelled_injection_stops_before_polling_or_typing(
     cancelled.set()
     run = Mock(side_effect=AssertionError("cancelled injection invoked tmux"))
     monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr("subprocess.Popen", run)
     with claude_native_bridge.cancellable_injection(cancelled):
         with pytest.raises(claude_native_bridge.ClaudeInjectionCancelled):
             if operation == "advertisement":
@@ -12801,6 +12807,139 @@ def test_cancelled_injection_stops_before_polling_or_typing(
                 claude_native_bridge._run_tmux("/tmp/sock", "send-keys", "Enter")
     run.assert_not_called()
     claude_native_bridge._check_injection_cancelled()
+
+
+@pytest.mark.parametrize("error_number", [errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE])
+def test_tmux_send_recovers_when_process_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    clock = _VirtualClock()
+    process = MagicMock(returncode=0)
+    process.__enter__.return_value = process
+    process.communicate.return_value = ("", "")
+    run = Mock(
+        side_effect=[
+            OSError(error_number, "synthetic process start failure"),
+            process,
+        ]
+    )
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr("subprocess.Popen", run)
+
+    claude_native_bridge._run_tmux("/tmp/sock", "send-keys", "-t", "main", "Enter")
+
+    assert run.call_count == 2
+    assert run.call_args_list[0].args == run.call_args_list[1].args
+    assert run.call_args.args[0][3:] == [
+        "copy-mode",
+        "-q",
+        "-t",
+        "main",
+        ";",
+        "send-keys",
+        "-t",
+        "main",
+        "Enter",
+    ]
+    assert 0 < clock.now < claude_native_bridge._TMUX_SEND_TIMEOUT_S
+    process.communicate.assert_called_once_with(
+        timeout=claude_native_bridge._TMUX_SEND_TIMEOUT_S - clock.now
+    )
+
+
+def test_tmux_send_resource_wait_keeps_original_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _VirtualClock()
+    failure = BlockingIOError(errno.EAGAIN, "synthetic process start failure")
+    run = Mock(side_effect=failure)
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr(claude_native_bridge, "_TMUX_SEND_TIMEOUT_S", 2.5)
+    monkeypatch.setattr("subprocess.Popen", run)
+
+    with pytest.raises(BlockingIOError) as caught:
+        claude_native_bridge._run_tmux("/tmp/sock", "send-keys", "Enter")
+
+    assert caught.value is failure
+    assert clock.now == 2.5
+    assert 1 < run.call_count <= 4
+
+
+def test_tmux_client_executes_child_once_after_spawn_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = tmp_path / "receipt"
+    start_process = subprocess.Popen
+    attempts = 0
+
+    def start(cmd: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise BlockingIOError(errno.EAGAIN, "synthetic process start failure")
+        return start_process(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.Popen", start)
+    monkeypatch.setattr(claude_native_bridge, "_TMUX_PROCESS_START_RETRY_S", 0.01)
+    result = claude_native_bridge._run_tmux_client(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib,sys; pathlib.Path(sys.argv[1]).open('a').write('sent\\n')",
+            str(receipt),
+        ],
+        timeout=5,
+    )
+
+    assert result.returncode == 0
+    assert attempts == 2
+    assert receipt.read_text() == "sent\n"
+
+
+@pytest.mark.parametrize(
+    ("failure", "started"),
+    [
+        (PermissionError(errno.EACCES, "synthetic permission denial"), False),
+        (FileNotFoundError(errno.ENOENT, "synthetic missing tmux"), False),
+        (subprocess.TimeoutExpired("tmux", timeout=10), True),
+        (BlockingIOError(errno.EAGAIN, "synthetic error after process start"), True),
+        (None, True),
+    ],
+)
+def test_tmux_send_does_not_replay_ambiguous_or_permanent_failures(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception | None, started: bool
+) -> None:
+    process = MagicMock(returncode=1)
+    process.__enter__.return_value = process
+    process.communicate.side_effect = failure
+    process.communicate.return_value = ("", "synthetic command failure")
+    run = Mock(side_effect=[process if started else failure])
+    monkeypatch.setattr("subprocess.Popen", run)
+
+    with pytest.raises((OSError, RuntimeError)):
+        claude_native_bridge._run_tmux("/tmp/sock", "send-keys", "-t", "main", "Enter")
+
+    assert run.call_count == 1
+    if started and failure is not None:
+        process.kill.assert_called_once()
+        process.wait.assert_called_once()
+
+
+def test_tmux_send_cancellation_during_resource_wait_prevents_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _VirtualClock()
+    cancelled = threading.Event()
+    run = Mock(side_effect=BlockingIOError(errno.EAGAIN, "synthetic process start failure"))
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr(clock, "sleep", lambda _: cancelled.set())
+    monkeypatch.setattr("subprocess.Popen", run)
+
+    with claude_native_bridge.cancellable_injection(cancelled):
+        with pytest.raises(claude_native_bridge.ClaudeInjectionCancelled):
+            claude_native_bridge._run_tmux("/tmp/sock", "send-keys", "Enter")
+
+    assert run.call_count == 1
 
 
 # ── _hook_record_from_jsonl_record: background_task_count ────────────────────
@@ -14761,7 +14900,7 @@ def test_inject_user_message_restores_an_occupied_input_box_first(
         captured.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="restore my composer")
 
     tails = [cmd[-1] for cmd in captured]
@@ -15245,7 +15384,7 @@ def test_inject_user_message_retries_a_swallowed_occupied_input_escape(
             tui["pane"] = _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="hello")
 
     assert escapes["n"] == 2, (
@@ -15309,7 +15448,7 @@ def test_inject_user_message_sends_no_escape_into_launcher_output(
         sent.append(cmd[-1])
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     inject_user_message(bridge_dir, content="hello")
 
     assert "Escape" not in sent, f"Escape typed into launcher output: {sent}"
@@ -15347,7 +15486,7 @@ def test_occupied_input_retries_stay_outside_the_double_escape_window(
             escape_times.append(clock.monotonic())
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mock_tmux_commands(monkeypatch, _fake_run)
     monkeypatch.setattr(claude_native_bridge, "time", clock)
     claude_native_bridge._restore_occupied_input("/tmp/example/tmux.sock", "claude:0.0")
 
@@ -18266,7 +18405,7 @@ def test_usable_composer_height_restores_size_after_delivery(
             OSError("restore failed") if cleanup_fails else subprocess.CompletedProcess([], 0),
         ]
     )
-    monkeypatch.setattr("subprocess.run", run)
+    _mock_tmux_commands(monkeypatch, run)
     cancelled = threading.Event()
     with claude_native_bridge.cancellable_injection(cancelled):
         try:
@@ -18332,7 +18471,7 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
             subprocess.CompletedProcess([], 0),
         ]
     )
-    monkeypatch.setattr("subprocess.run", run)
+    _mock_tmux_commands(monkeypatch, run)
     with pytest.raises(RuntimeError, match="tmux command timed out"):
         with claude_native_bridge._usable_composer_height("/tmp/sock", "main"):
             pytest.fail("delivery continued after a failed resize")
