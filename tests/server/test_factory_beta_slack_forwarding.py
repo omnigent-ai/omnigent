@@ -375,7 +375,7 @@ async def test_binding_and_claim_checks_are_bounded_primary_keys(
                 runs = env.tasks.list_runs(env.task_id)[0]
                 assert runs[0].error_code == "factory_slack_binding_unavailable"
                 if condition in ("read-share", "public-share", "editor-share"):
-                    assert "needs repair" in (runs[0].error or "")
+                    assert "remove sharing" in (runs[0].error or "").lower()
 
 
 @pytest.mark.asyncio
@@ -966,8 +966,9 @@ async def test_an_existing_name_scoped_manager_keeps_forwarding(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("associated", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
 async def test_manual_manager_bootstraps_then_association_resumes_it(
-    manager: Any, associated: bool
+    manager: Any, associated: bool, shared: bool
 ) -> None:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
@@ -1038,10 +1039,20 @@ async def test_manual_manager_bootstraps_then_association_resumes_it(
         host_store=FakeHostStore({host_id: _FakeHost(host_id, ALICE)}),
         host_registry=FakeHostRegistry({host_id}),
     )
+    if shared:
+        from omnigent.server.auth import LEVEL_READ
+
+        env.app.state.permission_store.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
     env.app.state.scheduled_task_run_now = fire.build_run_now(deps, launch_dispatch=launch)
     response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
     assert response.status_code == 202, response.text
     await _drain()
+    if shared:
+        assert launches == []
+        assert env.tasks.get(task_id).session_id is None
+        assert env.tasks.get(task_id).state == "paused"
+        assert "remove sharing" in env.tasks.list_runs(task_id)[0][0].error.lower()
+        return
     assert launches == [task_id]
     task = env.tasks.get(task_id)
     source = env.conversations.get_conversation(task.session_id)

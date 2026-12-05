@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import replace
@@ -1010,3 +1011,24 @@ async def test_link_retries_a_failed_initial_manager_creation(
     assert retried.json()["manager_state"] == "lead_not_started"
     assert len(tasks.list(owner_user_id=ALICE)) == 1
     assert len((await client.get(_links(project))).json()["data"]) == 1
+
+
+def test_server_manager_prompt_matches_editor_fixture() -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    configuration = manager_configuration("1" * 32, "2" * 32, "C0FACTORY")
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "web/src/components/scheduled/__fixtures__/factorySlackManager.json"
+    )
+    assert configuration == json.loads(fixture.read_text())
+    header, body = configuration["prompt"].split("\n", 1)
+    assert body.startswith("This automation watches Slack and starts one Omnigent session")
+    assert (
+        len(
+            json.loads(header.removeprefix("<!-- omnigent-trigger v1 ").removesuffix(" -->"))[
+                "fingerprint"
+            ]
+        )
+        == 14
+    )

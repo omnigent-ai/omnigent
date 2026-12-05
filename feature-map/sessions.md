@@ -221,7 +221,8 @@ the header menu), and each place is a separate entry point.
   preserves a usable continuation session and never resumes a paused manager.
   Sessions stay private even when new sessions are public by default. Unlink stops
   the automation before removing the link.
-  Change its polling schedule in Automations, and start the Lead to receive requests.
+  Automations keeps its Factory target on edits and hides its server-owned polling schedule.
+  Remove sharing before resuming a manager paused for privacy, and start the Lead to receive requests.
   (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode

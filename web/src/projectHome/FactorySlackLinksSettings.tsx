@@ -141,7 +141,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
       </div>
 
       <p className="text-muted-foreground text-sm">
-        Change the manager’s schedule in Automations. Start the Lead to receive requests.
+        Manage the automation in Automations. Start the Lead to receive requests.
       </p>
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
