@@ -58,7 +58,15 @@ executor:
 class _ForegroundHostTerminal:
     """``omnigent host`` as the session leader of a pty, drained like a terminal."""
 
-    def __init__(self, root: Path, base_url: str, mock_url: str, *, use_zygote: bool) -> None:
+    def __init__(
+        self,
+        root: Path,
+        base_url: str,
+        mock_url: str,
+        *,
+        use_zygote: bool,
+        handoff_gate: Path | None = None,
+    ) -> None:
         home = root / "home"
         config = home / ".omnigent"
         config.mkdir(parents=True)
@@ -84,9 +92,36 @@ class _ForegroundHostTerminal:
             TERM="xterm-256color",
         )
         env[PROCESS_LOG_FILE_ENV_VAR] = str(self.log_path)
+        host_args = [
+            "-m",
+            "omnigent",
+            "host",
+            "--server",
+            base_url,
+            "--non-interactive",
+            "--no-open",
+        ]
+        if handoff_gate is not None:
+            script = """
+import runpy, sys, time
+from pathlib import Path
+from omnigent.host.connect import HostProcess
+
+gate = Path(sys.argv[1])
+handoff = HostProcess.signal_runners_finish_work
+def gated_handoff(self):
+    gate.with_suffix(".entered").touch()
+    while not gate.exists():
+        time.sleep(0.005)
+    handoff(self)
+HostProcess.signal_runners_finish_work = gated_handoff
+sys.argv = ["omnigent", *sys.argv[2:]]
+runpy.run_module("omnigent", run_name="__main__")
+"""
+            host_args = ["-c", script, str(handoff_gate), *host_args[2:]]
         self.child = pexpect.spawn(
             runner_executable(),
-            ["-m", "omnigent", "host", "--server", base_url, "--non-interactive", "--no-open"],
+            host_args,
             env=apply_runner_env(env),
             cwd=compat_runner_cwd() or str(root),
             encoding="utf-8",
@@ -181,7 +216,15 @@ def _wait_until(predicate: Callable[[], object], timeout: float, interval: float
 @pytest.mark.min_runner_version("0.21.0")
 @pytest.mark.timeout(420)
 @pytest.mark.parametrize("use_zygote", [True, False], ids=["zygote", "direct"])
-@pytest.mark.parametrize("exit_action", ["hangup", "sigterm", "ctrl-c"])
+@pytest.mark.parametrize(
+    "exit_action",
+    [
+        "hangup",
+        pytest.param("repeated-hangup", marks=pytest.mark.min_runner_version("0.25.0.dev0")),
+        "sigterm",
+        "ctrl-c",
+    ],
+)
 def test_terminal_hangup_lets_in_flight_turn_finish(
     tmp_path: Path,
     isolated_mock_llm_server_url: str,
@@ -197,12 +240,13 @@ def test_terminal_hangup_lets_in_flight_turn_finish(
     zygote_pid: int | None = None
     runner_create_time: float | None = None
     zygote_create_time: float | None = None
+    handoff_gate = tmp_path / "finish-work-release" if exit_action == "repeated-hangup" else None
     with (
         isolated_local_server(tmp_path / "server") as base_url,
         httpx.Client(base_url=base_url, trust_env=False, timeout=30) as client,
     ):
         terminal = _ForegroundHostTerminal(
-            tmp_path / "host", base_url, mock_url, use_zygote=use_zygote
+            tmp_path / "host", base_url, mock_url, use_zygote=use_zygote, handoff_gate=handoff_gate
         )
         try:
 
@@ -275,8 +319,15 @@ def test_terminal_hangup_lets_in_flight_turn_finish(
             print(f"status before hangup: {before.get('status')}")
 
             hangup_at = time.monotonic()
-            if exit_action == "hangup":
+            if exit_action in ("hangup", "repeated-hangup"):
                 terminal.hang_up()
+                if handoff_gate is not None:
+                    assert _wait_until(handoff_gate.with_suffix(".entered").exists, 5, 0.005)
+                    os.kill(terminal.child.pid, signal.SIGHUP)
+                    assert not _wait_until(lambda: not terminal.child.isalive(), 0.1, 0.005), (
+                        "repeated HUP killed the host before finish-work handoff"
+                    )
+                    handoff_gate.touch()
             elif exit_action == "sigterm":
                 os.kill(terminal.child.pid, signal.SIGTERM)
             else:
@@ -289,7 +340,7 @@ def test_terminal_hangup_lets_in_flight_turn_finish(
             assert not terminal.child.isalive(), (
                 f"host survived {exit_action} (test precondition): {host_exit}"
             )
-            if exit_action != "hangup":
+            if exit_action not in ("hangup", "repeated-hangup"):
                 assert _wait_until(lambda: not _pid_running(runner_pid), 15.0), (
                     f"explicit {exit_action} left the busy runner draining"
                 )
@@ -331,6 +382,8 @@ def test_terminal_hangup_lets_in_flight_turn_finish(
                 f"runner {runner_pid} kept running after its turn finished"
             )
         finally:
+            if handoff_gate is not None:
+                handoff_gate.touch()
             try:
                 if zygote_pid is not None and not terminal.child.isalive():
                     assert _wait_until(lambda: not _pid_running(zygote_pid), 15.0), (
