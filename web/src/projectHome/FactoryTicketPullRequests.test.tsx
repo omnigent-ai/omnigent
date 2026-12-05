@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
+import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
 import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -86,10 +87,37 @@ async function rows() {
 
 afterEach(() => {
   cleanup();
+  clearFactoryDraftsForTests();
   vi.unstubAllGlobals();
 });
 
 describe("FactoryTicketPullRequests", () => {
+  it("offers Attach PR in an empty section, and Cancel clears its URL and returns focus", async () => {
+    serve({ [`${TICKET}/pull-requests`]: () => linked([]) });
+    const submit = vi.fn().mockResolvedValue(true);
+    renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={{ pending: false, submit }}
+      />,
+    );
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    expect(section).toHaveTextContent("No pull requests attached.");
+    const button = within(section).getByRole("button", { name: "Attach PR" });
+    fireEvent.click(button);
+    const input = within(section).getByRole("textbox");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "not posted" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
+    expect(within(section).queryByRole("form")).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(within(section).getByRole("textbox")).toHaveValue("");
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
+  });
+
   it("keeps every link while status loads, then shows the state and CI GitHub showed", async () => {
     let answer: (reply: Reply) => void = () => undefined;
     serve({
@@ -177,41 +205,90 @@ describe("FactoryTicketPullRequests", () => {
     expect(requested.filter((path) => path.endsWith("/status"))).toHaveLength(2);
   });
 
-  it("refreshes each page's statuses once, after the listing, even when its links change", async () => {
-    let urls = [OPEN];
+  it("refreshes each loaded page's statuses once, after its listing, even when links change", async () => {
+    let newest = [OPEN];
     let merged = false;
+    let deferListing = false;
+    let finishListing!: (reply: Reply) => void;
+    const listing = `${TICKET}/pull-requests`;
+    const status = `${listing}/status`;
     const { requested, answered } = serve({
-      [`${TICKET}/pull-requests`]: () => linked(urls),
-      [`${TICKET}/pull-requests/status`]: () => [
+      [listing]: (url) => {
+        if (url.searchParams.get("after") !== "41") return linked(newest, "41");
+        if (!deferListing) return linked([MERGED]);
+        return new Promise<Reply>((resolve) => {
+          finishListing = resolve;
+        });
+      },
+      [status]: (url) => [
         200,
         {
           object: "list",
-          data: urls.map((url) => prStatus(url, merged ? { state: "MERGED" } : {})),
+          data: (url.searchParams.get("after") === "41" ? [MERGED] : newest).map((linkUrl) =>
+            prStatus(linkUrl, merged ? { state: "MERGED" } : {}),
+          ),
         },
       ],
     });
     const client = renderSection();
     const [open] = await rows();
     expect(await within(open).findByTestId("pr-status-pills")).toHaveTextContent(/^Open$/);
-    const statusReads = () => requested.filter((path) => path.endsWith("/status")).length;
-    const settle = async (reads: number) => {
+    fireEvent.click(screen.getByRole("button", { name: "Show older pull requests" }));
+    await waitFor(async () => expect(await rows()).toHaveLength(2));
+    expect(await within((await rows())[1]).findByTestId("pr-status-pills")).toHaveTextContent(
+      /^Open$/,
+    );
+    requested.length = 0;
+    answered.length = 0;
+
+    const refresh = async () => {
+      deferListing = true;
+      let refreshed!: Promise<void>;
+      act(() => {
+        refreshed = refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID);
+      });
+      await waitFor(() => expect(requested).toContain(`${listing}?after=41`));
+      await act(async () => {});
+      expect(answered).toContain(listing);
+      expect(answered).not.toContain(`${listing}?after=41`);
+      expect(requested.filter((path) => path.startsWith(status))).toEqual([]);
+      await act(async () => {
+        finishListing(linked([MERGED]));
+        await refreshed;
+      });
       await waitFor(() =>
-        expect(answered.filter((path) => path.endsWith("/status"))).toHaveLength(reads),
+        expect(answered.filter((path) => path.startsWith(status))).toHaveLength(2),
       );
       await act(async () => {});
+      expect(requested.filter((path) => path.startsWith(status)).sort()).toEqual([
+        status,
+        `${status}?after=41`,
+      ]);
+      for (const query of ["", "?after=41"]) {
+        expect(requested.indexOf(`${listing}${query}`)).toBeGreaterThanOrEqual(0);
+        expect(requested.indexOf(`${listing}${query}`)).toBeLessThan(
+          requested.indexOf(`${status}${query}`),
+        );
+      }
     };
 
-    // The same links: what GitHub shows of them now.
+    // Unchanged links still need the latest state from both pages.
     merged = true;
-    await act(() => refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID));
-    await settle(2);
-    expect(within((await rows())[0]).getByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
-    // A link added meanwhile: its page reads under its new links, and not again under the old.
-    urls = [MERGED, OPEN];
-    await act(() => refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID));
-    await settle(3);
-    expect(await rows()).toHaveLength(2);
-    expect(statusReads()).toBe(3);
+    await refresh();
+    await waitFor(async () => {
+      for (const link of await rows())
+        expect(within(link).getByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
+    });
+    requested.length = 0;
+    answered.length = 0;
+    // A changed first page reads under its new links, without refetching its old status key.
+    newest = [OPEN, "https://github.com/example/repo/pull/9"];
+    await refresh();
+    expect(await rows()).toHaveLength(3);
+    await waitFor(async () => {
+      for (const link of await rows())
+        expect(within(link).getByTestId("pr-status-pills")).toHaveTextContent(/^Merged$/);
+    });
   });
 
   it("keeps the shown links when a refresh of the listing fails", async () => {
@@ -221,9 +298,18 @@ describe("FactoryTicketPullRequests", () => {
         fail ? [500, { error: { message: "Database busy" } }] : linked([OPEN]),
       [`${TICKET}/pull-requests/status`]: () => [200, { object: "list", data: [] }],
     });
-    const client = renderSection();
+    const client = renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={{ pending: false, submit: vi.fn() }}
+      />,
+    );
     const [link] = await rows();
     expect(link).toHaveAttribute("href", OPEN);
+    const section = screen.getByRole("region", { name: "Pull requests" });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+    fireEvent.change(within(section).getByRole("textbox"), { target: { value: "kept draft" } });
     fail = true;
     await act(async () => {
       await client.refetchQueries({
@@ -234,6 +320,8 @@ describe("FactoryTicketPullRequests", () => {
     const [still] = await rows();
     expect(still).toHaveAttribute("href", OPEN);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(section).getByRole("textbox")).toHaveValue("kept draft");
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
   });
 
   it("pages older pull requests with their own statuses, retrying a failed page and showing a repeated link once", async () => {
@@ -288,11 +376,18 @@ describe("FactoryTicketPullRequests", () => {
   });
 
   it.each([
-    ["a ticket without pull requests", linked([])],
-    ["a server without the listing", [404, NOT_FOUND] as Reply],
-  ])("shows nothing and reads no status for %s", async (_, reply) => {
+    ["a ticket without pull requests", linked([]), false],
+    ["a server without the listing", [404, NOT_FOUND] as Reply, false],
+    ["an attachment-enabled server without the listing", [404, NOT_FOUND] as Reply, true],
+  ])("shows nothing and reads no status for %s", async (_, reply, canAttach) => {
     const { requested, answered } = serve({ [`${TICKET}/pull-requests`]: () => reply });
-    renderSection();
+    renderWithClient(
+      <FactoryTicketPullRequests
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        attachment={canAttach ? { pending: false, submit: vi.fn() } : undefined}
+      />,
+    );
     await settled(answered, `${TICKET}/pull-requests`);
     expect(screen.queryByRole("region", { name: "Pull requests" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

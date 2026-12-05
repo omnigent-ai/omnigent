@@ -103,6 +103,7 @@ from omnigent.factory.beta.kinds import (
     EVENT_STREAMS,
     ID,
     LEASE_QUEUE_CODE,
+    PROJECT_DOC_CAP,
     DocKind,
     EventStream,
     HeldBy,
@@ -114,6 +115,9 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
+
+#: Maximum admitted requests from one source project to one target in a rolling hour.
+TICKET_INTAKES_PER_HOUR = 10
 
 #: The workspace's own scope id, for documents no project owns.
 WORKSPACE_SCOPE = "0" * 32
@@ -129,8 +133,6 @@ APPEND_MAX = 50
 ADD_MAX = 100
 #: Most days one event read covers.
 DAY_RANGE_MAX = 31
-#: Most documents one project keeps across its kinds.
-PROJECT_DOC_CAP = 50_000
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
 #: The beta pool's connections per pod, and how long a checkout waits.
@@ -1615,6 +1617,79 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("record_board_read", write)
 
+    def record_ticket_intake(
+        self, project_id: str, source_project_id: str, payload: dict[str, Any]
+    ) -> bool:
+        """Atomically reserve one of 10 intakes per hour and write its audit entry.
+
+        The target project row serializes writers across replicas, including the
+        first intake from a source project. Unlike usage events, these admissions cannot
+        be dropped: a quota, storage or encryption failure refuses the intake.
+        """
+        project, source = _project(project_id), _project(source_project_id)
+        spec = _doc_kind("ticket_intake_window", project)
+        stream = _stream("ticket_intakes")
+        key = _key(spec, source)
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            exists = session.execute(
+                select(SqlProject.id)
+                .with_hint(SqlProject, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(SqlProject.workspace_id == workspace, SqlProject.id == project)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if exists is None:
+                return False
+            now = int(self._clock())
+            stored = session.execute(
+                select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
+                .where(*_doc_pk(workspace, project, spec.code, key))
+                .with_for_update()
+            ).scalar_one_or_none()
+            previous = _payload(stored) if stored is not None else {"v": 1, "times": []}
+            times = previous.get("times")
+            if (
+                previous.get("v") != 1
+                or not isinstance(times, list)
+                or len(times) > TICKET_INTAKES_PER_HOUR
+                or any(type(value) is not int or value < 0 for value in times)
+            ):
+                raise BetaStoreError("the ticket intake quota cannot be read")
+            recent = [value for value in times if value > now - 3600]
+            if len(recent) >= TICKET_INTAKES_PER_HOUR:
+                raise BetaRateLimitError(
+                    f"{TICKET_INTAKES_PER_HOUR} ticket intakes per hour", retry_after_seconds=3600
+                )
+            self._upsert(
+                session,
+                workspace,
+                project,
+                spec,
+                key,
+                now,
+                {"v": 1, "times": [*recent, now]},
+                exists=stored is not None,
+            )
+            session.add(
+                SqlBetaFactoryEvent(
+                    workspace_id=workspace,
+                    project_id=project,
+                    stream=stream.code,
+                    day=day_of(now),
+                    id=f"{now * 1000:012x}{os.urandom(10).hex()}",
+                    created_at=now,
+                    payload=payload,
+                )
+            )
+            return True
+
+        return self._write("record_ticket_intake", write)
+
     def append_events(
         self,
         project_id: str,
@@ -2722,7 +2797,15 @@ class SqlAlchemyBetaFactoryStore:
         """
         kind_key = spec.code.to_bytes(2, "big")
         self._move_counter(session, workspace, project, kind_key, delta, spec.cap, now)
-        self._move_counter(session, workspace, project, _TOTAL_KEY, delta, PROJECT_DOC_CAP, now)
+        self._move_counter(
+            session,
+            workspace,
+            project,
+            _TOTAL_KEY,
+            delta,
+            min(PROJECT_DOC_CAP, spec.project_total_cap),
+            now,
+        )
 
     def _room(self, session: Session, workspace: int, project: str, spec: DocKind) -> int:
         """How many more documents of *spec* both caps allow, read under the counters' locks.
@@ -2730,7 +2813,10 @@ class SqlAlchemyBetaFactoryStore:
         It locks the kind's counter before the total, the order :meth:`_count` uses.
         """
         left = []
-        for key, cap in ((spec.code.to_bytes(2, "big"), spec.cap), (_TOTAL_KEY, PROJECT_DOC_CAP)):
+        for key, cap in (
+            (spec.code.to_bytes(2, "big"), spec.cap),
+            (_TOTAL_KEY, min(PROJECT_DOC_CAP, spec.project_total_cap)),
+        ):
             stored = session.execute(
                 select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
                 .where(*_doc_pk(workspace, project, COUNTER_KIND_CODE, key))

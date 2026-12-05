@@ -38,6 +38,7 @@ import {
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
   isTerminalLaunching,
@@ -335,6 +336,13 @@ export function TerminalView({
       else session.focus();
     });
   }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (readOnly || terminalId !== CLAUDE_TERMINAL_ID || state.kind !== "connected" || !session) {
+      return;
+    }
+    return registerClaudeDraftTerminal(sessionId, session);
+  }, [sessionId, terminalId, readOnly, state.kind]);
   // Track whether this terminal has already tried a keyless re-dial after a
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.

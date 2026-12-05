@@ -139,6 +139,9 @@ function Rail({
       <p aria-label="full screen">
         {maximized ? (keptSidebar ? "yes, with the sidebar" : "yes") : "no"}
       </p>
+      <button type="button" onClick={() => setMaximized((current) => !current)}>
+        Toggle panel full screen
+      </button>
       <div aria-label="bar" ref={setToolbar} />
       <SpaceRailTabStrip state={state} active />
       <ul aria-label="new items">
@@ -580,6 +583,174 @@ describe("space tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("keeps a full screen space full screen when the viewport narrows to a phone and widens back", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
+    );
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("1");
+  });
+
+  it("keeps a phone's full screen space full screen when the viewport widens and narrows again", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" mobile />, {
+      path: "/c/conv_1?space=2",
+    });
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=2");
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    await waitFor(() =>
+      expect(screen.getByTestId("space-panel-drawer")).toHaveAttribute("data-state", "open"),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=2");
+  });
+
+  it("doesn't bring back a full screen the viewer left before the viewport changed", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    act(() => exitSpaceRailFullScreen("conv_1"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/),
+    );
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    await screen.findByRole("tab", { name: "Board" });
+    expect(screen.getByTestId("space-panel-drawer")).toHaveAttribute("data-state", "closed");
+    rerender(<Rail conversationId="conv_1" />);
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
+  });
+
+  it("opens the sheet again for a fresh request after the viewer closed it on a phone", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+    expect(drawer).toHaveAttribute("data-state", "closed");
+    // Closing the sheet does not reopen it, and the URL no longer names the space.
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/),
+    );
+    expect(drawer).toHaveAttribute("data-state", "closed");
+
+    // A fresh request for the same space opens the sheet again and names it in the URL.
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByText("shows Board")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
+    );
+  });
+
+  it("keeps the sidebar when a phone's full screen request that keeps it carries to the desktop", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" mobile />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true, keepSidebar: true }));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+  });
+
+  it("keeps the sidebar when a phone's sheet opened by a plain request carries to the desktop", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    act(() => requestSpaceRailTab("conv_1", "space:1"));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
+    );
+  });
+
+  it("carries a full screen the panel's own control started across a layout change", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
+    );
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
+  });
+
+  it("stays out of full screen when the viewer closed the phone sheet before widening", async () => {
+    const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, {
+      path: "/c/conv_1",
+    });
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const sheet = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(sheet).toHaveAttribute("data-state", "open"));
+    fireEvent.click(within(sheet).getByRole("button", { name: "Close" }));
+    expect(sheet).toHaveAttribute("data-state", "closed");
+
+    rerender(<Rail conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
+
+    // Narrowing again does not bring back the sheet the viewer closed.
+    rerender(<Rail conversationId="conv_1" mobile />);
+    const sheetAgain = await screen.findByTestId("space-panel-drawer");
+    expect(sheetAgain).toHaveAttribute("data-state", "closed");
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/);
   });
 
   it("reopens the session composer's sheet from a badge in the phone's space header", async () => {

@@ -243,6 +243,36 @@ def test_document_caps_count_new_keys_exactly(
         store.put_doc(project, "seen", "s1", {"v": 1})
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["s0"]
 
+    # Build inserts share the locked total, but stop before ordinary kinds do.
+    from dataclasses import replace
+
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 50_000)
+    build_kind = replace(kinds.DOC_KINDS["seen"], project_total_cap=6)
+    monkeypatch.setitem(kinds.DOC_KINDS, "seen", build_kind)
+    reserved = uuid.uuid4().hex
+    for index in range(4):
+        store.put_doc(reserved, "note", f"n{index}", {"v": 1})
+    store.put_doc(reserved, "seen", "seed", {"v": 1})
+    barrier = threading.Barrier(racing, timeout=30)
+
+    def build_insert(index: int) -> bool:
+        with workspace_scope(0):
+            barrier.wait()
+            try:
+                return store.put_doc(reserved, "seen", f"r{index}", {"v": 1})
+            except BetaCapError as exc:
+                assert exc.limit == "total" and exc.cap == 6
+                return False
+
+    with ThreadPoolExecutor(racing) as pool:
+        assert sorted(pool.map(build_insert, range(racing))) == [False] * 7 + [True]
+    assert store.put_doc(reserved, "note", "n4", {"v": 1}) is True
+    assert store.put_doc(reserved, "seen", "seed", {"v": 2}) is True
+    with store._session("read_build_headroom") as session:
+        assert store._room(session, 0, reserved, build_kind) == 0
+    assert len(store.list_docs(reserved, "note").items) == 5
+    assert len(store.list_docs(reserved, "seen").items) == 2
+
 
 def test_each_user_has_a_scope_with_caps_of_their_own(
     store: SqlAlchemyBetaFactoryStore,

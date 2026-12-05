@@ -175,7 +175,12 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. Activity names each entry's role or person, says what changed, tags
+  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
+  **Cancel** to discard inline edits and keep the comment draft. Inline edits
+  resume after closing/reopening the ticket,
+  and a pending save stays disabled through a remount. Expansion preserves input
+  and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
@@ -219,8 +224,24 @@ the header menu), and each place is a separate entry point.
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
+  beside the board, with a loaded-file count, Upload, New folder and folder
+  navigation. Narrow screens cover the board while keeping it mounted; closing
+  Files restores the same board context. Ticket detail
+  lists its attachment history, including unavailable deleted files. Viewers
+  preview raster images, PDFs, Markdown and text or download files; Editors
+  upload, move, delete and review them. HTML and SVG offer download only.
+  Markdown uses hardened Factory prose: remote images are blocked and raw HTML
+  stays text.
+  Older ticket servers without file routes keep usable tickets and show a
+  Files-unavailable state; Factory-off links show no files or attachments
+  and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
-  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  and edits added as outputs. Editors can choose **Attach PR** in this section's
+  header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
+  Enter attaches the PR; comment drafts and posting stay independent. A failed
+  attachment keeps its URL, including after reopening. PR activity entries open
+  readable repository/number links. Each PR stays a link and, once GitHub answers as the
   viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
   plus merge conflicts and CI while open. Without a status the link stays
   plain; older servers show no section
@@ -497,7 +518,8 @@ the header menu), and each place is a separate entry point.
   **Build**, or open a template's **Preview** and press **Use template**; Blank
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
-  person can revise the plan or approve it with **Go**, then follow the climb,
+  plan step lists the proposed hypotheses, and the person can add an idea with
+  **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,
   hypotheses and metric series and answer approvals, questions, or blocked tasks
   in **Waiting on you**. KPI keeper starts with a KPI or SLO chosen the same way,
   checks that the metric and its change sources (deploy history, feature-flag
@@ -600,7 +622,9 @@ the header menu), and each place is a separate entry point.
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
-  answers; **Show older pull requests** loads earlier links.
+  answers; **Show older pull requests** loads earlier links. Editors choose
+  **Attach PR** in this section (also available when it is empty), enter the pull
+  request URL, then choose **Attach** to save it or **Cancel** to discard the URL.
   Choose **Expand** for more room, then **Restore** to return to the side panel;
   unsaved title, description and comment drafts survive both actions. Expanded
   panels at least 900 px wide show properties in a separately scrolling column;
@@ -621,6 +645,13 @@ the header menu), and each place is a separate entry point.
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** beside **Team** in the board
   header to see who has access and grant, change or remove it.
+  Choose **Files** to create folders, upload and open a document, download it,
+  move it by folder path, or confirm permanent deletion. Select text or PDF
+  text to comment; resolve, reopen or reply beside the preview. Removing a
+  folder placeholder keeps its files and returns to its parent. Tickets and
+  the new-session composer opened from Files return to that folder on close;
+  choosing **Files** dismisses the composer. Ticket attachments use the same
+  preview and retain an unavailable history row after their file is deleted.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
@@ -1066,6 +1097,9 @@ the header's Open sidebar button or, in the iOS app, a right swipe from the
 left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
 third of the drawer's width or after a quick flick it closes on the current
 chat, otherwise it springs back. Settings and desktop widths don't use it.
+On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
+the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
+on past the minimum width closes it, and it reopens at its earlier width.
 
 **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
 sidebar menus, and message actions, and offers the same destinations as any

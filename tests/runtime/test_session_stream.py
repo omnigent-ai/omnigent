@@ -1221,6 +1221,119 @@ def test_log_sse_event_noop_when_sink_disabled(monkeypatch: pytest.MonkeyPatch) 
     assert records == []
 
 
+@pytest.mark.parametrize(
+    ("elicitation_id", "expected_digest"),
+    [
+        (
+            "native/custom gate:é",
+            "e1b75708558486df88c761b266d879e5ba8fbf17d1ffea6c8693e26522989b37",
+        ),
+        (
+            "x" * 256,
+            "85e62acd750c4eb56b7b6a1d66dca5bfaac5f062608a1a893410d0288936c09a",
+        ),
+        (
+            "elicit_" + "a" * 32,
+            "f1b249618ab407dc6c4bbc6bb404e7f70248a7b689e4c65bad044ef25a845160",
+        ),
+    ],
+    ids=["custom-unicode", "length-boundary", "generated"],
+)
+def test_elicitation_lifecycle_reaches_debug_rows_without_capability_or_payload(
+    monkeypatch: pytest.MonkeyPatch, elicitation_id: str, expected_digest: str
+) -> None:
+    from omnigent.debug_logging import record_to_row
+
+    monkeypatch.setattr(session_stream, "sse_logging_enabled", lambda: True)
+    events = [
+        {
+            "type": event_type,
+            "elicitation_id": elicitation_id,
+            "elicitation_id_sha256": "caller-supplied-digest",
+            "params": {"message": "private question", "tool_name": "private tool"},
+            "content": {"answer": "private answer"},
+            "action": "private action",
+        }
+        for event_type in ("response.elicitation_request", "response.elicitation_resolved")
+    ]
+    with _capturing_sse_logger() as records:
+        for event in events:
+            session_stream.publish("conv_elicitation", event)
+
+    rows = [record_to_row(record, source="server") for record in records]
+    assert [row["event_name"] for row in rows] == [event["type"] for event in events]
+    assert [row["attributes"] for row in rows] == [
+        {"elicitation_id_sha256": expected_digest},
+        {"elicitation_id_sha256": expected_digest},
+    ]
+    assert all(event["elicitation_id"] == elicitation_id for event in events)
+    assert all(event["params"]["message"] == "private question" for event in events)
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {},
+        {"elicitation_id": None},
+        {"elicitation_id": 42},
+        {"elicitation_id": True},
+        {"elicitation_id": {}},
+        {"elicitation_id": []},
+        {"elicitation_id": ""},
+        {"elicitation_id": "x" * 257},
+        {"elicitation_id": "\ud800"},
+    ],
+    ids=["missing", "null", "integer", "boolean", "mapping", "list", "empty", "long", "surrogate"],
+)
+def test_malformed_elicitation_identity_keeps_logging_and_neighbor_correlation(
+    monkeypatch: pytest.MonkeyPatch, invalid_fields: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(session_stream, "sse_logging_enabled", lambda: True)
+    request = {"type": "response.elicitation_request", "elicitation_id": "native/custom gate:é"}
+    resolved = {**request, "type": "response.elicitation_resolved"}
+    with _capturing_sse_logger() as records:
+        for event in (
+            request,
+            {"type": request["type"], "response_id": "resp_gate", **invalid_fields},
+            {"type": resolved["type"], "response_id": "resp_gate", **invalid_fields},
+            resolved,
+        ):
+            session_stream._log_sse_event("conv_elicitation", event)
+
+    assert len(records) == 4
+    expected = {
+        "elicitation_id_sha256": "e1b75708558486df88c761b266d879e5ba8fbf17d1ffea6c8693e26522989b37"
+    }
+    assert records[0].attributes == records[3].attributes == expected
+    assert records[1].attributes == records[2].attributes == {"response_id": "resp_gate"}
+
+
+def test_elicitation_digest_is_event_specific_and_uses_exact_identifier_bytes() -> None:
+    canonical = session_stream._sse_safe_attributes(
+        {"type": "response.elicitation_request", "elicitation_id": "native/custom gate:é"}
+    )
+    assert canonical == {
+        "elicitation_id_sha256": "e1b75708558486df88c761b266d879e5ba8fbf17d1ffea6c8693e26522989b37"
+    }
+    for different in (" native/custom gate:é", "native/custom gate:e\u0301"):
+        assert (
+            session_stream._sse_safe_attributes(
+                {"type": "response.elicitation_resolved", "elicitation_id": different}
+            )
+            != canonical
+        )
+    assert (
+        session_stream._sse_safe_attributes(
+            {
+                "type": "response.output_text.delta",
+                "elicitation_id": "native/custom gate:é",
+                "elicitation_id_sha256": "caller-supplied-digest",
+            }
+        )
+        == {}
+    )
+
+
 @pytest.mark.parametrize("event_type", ["session.usage", "response.completed"])
 def test_usage_reaches_debug_log_rows(monkeypatch: pytest.MonkeyPatch, event_type: str) -> None:
     from omnigent.debug_logging import current_user_id_scope, record_to_row

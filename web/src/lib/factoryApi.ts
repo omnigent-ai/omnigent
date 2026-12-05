@@ -4,6 +4,7 @@ import { authenticatedFetch } from "./identity";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
+import type { Comment } from "@/hooks/useComments";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -187,6 +188,8 @@ export interface TicketPullRequestStatus {
 
 export interface TicketReadState {
   ticket_id: string;
+  last_position: number;
+  seen_position: number | null;
   unread: boolean;
 }
 
@@ -228,7 +231,13 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface TicketPullRequestOutput {
+  type: "pull_request";
+  url: string;
+}
+
 export interface TicketEdit {
+  outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
   stage_id?: string;
@@ -257,6 +266,13 @@ export const factoryKeys = {
     ["factory", projectId, "pull-request-status", ticketId] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
+  files: (projectId: string) => ["factory", projectId, "files"] as const,
+  fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
+  file: (projectId: string, fileId: string) =>
+    ["factory", projectId, "files", "detail", fileId] as const,
+  ticketAttachments: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
 /** One owner-managed Slack channel link for a Factory project. */
@@ -281,6 +297,16 @@ export function writeErrorMessage(error: unknown): string {
   if (error instanceof ApiError && error.status === 403) return `You can't do this: ${message}`;
   if (error instanceof ApiError && error.status === 409) return `Not saved: ${message}`;
   return message;
+}
+
+/** Recognize generic unmatched routes without hiding resource-specific refusals. */
+export function factoryFilesUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    ((error.code === null && error.message === "Not Found") ||
+      (error.code === "not_found" && error.message === "Not found"))
+  );
 }
 
 const PAGE = 50;
@@ -781,4 +807,155 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Files and ticket attachments share the project's authorized content endpoint. */
+export interface ProjectFile {
+  id: string;
+  filename: string;
+  title: string;
+  description: string;
+  kind: "upload" | "artifact";
+  content_type: string;
+  bytes: number;
+  ticket_id: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  folder: string;
+  created_at: number;
+  url: string;
+}
+
+export interface ProjectFolder {
+  path: string;
+  created_at: number;
+}
+
+/** Output history remains after a file is deleted. */
+export interface TicketAttachment {
+  event_id: string;
+  position: number;
+  user_id: string | null;
+  session_id: string | null;
+  created_at: number;
+  output: {
+    file_id?: string;
+    filename?: string;
+    title?: string;
+    description?: string;
+    kind?: "upload" | "artifact";
+    content_type?: string;
+  };
+  file: ProjectFile | null;
+}
+
+function filePath(projectId: string, fileId: string, rest = "") {
+  return projectPath(projectId, `/files/${encodeURIComponent(fileId)}${rest}`);
+}
+
+export function listProjectFiles(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFile>> {
+  return request(projectPath(projectId, `/files${query({ after, limit: PAGE })}`));
+}
+
+export function listProjectFolders(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFolder>> {
+  return request(projectPath(projectId, `/files/folders${query({ after, limit: PAGE })}`));
+}
+
+export function getProjectFile(projectId: string, fileId: string): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId));
+}
+
+export function listTicketAttachments(
+  projectId: string,
+  ticketId: string,
+  after: string | null,
+): Promise<Page<TicketAttachment>> {
+  return request(ticketPath(projectId, ticketId, `/attachments${query({ after, limit: PAGE })}`));
+}
+
+export function uploadProjectFile(
+  projectId: string,
+  file: File,
+  folder = "",
+  ticketId?: string,
+): Promise<ProjectFile> {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("folder", folder);
+  return request(
+    ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
+    { method: "POST", body },
+  );
+}
+
+export function moveProjectFile(
+  projectId: string,
+  fileId: string,
+  folder: string,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId), "PATCH", { folder });
+}
+
+export function deleteProjectFile(projectId: string, fileId: string): Promise<unknown> {
+  return request(filePath(projectId, fileId), { method: "DELETE" });
+}
+
+export function createProjectFolder(projectId: string, path: string): Promise<ProjectFolder> {
+  return send(projectPath(projectId, "/files/folders"), "POST", { path });
+}
+
+export function deleteProjectFolder(projectId: string, path: string): Promise<unknown> {
+  return request(projectPath(projectId, `/files/folders${query({ path })}`), { method: "DELETE" });
+}
+
+export function listProjectFileComments(
+  projectId: string,
+  fileId: string,
+  after: string | null,
+): Promise<Page<Comment>> {
+  return request(filePath(projectId, fileId, `/comments${query({ after, limit: PAGE })}`));
+}
+
+export function addProjectFileComment(
+  projectId: string,
+  fileId: string,
+  comment: Pick<Comment, "body" | "start_index" | "end_index" | "anchor_content">,
+): Promise<Comment> {
+  return send(filePath(projectId, fileId, "/comments"), "POST", comment);
+}
+
+export function updateProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+  edit: { body?: string; status?: Comment["status"] },
+): Promise<Comment> {
+  return send(
+    filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`),
+    "PATCH",
+    edit,
+  );
+}
+
+export function deleteProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+): Promise<unknown> {
+  return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** Use the returned Factory URL so permissions and project lifecycle checks remain in force. */
+export async function readProjectFileContent(url: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authenticatedFetch(url, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.blob();
 }

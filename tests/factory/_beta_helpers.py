@@ -176,3 +176,77 @@ def _session(
         complete=True,
     )
     return session.id
+
+
+def finish_pr_refresh(runtime: Any, project: Any) -> dict[str, Any]:
+    """Drive explicit steps for scenarios that assert a finished snapshot."""
+    from omnigent.factory.beta.pr_metrics import refresh
+
+    for _ in range(20_000):
+        result = refresh(runtime, project)
+        if result["complete"]:
+            return runtime.beta.get_doc(project.id, "merged_prs_refresh", "refresh").payload
+    raise AssertionError("The bounded PR build did not finish")
+
+
+def snapshot_key(store: Any, project: str, key: str) -> str:
+    """Address a PR row in the served generation, or the first building generation."""
+    if ":" in key:
+        return key
+    head = store.get_doc(project, "merged_prs_refresh", "refresh")
+    assert head is not None
+    generation = head.payload.get("generation") or head.payload["building_generation"]
+    return f"{generation}:{key}"
+
+
+def snapshot_page(store: Any, project: str, **kwargs: Any) -> Any:
+    """Inspect one physical page of the served snapshot without mixing generations."""
+    prefix = snapshot_key(store, project, "")
+    return store.list_docs(project, "merged_prs", prefix=prefix, **kwargs)
+
+
+async def finish_http_pr_refresh(client: Any, url: str, **kwargs: Any) -> Any:
+    """Drive explicit HTTP steps in scenarios that inspect a completed snapshot."""
+    for _ in range(20_000):
+        response = await client.post(url, **kwargs)
+        if response.status_code != 200 or not response.json()["building"]:
+            return response
+    raise AssertionError("The bounded PR build did not finish")
+
+
+@contextmanager
+def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
+    """Bound fetched rows from LIMITs and exact-key batches, including auxiliary SQL."""
+    budget = {"reads": 0, "writes": 0, "deletes": 0}
+
+    def record(
+        _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: bool
+    ) -> None:
+        command = sql.lstrip().split(" ", 1)[0].upper()
+        if command == "SELECT":
+            compiled = context.compiled
+            limit = getattr(compiled.statement, "_limit_clause", None) if compiled else None
+            bound = getattr(limit, "value", None)
+            if type(bound) is not int:
+                batches = [
+                    len(value)
+                    for params in context.compiled_parameters or []
+                    for value in params.values()
+                    if isinstance(value, (list, tuple))
+                ]
+                bound = sum(batches) or 1
+            budget["reads"] += bound
+        elif "beta_factory_docs" in sql:
+            if command == "DELETE":
+                budget["deletes"] += 1
+            elif command in {"INSERT", "UPDATE"}:
+                budget["writes"] += 1
+
+    unique = list(dict.fromkeys(engines))
+    for engine in unique:
+        sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield budget
+    finally:
+        for engine in unique:
+            sa.event.remove(engine, "before_cursor_execute", record)

@@ -40,7 +40,11 @@ from tests.runner.native_helpers import _harness_spec
 
 @pytest.fixture(autouse=True)
 def _isolate_claude_model_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Keep the developer's provider config and alias pins out of model-change tests."""
+    """Keep the developer's provider config and alias pins out of model-change tests.
+
+    Claude-native resolution reads these from ``os.environ``, so a developer's
+    pins or saved provider config would change the verdict.
+    """
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     for var in (
         "ANTHROPIC_DEFAULT_FABLE_MODEL",
