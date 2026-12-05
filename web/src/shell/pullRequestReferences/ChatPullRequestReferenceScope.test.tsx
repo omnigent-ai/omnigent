@@ -170,6 +170,30 @@ describe("a chat PR link's hover card", () => {
     expect(mounts).toHaveBeenCalledTimes(1);
   });
 
+  it("follows the query cache only with Pull Requests v2, and keeps the chat mounted as it arrives", () => {
+    host.pullRequestsV2 = false;
+    const subscribe = vi.spyOn(queryClient.getQueryCache(), "subscribe");
+    const mounts = vi.fn();
+    function Transcript() {
+      useEffect(() => mounts(), []);
+      return null;
+    }
+    const tree = () => (
+      <QueryClientProvider client={queryClient}>
+        <ChatPullRequestReferenceScope sessionId="conv_1">
+          <Transcript />
+        </ChatPullRequestReferenceScope>
+      </QueryClientProvider>
+    );
+    const view = render(tree());
+    expect(subscribe).not.toHaveBeenCalled();
+    // The server's flags can arrive after the chat first renders.
+    host.pullRequestsV2 = true;
+    view.rerender(tree());
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(mounts).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["without Pull Requests v2", { pullRequestsV2: false }, {}],
     ["outside a chat's reference scope", {}, { scoped: false }],

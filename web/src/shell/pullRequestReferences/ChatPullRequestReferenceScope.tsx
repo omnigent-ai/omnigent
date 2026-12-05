@@ -1,10 +1,11 @@
-// Lets the PR links in a session's chat show their status and hover card, each read on its own
-// code host through the session's host. Every message in the session view, a side chat's
-// included, shares one record and cap, kept for as long as the view shows that session.
+// Lets the PR links in a session's chat show their status and hover card, with Pull Requests v2,
+// each read on its own code host through the session's host. Every message in one chat view
+// shares one record and cap while it shows that session; a side chat has a scope of its own.
 
 import { useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo } from "react";
 
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import {
   PullRequestReferenceScopeContext,
   sessionReferenceScope,
@@ -27,15 +28,18 @@ export function ChatPullRequestReferenceScope({
     () => ({ sessionId, lookups: createSessionReferenceLookups() }),
     [sessionId],
   );
+  // Without Pull Requests v2 nothing here reads PRs, so the view gets no scope and nothing
+  // follows the cache. The provider stays, so the flag arriving never remounts the chat.
+  const pullRequestsV2 = usePullRequestsV2();
   // The record hears newer answers here, not in its links, since a link scrolled away hears none.
   const queryClient = useQueryClient();
   useEffect(
-    () => followSharedReferenceAnswers(queryClient, lookups.record),
-    [queryClient, lookups],
+    () => (pullRequestsV2 ? followSharedReferenceAnswers(queryClient, lookups.record) : undefined),
+    [pullRequestsV2, queryClient, lookups],
   );
   const value = useMemo(
-    () => sessionReferenceScope(null, lookups, sessionId ?? undefined),
-    [lookups, sessionId],
+    () => (pullRequestsV2 ? sessionReferenceScope(null, lookups, sessionId ?? undefined) : null),
+    [pullRequestsV2, lookups, sessionId],
   );
   return (
     <PullRequestReferenceScopeContext.Provider value={value}>
