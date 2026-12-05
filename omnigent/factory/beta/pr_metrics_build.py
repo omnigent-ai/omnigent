@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 # Leave room for gate checks, counter locks, fencing and other primary-key reads.
 BATCH = 16
 URL_MAX = 2_000
+# Bump when canonical URL normalization changes, even with identical provider settings.
+NORMALIZATION_VERSION = 1
 
 
 _Phase = Literal[
@@ -135,7 +137,9 @@ def _normalization_fingerprint() -> str:
         (descriptor.id, descriptor.default_hosts, sorted(instances.hosts_for(descriptor.id)))
         for descriptor in providers()
     ]
-    return hashlib.sha256(json.dumps(configuration, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps([NORMALIZATION_VERSION, configuration], separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _public_head(head: dict[str, Any]) -> dict[str, Any] | None:

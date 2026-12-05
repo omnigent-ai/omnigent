@@ -23,11 +23,11 @@ from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
     SqlBetaFactoryDoc,
 )
-from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, SqlConversationMetadata, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import tickets
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.beta import kinds, pr_metrics
+from omnigent.factory.beta import kinds, pr_metrics, pr_metrics_build
 from omnigent.factory.beta.pr_metrics import (
     RecordLineStats,
     canonical_pr_url,
@@ -233,7 +233,9 @@ def test_invalid_pr_urls_are_rejected(invalid_url: str) -> None:
         canonical_pr_url(invalid_url)
 
 
-def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces() -> None:
+def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert len(pr_key(URL)) == 32
     assert pr_key(URL + "/files") == pr_key(URL)
     assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
@@ -243,6 +245,15 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces() -> None:
     assert pr_key("https://code.example.com/Team/Space/pull/42/Repo/-/merge_requests/7") != pr_key(
         "https://code.example.com/Team/Space/pull/42/Other/-/merge_requests/9"
     )
+    hosts = ["forge-z.example.test", "forge-a.example.test"]
+    monkeypatch.setattr(pr_metrics_build.EnvInstances, "hosts_for", lambda self, provider: hosts)
+    fingerprint = pr_metrics_build._normalization_fingerprint()
+    hosts.reverse()
+    assert pr_metrics_build._normalization_fingerprint() == fingerprint
+    monkeypatch.setattr(
+        pr_metrics_build, "NORMALIZATION_VERSION", pr_metrics_build.NORMALIZATION_VERSION + 1
+    )
+    assert pr_metrics_build._normalization_fingerprint() != fingerprint
 
 
 @pytest.mark.parametrize(
@@ -624,6 +635,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         "checkpoint",
         "damaged_state",
         "legacy_partial",
+        "legacy_normalization",
         "provider_apply",
         "provider_count",
     ],
@@ -687,6 +699,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         "checkpoint": "checkpoint_lease",
         "damaged_state": "put_doc",
         "legacy_partial": "put_doc",
+        "legacy_normalization": "put_doc",
         "provider_apply": "checkpoint_lease",
         "provider_count": "checkpoint_lease",
     }[gate_phase]
@@ -725,7 +738,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 )
             return original(*args, **kwargs)
         if (
-            gate_phase in {"after_row", "damaged_state", "legacy_partial"}
+            gate_phase in {"after_row", "damaged_state", "legacy_partial", "legacy_normalization"}
             and args[1] == "merged_prs"
         ):
             head = store.get_doc(project, "merged_prs_refresh", "refresh")
@@ -734,12 +747,13 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         result = original(*args, **kwargs)
         kind = (
             "merged_prs"
-            if gate_phase in {"after_row", "damaged_state", "legacy_partial"}
+            if gate_phase
+            in {"after_row", "damaged_state", "legacy_partial", "legacy_normalization"}
             else "merged_prs_staging"
         )
         if args[1] == kind and result and not interrupted:
             interrupted.append(True)
-            if gate_phase in {"damaged_state", "legacy_partial"}:
+            if gate_phase in {"damaged_state", "legacy_partial", "legacy_normalization"}:
                 lease = kwargs["lease"]
                 saved = store.acquire_lease(lease.name, lease.holder, 60)
                 assert saved is not None
@@ -747,6 +761,9 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 if gate_phase == "legacy_partial":
                     state = {**saved, "pr_after": "a" * 32}
                     state.pop("active_session", None)
+                elif gate_phase == "legacy_normalization":
+                    state = dict(saved)
+                    state.pop("normalization", None)
                 assert store.acquire_lease(lease.name, lease.holder, 60, state=state) == state
             raise BetaRateLimitError(
                 "Interrupted step after committed mutation", retry_after_seconds=1
@@ -768,7 +785,10 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     assert len(snapshot_page(store, project).items) == 2
     completed = refresh(runtime, entity)
     assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
-    if gate_phase in {"damaged_state", "legacy_partial"} or provider_change:
+    if (
+        gate_phase in {"damaged_state", "legacy_partial", "legacy_normalization"}
+        or provider_change
+    ):
         abandoned = marker.payload["building_generation"]
         assert all(
             not key.startswith((abandoned + ":").encode()) for key in _docs(db_uri, project, 103)
@@ -2438,6 +2458,29 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
         assert runtime.beta.acquire_lease("budget-calibration", "reader", 60) is not None
     assert calibration["reads"] >= 3 and calibration["writes"] >= 1
     runtime.beta.release_lease("budget-calibration", "reader", completed=True)
+
+    def forget_in_binding(
+        _conn: Any, _cursor: Any, _sql: str, _params: Any, context: Any, _many: bool
+    ) -> None:
+        for binding, name in context.compiled.bind_names.items():
+            if binding.expanding:
+                context._expanded_parameters.pop(name, None)
+                context.compiled_parameters[0].pop(name, None)
+
+    sa.event.listen(runtime.beta._engine, "before_cursor_execute", forget_in_binding)
+    try:
+        with pytest.raises(AssertionError, match="Missing IN parameter"):
+            with recorded_build_budget(engines), runtime.beta._engine.connect() as connection:
+                connection.execute(
+                    sa.select(SqlBetaFactoryDoc).where(
+                        SqlBetaFactoryDoc.workspace_id == DEFAULT_WORKSPACE_ID,
+                        SqlBetaFactoryDoc.project_id == project,
+                        SqlBetaFactoryDoc.kind == 103,
+                        SqlBetaFactoryDoc.doc_key.in_([b"a", b"b"]),
+                    )
+                )
+    finally:
+        sa.event.remove(runtime.beta._engine, "before_cursor_execute", forget_in_binding)
     with pytest.raises(AssertionError, match="complete primary-key constraints"):
         with recorded_build_budget(engines), runtime.beta._engine.connect() as connection:
             connection.execute(sa.select(SqlBetaFactoryDoc))

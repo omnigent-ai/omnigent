@@ -224,7 +224,8 @@ def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
                     if expanded is not None:
                         bounds[matched] = len(expanded)
                     else:
-                        batch = context.compiled_parameters[0].get(name, value.value)
+                        assert name in context.compiled_parameters[0], "Missing IN parameter"
+                        batch = context.compiled_parameters[0][name]
                         assert isinstance(batch, (list, tuple)), "Unknown IN parameter shape"
                         bounds[matched] = len(batch)
         assert all(key in bounds for key in primary_key), (
