@@ -84,10 +84,12 @@ The filter also forwards stderr from every stdio MCP server the session runs,
 including servers a user configures. Some servers print tokens or URLs there,
 so enable capture only where its logs are kept private, such as CI.
 
-Enabled Codex capture also writes timestamped, payload-free MCP bridge phases to
+For host- and runner-launched Codex sessions, enabled capture also writes
+timestamped, payload-free MCP bridge phases to
 `<data-dir>/logs/mcp-bridge/bridge-<pid>-<timestamp>.log` and stderr, starting before
 the shared bridge imports; the first relay connection is recorded when a tool
 call makes it, since initialization and tool listing read local files.
+Standalone `omnigent codex` sessions do not produce this bridge startup trace.
 
 The HTTP targets cover both older `codex_client::default_client` and newer
 `codex_http_client` implementations; they do not enable transport-level body

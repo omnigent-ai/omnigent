@@ -64,6 +64,7 @@ from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
+from threading import Thread as _McpRequestThread
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 from urllib import request
 
@@ -9594,7 +9595,7 @@ def _stdio_jsonrpc_loop(
             cancelled = threading.Event()
             with pending_lock:
                 pending_calls[json.dumps(request_id)] = cancelled
-            request_thread = threading.Thread(
+            request_thread = _McpRequestThread(
                 target=dispatch,
                 args=(
                     request_id,
