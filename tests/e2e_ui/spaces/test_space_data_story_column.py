@@ -4,15 +4,11 @@ At a wide viewport the chart boxes must start and end where the story's paragrap
 chart's drawing must fill its box. At a narrow viewport everything fills the page. No LLM runs: the
 story and its series are written through the same records the space session writes.
 
-Set ``DATA_STORY_COLUMN_SHOTS`` to a directory to save screenshots of the wide and narrow views.
 """
 
 from __future__ import annotations
 
-import os
-import time
 import uuid
-from pathlib import Path
 
 import httpx
 from playwright.sync_api import FrameLocator, Page
@@ -21,9 +17,9 @@ from tests._helpers.polling import poll_until
 from tests.e2e_ui.spaces.test_space_hill_climber_evaluation import _rpc
 
 _UI_MS = 20_000
+_UI_S = 20.0
 _WIDE = 1600
 _NARROW = 400
-_SHOTS = os.environ.get("DATA_STORY_COLUMN_SHOTS")
 _EDGE_TOLERANCE_PX = 1.0
 
 _STORY = {
@@ -159,10 +155,29 @@ def _geometry(locator) -> dict:
     return locator.evaluate(_GEOMETRY_JS)
 
 
-def _shot(page: Page, name: str) -> None:
-    if _SHOTS:
-        Path(_SHOTS).mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(Path(_SHOTS) / f"{name}.png"), full_page=True)
+def _column_lines_up(story: FrameLocator) -> bool:
+    """Whether the chart box's edges match the section text's and the summary's."""
+    chart_box = _geometry(story.locator("#section-trend .chart-box"))
+    paragraphs = (
+        _geometry(story.locator("#section-trend .body")),
+        _geometry(story.locator(".summary-text")),
+    )
+    return all(
+        abs(chart_box["left"] - paragraph["left"]) <= _EDGE_TOLERANCE_PX
+        and abs(chart_box["right"] - paragraph["right"]) <= _EDGE_TOLERANCE_PX
+        for paragraph in paragraphs
+    )
+
+
+def _fills_page(story: FrameLocator) -> bool:
+    """Whether the chart box and the section text are as wide as the page's story area."""
+    view = _geometry(story.locator("#view"))
+    chart_box = _geometry(story.locator("#section-trend .chart-box"))
+    body = _geometry(story.locator("#section-trend .body"))
+    return (
+        abs(chart_box["width"] - view["width"]) <= _EDGE_TOLERANCE_PX
+        and abs(body["width"] - view["width"]) <= _EDGE_TOLERANCE_PX
+    )
 
 
 def test_data_story_chart_and_text_share_one_column(page: Page, spaces_server: str) -> None:
@@ -174,17 +189,12 @@ def test_data_story_chart_and_text_share_one_column(page: Page, spaces_server: s
     page.goto(f"{base}/space/{space_id}")
     story = _story_frame(page)
     story.locator(".chart-box").first.wait_for(timeout=_UI_MS)
-    # Let the first render settle, and the reveal animations finish, before measuring.
-    time.sleep(1.5)
-    _shot(page, "data-story-column-wide")
+    # Renders settle asynchronously, so wait for the layout to match before measuring.
+    poll_until(lambda: _column_lines_up(story), timeout_s=_UI_S)
 
     chart_box = _geometry(story.locator("#section-trend .chart-box"))
-    body = _geometry(story.locator("#section-trend .body"))
-    summary = _geometry(story.locator(".summary-text"))
     # The chart box lines up with the paragraphs' left and right edges.
-    for name, paragraph in (("section text", body), ("summary", summary)):
-        assert abs(chart_box["left"] - paragraph["left"]) <= _EDGE_TOLERANCE_PX, name
-        assert abs(chart_box["right"] - paragraph["right"]) <= _EDGE_TOLERANCE_PX, name
+    assert _column_lines_up(story)
     # The chart is drawn across its box, so its labels keep their size.
     drawn_width = chart_box["width"] - chart_box["chrome"]
     assert abs(chart_box["svgWidth"] - drawn_width) <= _EDGE_TOLERANCE_PX
@@ -193,15 +203,11 @@ def test_data_story_chart_and_text_share_one_column(page: Page, spaces_server: s
     assert chart_box["width"] < view["width"] - 100
 
     page.set_viewport_size({"width": _NARROW, "height": 800})
-    time.sleep(1.5)
-    _shot(page, "data-story-column-narrow")
+    poll_until(lambda: _fills_page(story), timeout_s=_UI_S)
 
-    view = _geometry(story.locator("#view"))
-    narrow_chart = _geometry(story.locator("#section-trend .chart-box"))
-    narrow_body = _geometry(story.locator("#section-trend .body"))
     # In a narrow page the chart box and the text both fill the page's width.
-    assert abs(narrow_chart["width"] - view["width"]) <= _EDGE_TOLERANCE_PX
-    assert abs(narrow_body["width"] - view["width"]) <= _EDGE_TOLERANCE_PX
+    assert _fills_page(story)
+    narrow_chart = _geometry(story.locator("#section-trend .chart-box"))
     assert abs(narrow_chart["svgWidth"] - (narrow_chart["width"] - narrow_chart["chrome"])) <= (
         _EDGE_TOLERANCE_PX
     )
