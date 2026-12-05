@@ -79,6 +79,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "pull_requests_v2": False,
         "factory": False,
         "terminal_theme_colors": False,
+        "terminal_file_upload": False,
     }
 
 
@@ -289,6 +290,16 @@ def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
 
     assert flags.enabled(Feature.TERMINAL_THEME_COLORS)
     assert flags.frontend_dict()["terminal_theme_colors"] is True
+
+
+def test_terminal_file_upload_is_an_opt_in_frontend_feature() -> None:
+    assert not resolve_feature_flags({}).enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert resolve_feature_flags({}).frontend_dict()["terminal_file_upload"] is False
+
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "terminal_file_upload"})
+
+    assert flags.enabled(Feature.TERMINAL_FILE_UPLOAD)
+    assert flags.frontend_dict()["terminal_file_upload"] is True
 
 
 def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
