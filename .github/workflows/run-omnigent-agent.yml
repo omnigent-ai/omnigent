@@ -77,48 +77,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tmate
           
-          # Start tmate session
-          tmate -S /tmp/tmate.sock new-session -d
-          tmate -S /tmp/tmate.sock wait tmate-ready
+          # Create tmate config to show connection info immediately
+          echo 'set -g tmate-display-time 0' > ~/.tmate.conf
           
-          # Get and display SSH connection info
-          echo ""
-          echo "=========================================="
-          echo "  SSH CONNECTION DETAILS"
-          echo "=========================================="
-          echo ""
-          SSH_CMD=$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')
-          WEB_URL=$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')
-          echo "SSH Command:"
-          echo "  $SSH_CMD"
-          echo ""
-          echo "Web URL:"
-          echo "  $WEB_URL"
-          echo ""
-          echo "=========================================="
-          echo ""
-          echo "Connect using the SSH command above."
-          echo "Session will stay open for 30 minutes."
-          echo "Your API keys are pre-loaded in the environment."
-          echo ""
-          echo "Once connected, try:"
-          echo "  omnigent setup"
-          echo "  omnigent --help"
-          echo ""
-          echo "=========================================="
-          
-          # Also write to job summary
-          echo "## SSH Debug Session" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**SSH Command:**" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "$SSH_CMD" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Web URL:** $WEB_URL" >> $GITHUB_STEP_SUMMARY
-          
-          # Keep session alive for 30 minutes
-          sleep 1800
+          # Run tmate - it will print SSH info and keep session open
+          # The SSH connection details appear automatically in output
+          tmate -F
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
