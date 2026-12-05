@@ -7999,7 +7999,9 @@ async def _forward_native_terminal_message(
         )
 
         try:
-            event["content"] = _resolve_message_content(
+            # Store and artifact reads are synchronous; keep them off the event loop.
+            event["content"] = await asyncio.to_thread(
+                _resolve_message_content,
                 event["content"],
                 file_store,
                 artifact_store,
@@ -8659,7 +8661,9 @@ async def _forward_event_to_runner(
         ]
         if _unresolved:
             try:
-                forwarded_data["content"] = _resolve_message_content(
+                # Store and artifact reads are synchronous; keep them off the event loop.
+                forwarded_data["content"] = await asyncio.to_thread(
+                    _resolve_message_content,
                     forwarded_data["content"],
                     file_store,
                     artifact_store,

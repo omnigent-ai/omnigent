@@ -741,6 +741,7 @@ function renderShell(
           </>
         }
       />
+      <Route path="inbox" element={<PathDisplay />} />
       <Route path="extensions/:extensionId/*" element={<div>extension page</div>} />
     </>,
     <AppShellWithRerenderProbe enabled={options.rerenderable === true} />,
@@ -3186,6 +3187,20 @@ describe("Sidebar across the md breakpoint", () => {
 
     resize(1280);
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("closes the phone drawer when the command palette leaves Settings for Inbox", async () => {
+    mockViewportWidth(390);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    fireEvent.click(screen.getByTestId("nav-settings"));
+
+    fireEvent.keyDown(document, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.click(await screen.findByRole("option", { name: "Go to Inbox" }));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
   });
 
   it("keeps the settings menu open when the window narrows on /settings", () => {

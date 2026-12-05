@@ -407,19 +407,13 @@ _AGY_IMPORT_MANIFEST = "import_manifest.json"
 _AGY_HOOKS_FILE = "hooks.json"
 
 
-# agy's non-plugin skill trees, relative to the Gemini dir — the "Global" and
-# "Shared" sources its ``/skills`` panel names. They are linked for the same
-# reason plugins are: :func:`~omnigent.spec.skill_sources._agy_skill_dirs`
-# enumerates them from the user's REAL home, so a session that could not resolve
-# them under ``--gemini_dir`` would offer a skill agy then fails to expand.
-#
-# The panel's other two sources need no seeding: the workspace tree
-# (``<ws>/.agents/skills``) is not under the Gemini dir at all, and agy recreates
-# ``antigravity-cli/builtin/skills`` in whatever Gemini dir it is launched with
-# (live-verified — isolated dirs carry the same builtins as the real home).
+# Link agy's home skill trees so skills discovered from the user's home also
+# resolve under the isolated Gemini dir. Workspace skills are outside that dir,
+# and agy recreates its builtins there.
 _AGY_SKILL_DIRS = (
     Path("antigravity-cli") / "skills",
     Path("skills"),
+    Path(_MCP_CONFIG_DIR) / "skills",
 )
 
 
@@ -882,13 +876,13 @@ def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:
 
 
 def _seed_isolated_agy_skills(real_home: Path, iso_gemini: Path) -> None:
-    """Expose the user's Global and Shared agy skills under the isolated Gemini dir.
+    """Expose the user's standalone agy skills under the isolated Gemini dir.
 
     Links the trees in :data:`_AGY_SKILL_DIRS` back to the real home so the
     ``/skills`` menu — which enumerates them from that same real home — cannot
     offer a skill this session's agy would fail to expand.
 
-    Best-effort, like the plugin seed: a user with neither tree, or a platform
+    Best-effort, like the plugin seed: a user with no skill trees, or a platform
     that refuses symlinks, gets a session without them rather than a failed launch.
 
     :param real_home: The user's real home directory.
