@@ -44,12 +44,6 @@ export function beginOpenSpace(appId: string, entry: SpaceOpenEntry): void {
   });
 }
 
-/** Starts timing an open of the space, unless one is already in progress, such as a page's. */
-export function ensureOpenSpace(appId: string, entry: SpaceOpenEntry): void {
-  forgetStaleOpens(Date.now());
-  if (!pendingOpens.has(appId)) beginOpenSpace(appId, entry);
-}
-
 /** Stops timing an open that will not reach a frame. */
 export function cancelOpenSpace(appId: string): void {
   pendingOpens.delete(appId);

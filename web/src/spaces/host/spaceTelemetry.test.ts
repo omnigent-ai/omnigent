@@ -6,7 +6,6 @@ import {
   beginOpenSpace,
   cancelOpenSpace,
   completeOpenSpace,
-  ensureOpenSpace,
   forgetSpaceTelemetry,
   noteOpenSpaceCache,
 } from "./spaceTelemetry";
@@ -72,12 +71,19 @@ describe("open_space", () => {
     expect(interactions("open_space")).toHaveLength(2);
   });
 
-  it("keeps an open already in progress, rather than restarting it from the panel", () => {
+  it("replaces an open in progress with a fresh one, and completes only the fresh one", () => {
     beginOpenSpace("app-1", "link");
-    ensureOpenSpace("app-1", "session_panel");
+    beginOpenSpace("app-1", "session_panel");
     completeOpenSpace("app-1");
 
-    expect(interactions("open_space").map((event) => event.name)).toEqual(["link", "link.miss"]);
+    expect(interactions("open_space").map((event) => event.name)).toEqual([
+      "link",
+      "session_panel",
+      "session_panel.miss",
+    ]);
+    const [stale, fresh, completion] = interactions("open_space");
+    expect(completion?.interactionId).toBe(fresh?.interactionId);
+    expect(completion?.interactionId).not.toBe(stale?.interactionId);
   });
 
   it("completes nothing for an open cancelled before its frame", () => {

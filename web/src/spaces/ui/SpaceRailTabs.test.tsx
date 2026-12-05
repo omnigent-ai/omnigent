@@ -30,7 +30,11 @@ import {
   listSpaceTemplateShares,
 } from "@/spaces/api/spaceApi";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
-import { forgetSpaceTelemetry } from "@/spaces/host/spaceTelemetry";
+import {
+  beginOpenSpace,
+  completeOpenSpace,
+  forgetSpaceTelemetry,
+} from "@/spaces/host/spaceTelemetry";
 import {
   SpaceMobileDrawer,
   SpaceNewSessionPanel,
@@ -1017,6 +1021,57 @@ describe("New space tab", () => {
     expect(await within(content).findByText("Link failed")).toBeVisible();
     fireEvent.click(within(content).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("3"));
+  });
+
+  it("opens a space freshly when it is selected again after another tab, leaving its stale open unfinished", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    forgetSpaceTelemetry();
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    try {
+      // Board was opened from the spaces menu, and its frame has not connected yet.
+      beginOpenSpace("1", "list");
+      renderWithSpaces(<Rail conversationId="conv_1" />);
+      fireEvent.click(await screen.findByRole("tab", { name: "Report" }));
+      fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+      // Board's frame connects only now, after the viewer came back to it.
+      completeOpenSpace("1");
+
+      const phases = events.flatMap((event) =>
+        event.type === "interaction_phase" && event.interactionKind === "open_space" ? [event] : [],
+      );
+      const starts = phases.filter((phase) => phase.phase === "start");
+      const completions = phases.filter((phase) => phase.phase === "complete");
+      // Board's fresh open is the last start; the stale list open never completes.
+      expect(starts.at(-1)).toMatchObject({ name: "session_panel" });
+      expect(completions).toHaveLength(1);
+      expect(completions[0]).toMatchObject({
+        name: "session_panel.miss",
+        interactionId: starts.at(-1)?.interactionId,
+      });
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
+  it("records nothing when the space already selected is selected again", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    forgetSpaceTelemetry();
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    try {
+      renderWithSpaces(<Rail conversationId="conv_1" />);
+      fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+      fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
+
+      const starts = events.filter(
+        (event) =>
+          event.type === "interaction_phase" &&
+          event.interactionKind === "open_space" &&
+          event.phase === "start",
+      );
+      expect(starts).toHaveLength(1);
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it("times a space the viewer opens in the panel, as a session-panel open", async () => {
