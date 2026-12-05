@@ -38,6 +38,7 @@ _HARNESSES = {
     "codex": "CodexExecutor",
     "copilot": None,
     "cursor": "CursorExecutor",
+    "genie": "GenieExecutor",
     "goose": "GooseExecutor",
     "hermes": None,
     "kimi": "KimiExecutor",

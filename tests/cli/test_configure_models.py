@@ -1804,6 +1804,7 @@ def test_overview_lists_all_harnesses_in_priority_order(isolated_config, monkeyp
         "Copilot",
         "Kiro",
         "Kimi Code",
+        "Genie",
         "Import from OpenClaw",
         "Custom ACP agent",
         "Quit",
@@ -1972,7 +1973,7 @@ def test_setup_imports_openclaw_agents(isolated_config) -> None:
 
     # 16 is the OpenClaw import row: hiding Devin's builtin ACP row moved every
     # row after it one lower (see the dispatch table's note).
-    stdin = "\n".join(["16", "", "", "q"]) + "\n"
+    stdin = "\n".join(["17", "", "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -1994,7 +1995,7 @@ def test_setup_imports_openclaw_agents_from_user_selected_path(isolated_config) 
         encoding="utf-8",
     )
 
-    stdin = "\n".join(["16", "", str(selected), "", "q"]) + "\n"
+    stdin = "\n".join(["17", "", str(selected), "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2011,7 +2012,7 @@ def test_setup_rejects_user_selected_unrelated_file(isolated_config) -> None:
     selected = isolated_config / "package.json"
     selected.write_text('{"name": "unrelated"}', encoding="utf-8")
 
-    stdin = "\n".join(["16", "", str(selected), "2", "q"]) + "\n"
+    stdin = "\n".join(["17", "", str(selected), "2", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2212,7 +2213,8 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("13", "_manage_copilot_harness"),
         ("14", "_manage_kiro_harness"),
         ("15", "_manage_kimi_harness"),
-        ("17", "_add_acp_agent"),
+        ("16", "_manage_genie_harness"),
+        ("18", "_add_acp_agent"),
     ],
 )
 def test_overview_dispatches_to_correct_manager(
@@ -2235,6 +2237,34 @@ def test_overview_dispatches_to_correct_manager(
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=f"{choice}\nq\n")
     assert result.exit_code == 0, result.output
     assert called == [manager_attr]
+
+
+@pytest.mark.parametrize(
+    ("onboarded", "status"), [(False, "✗ Not signed in"), (True, "✓ Signed in (work)")]
+)
+def test_overview_genie_row_reports_genie_sign_in(
+    isolated_config, monkeypatch, onboarded: bool, status: str
+) -> None:
+    """The Genie row reports genie's own sign-in, not an Omnigent provider.
+
+    Genie uses no Omnigent credential, so a configured OpenAI-family provider must
+    not turn the row green.
+    """
+    _write_databricks_provider(isolated_config)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_cli_installed",
+        lambda key, **_kwargs: key == "genie",
+    )
+    monkeypatch.setattr("omnigent.onboarding.harness_install.genie_onboarded", lambda: onboarded)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.genie_workspace",
+        lambda: ("https://workspace.example.com", "work"),
+    )
+    options, selectable, _descriptions, _compact, _max_visible = _capture_setup_overview(
+        monkeypatch
+    )
+    names = _overview_row_names(options, selectable)
+    assert status in options[names.index("Genie")]
 
 
 def test_overview_status_color_distinguishes_missing_from_unconfigured(

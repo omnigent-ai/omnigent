@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -49,7 +50,7 @@ from omnigent.databricks_ai_gateway import (
     is_databricks_ai_gateway_url,
     with_gateway_attribution,
 )
-from omnigent.errors import HarnessTransportClosedError
+from omnigent.errors import HarnessTransportClosedError, OmnigentError
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_FAILURE_CODE,
     CERTIFICATE_FAILURE_TITLE,
@@ -75,6 +76,7 @@ from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
@@ -176,6 +178,12 @@ CodexEnqueuedContent: TypeAlias = Any  # type: ignore[explicit-any]
 CodexToolExecutor: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[CodexToolResult] | CodexToolResult,
+]
+
+# Answers an app-server approval or elicitation request, e.g. by showing the
+# approval card in the web UI. Takes an elicitation id and the card params.
+CodexElicitationHandler: TypeAlias = Callable[
+    [str, ElicitationRequestParams], Awaitable[ElicitationResult]
 ]
 
 # Warn when model/tool progress stops, even if unrelated notifications arrive.
@@ -605,6 +613,13 @@ _CODEX_PATH_ENV = "OMNIGENT_CODEX_PATH"
 def _find_codex_cli() -> str | None:
     """Resolve the ``codex`` CLI binary (override → ``PATH`` → global dirs)."""
     return resolve_cli_binary("codex", env_var=_CODEX_PATH_ENV)
+
+
+# Default on-disk home spelling for the codex CLI. Genie Code CLI (driven by
+# :class:`~omnigent.inner.genie_executor.GenieExecutor`) reads ``GENIE_HOME`` /
+# ``~/.genie`` instead.
+_DEFAULT_HOME_ENV_VAR = "CODEX_HOME"
+_DEFAULT_HOME_DIR_NAME = ".codex"
 
 
 async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | None:
@@ -1155,7 +1170,16 @@ def _resolve_codex_home_config_source(source_dir: Path, home_codex_home: Path) -
     return source_dir
 
 
-def _codex_home_config_source_from_env() -> Path:
+def _relayable_elicitation_methods() -> frozenset[str]:
+    from omnigent.server.routes._codex_elicitation import CODEX_ELICITATION_METHODS
+
+    return CODEX_ELICITATION_METHODS
+
+
+def _codex_home_config_source_from_env(
+    home_env_var: str = _DEFAULT_HOME_ENV_VAR,
+    home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
+) -> Path:
     """
     Return the Codex home whose auth/config should be bridged.
 
@@ -1165,12 +1189,16 @@ def _codex_home_config_source_from_env() -> Path:
     can inherit a parent private home, so this resolver maps that specific
     inherited session-state home back to the user's default ``~/.codex``.
 
+    :param home_env_var: The env var naming the user's source home, e.g.
+        ``"CODEX_HOME"`` (codex) or ``"GENIE_HOME"`` (genie).
+    :param home_dir_name: The default home dir under ``~`` when the env var is
+        unset, e.g. ``".codex"`` or ``".genie"``.
     :returns: Host Codex home to read ``auth.json`` and ``config.toml`` from,
         e.g. ``Path.home() / ".codex"`` or an explicit user ``CODEX_HOME``.
     """
-    home_codex_home = Path.home() / ".codex"
+    home_codex_home = Path.home() / home_dir_name
     return _resolve_codex_home_config_source(
-        Path(os.environ.get("CODEX_HOME") or str(home_codex_home)),
+        Path(os.environ.get(home_env_var) or str(home_codex_home)),
         home_codex_home,
     )
 
@@ -1571,17 +1599,78 @@ def materialize_codex_provider_config(
                 **attribution_headers,
             }
 
+    _write_private_config(codex_home, tomlkit.dumps(document))
+    return argv_overrides
+
+
+def _write_private_config(codex_home: Path, text: str) -> None:
+    """Atomically replace ``codex_home/config.toml`` with *text*, mode 0600."""
+    config_path = codex_home / "config.toml"
     fd, tmp_name = tempfile.mkstemp(prefix="config.toml.", dir=str(codex_home))
     try:
         os.chmod(tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(tomlkit.dumps(document))
+            handle.write(text)
         os.replace(tmp_name, config_path)
         os.chmod(config_path, 0o600)
     finally:
         with suppress(FileNotFoundError):
             os.unlink(tmp_name)
-    return argv_overrides
+
+
+def write_codex_config_overrides(codex_home: Path, config_overrides: Iterable[str]) -> None:
+    """Write ``-c``-style ``key=value`` overrides into a private ``config.toml``.
+
+    For CLIs that reject ``-c`` on the command line (genie denies it),
+    the overrides must live in the session-owned config instead. Values follow
+    ``-c`` semantics: parsed as TOML, falling back to a literal string, and a
+    dotted key sets a nested table entry.
+
+    :param codex_home: Private session home holding ``config.toml``.
+    :param config_overrides: Override strings, e.g. ``['model="gpt-5.4-mini"']``.
+    :raises ValueError: If an override is not ``key=value`` or a dotted key
+        crosses a non-table value.
+    """
+    overrides = list(config_overrides)
+    if not overrides:
+        return
+    import tomlkit
+
+    codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config_path = codex_home / "config.toml"
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    document = tomlkit.parse(existing) if existing else tomlkit.document()
+    for override in overrides:
+        key, sep, raw_value = override.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise ValueError(f"Codex config override must be key=value, got {override!r}")
+        try:
+            value: object = tomlkit.parse(f"value = {raw_value.strip()}")["value"]
+        except Exception:  # noqa: BLE001 - mirror ``-c``: unparseable TOML is a literal string
+            value = raw_value.strip()
+        *parents, leaf = key.split(".")
+        table: MutableMapping[str, object] = document
+        for part in parents:
+            child = table.get(part)
+            if child is None:
+                child = tomlkit.table()
+                table[part] = child
+            if not isinstance(child, MutableMapping):
+                raise ValueError(f"Codex config key {part!r} in {key!r} is not a table")
+            table = child
+        _merge_config_value(table, leaf, value)
+    _write_private_config(codex_home, tomlkit.dumps(document))
+
+
+def _merge_config_value(table: MutableMapping[str, object], key: str, value: object) -> None:
+    """Set ``table[key]``, merging a table value into an existing table as ``-c`` layers do."""
+    existing = table.get(key)
+    if isinstance(value, Mapping) and isinstance(existing, MutableMapping):
+        for child_key, child_value in value.items():
+            _merge_config_value(existing, str(child_key), child_value)
+        return
+    table[key] = value
 
 
 # Bridge directory holding the ``subagent_router.json`` advertisement. Its
@@ -3063,11 +3152,16 @@ class _CodexAppServerSession:
         signer_factory: Callable[[], ModelSignerSession] | None = None,
         provider_auth_authority: tuple[str, str] | None = None,
         thread_model_provider: str | None = None,
+        home_env_var: str = _DEFAULT_HOME_ENV_VAR,
+        home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
+        cli_owns_config: bool = False,
     ) -> None:
         self._codex_path = codex_path
         self._cwd = cwd
         self._env = env
         self._tool_executor = tool_executor
+        # None leaves app-server approval requests unanswered, as before.
+        self.elicitation_handler: CodexElicitationHandler | None = None
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
         self._mcp_active_harnesses = active_harnesses
@@ -3088,6 +3182,15 @@ class _CodexAppServerSession:
         self._closing = False
         self._cleaned = True
         self._cleanup_task: asyncio.Task[None] | None = None
+        # Home-dir spelling for the wrapped CLI. Codex reads ``CODEX_HOME`` /
+        # ``~/.codex``; genie reads ``GENIE_HOME`` / ``~/.genie``.
+        self._home_env_var = home_env_var
+        self._home_dir_name = home_dir_name
+        # For a CLI that denies ``-c`` and owns its provider and model config
+        # (genie): overrides go into the private config.toml, and the provider
+        # tables copied from the user's home are left as they are.
+        self._cli_owns_config = cli_owns_config
+        self._cli_config_baseline = ""
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -3249,7 +3352,7 @@ class _CodexAppServerSession:
         )
         # Subscription sessions bridge host auth and provider config into the
         # temp home. Brokered sessions use only generated provider config.
-        config_source = _codex_home_config_source_from_env()
+        config_source = _codex_home_config_source_from_env(self._home_env_var, self._home_dir_name)
         # When the runner advertises a subagent-routing endpoint, the user's
         # hooks.json is merged into a generated file registering the routing
         # hooks instead of being symlinked in untouched. Only an auto-harness
@@ -3308,6 +3411,11 @@ class _CodexAppServerSession:
                     "features.memories=false",
                 ]
             )
+        if self._cli_owns_config:
+            config_path = self._codex_home_dir / "config.toml"
+            self._cli_config_baseline = (
+                config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+            )
         if router_bridge_dir is not None:
             write_codex_router_hooks_file(
                 self._codex_home_dir,
@@ -3315,10 +3423,11 @@ class _CodexAppServerSession:
                 session_id=codex_router_session_id(self._env),
                 user_hooks_source=config_source / _CODEX_HOOKS_FILENAME,
             )
-        # Override CODEX_HOME so Codex stores its data (including conversation
-        # history) in a private temp directory rather than the user's ~/.codex/.
-        # This prevents subagent sessions from polluting the user's Codex history.
-        proc_env = {**self._env, "CODEX_HOME": str(self._codex_home_dir)}
+        # Override the CLI's home (CODEX_HOME, or GENIE_HOME for genie) so it
+        # stores its data (including conversation history) in a private temp
+        # directory rather than the user's own home. This prevents subagent
+        # sessions from polluting the user's history.
+        proc_env = {**self._env, self._home_env_var: str(self._codex_home_dir)}
         if self._signer is not None or brokered_gateway:
             # Newer Codex builds keep some SQLite stores relative to HOME even
             # when CODEX_HOME is set. Keep those stores inside the same private,
@@ -3354,7 +3463,7 @@ class _CodexAppServerSession:
                 await asyncio.to_thread(worker_launch.close)
                 raise RuntimeError("Codex session closed during worker preparation")
             self._worker_launch = worker_launch
-            if self._signer is None and not brokered_gateway:
+            if self._signer is None and not brokered_gateway and not self._cli_owns_config:
                 from omnigent.harnesses.codex_native.app_server import (
                     prepare_codex_provider_config,
                 )
@@ -3434,6 +3543,12 @@ class _CodexAppServerSession:
         self._pending_fatal_gateway_error = None
         self._saw_retries_exhausted = False
         self._fatal_gateway_error = None
+        if self._cli_owns_config:
+            assert self._codex_home_dir is not None
+            # Rewritten per spawn so an early-exit relaunch drops the first try's overrides.
+            _write_private_config(self._codex_home_dir, self._cli_config_baseline)
+            write_codex_config_overrides(self._codex_home_dir, overrides)
+            overrides = ()
         argv = [self._worker_launch.launch_path, "app-server"]
         for override in overrides:
             argv.extend(["-c", override])
@@ -4343,6 +4458,15 @@ class _CodexAppServerSession:
                         last_progress_at = time.monotonic()
                     continue
 
+                if (
+                    self.elicitation_handler is not None
+                    and "id" in message
+                    and method in _relayable_elicitation_methods()
+                ):
+                    await self._relay_elicitation_request(message)
+                    last_progress_at = time.monotonic()
+                    continue
+
                 if method == "item/tool/call":
                     if not _event_turn_matches(params):
                         continue
@@ -4708,6 +4832,30 @@ class _CodexAppServerSession:
             remediation=CERTIFICATE_REMEDIATION,
         )
 
+    async def _relay_elicitation_request(self, message: CodexMessage) -> None:
+        """Answer one app-server approval/elicitation request via :attr:`elicitation_handler`."""
+        from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+
+        assert self.elicitation_handler is not None
+        try:
+            request = parse_codex_elicitation_request(message)
+        except OmnigentError as exc:
+            await self._send_message(
+                {"id": message["id"], "error": {"code": -32602, "message": str(exc)}}
+            )
+            return
+        result = await self.elicitation_handler(f"elicit_{secrets.token_hex(16)}", request.params)
+        try:
+            body = request.build_response(result)
+        except OmnigentError as exc:
+            logger.warning("Declining %s: unusable approval reply (%s)", request.method, exc)
+            result = ElicitationResult(action="decline")
+            body = request.build_response(result)
+        await self._send_message({"id": request.request_id, "result": body})
+        if result.action == "decline" and request.interrupts_on_decline:
+            # A rejected approval stops the turn, as it does for codex-native.
+            await self._interrupt_failed_turn("approval-declined")
+
     async def _execute_dynamic_tool(
         self,
         tool_name: str,
@@ -4951,6 +5099,9 @@ class _AppSessionFactory(Protocol):
         skills_filter: str | list[str],
         skills_dir: Path | None,
         os_env: OSEnvSpec | None,
+        home_env_var: str,
+        home_dir_name: str,
+        cli_owns_config: bool,
     ) -> _CodexAppServerSession: ...
 
 
@@ -4969,6 +5120,9 @@ def _default_app_session_factory(
     os_env: OSEnvSpec | None,
     signer_launch_config: SignerLaunchConfig | None = None,
     active_harnesses: Collection[str] | None = None,
+    home_env_var: str = _DEFAULT_HOME_ENV_VAR,
+    home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
+    cli_owns_config: bool = False,
 ) -> _CodexAppServerSession:
     thread_provider = None
     if signer_launch_config is not None:
@@ -4999,6 +5153,9 @@ def _default_app_session_factory(
             else None
         ),
         thread_model_provider=thread_provider,
+        home_env_var=home_env_var,
+        home_dir_name=home_dir_name,
+        cli_owns_config=cli_owns_config,
     )
 
 
@@ -5028,6 +5185,9 @@ class CodexExecutor(Executor):
         skills_dir: Path | None = None,
         signer_launch_config: SignerLaunchConfig | None = None,
         active_harnesses: Collection[str] | None = None,
+        home_env_var: str = _DEFAULT_HOME_ENV_VAR,
+        home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
+        cli_owns_config: bool = False,
     ) -> None:
         """Create a CodexExecutor.
 
@@ -5125,13 +5285,16 @@ class CodexExecutor(Executor):
         self._skills_dir = skills_dir
         self._signer_backed = signer_launch_config is not None
         self._brokered_version_identity: tuple[int, int, int, int] | None = None
-        resolved_codex = codex_path or _find_codex_cli()
+        # Home-dir spelling for the wrapped CLI (codex: ``CODEX_HOME`` /
+        # ``~/.codex``; genie: ``GENIE_HOME`` / ``~/.genie``), threaded
+        # into each per-session app-server so the private temp home uses the
+        # right env var. See :class:`~omnigent.inner.genie_executor.GenieExecutor`.
+        self._home_env_var = home_env_var
+        self._home_dir_name = home_dir_name
+        self._cli_owns_config = cli_owns_config
+        resolved_codex = codex_path or self._find_cli()
         if not resolved_codex:
-            raise ImportError(
-                "CodexExecutor requires the 'codex' CLI on PATH. If codex is "
-                "installed on a PATH the host daemon didn't inherit (e.g. an "
-                f"nvm-managed bin dir), set {_CODEX_PATH_ENV}=/path/to/codex."
-            )
+            raise ImportError(self._cli_missing_message())
         self._codex_path = resolved_codex
         if brokered_gateway and (
             not gateway or gateway_auth_command != BROKERED_CODEX_AUTH_COMMAND
@@ -5309,6 +5472,25 @@ class CodexExecutor(Executor):
                 ),
             )
 
+    def _find_cli(self) -> str | None:
+        """Resolve the wrapped CLI binary when no explicit path was given.
+
+        Overridden by :class:`~omnigent.inner.genie_executor.GenieExecutor` to
+        search for ``genie`` instead of ``codex``.
+        """
+        return _find_codex_cli()
+
+    def _cli_missing_message(self) -> str:
+        """Error text when the wrapped CLI cannot be resolved.
+
+        Overridden by :class:`~omnigent.inner.genie_executor.GenieExecutor`.
+        """
+        return (
+            "CodexExecutor requires the 'codex' CLI on PATH. If codex is "
+            "installed on a PATH the host daemon didn't inherit (e.g. an "
+            f"nvm-managed bin dir), set {_CODEX_PATH_ENV}=/path/to/codex."
+        )
+
     def supports_streaming(self) -> bool:
         return True
 
@@ -5447,10 +5629,18 @@ class CodexExecutor(Executor):
             skills_filter=self._skills_filter,
             skills_dir=self._skills_dir,
             os_env=self._os_env_spec,
+            home_env_var=self._home_env_var,
+            home_dir_name=self._home_dir_name,
+            cli_owns_config=self._cli_owns_config,
         )
+        app_session.elicitation_handler = self._app_server_elicitation_handler()
         state.app_session = app_session
         state.signature = signature
         return app_session
+
+    def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
+        """Return the app-server approval handler; codex runs with ``approvalPolicy: never``."""
+        return None
 
     async def run_turn(
         self,

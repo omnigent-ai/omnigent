@@ -507,6 +507,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Claude SDK `/compact` still operates on the existing client's context.
   `/effort default` restores the harness's default. This is the in-session
   dial, distinct from the new-session composer's effort choice.
+- For a `genie` session, open configuration: it offers effort only, with no
+  model picker, because Genie Code CLI runs the model its own sign-in chose.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
   the gear; press Ctrl+Shift+L to focus the message box.
 - In a new native session on a managed sandbox, open the model picker while it
@@ -629,7 +631,8 @@ and opens the composer with its prompt`).
 - Hover the host chip to see the selected host or sandbox and its connection.
 - Pick a harness, then open its configuration for model, effort (Codex, Claude,
   Pi, Devin), and permission mode before the session exists. Ctrl+Shift+M also
-  opens the agent/model picker here.
+  opens the agent/model picker here. Genie is under **Other…** and shows no
+  model list; like the other Agent SDK harnesses, it has no effort choice here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
 - With a managed sandbox selected and no connected host, the model picker lists
