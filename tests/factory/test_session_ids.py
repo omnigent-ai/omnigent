@@ -152,6 +152,56 @@ def test_a_deployments_session_ids_round_trip_through_every_factory_store(db_uri
     assert identities.set_active_session(project_id, made.id, None, expected="14")
     assert identities.get_identity(project_id, made.id).active_session_id is None
 
+    # Attribution uses deployment ids from its conversation adapter; it must
+    # retain them through event cursors, generation rows and aggregate reads.
+    import time
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta import attribution_snapshot
+    from omnigent.factory.beta.cost import total_key
+    from omnigent.factory.beta.store import day_of
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+    root = SimpleNamespace(
+        id="42",
+        root_conversation_id="42",
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: made.id},
+    )
+    conversations = SimpleNamespace(
+        get_conversations=lambda ids, **kwargs: {key: root for key in ids if key == root.id}
+    )
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        session_ids=lambda: DECIMAL,
+        conversation_store=conversations,
+        access_provider=DefaultProjectAccessProvider(),
+    )
+    try:
+        now = time.time()
+        runtime.beta.add_to_totals(
+            project_id, "cost_day", {total_key(day_of(now), root.id): 17}, field="micros"
+        )
+        for _ in range(100):
+            result = attribution_snapshot.refresh_snapshot(runtime, project_id, days=1, now=now)
+            if result["complete"]:
+                break
+        else:
+            pytest.fail("The decimal-id attribution build did not finish")
+        assert result["total_micros"] == 17
+        roles = attribution_snapshot.read_snapshot(runtime, project_id, dimension="role", days=1)
+        assert roles["items"] == [{"identity_id": made.id, "micros": 17}]
+        groups = attribution_snapshot.read_snapshot(
+            runtime, project_id, dimension="ticket", days=1
+        )
+        assert groups["items"] == [{"ticket_id": ticket.id, "micros": 17}]
+        assert groups["unattributed_role_micros"] == groups["unattributed_ticket_micros"] == 0
+    finally:
+        runtime.close()
+
 
 def test_a_session_id_the_codec_cant_store_is_refused_not_dropped(db_uri: str) -> None:
     project_id = _project(db_uri)

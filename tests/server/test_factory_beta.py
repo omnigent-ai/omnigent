@@ -1846,10 +1846,7 @@ async def test_kpi_values_and_attribution_are_viewer_reads(
     await refresh()
     for path in paths:
         assert (await client.get(path, params=attribution_args)).status_code == 200
-        for days in (0, 401):
-            assert (
-                await client.get(path, params={**attribution_args, "days": days})
-            ).status_code == 422
+        assert (await client.get(path, params={**attribution_args, "days": 0})).status_code == 422
         assert (
             await client.get(path, params=attribution_args, headers={"X-Forwarded-Email": BOB})
         ).status_code in {

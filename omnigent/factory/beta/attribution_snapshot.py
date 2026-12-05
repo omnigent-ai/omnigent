@@ -250,7 +250,8 @@ class StepBudget:
         if (
             self.reads + reads > STEP_READ_MAX
             or self.writes + writes > STEP_WRITE_MAX
-            or time.monotonic() >= self.deadline
+            # Leave time to flush contributions before saving their source position.
+            or time.monotonic() >= self.deadline - 2
         ):
             raise _StepFull()
         self.reads += reads

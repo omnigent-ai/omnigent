@@ -74,13 +74,14 @@ def runtime(
 
 def build_attribution(
     runtime: FactoryRuntime, project: str, *, days: int, now: float | None
-) -> None:
+) -> dict[str, Any]:
     """Drive the explicit refresh steps before a scenario reads its snapshot."""
     from omnigent.factory.beta.attribution_snapshot import refresh_snapshot
 
     for _ in range(200):
-        if refresh_snapshot(runtime, project, days=days, now=now)["complete"]:
-            return
+        result = refresh_snapshot(runtime, project, days=days, now=now)
+        if result["complete"]:
+            return result
     pytest.fail("Attribution refresh did not finish")
 
 
@@ -334,6 +335,19 @@ def test_spend_ratio_windows_and_target_trends(
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
     define(runtime, project, "tickets_shipped", target=2)
     assert values(runtime, project, now=NOW)["kpis"][0]["status"] == "missed"
+
+    ticket(runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)])
+    runtime.beta.add_to_totals(
+        project, "cost_day", {total_key(TODAY - 1, root): 9_999 - 9_000_000}, field="micros"
+    )
+    define(runtime, project, "spend_per_finished_ticket_usd", target=0, direction="at_most")
+    ratio = values(runtime, project, days=1, now=NOW)["kpis"][0]
+    assert ratio["value"] == ratio["trend"]["value"] == 0.00
+    assert ratio["sample_size"] == ratio["trend"]["sample_size"] == 2
+    assert ratio["status"] == ratio["trend"]["status"] == "met"
+    assert ratio["trend"]["by_day"][-1] == {"day": TODAY - 1, "value": 0.00}
+    assert ratio["by_day"] == [{"day": TODAY - 1, "value": 0.00}]
+    assert values(runtime, project, days=7, now=NOW)["kpis"][0]["value"] == 0.00
 
 
 def test_nearest_rank_and_empty_samples() -> None:
@@ -1142,11 +1156,13 @@ def test_source_cipher_outages_remain_failures(
                 attribution(runtime, project, dimension="ticket", days=2, now=NOW)
 
 
+@pytest.mark.parametrize("slow_sources", [False, True])
 def test_snapshot_step_replays_every_written_row(
     runtime: FactoryRuntime,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
+    slow_sources: bool,
 ) -> None:
     from omnigent.factory.beta.attribution_snapshot import BuildState, BuildStep
     from omnigent.factory.beta.store import BetaRateLimitError, WorkerLease
@@ -1164,6 +1180,64 @@ def test_snapshot_step_replays_every_written_row(
         {total_key(TODAY, root.id): 17, total_key(TODAY, "opaque_root"): 9},
         field="micros",
     )
+    if slow_sources:
+        from omnigent.factory.beta import attribution_snapshot as snapshots
+
+        for _ in range(33):
+            runtime.tickets.append_event(
+                project,
+                identifier,
+                kind="comment",
+                payload={},
+                actor=EventActor(session_id=root.id),
+            )
+        elapsed = [0.0]
+        read = runtime.tickets.list_events
+        put = runtime.beta.put_doc
+        writes: list[str] = []
+
+        def slow_read(*args: Any, **kwargs: Any) -> Any:
+            result = read(*args, **kwargs)
+            elapsed[0] += 2
+            return result
+
+        def measured_write(*args: Any, **kwargs: Any) -> bool:
+            result = put(*args, **kwargs)
+            if args[1] == snapshots.ROWS_KIND:
+                writes.append(args[2])
+                elapsed[0] += 0.1
+            return result
+
+        monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+        monkeypatch.setattr(runtime.tickets, "list_events", slow_read)
+        monkeypatch.setattr(runtime.beta, "put_doc", measured_write)
+        positions: list[int] = []
+        for _ in range(100):
+            before = elapsed[0]
+            result = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+            assert elapsed[0] - before < snapshots.STEP_SECONDS
+            if result["complete"]:
+                break
+            name = f"spend:{current_workspace_id()}:{project}"
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                saved = runtime.beta.acquire_lease(name, "inspect", 60)
+                assert saved is not None
+                runtime.beta.release_lease(name, "inspect")
+            if saved["phase"] == "events" and saved["sources_read"]:
+                positions.append(saved["sources_read"])
+                assert writes
+        else:
+            pytest.fail("Slow source reads prevented durable attribution progress")
+        assert len(positions) >= 8 and positions == sorted(set(positions))
+        assert result["total_micros"] == 26
+        for dimension, field, key in (
+            ("role", "identity_id", "orchestrator"),
+            ("ticket", "ticket_id", identifier),
+        ):
+            page = snapshots.read_snapshot(runtime, project, dimension=dimension, days=1)
+            assert page["items"] == [{field: key, "micros": 17}]
+            assert page["unattributed_role_micros"] == page["unattributed_ticket_micros"] == 9
+        return
     put = runtime.beta.put_doc
     normal_rows = None
     write_count = 0
@@ -1248,22 +1322,9 @@ def test_snapshot_step_replays_every_written_row(
             clock.now += 5
 
 
-def test_snapshot_refresh_pages_and_cleanup(
-    runtime: FactoryRuntime,
-    project: str,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    clock: FakeClock,
-) -> None:
-    from omnigent.factory.beta import attribution_snapshot as snapshots
-    from omnigent.factory.beta.store import (
-        WORKER_LEASE_RETENTION_SECONDS,
-        BetaRateLimitError,
-        BetaUnreadableDocumentError,
-        WorkerLease,
-    )
-    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-
+def _snapshot_sources(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> str:
     for role, amount in ((LEAD_IDENTITY_UUID, 17), ("a" * 32, 7)):
         root = runtime.conversation_store.create_conversation(
             project_id=project, labels={PROJECT_IDENTITY_LABEL_KEY: role}
@@ -1280,6 +1341,24 @@ def test_snapshot_refresh_pages_and_cleanup(
     runtime.beta.add_to_totals(
         project, "cost_day", {total_key(TODAY, "opaque_root"): 9}, field="micros"
     )
+    return future_ticket
+
+
+def test_snapshot_refresh_pages_and_cleanup(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+    from omnigent.factory.beta.store import (
+        BetaRateLimitError,
+        BetaUnreadableDocumentError,
+        WorkerLease,
+    )
+
+    future_ticket = _snapshot_sources(runtime, project, monkeypatch)
     with pytest.raises(snapshots.SnapshotUnavailable, match="hasn't been calculated"):
         snapshots.read_snapshot(runtime, project, dimension="role", days=1)
     first = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
@@ -1569,35 +1648,69 @@ def test_snapshot_refresh_pages_and_cleanup(
     with pytest.raises(BetaRateLimitError, match="lease is no longer held"):
         put(project, "spend_attribution_head", "1", head.payload, lease=lease)
 
+
+def test_snapshot_cap_abandons_only_the_building_generation(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    _snapshot_sources(runtime, project, monkeypatch)
     # A cap can follow earlier writes. The whole generation is abandoned,
     # while the complete served totals and rows remain readable.
-    served_generation = replacement["generation"]
+    built = build_attribution(runtime, project, days=1, now=NOW)
+    served_generation = built["generation"]
+    rows_before = len(runtime.beta.list_docs(project, snapshots.ROWS_KIND).raw_keys)
     with monkeypatch.context() as patch:
         patch.setitem(
             kinds.DOC_KINDS,
             "spend_attribution",
-            replace(kinds.DOC_KINDS["spend_attribution"], cap=5),
+            replace(kinds.DOC_KINDS["spend_attribution"], cap=rows_before + 1),
         )
         with pytest.raises(BetaCapError):
-            finish()
+            build_attribution(runtime, project, days=1, now=NOW)
     preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
     assert preserved["generation"] == served_generation
     assert preserved["total_micros"] == 33
     assert preserved["building"] is False
     refused = runtime.beta.get_doc(project, "spend_attribution_head", "1")
     assert refused is not None and refused.payload["pending_cleanup"]
+    assert any(
+        runtime.beta.list_docs(project, snapshots.ROWS_KIND, prefix=generation + ":").raw_keys
+        for generation in refused.payload["pending_cleanup"]
+    )
 
+
+def test_snapshot_fourth_window_evicts_the_oldest(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    _snapshot_sources(runtime, project, monkeypatch)
     # Three window heads are retained. A fourth durably queues the oldest
     # before evicting it, and cleans that generation before building new rows.
-    for days in (2, 3, 4):
-        assert finish(days)["total_micros"] == 33
+    for days in (1, 2, 3, 4):
+        assert build_attribution(runtime, project, days=days, now=NOW)["total_micros"] == 33
     heads = runtime.beta.list_docs(project, "spend_attribution_head", limit=3)
     assert {row.key for row in heads.items} == {"2", "3", "4"}
     with pytest.raises(snapshots.SnapshotUnavailable):
         snapshots.read_snapshot(runtime, project, dimension="role", days=1)
 
+
+def test_snapshot_workspace_leases_and_project_deletion(
+    runtime: FactoryRuntime,
+    project: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+    from omnigent.factory.beta.store import WORKER_LEASE_RETENTION_SECONDS
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    _snapshot_sources(runtime, project, monkeypatch)
     # Nondefault workspaces share global lease retention, but neither their
     # checkpoint nor their snapshot rows may collide with the default workspace.
+    build_attribution(runtime, project, days=4, now=NOW)
     preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=4)
     with workspace_scope(7):
         SqlAlchemyProjectStore(db_uri).create(project, "Snapshot board", None)

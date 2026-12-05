@@ -430,7 +430,11 @@ def values(
     identity_id: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Each current definition's value, target status and seven completed days of trend."""
+    """Each current definition's value, target status and seven completed days of trend.
+
+    Ticket metrics validate bounded lifetime histories before filtering the window;
+    a short window can still refuse with the history limit instead of a partial value.
+    """
     skipped: Counter[str] = Counter()
     _, today = _days(days, now)
     first, last = today - days, today - 1
@@ -570,8 +574,10 @@ def values(
             return None, None
         if metric == "spend_per_finished_ticket_usd":
             count, _ = measure("tickets_shipped", start, end)
-            spend, _ = measure("spend_usd", start, end)
-            return (round((spend or 0) / count, 2) if count else None), int(count or 0)
+            micros = sum(
+                amount or 0 for day, _, amount in series["spend_usd"] if start <= day <= end
+            )
+            return (round(micros / (count * 1_000_000), 2) if count else None), int(count or 0)
         items = daily[metric].get(start, []) if start == end else series[metric]
         return _aggregate(metric, items, start, end)
 
