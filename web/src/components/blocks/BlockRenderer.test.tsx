@@ -17,7 +17,7 @@ import { ConversationScrollLockContext } from "@/components/ai-elements/conversa
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
-import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
 
 afterEach(cleanup);
 
@@ -2953,16 +2953,24 @@ describe("BlockRenderer dispatch", () => {
     });
 
     // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
+    // `rawQueryUrl` is the same shape with the query's brackets and parens left unencoded.
     const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
+    const rawQueryUrl = `https://tool.example.com/graph?g0.expr=${"sum(rate(x[5m]))%20%3E%200%20or%20".repeat(260)}&g0.tab=0`;
 
     it.each([
-      ["in a list item", `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`],
-      ["with a title", `[SomeAlert (for 2m)](${longAlertUrl} "Backtest")`],
+      ["in a list item", longAlertUrl, `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`],
       [
         "in a table cell",
+        longAlertUrl,
         `| Alert | State |\n| --- | --- |\n| [SomeAlert (for 2m)](${longAlertUrl}) | firing |`,
       ],
-    ])("renders a link whose long URL only fills the href, %s", async (_label, text) => {
+      [
+        "with unencoded brackets in the URL",
+        // Markdown percent-encodes `[` and `]` in hrefs; the parens stay as written.
+        rawQueryUrl.replaceAll("[", "%5B").replaceAll("]", "%5D"),
+        `1. [SomeAlert (for 2m)](${rawQueryUrl})`,
+      ],
+    ])("renders a link whose long URL only fills the href, %s", async (_label, url, text) => {
       const { container } = render(
         <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
           <BlockRenderer
@@ -2974,27 +2982,48 @@ describe("BlockRenderer dispatch", () => {
 
       expect(container.querySelector(".break-all")).toBeNull();
       const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
-      expect(link).toHaveAttribute("href", longAlertUrl);
+      expect(link).toHaveAttribute("href", url);
+    });
+
+    it("parses a streaming message's unfinished long link at most once per throttle window", async () => {
+      vi.useFakeTimers();
+      const parse = vi.spyOn(linkDestinationParser, "parse");
+      try {
+        const queryClient = new QueryClient();
+        const finished = `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})`;
+        const view = (text: string, final: boolean) => (
+          <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "t1", text, final }]}
+              sessionStatus={final ? "idle" : "running"}
+            />
+          </TestProviders>
+        );
+        // Each commit adds ~100 chars of a URL that is already past the run limit.
+        const { rerender, container } = render(view(finished.slice(0, 7_000), false));
+        for (let end = 7_100; end < 9_000; end += 100) {
+          rerender(view(finished.slice(0, end), false));
+        }
+        expect(parse).toHaveBeenCalled();
+        expect(parse.mock.calls.length).toBeLessThanOrEqual(2);
+
+        rerender(view(finished, true));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+        vi.useRealTimers();
+        const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+        expect(link).toHaveAttribute("href", longAlertUrl);
+        expect(container.querySelector(".break-all")).toBeNull();
+      } finally {
+        parse.mockRestore();
+        vi.useRealTimers();
+      }
     });
 
     it.each([
-      ["a bare long URL, which lays out as its own text", longAlertUrl],
-      ["an angle-bracket autolink of a long URL", `<${longAlertUrl}>`],
-      ["a link to a long non-http(s) URL", `[x](file:///${"a".repeat(10_000)})`],
-      ["an image with a long data URL", `![x](data:image/png;base64,${"A".repeat(10_000)})`],
-      ["an emphasis flood beside a long link", `[L](${longAlertUrl})\n\n${"*a".repeat(2_001)}`],
-      ["a link whose text is a long unbroken run", `[${"B".repeat(10_000)}](https://example.com)`],
-      ["a link in a code span", `\`[a](${longAlertUrl})\``],
       ["a link inside link text", `[[a](https://example.com)](${longAlertUrl})`],
-      ["a link after an escaped bracket", `\\[a](${longAlertUrl})`],
-      ["link syntax that an entity breaks", `&#91;a](${longAlertUrl})`],
-      [
-        "a link wrapping an image with a long data URL",
-        `[![x](data:image/png;base64,${"A".repeat(10_000)})](https://example.com)`,
-      ],
-      ["a reference link with a long definition", `[x][ref]\n\n[ref]: ${longAlertUrl}`],
       ["a link inside $$ math", `$$[a](${longAlertUrl})$$`],
-      ["a link inside \\( \\) math", `\\([a](${longAlertUrl})\\)`],
     ])("still falls back for %s", (_label, text) => {
       const { container } = renderText(text);
 

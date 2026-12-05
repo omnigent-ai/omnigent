@@ -991,25 +991,20 @@ function longestUnbrokenRun(text: string): number {
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
+ * `text` must be exactly what the renderer gets, math delimiters already
+ * normalized to `$$`.
  */
-function isPathologicalText(text: string): boolean {
+export function isPathologicalText(text: string): boolean {
   if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
   if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
-  // Math (`$$`, or `\(` `\)` `\[` `\]`, which the renderer rewrites to `$$`) lays out
-  // its whole source unbroken, link syntax included.
-  if (/\$\$|\\[()[\]]/.test(text)) return true;
-  // Parsing crafted markdown of this size can take seconds, so only parse when
-  // cutting every `](http…` tail, link or not, could bring the runs under the limit.
-  let linkTails = 0;
-  const linkTailsCut = text.replace(/\]\(https?:\/\/[^\s)[\]]*\)?/gi, () => {
-    linkTails += 1;
-    return "";
-  });
+  // Math lays out its whole source unbroken, link syntax included.
+  if (text.includes("$$")) return true;
+  // Reject known parser-amplification shapes before parsing.
+  if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
+  if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
+  const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
-  // Delimiter, table and tiny-link floods make the parse superlinear; these budgets cut off
-  // the worst, but other crafted shapes (e.g. deep list nesting) can still take seconds.
-  if (linkTails > MAX_PARSED_LINK_TAILS) return true;
-  if ((linkTailsCut.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
   try {
     return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
   } catch {
@@ -1017,7 +1012,8 @@ function isPathologicalText(text: string): boolean {
   }
 }
 
-const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
+/** Exported only so tests can count parses. */
+export const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
 
 interface PositionedNode {
   type: string;
@@ -1193,9 +1189,11 @@ export function FilePathAwareMessageResponse({
   // stream) would lock the tab in the markdown pipeline + layout. Render it as
   // plain break-anywhere text instead. Both call sites (assistant text blocks
   // and the user bubble) flow through here, so this one guard covers both.
+  // It checks the throttled text, the exact string the renderer gets, so its
+  // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(children as string),
-    [isString, children],
+    () => isString && isPathologicalText(throttledText),
+    [isString, throttledText],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
