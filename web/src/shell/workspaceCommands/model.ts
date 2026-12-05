@@ -396,7 +396,7 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
-export const OPEN_AS_PANE_LABEL = "Open as pane";
+export const MOVE_OUT_OF_SIDEBAR_LABEL = "Move out of sidebar";
 
 /** Each group close: its ⌘K label, its heading's label, and why it can't run with none to close. */
 const GROUP_CLOSES: Record<
@@ -560,9 +560,9 @@ export function workspaceTabActionCommands(
     // Shown beside the chat and terminals, the tab leaves the sidebar until its pane closes.
     command(
       "open-as-pane",
-      "Open workspace tab as pane",
-      OPEN_AS_PANE_LABEL,
-      ["pane", "split", "beside", "side by side", "window"],
+      "Move workspace tab out of sidebar",
+      MOVE_OUT_OF_SIDEBAR_LABEL,
+      ["move", "sidebar", "pane", "open as pane", "split", "beside", "side by side", "window"],
       !selected
         ? unavailableBecause(NO_TAB_REASON)
         : facts.selectedPaneRefusal

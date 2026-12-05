@@ -396,7 +396,7 @@ describe("workspaceTabActionCommands", () => {
       unavailableBecause(LAST_TAB_REASON),
       AVAILABLE,
       AVAILABLE,
-      // Open as pane
+      // Move out of sidebar
       AVAILABLE,
     ]);
   });
@@ -412,7 +412,8 @@ describe("workspaceTabActionCommands", () => {
         }),
         "open-as-pane",
       );
-    expect(openAsPane({}).menuLabel).toBe("Open as pane");
+    expect(openAsPane({}).menuLabel).toBe("Move out of sidebar");
+    expect(openAsPane({}).label).toBe("Move workspace tab out of sidebar");
     expect(openAsPane({}).availability).toEqual(AVAILABLE);
     expect(openAsPane({ sidebarOpen: false }).availability).toEqual(AVAILABLE);
     expect(openAsPane({ selectedPaneRefusal: "No room for another pane." }).availability).toEqual(
