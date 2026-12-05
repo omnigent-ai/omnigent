@@ -19,6 +19,8 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
+  /** The name of the space tab a session's side panel has selected, for the browser tab title. */
+  selectedSpaceName: string | null;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
   /** Opens a session's Open session menu once it mounts, for a control shown only there. */
@@ -68,6 +70,7 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
+  selectedSpaceName: null,
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
   createSessionReview: null,
@@ -95,6 +98,12 @@ export function withSpaceFullScreen(path: string, spaceId: string): string {
   const params = new URLSearchParams(queryAt < 0 ? "" : withoutHash.slice(queryAt + 1));
   params.set(SPACE_FULL_SCREEN_PARAM, spaceId);
   return `${pathname}?${params.toString()}${hash}`;
+}
+
+/** Names the space a session's side panel has selected, or none (null). */
+export function setSelectedSpaceName(name: string | null): void {
+  if (useSpaceRailRequest.getState().selectedSpaceName !== name)
+    useSpaceRailRequest.setState({ selectedSpaceName: name });
 }
 
 /** Tells the sidebar which space fills the screen, or that none does. */
@@ -259,6 +268,7 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
+    selectedSpaceName: null,
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
     createSessionReview: null,

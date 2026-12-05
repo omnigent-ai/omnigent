@@ -240,7 +240,7 @@ describe("bug burndown page", () => {
     button("Use this queue")?.click();
     await waitFor(() => expect(button("Evaluate")).toBeDefined());
     expect(button("Evaluate")?.disabled).toBe(false);
-    expect(button("Pick a different queue")?.disabled).toBe(false);
+    expect(button("Delete this queue")?.disabled).toBe(false);
     expect(button("Retry")).toBeDefined();
     const queueId = page.writes.find((write) => write.collection === "queues")!.id;
     const next = await page.collection("queues").replace(queueId, planned);
@@ -248,7 +248,7 @@ describe("bug burndown page", () => {
     await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
     expect(button("Go: start the burndown")?.disabled).toBe(false);
     expect(button("Revise plan")?.disabled).toBe(false);
-    expect(button("Pick a different queue")?.disabled).toBe(false);
+    expect(button("Delete this queue")?.disabled).toBe(false);
     button("Retry")?.click();
     await waitFor(() =>
       expect(page.requests.filter((call) => call.action === "scan_queues")).toHaveLength(2),
@@ -448,7 +448,7 @@ describe("bug burndown page", () => {
     ).toContain("Plan");
     const actions = button("Go: start the burndown")?.parentElement;
     expect(actions?.textContent).toContain("Revise plan");
-    expect(actions?.textContent).toContain("Pick a different queue");
+    expect(actions?.textContent).toContain("Delete this queue");
     expect(document.querySelector("#needs-top button")?.classList.contains("needs-pill")).toBe(
       true,
     );
@@ -1001,7 +1001,7 @@ describe("bug burndown failed checks", () => {
     );
     expect(document.body.textContent).toContain("Check queue ended: failed");
     await waitFor(() => expect(button("Check again")).toBeDefined());
-    expect(button("Pick a different queue")).toBeUndefined();
+    expect(button("Delete this queue")).toBeUndefined();
     expect(button("Go: start the burndown")).toBeUndefined();
   });
 
@@ -1011,7 +1011,7 @@ describe("bug burndown failed checks", () => {
     await page.load({ queues: { q1: CHECKING } });
     await waitFor(() => expect(document.body.textContent).toContain("The check is still running"));
     expect(button("Check again")).toBeUndefined();
-    expect(button("Pick a different queue")).toBeUndefined();
+    expect(button("Delete this queue")).toBeUndefined();
     expect(page.requests).toHaveLength(0);
   });
 

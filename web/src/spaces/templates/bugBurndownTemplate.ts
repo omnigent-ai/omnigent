@@ -578,7 +578,7 @@ const PAGE_SCRIPT = `
   }
   function discardControl(c, pending) {
     const blocked = pending || busy.has("discard") || !!pendingCreate || !client.can("write");
-    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this queue?", "Discard", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different queue");
+    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Delete this queue?", "Delete", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Delete this queue");
   }
   function feasibilityCard(value) {
     const f = value.feasibility; if (!f) return null;

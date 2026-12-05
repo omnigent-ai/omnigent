@@ -20,6 +20,7 @@ import {
   noteSpaceFullScreenUnavailable,
   requestSpaceRailTab,
   setFullScreenSpace,
+  setSelectedSpaceName,
   setSpaceNewSessionTabMaximized,
   useSpaceRailRequest,
   noteSpaceHandoffCover,
@@ -707,6 +708,17 @@ export function useSpaceRailTabState(
   const byKey = useMemo(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
+  );
+  // The page's browser tab names the space its panel has selected.
+  const selectedSpaceName = selected === null ? null : (byKey.get(selected)?.name ?? null);
+  useEffect(() => {
+    if (routed) setSelectedSpaceName(selectedSpaceName);
+  }, [routed, selectedSpaceName]);
+  useEffect(
+    () => () => {
+      if (routed) setSelectedSpaceName(null);
+    },
+    [routed],
   );
   const newItems = useMemo<SpaceRailNewItem[]>(() => {
     const create: SpaceRailNewItem[] =

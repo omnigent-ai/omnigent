@@ -305,6 +305,13 @@ describe("a space beside a session", () => {
     expect(screen.queryByText("Updating to the new version…")).toBeNull();
   });
 
+  it("names the space while its page loads", () => {
+    vi.mocked(getSpaceContent).mockReturnValueOnce(new Promise(() => {}));
+    renderView();
+    expect(screen.getByText(BOARD.name)).toBeVisible();
+    expect(screen.getByText("Loading space…")).toBeVisible();
+  });
+
   it("waits for another space's own page instead of showing the previous space's", async () => {
     const { rerender } = renderWithSpaces(
       <SpaceView

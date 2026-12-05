@@ -25,6 +25,10 @@ describe("spaceNameFrom", () => {
     ["https://example.com/data.csv as a chart", "https://example.com/data.csv as a chart"],
     ["Hi, can you build a release tracker?", "Release tracker"],
     ["Notes!!!", "Notes"],
+    [
+      "Track the flaky tests our team owns and who is fixing each",
+      "Track the flaky tests our team owns and who is fixing",
+    ],
     ["...", "New space"],
     ["   ", "New space"],
   ])("names %j %j", (description, name) => {

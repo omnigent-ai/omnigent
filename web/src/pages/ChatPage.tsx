@@ -467,6 +467,15 @@ function mergeRecalledDraft(
   return { text: serializeReplyDraft(replyDraft), replyDraft, mentions };
 }
 
+/**
+ * The browser tab title for a session: its title, preceded by the name of the space its side
+ * panel has selected, when there is one.
+ */
+export function browserTabTitle(sessionTitle: string, spaceName: string | null): string {
+  const session = truncateTitle(sessionTitle);
+  return spaceName === null ? session : `${truncateTitle(spaceName, 40)} · ${session}`;
+}
+
 // Iterate code points (not UTF-16 units) so emoji aren't cut mid-surrogate;
 // prefer the last word boundary within 10 chars of the limit so we don't
 // chop a word in half; trimEnd before the ellipsis so we never emit "foo  …".
@@ -895,11 +904,22 @@ export function ChatPage() {
     activeSession?.parentSessionId != null
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
+  const selectedSpaceName = useSpaceRailRequest((state) => state.selectedSpaceName);
   useEffect(() => {
     const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
-    const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
-    document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
+    const title = browserTabTitle(
+      activeConv?.title || sessionTabTitle || fallback,
+      selectedSpaceName,
+    );
+    document.title = showsWorking ? `● ${title}` : title;
+  }, [
+    activeConv?.title,
+    sessionTabTitle,
+    showsWorking,
+    effectiveConvId,
+    appName,
+    selectedSpaceName,
+  ]);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const fallbackPickerKind = modelPickerKindForConv({

@@ -1137,6 +1137,23 @@ describe("task and conversation helpers", () => {
     },
   );
 
+  it.each([
+    { session_id: "w1", line: "Open its session to see what it needs." },
+    { session_id: undefined, line: "No question was recorded for this task." },
+  ])("explains a waiting task that has no ask text", ({ session_id, line }) => {
+    const task: TaskRecord = {
+      id: "t1",
+      value: { title: "Task 90", status: "needs_input", ask: "", session_id },
+    };
+    const panel = taskCardsFor(
+      [task],
+      taskKit.createPendingInput(null, new Map(), () => {}, String),
+    ).needsPanel([task]);
+    document.body.append(panel);
+    expect(panel.textContent).toContain("Task 90");
+    expect(panel.textContent).toContain(line);
+  });
+
   it("offers Answer only for a task whose session Omnigent reports waiting", async () => {
     const sessions = fakeSessions();
     const render = vi.fn();
