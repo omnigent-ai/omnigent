@@ -79,6 +79,14 @@ describe("terminalPastedFiles", () => {
     ["a name holding a newline, with a line ending", [twoLines], "a\nb.txt\r\n"],
     ["names with spaces and newlines, one per line", [leading, twoLines], " notes.txt\na\nb.txt"],
     ["a path to a name with a trailing space", [trailing], "/home/example/notes.txt "],
+    ["an absolute path to a name holding a newline", [twoLines], "/tmp/a\nb.txt"],
+    ["a file URL to a name holding a newline", [twoLines], "file:///tmp/a%0Ab.txt"],
+    [
+      "paths to two names, one holding a newline",
+      [twoLines, notes],
+      "/tmp/a\nb.txt\n/tmp/notes.txt",
+    ],
+    ["names separated by blank lines", [shot, notes], "\nshot one.png\n\r\nnotes.txt\n"],
     ["a Windows drive path", [shot], "C:\\Users\\example\\shot one.png"],
     ["a Windows share path", [shot], "\\\\server\\share\\shot one.png"],
   ])("claims files whose text is %s", (_case, files, text) => {
@@ -96,6 +104,8 @@ describe("terminalPastedFiles", () => {
     ["a broken file URL", [shot], "file://%E0%A4%A"],
     ["a name with spaces plus other text", [leading], " notes.txt is attached"],
     ["half of a name that holds a newline", [twoLines], "a"],
+    ["a path to half of a name that holds a newline", [twoLines], "/tmp/a\nb.txt.bak"],
+    ["a path to a name holding a newline, then other text", [twoLines], "/tmp/a\nb.txt\nrm x"],
     ["a drive-relative Windows path", [shot], "C:shot one.png"],
   ])("leaves %s to the terminal", (_case, files, text) => {
     expect(terminalPastedFiles(clipboard(files, text))).toEqual([]);
@@ -104,5 +114,19 @@ describe("terminalPastedFiles", () => {
   it("has nothing to claim in a text-only paste", () => {
     expect(terminalPastedFiles(clipboard([], "echo hi"))).toEqual([]);
     expect(terminalPastedFiles(null)).toEqual([]);
+  });
+});
+
+describe("terminalPastedFiles on long text", () => {
+  // A long paste is real content: it is never checked line by line against the names.
+  it("leaves text longer than a file copy to the terminal", () => {
+    const long = Array.from({ length: 20_000 }, () => "notes.txt").join("\n");
+    expect(terminalPastedFiles(clipboard([file("notes.txt")], long))).toEqual([]);
+  });
+
+  it("claims a copy of many files quickly", () => {
+    const files = Array.from({ length: 500 }, (_, index) => file(`f${index}.png`));
+    const text = files.map((item) => `/tmp/${item.name}`).join("\n");
+    expect(terminalPastedFiles(clipboard(files, text))).toEqual(files);
   });
 });

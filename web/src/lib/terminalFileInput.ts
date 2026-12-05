@@ -28,13 +28,47 @@ function lineNamesFile(line: string, name: string): boolean {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1) === name;
 }
 
-/** Whether `text` is exactly the names, one per line, as written; names may hold spaces or newlines. */
-function textIsLiteralNames(text: string, names: readonly string[]): boolean {
-  if (names.length === 0) return false;
-  return ["\n", "\r\n"].some((separator) => {
-    const joined = names.join(separator);
-    return text === joined || text === `${joined}${separator}`;
-  });
+// A file manager's copy names a few files; longer text is real content, and the check stays cheap.
+const MAXIMUM_FILE_COPY_TEXT = 64 * 1024;
+
+/** Whether `entry` names one of `names`: as written, or with the spaces around it trimmed. */
+function entryNamesFile(entry: string, names: readonly string[]): boolean {
+  const trimmed = entry.trim();
+  return names.some((name) => lineNamesFile(entry, name) || lineNamesFile(trimmed, name));
+}
+
+/**
+ * Whether `text` splits, at line endings, into entries that each name one of the files. A name
+ * may itself hold line endings, so an entry may span as many lines as the longest name does.
+ * Blank lines between entries are skipped.
+ */
+function textNamesFiles(text: string, names: readonly string[]): boolean {
+  if (names.length === 0 || text.length > MAXIMUM_FILE_COPY_TEXT) return false;
+  // Where an entry may end: before any line ending, or at the end of the text.
+  const entryEnds = [...text.matchAll(/\r?\n/g)].map((match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+  entryEnds.push({ start: text.length, end: text.length });
+  const longestSpan = Math.max(...names.map((name) => name.split("\n").length));
+  const settled = new Map<number, boolean>();
+  const restNamesFiles = (position: number, firstEnd: number): boolean => {
+    if (position >= text.length) return true;
+    const known = settled.get(position);
+    if (known !== undefined) return known;
+    let found = false;
+    const lastEnd = Math.min(entryEnds.length, firstEnd + longestSpan);
+    for (let index = firstEnd; index < lastEnd && !found; index += 1) {
+      const ending = entryEnds[index];
+      const entry = text.slice(position, ending.start);
+      found =
+        (entry.trim() === "" || entryNamesFile(entry, names)) &&
+        restNamesFiles(ending.end, index + 1);
+    }
+    settled.set(position, found);
+    return found;
+  };
+  return restNamesFiles(0, 0);
 }
 
 /**
@@ -47,13 +81,7 @@ export function terminalPastedFiles(data: DataTransfer | null | undefined): File
   if (files.length === 0) return [];
   const text = data?.getData("text/plain") ?? "";
   const names = files.map((file) => file.name).filter(Boolean);
-  // Literal names first: trimming or splitting would change a name with spaces or a newline.
-  if (text.trim() === "" || textIsLiteralNames(text, names)) return files;
-  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
-  const onlyNames = lines.every((line) =>
-    names.some((name) => lineNamesFile(line, name) || lineNamesFile(line.trim(), name)),
-  );
-  return onlyNames ? files : [];
+  return text.trim() === "" || textNamesFiles(text, names) ? files : [];
 }
 
 /** The items a notice names: "a.png", "a.png and b.png", "a.png and 2 more". */
