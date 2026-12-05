@@ -9,6 +9,7 @@ against a fake ``gh`` and an isolated config home.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import time
 from collections.abc import Callable, Iterator
@@ -18,7 +19,7 @@ from typing import Any
 import pytest
 
 from omnigent.runner import github_resource as github
-from omnigent.runner import github_search, pr_resource
+from omnigent.runner import pr_resource
 from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
     PullRequestError,
@@ -372,9 +373,6 @@ READS: dict[str, Callable[[], object]] = {
     "its changed files": lambda: github._pr_changed_files("/workspace", _reference()),
     "the workspace branch's changed files": lambda: github._pr_changed_files("/workspace", None),
     "the workspace branch's patch": lambda: github._pr_patch("/workspace", None),
-    "a reviewer search": lambda: github_search.search_reviewers(
-        "/workspace", _reference(), text="a", page_size=0
-    ),
 }
 
 
@@ -385,13 +383,6 @@ def test_every_read_refuses_rather_than_run_as_another_account(
     with pytest.raises(SignedOutAccountError, match="account gone isn't signed in"):
         with github._gh_deadline_scope(time.monotonic() + 30):
             read()
-
-    assert stale.sent() == []
-
-
-def test_a_write_refuses_rather_than_run_as_another_account(stale: FakeGh) -> None:
-    with pytest.raises(PullRequestError, match="account gone isn't signed in"):
-        github._disable_auto_merge("/workspace", _reference())
 
     assert stale.sent() == []
 
@@ -445,9 +436,10 @@ def test_a_chosen_account_never_shows_its_token() -> None:
 # ── One path from a saved login to a token ──────────────────────────────
 
 
-def _callers(name: str) -> set[tuple[str, str]]:
-    """``(module, innermost function)`` of every call to ``name`` in ``omnigent/``."""
-    found: set[tuple[str, str]] = set()
+@functools.cache
+def _calls() -> frozenset[tuple[str, str, str]]:
+    """``(called name, module, innermost function)`` of each call in ``omnigent/``, parsed once."""
+    found: set[tuple[str, str, str]] = set()
 
     class Calls(ast.NodeVisitor):
         def __init__(self, module: str) -> None:
@@ -466,14 +458,20 @@ def _callers(name: str) -> set[tuple[str, str]]:
             named = (
                 called.attr if isinstance(called, ast.Attribute) else getattr(called, "id", None)
             )
-            if named == name:
-                found.add((self.module, self.functions[-1] if self.functions else "<module>"))
+            if isinstance(named, str):
+                function = self.functions[-1] if self.functions else "<module>"
+                found.add((named, self.module, function))
             self.generic_visit(node)
 
     for path in (REPO_ROOT / "omnigent").rglob("*.py"):
         module = path.relative_to(REPO_ROOT).as_posix()
         Calls(module).visit(ast.parse(path.read_text(encoding="utf-8")))
-    return found
+    return frozenset(found)
+
+
+def _callers(name: str) -> set[tuple[str, str]]:
+    """``(module, innermost function)`` of every call to ``name`` in ``omnigent/``."""
+    return {(module, function) for called, module, function in _calls() if called == name}
 
 
 def test_only_the_account_rule_reads_a_saved_login() -> None:

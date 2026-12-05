@@ -53,8 +53,12 @@ if mode != 'ready' and (args[:2] == ['pr', 'view'] or args[0] == 'api'):
 if args[:2] == ['auth', 'token']:
     print('fixture-token')
 elif args[:2] == ['auth', 'status']:
-    print(json.dumps({'hosts':{}}))
-    raise SystemExit(1)
+    # As gh 2.81+ answers: the account it has a token for, or, signed out, none and exit 1.
+    if mode == 'signed_out':
+        print(json.dumps({'hosts':{}}))
+        raise SystemExit(1)
+    print(json.dumps({'hosts':{'github.com':[
+        {'login':'octocat','active':True,'state':'success','host':'github.com'}]}}))
 elif args[:2] == ['repo', 'view']:
     if mode == 'signed_out': raise SystemExit(1)
     print(json.dumps({'nameWithOwner':'example/compat'}))

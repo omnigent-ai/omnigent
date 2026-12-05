@@ -8,6 +8,7 @@ A provider read past the scope check is a test failure unless the case allows it
 from __future__ import annotations
 
 import copy
+import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -1465,15 +1466,23 @@ async def test_the_host_refuses_an_image_read_the_server_would_have(
     assert image_reads == []
 
 
+LIST_ACCOUNTS = ["auth", "status", "--json", "hosts"]
+
+
 @pytest.fixture
 def account_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """A config of its own for saved accounts; answers the gh commands a call ran with nothing."""
+    """A config of its own for saved accounts; gh is signed in to github.com as octocat."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(pr_resource, "pr_info", lambda _root, **_kwargs: {"object": "info"})
     commands: list[list[str]] = []
+    listed = {"hosts": {"github.com": [{"login": "octocat", "active": True, "state": "success"}]}}
 
     def gh(argv: list[str], **_kwargs: Any) -> tuple[int, str, str]:
         commands.append(argv)
+        if argv == LIST_ACCOUNTS:
+            return 0, json.dumps(listed), ""
+        if argv[:4] == ["auth", "token", "--user", "octocat"]:
+            return 0, "token-octocat\n", ""
         return 0, "", ""
 
     monkeypatch.setattr(github_resource, "_gh", gh)
@@ -1501,7 +1510,22 @@ async def test_a_pull_requests_account_is_saved_for_its_repository_alone(
 
     assert code is None
     assert _saved_accounts() == {"github.com/example/app": "octocat"}
-    assert account_store == []
+    # Only the checks that gh is signed in as the account ran; nothing was sent.
+    assert account_store == [
+        LIST_ACCOUNTS,
+        ["auth", "token", "--user", "octocat", "-h", "github.com"],
+    ]
+
+
+async def test_an_account_gh_doesn_t_list_is_refused_and_saves_nothing(
+    tmp_path: Path, account_store: list[list[str]]
+) -> None:
+    """The host's own allow-list: a login gh isn't signed in as is never saved."""
+    code, message = await _set_account(tmp_path, pr_url=_PR, account="someone-else")
+
+    assert code == Code.INVALID_ARGUMENT.value
+    assert message == "Choose an account gh is signed in to on this host."
+    assert _saved_accounts() == {}
 
 
 async def test_a_sandbox_refuses_an_account_switch_before_anything_is_saved(

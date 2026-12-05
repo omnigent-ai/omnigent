@@ -178,6 +178,26 @@ describe("the header's account", () => {
     expect(await screen.findByRole("menu")).toBeInTheDocument();
   });
 
+  it("offers gh's only listed account as the way back from a signed-out choice", async () => {
+    const only = [{ login: "octo", active: true, state: "success", host: "github.com" }];
+    renderTrigger(
+      account({
+        accounts: only,
+        selected_account: null,
+        unavailable_account: "gone",
+        selected_account_signed_in: false,
+      }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "@gone isn’t signed in on this host. Change" }),
+    );
+    const menu = await screen.findByRole("menu");
+    await userEvent.click(within(menu).getByRole("menuitemradio", { name: /@octo/ }));
+    expect(switches.sent).toEqual([
+      { session: "conv_child", body: { account: "octo", pr_url: PR_URL } },
+    ]);
+  });
+
   it("switches through the session that changes the PR, saying the choice is the repository's", async () => {
     renderTrigger(account());
     await userEvent.click(screen.getByRole("button", { name: "Changes as @octo. Change" }));

@@ -559,14 +559,49 @@ def _workspace_scope(root: str, workspace_key: str | None = None) -> AccountScop
 
 
 def _workspace_host(root: str) -> str | None:
-    """The GitHub host of the workspace's base remote, read from git alone, or ``None``."""
+    """The GitHub host of the workspace's base remote, or ``None`` when none is known.
+
+    A remote that names its host is read from git alone. An SSH remote through an alias in
+    the user's ssh config, as ``git@github.com-work:o/r.git``, resolves as gh resolves it,
+    and counts only when ssh connects it to a GitHub host set up here.
+    """
     from omnigent.runner import github_search
 
-    try:
+    with suppress(PullRequestError):
         found = github_search.workspace_repository(root)
-    except PullRequestError:
+        if found:
+            return found[0]
+    rc, url, _ = _git(["remote", "get-url", github_search._base_remote(root)], cwd=root)
+    if rc != 0:
         return None
-    return found[0] if found else None
+    remote = url.strip()
+    # Only an SSH remote goes through ssh's config; an HTTPS host is what it says.
+    if "://" in remote and not remote.lower().startswith("ssh://"):
+        return None
+    alias = host_of(remote)
+    return _ssh_alias_host(alias) if alias else None
+
+
+# An ssh config Host name: a hostname's characters only, so it can't read as an ssh option.
+_SSH_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
+
+
+def _ssh_alias_host(alias: str) -> str | None:
+    """The host ssh connects to for ``alias``, by ``ssh -G``, as gh resolves remotes.
+
+    ``None`` unless it's a GitHub host set up here; never a guess such as github.com.
+    """
+    if not _SSH_ALIAS.fullmatch(alias):
+        return None
+    rc, out, _ = _run(["ssh", "-G", "--", alias], cwd=tempfile.gettempdir(), timeout=3.0)
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if key.lower() == "hostname":
+            host = value.strip().lower()
+            return host if host and host != alias.lower() and _known_github_host(host) else None
+    return None
 
 
 def _saved_login(scope: AccountScope) -> str | None:

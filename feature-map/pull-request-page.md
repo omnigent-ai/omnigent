@@ -46,6 +46,14 @@ answer, how a pending review is finished or discarded, and the commit history.
   account, it is a menu headed **For owner/repo on this session’s host**. Its
   choice applies to that repository for every session on the host. The menu
   waits while a change to the repository is unconfirmed.
+- `signed-out-account`: When gh on the host isn't signed in to the account
+  chosen for the pull request, nothing is read or changed as another account.
+  The page shows **@login isn’t signed in on this host** with an account
+  selector and **Check again**, and the header names the account the same way,
+  in its warning color, never as **Changes as @login**. The selector and the
+  header's menu offer gh's accounts on the host even when only one is listed;
+  choosing one loads the pull request as it. The classic panel, with
+  `pull_requests_v2` off, shows the same message and selector.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
@@ -77,7 +85,7 @@ Preconditions: Build this checkout and launch the isolated instance with
 comment recovery need a disposable GitHub pull request and a signed-in host
 account.
 
-No E2E test drives the page yet. For each sub-feature, the tests named first
+For each sub-feature, the tests named first
 cover its logic, but not every label in this file or the Discard dialog. The
 manual steps after them check the labels.
 
@@ -108,6 +116,15 @@ manual steps after them check the labels.
   account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
   Manually, open a pull request and confirm the top-right **@login** matches the
   account `gh` uses for that repository on the session's host.
+- `signed-out-account`: `tests/runner/test_github_account_choice.py` for the host's refusals,
+  `web/src/pullRequestPage/PullRequestAccountTrigger.test.tsx` and both
+  `PullRequestPanel.test.tsx` files for the page, and the journeys
+  `test_a_signed_out_account_refuses_the_pr_and_offers_another` and
+  `test_a_signed_out_account_is_named_on_the_classic_page_too` in
+  `tests/e2e_ui/github/test_new_pull_request_page.py`. Manually, with two accounts signed in
+  to `gh` on the host, choose the inactive one in the header, run
+  `gh auth logout --user <login>` on the host, and reload: the page names the account as
+  not signed in and offers the remaining one, which loads the pull request.
 - `chat-link-menu`: see [Pull request conversations](./pull-request-conversations.md).
 
 The flag's default is covered by

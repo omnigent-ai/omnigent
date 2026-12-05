@@ -1,7 +1,4 @@
-// A pull request's chosen account that the host can't sign in as. The host refuses every read
-// and write as another account and says so with `selected_account_signed_in: false`; here that
-// login leaves `selected_account`, so nothing takes it for the account in use, and moves to
-// `unavailable_account`, which only the page's account recovery reads.
+// Keeps a signed-out login for account recovery, never as the account in use.
 
 /** The account fields an info payload's `auth` carries. */
 export interface SignedOutAccountAuth {

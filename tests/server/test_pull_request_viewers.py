@@ -73,6 +73,23 @@ def test_anyone_else_sees_no_accounts_and_no_change_controls(
     assert info == _info(), "the shared payload is not modified"
 
 
+@pytest.mark.parametrize(
+    ("viewer", "flag"), [(PullRequestViewer.EDITOR, False), (PullRequestViewer.VIEWER, None)]
+)
+def test_a_viewer_doesn_t_learn_whether_the_chosen_account_is_signed_in(
+    viewer: PullRequestViewer, flag: bool | None
+) -> None:
+    """The flag says something of the owner's account, so it goes with selected_account."""
+    info = _info()
+    info["selected_account_signed_in"] = False
+    info["auth"]["selected_account_signed_in"] = False
+
+    shown = info_for_viewer(info, viewer)
+
+    assert shown.get("selected_account_signed_in") == flag
+    assert shown["auth"].get("selected_account_signed_in") == flag
+
+
 @pytest.mark.parametrize("viewer", [PullRequestViewer.EDITOR, PullRequestViewer.VIEWER])
 def test_info_from_a_host_without_capabilities_still_turns_every_change_off(
     viewer: PullRequestViewer,

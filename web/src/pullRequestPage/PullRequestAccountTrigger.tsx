@@ -20,6 +20,7 @@ import {
 } from "@/lib/pullRequestStateHolds";
 import { cn } from "@/lib/utils";
 import {
+  accountRecoveryOffered,
   accountSwitchingOffered,
   type NormalizedPullRequestInfo,
   useSetPullRequestPreference,
@@ -130,6 +131,13 @@ export function AccountTriggerFace({
   );
 }
 
+/** What the header's account control says: a signed-out choice, the account in use, or neither. */
+function triggerName(signedOut: string | null, login: string | null): string {
+  if (signedOut) return `@${signedOut} isn’t signed in on this host`;
+  if (login) return `Changes as @${login}`;
+  return "Changes as an account not known yet";
+}
+
 export function PullRequestAccountTrigger({
   account,
   fit,
@@ -148,12 +156,11 @@ export function PullRequestAccountTrigger({
   // A chosen account the host can't sign in as is named, but never as the account in use.
   const signedOut = shownLogin(info.auth.unavailable_account);
   const accounts = (info.auth.accounts ?? []).filter((option) => shownLogin(option.login));
-  const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
-  const name = signedOut
-    ? `@${signedOut} isn’t signed in on this host`
-    : login
-      ? `Changes as @${login}`
-      : `Changes as an account not known yet`;
+  // A signed-out choice isn't among gh's accounts, so even its only one is a way back.
+  const switchable = signedOut
+    ? accountRecoveryOffered(info, served) && accounts.length > 0
+    : accountSwitchingOffered(info, served) && accounts.length > 1;
+  const name = triggerName(signedOut, login);
   const tone = signedOut ? "text-warning" : "text-muted-foreground";
   if (!switchable) {
     return (

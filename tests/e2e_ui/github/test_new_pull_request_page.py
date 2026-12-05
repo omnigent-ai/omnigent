@@ -540,6 +540,14 @@ def test_a_signed_out_account_refuses_the_pr_and_offers_another(
     expect(refused).to_have_count(0)
 
 
+def _without_pull_requests_v2(route: Route) -> None:
+    """Answer ``/v1/info`` with pull_requests_v2 off, as a server without it would."""
+    response = route.fetch()
+    info = response.json()
+    info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
+    route.fulfill(response=response, json=info)
+
+
 def test_a_signed_out_account_is_named_on_the_classic_page_too(
     page: Page, two_account_pull_request_session: PullRequestSession
 ) -> None:
@@ -553,13 +561,7 @@ def test_a_signed_out_account_is_named_on_the_classic_page_too(
         timeout=60_000
     )
 
-    def without_pull_requests_v2(route: Route) -> None:
-        response = route.fetch()
-        info = response.json()
-        info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
-        route.fulfill(response=response, json=info)
-
-    page.route("**/v1/info", without_pull_requests_v2)
+    page.route("**/v1/info", _without_pull_requests_v2)
     sign_out(session.gh_binary, "personal")
     page.reload()
     expect(sidebar.get_by_text("@personal isn’t signed in on this host")).to_be_visible(
@@ -576,13 +578,7 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
 ) -> None:
     """The tabs sidebar stays, but its PR tab is the classic page, even on a capable host."""
 
-    def without_pull_requests_v2(route: Route) -> None:
-        response = route.fetch()
-        info = response.json()
-        info["features"] = {**(info.get("features") or {}), "pull_requests_v2": False}
-        route.fulfill(response=response, json=info)
-
-    page.route("**/v1/info", without_pull_requests_v2)
+    page.route("**/v1/info", _without_pull_requests_v2)
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(f"{pull_request_session.base_url}/c/{pull_request_session.session_id}")
     open_right_rail(page)

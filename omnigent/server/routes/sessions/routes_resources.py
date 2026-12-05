@@ -4411,7 +4411,6 @@ def register_resources_routes(
     @router.post(
         "/sessions/{session_id}/resources/github/preferences",
         response_model=None,
-        dependencies=[Depends(require_json_content_type)],
     )
     async def set_session_github_preference(
         request: Request,

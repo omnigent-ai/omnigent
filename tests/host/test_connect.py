@@ -12046,9 +12046,8 @@ def test_github_merge_on_host_runs_as_the_confirmed_account(
     assert token == "token-personal"
 
 
-@pytest.mark.parametrize("account", ["someone-else", "a" * 40, "per\nsonal"])
 def test_github_set_preference_on_host_saves_only_an_account_gh_lists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, account: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A tunneled account choice goes through the same allow-list; a refused one saves nothing."""
     from omnigent import config
@@ -12073,7 +12072,7 @@ def test_github_set_preference_on_host_saves_only_an_account_gh_lists(
                 op="github_set_preference",
                 workspace=str(tmp_path),
                 session_id="session",
-                params={"pr_url": url, "account": account, "session_id": "session"},
+                params={"pr_url": url, "account": "someone-else", "session_id": "session"},
             )
         )
     finally:

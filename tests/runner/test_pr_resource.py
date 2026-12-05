@@ -30,6 +30,7 @@ from omnigent.runner.git_providers import (
     with_offered_capabilities,
 )
 from omnigent.runner.pr_resource import ProviderResolution
+from omnigent.runner.pull_request_errors import PullRequestError, SignedOutAccountError
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 from tests.budgets import budget
 from tests.runner.git_provider_fixtures import register_provider
@@ -541,6 +542,89 @@ def test_reads_and_preferences_for_an_ssh_alias_origin_reach_github(
     assert pr_resource.pr_file_diff(str(repo), "", "a.txt")["after"] == "a"
     pr_resource.set_pr_preference(str(repo), remote="upstream")
     assert ("repo", "set-default", "--", "upstream") in calls
+
+
+def _alias_workspace_with_two_accounts(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, *, ssh_hostname: str
+) -> list[tuple[tuple[str, ...], str | None]]:
+    """An alias origin; gh signed in as `work` (saved for the workspace) and `personal`; ssh
+    connecting the alias to ``ssh_hostname``. Returns each gh call with its token."""
+    _git(repo, "remote", "add", "origin", ALIAS_ORIGIN)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(repo / ".config"))
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+    workspace_key = github_resource._workspace_key(str(repo))
+    assert workspace_key is not None
+    github_resource._config.set_github_account_preference(workspace_key, "work")
+    listed = {
+        "hosts": {
+            "github.com": [
+                {"login": "work", "active": False, "state": "success"},
+                {"login": "personal", "active": True, "state": "success"},
+            ]
+        }
+    }
+    files = [{"filename": "a.txt", "status": "modified", "additions": 1, "deletions": 1}]
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None, **_options: object
+    ) -> tuple[int, str, str]:
+        calls.append((tuple(argv), token))
+        if tuple(argv) == AUTH_STATUS:
+            return 0, json.dumps(listed), ""
+        if tuple(argv[:3]) == ("auth", "token", "--user"):
+            return 0, f"token-{argv[3]}\n", ""
+        if tuple(argv[:2]) == ("pr", "view"):
+            return 0, json.dumps({"number": 7}), ""
+        if tuple(argv[:2]) == ("pr", "diff"):
+            return 0, "alias-patch", ""
+        if argv[0] == "api":
+            return 0, json.dumps(files), ""
+        return 1, "", "no stub"
+
+    real_run = github_resource._run
+
+    def run(argv: list[str], **kwargs: object) -> tuple[int | None, str, str]:
+        # ssh's own resolution of the alias, as `ssh -G` prints it.
+        if argv[:2] == ["ssh", "-G"]:
+            assert argv[2:] == ["--", "github.com-work"]
+            return 0, f"user git\nhostname {ssh_hostname}\nport 22\n", ""
+        return real_run(argv, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource, "_run", run)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+    return calls
+
+
+def test_an_ssh_alias_workspace_reads_and_chooses_as_its_saved_account(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ssh names the alias's GitHub host, so the workspace's account rule applies on it."""
+    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="github.com")
+
+    assert [f["path"] for f in pr_resource.pr_changed_files(str(repo))["data"]] == ["a.txt"]
+    assert pr_resource.pr_diff(str(repo))["patch"] == "alias-patch"
+    reads = [token for argv, token in calls if argv[0] in {"api", "pr"}]
+    assert reads and set(reads) == {"token-work"}
+
+    pr_resource.set_pr_preference(str(repo), account="personal")
+
+    key = github_resource._workspace_key(str(repo))
+    assert key is not None
+    assert github_resource._config.github_account_preference(key) == "personal"
+
+
+def test_an_ssh_alias_to_a_host_not_set_up_for_github_never_falls_back_to_github_com(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _alias_workspace_with_two_accounts(repo, monkeypatch, ssh_hostname="git.example.net")
+
+    with pytest.raises(SignedOutAccountError):
+        pr_resource.pr_changed_files(str(repo))
+    with pytest.raises(PullRequestError, match="which GitHub host"):
+        pr_resource.set_pr_preference(str(repo), account="personal")
+    assert [argv for argv, _token in calls if argv[0] in {"api", "pr"}] == []
 
 
 @pytest.mark.parametrize("url", ["ssh://git@github.com:22/o/r.git", "https://github.com:443/o/r"])
