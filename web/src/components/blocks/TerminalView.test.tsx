@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
+import { resetTerminalLocalPathsForTests } from "@/lib/terminalLocalPaths";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
@@ -2097,5 +2099,146 @@ describe("files pasted or dropped on a terminal", () => {
     expect(delivered).toBe(true);
     expect(screen.queryByTestId("file-drop-overlay")).toBeNull();
     expect(screen.queryByText(/wasn't added/)).toBeNull();
+  });
+});
+
+describe("items dropped on a terminal on this machine", () => {
+  type Shell = Record<string, unknown>;
+
+  function installShell(shell: Shell | null) {
+    if (shell === null) delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    else (window as { omnigentDesktop?: unknown }).omnigentDesktop = { kind: "electron", ...shell };
+  }
+
+  /** A shell on host_local that answers `answer` (or a promise of one) for every drop. */
+  function capableShell(answer: unknown = { ok: true, paths: ["/Users/example/shot one.png"] }) {
+    const ask = vi.fn(async () => answer);
+    installShell({
+      getHostIdentity: async () => ({ cliInstalled: true, hostId: "host_local" }),
+      onHostStatusChanged: () => () => {},
+      getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }),
+      terminalLocalPaths: ask,
+      cancelTerminalLocalPaths: vi.fn(),
+    });
+    return ask;
+  }
+
+  beforeEach(() => {
+    resetTerminalLocalPathsForTests();
+    resetDesktopHostIdForTests();
+    setSessionHost("conv_abc", "host_local");
+  });
+
+  afterEach(() => installShell(null));
+
+  async function renderConnected() {
+    render(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
+      >
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    act(() => terminalSessionMock.instances[0].onState({ kind: "connected" }));
+    // Let the shell's feature and host answers land.
+    await act(async () => {});
+  }
+
+  function mount(): HTMLElement {
+    const element = screen.getByTestId("terminal-view").querySelector(".p-3 > div");
+    if (!(element instanceof HTMLElement)) throw new Error("terminal mount not found");
+    return element;
+  }
+
+  const shot = () => new File(["png"], "shot one.png", { type: "image/png" });
+
+  it("types a dropped item's own path, escaped, into this terminal", async () => {
+    const ask = capableShell();
+    await renderConnected();
+
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent("Drop to add the path");
+    const file = shot();
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [file] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(ask).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionHostId: "host_local", files: [file] }),
+    );
+    expect(terminalSessionMock.instances[0].focus).toHaveBeenCalled();
+    expect(screen.queryByText(/wasn't added/)).toBeNull();
+  });
+
+  // Older and partial shells keep today's notice and type nothing.
+  it.each([
+    ["an older shell", { getDesktopFeatures: async () => ({}) }],
+    [
+      "a shell with the methods but not the feature",
+      {
+        getDesktopFeatures: async () => ({}),
+        terminalLocalPaths: vi.fn(),
+        cancelTerminalLocalPaths: vi.fn(),
+      },
+    ],
+    [
+      "a shell with the feature but not the methods",
+      { getDesktopFeatures: async () => ({ terminalLocalPaths: { version: 1 } }) },
+    ],
+  ])("keeps the notice in %s", async (_case, shell) => {
+    installShell(shell);
+    await renderConnected();
+
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
+      "Files can't be added to a terminal yet",
+    );
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    expect(
+      await screen.findByText("shot one.png wasn't added. Attach it in the chat instead."),
+    ).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  it("asks about the host of this terminal's own session", async () => {
+    const ask = capableShell({ ok: false, refused: "not_local" });
+    setSessionHost("conv_abc", "host_remote");
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    expect(
+      await screen.findByText("shot one.png wasn't added. Attach it in the chat instead."),
+    ).toBeInTheDocument();
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ sessionHostId: "host_remote" }));
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  // The session moved hosts while the shell looked: the answer was about another machine.
+  it("types nothing when the session's host changes before the answer", async () => {
+    let answer: (value: unknown) => void = () => {};
+    capableShell(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    setSessionHost("conv_abc", "host_other");
+    await act(async () => answer({ ok: true, paths: ["/Users/example/shot one.png"] }));
+
+    expect(
+      await screen.findByText(
+        "shot one.png wasn't added because the terminal changed while it was being added. Drop it again.",
+      ),
+    ).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
   });
 });

@@ -3,9 +3,11 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useTerminalFileInput } from "./useTerminalFileInput";
+import { askTerminalLocalPaths, type TerminalLocalPathsAnswer } from "@/lib/terminalLocalPaths";
+import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 
 vi.mock("sonner", () => ({ toast: { info: vi.fn() } }));
+vi.mock("@/lib/terminalLocalPaths", () => ({ askTerminalLocalPaths: vi.fn() }));
 
 /** A terminal pane inside a chat surface: the surface takes drops, the engine's input takes pastes. */
 function Harness({
@@ -13,15 +15,26 @@ function Harness({
   readOnly = false,
   onSurfaceDrop,
   onEnginePaste,
+  localPathsAvailable,
+  dropTarget,
 }: {
   enabled: boolean;
   readOnly?: boolean;
   onSurfaceDrop: () => void;
   onEnginePaste: () => void;
+  localPathsAvailable?: boolean;
+  dropTarget?: () => TerminalDropTarget | null;
 }) {
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const [surface, setSurface] = useState<HTMLDivElement | null>(null);
-  const dragActive = useTerminalFileInput({ pane, enabled, readOnly, noticeId: "terminal-files" });
+  const dragActive = useTerminalFileInput({
+    pane,
+    enabled,
+    readOnly,
+    noticeId: "terminal-files",
+    localPathsAvailable,
+    dropTarget,
+  });
   useEffect(() => {
     if (!surface) return;
     surface.addEventListener("drop", onSurfaceDrop);
@@ -183,6 +196,189 @@ describe("useTerminalFileInput", () => {
     });
 
     expect(onEnginePaste).toHaveBeenCalledTimes(1);
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+});
+
+describe("useTerminalFileInput with this machine's paths", () => {
+  /** A terminal a drop binds to; `current.value` flips when its session, attach or host changes. */
+  function boundTerminal(sessionHostId = "host_local") {
+    const current = { value: true };
+    const typed: string[] = [];
+    let typeError: string | null = null;
+    const target: TerminalDropTarget = {
+      sessionHostId,
+      isCurrent: () => current.value,
+      type: (text, onResult) => {
+        typed.push(text);
+        onResult(typeError);
+      },
+    };
+    return {
+      target,
+      current,
+      typed,
+      failTyping: (message: string) => {
+        typeError = message;
+      },
+    };
+  }
+
+  function renderLocal(dropTarget: () => TerminalDropTarget | null, available = true) {
+    return render(
+      <Harness
+        enabled
+        onSurfaceDrop={onSurfaceDrop}
+        onEnginePaste={onEnginePaste}
+        localPathsAvailable={available}
+        dropTarget={dropTarget}
+      />,
+    );
+  }
+
+  /** The shell's answer, released by the test; resolves the drop's pending lookup. */
+  function deferredAnswer() {
+    let release: (answer: TerminalLocalPathsAnswer) => void = () => {};
+    vi.mocked(askTerminalLocalPaths).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    return (answer: TerminalLocalPathsAnswer) => act(async () => release(answer));
+  }
+
+  beforeEach(() => {
+    vi.mocked(askTerminalLocalPaths).mockReset();
+  });
+
+  it("types a dropped item's path on the host the drop was bound to", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+    const file = screenshot();
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([file]) });
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(askTerminalLocalPaths).toHaveBeenCalledWith([file], {
+      sessionHostId: "host_local",
+      signal: expect.any(AbortSignal),
+    });
+    expect(terminal.typed).toEqual(["/Users/example/shot.png "]);
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+
+  // The page's view may have moved to another session; only the bound terminal may get the path.
+  it("types nothing, and says so, when the bound terminal changed before the answer", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    terminal.current.value = false;
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
+  });
+
+  it("keeps today's notice for a session on another machine", async () => {
+    const terminal = boundTerminal("host_remote");
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await answer({ kind: "unavailable" });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(
+      "Files can't be added to a terminal yet",
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    ["unsafe-name", "This name can't be typed safely"],
+    ["abandoned", "The drop stopped"],
+    ["failed", "Couldn't add the dropped items"],
+  ] as const)("says why a %s answer typed nothing", async (kind, title) => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await answer({ kind });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith(title, expect.anything());
+  });
+
+  it("says the drop failed when the terminal refuses the typed paths", async () => {
+    const terminal = boundTerminal();
+    terminal.failTyping("The shell is not connected. Nothing was sent.");
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(toast.info).toHaveBeenCalledWith("Couldn't add the dropped items", expect.anything());
+  });
+
+  it("asks nothing in a shell that can't answer paths", () => {
+    const terminal = boundTerminal();
+    renderLocal(() => terminal.target, false);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalledWith(
+      "Files can't be added to a terminal yet",
+      expect.anything(),
+    );
+  });
+
+  it("asks nothing while the terminal can't take typing", () => {
+    renderLocal(() => null);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalledWith(
+      "Files can't be added to a terminal yet",
+      expect.anything(),
+    );
+  });
+
+  // A pasted file has no path the shell vouches for; only drops are typed.
+  it("keeps the notice for pasted files", () => {
+    const terminal = boundTerminal();
+    renderLocal(() => terminal.target);
+
+    fireEvent.paste(screen.getByTestId("engine-input"), {
+      clipboardData: clipboard([screenshot()], "shot.png"),
+    });
+
+    expect(askTerminalLocalPaths).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalledWith(
+      "Files can't be added to a terminal yet",
+      expect.anything(),
+    );
+  });
+
+  it("ends a pending drop, typing and saying nothing, when the terminal unmounts", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    const view = renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    const [, { signal }] = vi.mocked(askTerminalLocalPaths).mock.calls[0];
+    view.unmount();
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(signal.aborted).toBe(true);
+    expect(terminal.typed).toEqual([]);
     expect(toast.info).not.toHaveBeenCalled();
   });
 });

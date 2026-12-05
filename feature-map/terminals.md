@@ -47,9 +47,14 @@ reattach when the session moves to another host.
   into shell panes, resize them (each side stays within 25–75%), and close them.
 - `file-input`: behind `terminal_file_upload`, a file pasted or dropped on any
   terminal is taken by the page instead of being lost or typed as its bare name.
-  For now it says the file wasn't added and points to the chat. Text pastes are
-  unchanged, including a copy that carries text beside an image (spreadsheet
-  cells, rich text). With the flag off every gesture behaves as before.
+  In the desktop app on macOS or Linux, items dropped on a terminal whose session
+  runs on this computer's host are typed as their own paths, files and folders
+  alike, as escaped shell words with no Enter; the drop cue says "Drop to add the
+  path". Elsewhere (a session on another host, a session with no host, a pasted
+  file, the browser, Windows, or an older desktop app) the page says the file
+  wasn't added and points to the chat. Text pastes are unchanged, including a
+  copy that carries text beside an image (spreadsheet cells, rich text). With the
+  flag off every gesture behaves as before.
 
 ## How to get to it (user POV)
 
@@ -229,9 +234,14 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   file with its name as text, pastes cells beside an image, and drops a file on a
   real shell with
   the flag on and off, and reads what the shell received. Unit tests cover the drop
-  on the agent terminal not reaching the chat composer. A real OS drag isn't
-  automated: with the flag on, drag a file from the file manager onto a shell and
-  expect the drop cue, then the notice, and nothing typed.
+  on the agent terminal not reaching the chat composer. A third journey gives the
+  page a desktop bridge that answers a path with spaces, a quote and shell syntax,
+  and checks a real shell reads the typed word back as that exact path.
+  `web/electron/e2e/desktop_terminal_local_paths.e2e.js` drags a file and a folder
+  onto the real desktop shell and checks main answers their own paths. A real
+  Finder drag isn't automated: in the desktop app with the flag on, drag a file
+  from Finder onto a shell of a session on this Mac and expect its escaped path at
+  the prompt; for a session on another host, expect the notice.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
