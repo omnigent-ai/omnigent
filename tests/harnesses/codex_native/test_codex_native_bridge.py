@@ -99,7 +99,7 @@ def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> 
     assert json.loads(raw)[:4] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.codex_native.mcp_bridge",
         "serve-mcp",
     ]
     env_prefix = "mcp_servers.omnigent.env.OMNIGENT_DATA_DIR="
