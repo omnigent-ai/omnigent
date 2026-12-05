@@ -99,6 +99,7 @@ _GEOMETRY_JS = """(element) => {
     width: box.width,
     chrome,
     svgWidth: svg ? svg.getBoundingClientRect().width : null,
+    viewBoxWidth: svg ? svg.viewBox.baseVal.width : null,
   };
 }"""
 
@@ -169,6 +170,13 @@ def _column_lines_up(story: FrameLocator) -> bool:
     )
 
 
+def _drawn_to_box(story: FrameLocator) -> bool:
+    """Whether the chart's drawing coordinates span exactly its box's content width."""
+    chart_box = _geometry(story.locator("#section-trend .chart-box"))
+    content_width = chart_box["width"] - chart_box["chrome"]
+    return abs(chart_box["viewBoxWidth"] - content_width) <= _EDGE_TOLERANCE_PX
+
+
 def _fills_page(story: FrameLocator) -> bool:
     """Whether the chart box and the section text are as wide as the page's story area."""
     view = _geometry(story.locator("#view"))
@@ -195,19 +203,19 @@ def test_data_story_chart_and_text_share_one_column(page: Page, spaces_server: s
     chart_box = _geometry(story.locator("#section-trend .chart-box"))
     # The chart box lines up with the paragraphs' left and right edges.
     assert _column_lines_up(story)
-    # The chart is drawn across its box, so its labels keep their size.
-    drawn_width = chart_box["width"] - chart_box["chrome"]
-    assert abs(chart_box["svgWidth"] - drawn_width) <= _EDGE_TOLERANCE_PX
+    # The chart's drawing coordinates span its box, so its labels keep their size.
+    assert _drawn_to_box(story)
+    assert abs(chart_box["svgWidth"] - (chart_box["width"] - chart_box["chrome"])) <= (
+        _EDGE_TOLERANCE_PX
+    )
     # The column is narrower than the page, so the text does not fill the width.
     view = _geometry(story.locator("#view"))
     assert chart_box["width"] < view["width"] - 100
 
     page.set_viewport_size({"width": _NARROW, "height": 800})
-    poll_until(lambda: _fills_page(story), timeout_s=_UI_S)
+    poll_until(lambda: _fills_page(story) and _drawn_to_box(story), timeout_s=_UI_S)
 
-    # In a narrow page the chart box and the text both fill the page's width.
+    # In a narrow page the chart box and the text both fill the page's width, and the chart is
+    # still drawn to its box.
     assert _fills_page(story)
-    narrow_chart = _geometry(story.locator("#section-trend .chart-box"))
-    assert abs(narrow_chart["svgWidth"] - (narrow_chart["width"] - narrow_chart["chrome"])) <= (
-        _EDGE_TOLERANCE_PX
-    )
+    assert _drawn_to_box(story)
