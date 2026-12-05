@@ -39,8 +39,7 @@ service WorkspaceService {
   }
 
   // Finds files by path: ranked fuzzy matches for Go to File, or the REST
-  // file search's case-insensitive substring matches. In a Git repository it
-  // searches only the files in the index, never untracked or ignored ones.
+  // file search's case-insensitive substring matches.
   rpc SearchFiles(SearchFilesRequest) returns (SearchFilesResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -471,9 +470,7 @@ message SearchFilesRequest {
 
   repeated string exclude = 6;
 
-  // Unused: in a Git repository only the files in its index are searched, so
-  // a search never waits on walking the disk. Kept so older clients can still
-  // send it.
+  // Also search files Git ignores.
   bool include_git_ignored = 7;
 
   // Workspace-relative directories: results come only from beneath an
@@ -481,9 +478,16 @@ message SearchFilesRequest {
   repeated string include_directories = 8;
   repeated string exclude_directories = 9;
 
-  // Unused: untracked files aren't searched, so there's nothing to look for
-  // again. Kept so older clients can still send it.
+  // Look for untracked files again now, even if a search just did. Send it
+  // once, for the user's retry, not on follow-up requests.
   bool retry_untracked = 10;
+
+  // In a Git repository, search only the files in its index and never walk
+  // the disk, so a large checkout answers at once. Untracked and ignored files
+  // are then left out, `include_git_ignored` and `retry_untracked` have no
+  // effect, and `untracked_unavailable` is set. Outside a repository the walk
+  // is still the only list. Feature "search_files.indexed_only".
+  bool indexed_only = 11;
 }
 
 // One match. The entry's path is relative to the request's `path`, and is
@@ -515,8 +519,9 @@ message SearchFilesResponse {
   // A newer list is being built or was published since; ask again shortly.
   bool refreshing = 5;
 
-  // Never set: untracked files aren't searched, which isn't a failure to list
-  // them. Kept so older clients can still read it.
+  // Untracked files couldn't be listed, or `indexed_only` left them out, so
+  // new files not yet in Git may be missing. Ask again with `retry_untracked`,
+  // without `indexed_only`.
   bool untracked_unavailable = 6;
 }
 

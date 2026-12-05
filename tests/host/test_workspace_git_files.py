@@ -27,7 +27,9 @@ def _git_state(root: Path) -> dict[str, str]:
     }
 
 
-async def test_lists_tracked_files_without_untracked_files(tmp_path: Path) -> None:
+async def test_lists_tracked_and_unignored_untracked_files_beneath_the_workspace(
+    tmp_path: Path,
+) -> None:
     root = _repository(tmp_path / "repo")
     (root / "src" / "deep").mkdir(parents=True)
     (root / "src" / "kept.py").write_text("x")
@@ -41,6 +43,7 @@ async def test_lists_tracked_files_without_untracked_files(tmp_path: Path) -> No
 
     assert listing is not None
     assert listing.tracked == ["kept.py"]
+    assert sorted(listing.untracked or []) == [".gitignore", "nested", "new.py"]
     assert not listing.incomplete
 
 
@@ -56,14 +59,23 @@ async def test_a_cold_listing_writes_nothing_to_the_repository(tmp_path: Path) -
 
     files = WorkspaceFiles(root)
     await files.list_files(Deadline(10))
-    await files.list_files(Deadline(10))
+    await files.list_files(Deadline(10), retry_untracked=True)
 
     assert _git_state(root) == before
 
 
-async def test_the_lister_for_a_workspace_is_shared(tmp_path: Path) -> None:
+async def test_untracked_files_are_reused_briefly_unless_retried(tmp_path: Path) -> None:
     root = _repository(tmp_path / "repo")
-    assert workspace_files(root) is workspace_files(root)
+    files = workspace_files(root)
+    assert workspace_files(root) is files
+    await files.list_files(Deadline(10))
+    (root / "later.txt").write_text("x")
+
+    reused = await files.list_files(Deadline(10))
+    retried = await files.list_files(Deadline(10), retry_untracked=True)
+
+    assert reused is not None and "later.txt" not in (reused.untracked or [])
+    assert retried is not None and "later.txt" in (retried.untracked or [])
 
 
 async def test_tracked_files_are_reused_until_the_index_changes(tmp_path: Path) -> None:
@@ -93,20 +105,36 @@ async def test_tracked_files_are_listed_every_time_without_an_index(
     assert again.tracked == first.tracked and again.tracked is not first.tracked
 
 
-async def test_never_walks_the_workspace_for_untracked_files(
+async def test_an_untracked_listing_failure_leaves_the_tracked_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Walking a large checkout for untracked files takes minutes, so a search never does."""
     root = _fake_git(
         tmp_path,
         monkeypatch,
-        f'echo "$*" >> "{tmp_path}/calls"\nprintf "a.txt\\0b.txt\\0"\n',
+        'case "$*" in *--others*) exit 128;; esac\nprintf "a.txt\\0b.txt\\0"\n',
     )
 
     listing = await WorkspaceFiles(root).list_files(Deadline(10))
 
     assert listing is not None
     assert listing.tracked == ["a.txt", "b.txt"]
+    assert listing.untracked is None
+
+
+async def test_lists_only_tracked_files_without_walking_when_untracked_ones_arent_wanted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Walking a large checkout for untracked files takes minutes, so this never does."""
+    root = _fake_git(
+        tmp_path,
+        monkeypatch,
+        f'echo "$*" >> "{tmp_path}/calls"\nprintf "a.txt\\0b.txt\\0"\n',
+    )
+
+    listing = await WorkspaceFiles(root).list_files(Deadline(10), untracked=False)
+
+    assert listing is not None
+    assert listing.tracked == ["a.txt", "b.txt"] and listing.untracked is None
     calls = (tmp_path / "calls").read_text()
     assert "--cached" in calls and "--others" not in calls
 

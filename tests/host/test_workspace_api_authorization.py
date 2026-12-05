@@ -67,8 +67,6 @@ def _workspace(root: Path, marker: str) -> Path:
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / "a.txt").write_text(f"needle {marker}\n")
     (root / "link").symlink_to("a.txt")
-    # File search lists what Git tracks.
-    subprocess.run(["git", "-C", str(root), "add", "a.txt", "link"], check=True)
     return root
 
 

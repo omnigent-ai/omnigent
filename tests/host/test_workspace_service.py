@@ -42,6 +42,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_MODIFIED,
     CONTENT_ENCODING_UTF8,
     ENTRY_TYPE_DIRECTORY,
+    ENTRY_TYPE_FILE,
     FILE_SEARCH_MODE_SUBSTRING,
     GetCapabilitiesRequest,
     ListBranchCommitsRequest,
@@ -793,11 +794,11 @@ async def test_reader_for_refusal_reaches_the_client(
 async def test_search_files_matches_the_rest_file_search(
     tmp_path: Path, client_for: ClientFor, query: str, fields: dict[str, Any]
 ) -> None:
-    """When Git tracks every file, the index answers as the REST walk does."""
+    """With ignored files included, a tree within the walk budget answers as REST does."""
     root = _workspace(tmp_path)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "notes.md", "src"], check=True)
     (root / ".gitignore").write_text("big.txt\n")
-    subprocess.run(["git", "-C", str(root), "add", "-f", "."], check=True)
     reader = WorkspaceReader(root)
     client = client_for(root)
 
@@ -821,6 +822,42 @@ async def test_search_files_matches_the_rest_file_search(
         for r in response.results
     ] == [(e["path"], e["type"], e["bytes"]) for e in cast("list[dict[str, Any]]", rest["data"])]
     assert response.truncated is bool(rest["has_more"])
+
+
+@pytest.mark.parametrize("include_git_ignored", [False, True])
+async def test_only_a_search_that_asks_for_the_index_alone_leaves_unindexed_files_out(
+    tmp_path: Path, client_for: ClientFor, include_git_ignored: bool
+) -> None:
+    """A request without `indexed_only` finds untracked and ignored files as it always has."""
+    root = _workspace(tmp_path)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "notes.md", "src"], check=True)
+    (root / ".gitignore").write_text("build.log\n")
+    (root / "build.log").write_text("x")
+    (root / "notes_draft.md").write_text("x")
+    client = client_for(root)
+
+    def search(**fields: Any) -> Any:
+        request = SearchFilesRequest(
+            query="o",
+            mode=FILE_SEARCH_MODE_SUBSTRING,
+            include_git_ignored=include_git_ignored,
+            **fields,
+        )
+        return client.search_files(request)
+
+    legacy = await search()
+    indexed = await search(indexed_only=True)
+
+    def paths(response: Any) -> set[str]:
+        return {r.entry.path for r in response.results if r.entry.type == ENTRY_TYPE_FILE}
+
+    assert {"notes.md", "notes_draft.md"} <= paths(legacy)
+    assert ("build.log" in paths(legacy)) is include_git_ignored
+    assert not legacy.untracked_unavailable
+    assert "notes.md" in paths(indexed)
+    assert not paths(indexed) & {"notes_draft.md", "build.log", ".gitignore"}
+    assert indexed.untracked_unavailable
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
@@ -1018,6 +1055,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "ReadLinkText",
         "SearchFiles",
         "search_files.substring",
+        "search_files.indexed_only",
         "search_files.fuzzy",
         "search_files.browse",
         "SearchText",

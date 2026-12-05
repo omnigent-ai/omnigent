@@ -871,6 +871,8 @@ describe("searchFilesViaWorkspaceApi", () => {
         include: ["*.{ts,tsx}", "lib/**"],
         exclude: [],
         includeGitIgnored: true,
+        // Unless asked, the search covers what it always has, untracked and ignored files too.
+        indexedOnly: false,
       }),
     ]);
     // Paths are relative to the searched directory, as REST reports them.
@@ -1216,6 +1218,7 @@ describe("rankFilesViaWorkspaceApi", () => {
         maximumResults: 200,
         path: "",
         includeGitIgnored: false,
+        indexedOnly: true,
       }),
     ]);
     expect(ranked).toEqual({

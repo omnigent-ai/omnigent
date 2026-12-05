@@ -83,23 +83,29 @@ def _ignoring_repository(root: Path) -> Path:
     _repository(root)
     (root / "src" / "build").mkdir(parents=True)
     (root / "src" / "main.py").write_text("x")
+    _git(root, "add", "src/main.py")
     (root / "src" / "new_main.py").write_text("x")
     (root / "src" / ".gitignore").write_text("build/\n")
-    _git(root, "add", "src")
     (root / "src" / "build" / "main.o").write_text("x")
     return root
 
 
 @_BOTH_MODES
-@pytest.mark.parametrize("include_git_ignored", [False, True])
-async def test_ignored_files_are_not_searched_in_a_repository_even_when_asked(
-    tmp_path: Path, mode: int, include_git_ignored: bool
+@pytest.mark.parametrize(
+    ("include_git_ignored", "expected"),
+    [
+        (False, ["src/main.py", "src/new_main.py"]),
+        (True, ["src/build/main.o", "src/main.py", "src/new_main.py"]),
+    ],
+)
+async def test_ignored_files_are_searched_only_when_asked(
+    tmp_path: Path, mode: int, include_git_ignored: bool, expected: list[str]
 ) -> None:
     root = _ignoring_repository(tmp_path / "repo")
 
     response = await _search_in(root, mode, "main", include_git_ignored=include_git_ignored)
 
-    assert sorted(_paths(response)) == ["src/main.py", "src/new_main.py"]
+    assert sorted(_paths(response)) == expected
     assert response.indexed_paths == 4  # a.txt, src/main.py, src/new_main.py, src/.gitignore
     assert not response.truncated and not response.untracked_unavailable
 
@@ -115,6 +121,7 @@ async def test_listed_symlinks_show_whether_or_not_ignored_files_are_searched(
     (root / "link_to_src").symlink_to("src")
     (root / "link_outward").symlink_to(tmp_path / "outside_target")
     _git(root, "add", "src/target.txt", "link_to_file", "link_to_src", "link_outward")
+    (root / "link_untracked").symlink_to("src/target.txt")
 
     hidden = await _search(root, "link")
     shown = await _search(root, "link", include_git_ignored=True)
@@ -127,14 +134,18 @@ async def test_listed_symlinks_show_whether_or_not_ignored_files_are_searched(
         "link_outward": (ENTRY_TYPE_FILE, 0, True),  # unknown size: the target is outside
         "link_to_file": (ENTRY_TYPE_FILE, 5, True),
         "link_to_src": (ENTRY_TYPE_DIRECTORY, 0, True),
+        "link_untracked": (ENTRY_TYPE_FILE, 5, True),
     }
     assert not hidden.results[0].entry.HasField("size")
     assert list(hidden.results) == list(shown.results)
 
 
-async def test_links_only_the_walk_finds_never_describe_whats_outside(tmp_path: Path) -> None:
-    root = tmp_path / "repo"  # outside Git, where the walk is the only list
-    root.mkdir()
+@pytest.mark.parametrize("in_git", [True, False], ids=["ignored", "no-repository"])
+async def test_links_only_the_walk_finds_never_describe_whats_outside(
+    tmp_path: Path, in_git: bool
+) -> None:
+    root = _repository(tmp_path / "repo") if in_git else tmp_path / "repo"
+    root.mkdir(exist_ok=True)
     (tmp_path / "outside").mkdir()
     (tmp_path / "outside" / "secret").write_text("secret bytes")
     (root / "ignored").mkdir()
@@ -169,13 +180,13 @@ async def test_ignored_matches_cannot_crowd_out_an_unignored_one(tmp_path: Path)
     for index in range(600):
         (root / "aaa" / f"match_{index:03}").write_text("x")
     (root / "zzz_match").write_text("x")
-    _git(root, "add", ".")
 
     hidden = await _search(root, "match", maximum_results=500)
     shown = await _search(root, "match", maximum_results=500, include_git_ignored=True)
 
-    assert _paths(hidden) == _paths(shown) == ["zzz_match"]
-    assert not shown.truncated
+    assert _paths(hidden) == ["zzz_match"]
+    assert len(shown.results) == 500 and shown.truncated
+    assert "zzz_match" not in _paths(shown)
 
 
 async def test_a_subfolder_search_reports_paths_beneath_it(tmp_path: Path) -> None:
@@ -222,8 +233,8 @@ def _project(root: Path) -> Path:
     (root / "web" / "fast" / "tracks.ts").write_text("x")
     (root / "docs").mkdir()
     (root / "docs" / "workspace.md").write_text("x")
-    (root / "web" / "electron" / "workspaceFastTrack.test.ts").write_text("x")
     _git(root, "add", ".")  # the index alone decides what's tracked
+    (root / "web" / "electron" / "workspaceFastTrack.test.ts").write_text("x")  # untracked
     return root
 
 
@@ -329,7 +340,6 @@ async def test_globs_arrive_as_lists_without_comma_splitting(tmp_path: Path) -> 
     root = _repository(tmp_path / "repo")
     for name in ("x.py", "x.md", "x.txt", "x,y.txt"):
         (root / name).write_text("x")
-    _git(root, "add", ".")
 
     braces = await _search(root, "x", include=["*.{py,md}"])
     comma = await _search(root, "x", include=["x,y.txt"])
@@ -344,7 +354,6 @@ async def test_directory_scopes_are_literal_paths_matched_by_component(tmp_path:
     for directory in (odd, "aXb", "src", "srcx", "src/vendor"):
         (root / directory).mkdir(parents=True, exist_ok=True)
         (root / directory / "hit.txt").write_text("x")
-    _git(root, "add", ".")
 
     literal = await _search(root, "hit", include_directories=[odd])
     boundary = await _search(root, "hit", include_directories=["src"])
@@ -419,7 +428,6 @@ async def test_results_are_capped_with_truncated_set(tmp_path: Path) -> None:
     root = _repository(tmp_path / "repo")
     for index in range(5):
         (root / f"hit{index}").write_text("x")
-    _git(root, "add", ".")
 
     capped = await _search(root, "hit", maximum_results=3)
     exact = await _search(root, "hit", maximum_results=5)
@@ -440,24 +448,37 @@ async def test_a_tracked_listing_failure_answers_unavailable(
     assert refused.value.code == Code.UNAVAILABLE
 
 
+async def test_an_untracked_listing_failure_is_reported_with_the_tracked_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fake_git(
+        tmp_path, monkeypatch, 'case "$*" in *--others*) exit 128;; esac\nprintf "a.txt\\0"\n'
+    )
+    (root / "a.txt").write_text("x")
+
+    response = await _search(root, "a")
+
+    assert _paths(response) == ["a.txt"]
+    assert response.untracked_unavailable
+
+
 @_BOTH_MODES
-async def test_a_repository_search_never_walks_the_disk(
+async def test_an_index_only_search_never_walks_and_says_what_it_left_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
 ) -> None:
-    """Git's index alone lists the candidates, whatever the request asks for besides."""
-    root = _repository(tmp_path / "repo")  # tracks a.txt
-    (root / "a_new.txt").write_text("x")
-    (root / ".gitignore").write_text("*.log\n")
-    (root / "a.log").write_text("x")
+    """With `indexed_only`, only Git's index answers, whatever else the request asks for."""
+    root = _ignoring_repository(tmp_path / "repo")
 
     def refuse(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("a search in a repository walked the disk")
+        raise AssertionError("an index-only search walked the disk")
 
     monkeypatch.setattr(workspace_search, "walk_search", refuse)
-    response = await _search_in(root, mode, "a", include_git_ignored=True, retry_untracked=True)
+    response = await _search_in(
+        root, mode, "main", indexed_only=True, include_git_ignored=True, retry_untracked=True
+    )
 
-    assert _paths(response) == ["a.txt"] and response.indexed_paths == 1
-    assert not response.untracked_unavailable and not response.index_incomplete
+    assert _paths(response) == ["src/main.py"] and response.indexed_paths == 2
+    assert response.untracked_unavailable  # new_main.py and build/main.o may be missing
 
 
 async def test_searching_runs_only_hardened_git_and_writes_nothing(
@@ -707,6 +728,39 @@ async def test_an_excluded_directory_ending_in_a_space_is_the_one_excluded(
     responses = await _search_text(tmp_path, "needle", exclude_directories=["build "])
 
     assert _lines(responses) == ["build/hit.txt:1"]
+
+
+async def test_files_staged_since_the_untracked_list_are_listed_and_ranked_once(
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "repo")
+    for index in range(40):
+        (root / f"note{index:02}.md").write_text("x")
+    await _fuzzy(root, "")  # remembers the 40 untracked notes
+    _git(root, "add", ".")  # now tracked too, while the untracked list is reused
+
+    listed = await _fuzzy(root, "", maximum_results=81)
+    ranked = await _fuzzy(root, "note", maximum_results=40)
+
+    assert len(_paths(listed)) == len(set(_paths(listed))) == 41  # a.txt and the notes
+    assert len(set(_paths(ranked))) == 40
+
+
+async def test_tracked_and_untracked_files_beneath_a_folder_are_compared_by_full_path(
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "repo")  # tracks a.txt
+    (root / "src").mkdir()
+    (root / "src" / "a.txt").write_text("x")
+    (root / "src" / "b.txt").write_text("x")
+    await _fuzzy(root, "", path="src")  # remembers both as untracked
+    _git(root, "add", "src/b.txt")  # now tracked too, while the untracked list is reused
+
+    ranked = await _fuzzy(root, "a", path="src")
+    listed = await _fuzzy(root, "", path="src")
+
+    assert _paths(ranked) == ["a.txt"]  # not hidden by the tracked a.txt above src
+    assert _paths(listed) == ["a.txt", "b.txt"]  # b.txt once
 
 
 async def test_fuzzy_mode_keeps_ranking_past_many_deleted_files(tmp_path: Path) -> None:

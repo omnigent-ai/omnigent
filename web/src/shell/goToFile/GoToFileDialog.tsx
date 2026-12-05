@@ -167,7 +167,10 @@ function OpenGoToFileDialog({
   // Files: the workspace's path search, and the recent files before a query.
   const searchedQuery = useDebouncedValue(files ? query : "", SEARCH_DEBOUNCE_MS);
   const serveable = useWorkspaceServeable(workspaceSessionId);
-  const search = useWorkspaceFileSearch(workspaceSessionId, searchedQuery);
+  // Each keystroke answers from Git's index alone, never waiting on walking the disk.
+  const search = useWorkspaceFileSearch(workspaceSessionId, searchedQuery, undefined, undefined, {
+    indexedOnly: true,
+  });
   // Read once per opening: what was opened while it shows is this dialog's own doing.
   const [recentPaths] = useState(() => (sessionId ? readRecentWorkspaceFiles(sessionId) : []));
   const filesView = useMemo(

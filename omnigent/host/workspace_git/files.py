@@ -10,16 +10,21 @@ from __future__ import annotations
 import itertools
 import operator
 import os
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 from omnigent.host.workspace_git.runner import (
+    LISTING_OUTPUT_BYTES,
     Deadline,
+    GitError,
     GitRepository,
     failure,
 )
 
+# How long an untracked listing is reused; `retry_untracked` skips it.
+_UNTRACKED_TTL_S = 5.0
 _MAX_CACHED_WORKSPACES = 64
 # The tracked list's own cap: a repository with 1.6 million files lists 136 MB.
 TRACKED_LISTING_BYTES = 512 * 1024 * 1024
@@ -32,16 +37,17 @@ _UNSAFE_RECORDS = (b"\0.\0", b"\0..\0", b"\0\0", b"/\0")
 
 @dataclass(frozen=True)
 class FileListing:
-    """The files in a workspace's Git index, relative to it.
-
-    Untracked files aren't listed: walking a large checkout for them takes minutes.
+    """The files Git knows beneath a workspace, relative to it.
 
     :param tracked: Paths in the index, in path order. Shared with later
         listings while the paths are unchanged, so it must not be modified.
-    :param incomplete: The listing stopped at its size cap.
+    :param untracked: Untracked, unignored files; a nested repository is
+        its directory. ``None`` when they couldn't be listed.
+    :param incomplete: A listing stopped at its size cap.
     """
 
     tracked: list[str]
+    untracked: list[str] | None
     incomplete: bool
 
 
@@ -153,18 +159,33 @@ class WorkspaceFiles:
         self._root = root
         # The index state, its paths, and whether the listing hit the cap.
         self._tracked: tuple[tuple[int, ...], list[str], bool] | None = None
+        self._untracked: tuple[float, list[str], bool] | None = None
 
-    async def list_files(self, deadline: Deadline) -> FileListing | None:
-        """List the workspace's tracked files, or ``None`` outside a Git repository.
+    async def list_files(
+        self, deadline: Deadline, *, retry_untracked: bool = False, untracked: bool = True
+    ) -> FileListing | None:
+        """List the workspace's files, or ``None`` outside a Git repository.
 
         :param deadline: The RPC's deadline, shared by every command.
+        :param retry_untracked: List untracked files again even if a recent list exists.
+        :param untracked: List untracked files too. Without it ``untracked`` is ``None``:
+            finding them walks the whole checkout, which takes minutes in a large one.
         :raises GitError: When the repository or its tracked files can't be read.
         """
         repository = await GitRepository.discover(self._root, deadline)
         if repository is None:
             return None
-        tracked, incomplete = await self._list_tracked(repository, deadline)
-        return FileListing(tracked=tracked, incomplete=incomplete)
+        tracked, tracked_incomplete = await self._list_tracked(repository, deadline)
+        if not untracked:
+            return FileListing(tracked=tracked, untracked=None, incomplete=tracked_incomplete)
+        untracked_paths, untracked_incomplete = await self._list_untracked(
+            repository, deadline, retry=retry_untracked
+        )
+        return FileListing(
+            tracked=tracked,
+            untracked=untracked_paths,
+            incomplete=tracked_incomplete or untracked_incomplete,
+        )
 
     async def _list_tracked(
         self, repository: GitRepository, deadline: Deadline
@@ -200,6 +221,27 @@ class WorkspaceFiles:
     def forget_tracked(self) -> None:
         """Drop the kept tracked list; the next listing reads it again."""
         self._tracked = None
+
+    async def _list_untracked(
+        self, repository: GitRepository, deadline: Deadline, *, retry: bool
+    ) -> tuple[list[str] | None, bool]:
+        cached = self._untracked
+        if cached is not None and not retry and time.monotonic() - cached[0] < _UNTRACKED_TTL_S:
+            return cached[1], cached[2]
+        try:
+            output = await repository.run_unchecked(
+                ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
+                deadline=deadline,
+                stdout_bytes=LISTING_OUTPUT_BYTES,
+                allow_partial=True,
+            )
+        except GitError:
+            return None, False
+        if not output.success and not output.overflowed:
+            return None, False
+        paths = _paths(output.stdout)
+        self._untracked = (time.monotonic(), paths, output.overflowed)
+        return paths, output.overflowed
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:

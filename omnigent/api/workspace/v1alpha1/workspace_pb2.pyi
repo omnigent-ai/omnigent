@@ -273,7 +273,7 @@ class StatPathResponse(_message.Message):
     def __init__(self, entry: _Optional[_Union[Entry, _Mapping]] = ...) -> None: ...
 
 class SearchFilesRequest(_message.Message):
-    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked")
+    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked", "indexed_only")
     QUERY_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     MAXIMUM_RESULTS_FIELD_NUMBER: _ClassVar[int]
@@ -284,6 +284,7 @@ class SearchFilesRequest(_message.Message):
     INCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     EXCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     RETRY_UNTRACKED_FIELD_NUMBER: _ClassVar[int]
+    INDEXED_ONLY_FIELD_NUMBER: _ClassVar[int]
     query: str
     mode: FileSearchMode
     maximum_results: int
@@ -294,7 +295,8 @@ class SearchFilesRequest(_message.Message):
     include_directories: _containers.RepeatedScalarFieldContainer[str]
     exclude_directories: _containers.RepeatedScalarFieldContainer[str]
     retry_untracked: bool
-    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ...) -> None: ...
+    indexed_only: bool
+    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ..., indexed_only: _Optional[bool] = ...) -> None: ...
 
 class FileSearchResult(_message.Message):
     __slots__ = ("entry", "score", "matched_indices")

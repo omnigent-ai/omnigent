@@ -152,7 +152,7 @@ _SERVED: dict[str, _Served] = {
     "StatPath": _Served(),
     "ReadLinkText": _Served(),
     "SearchFiles": _Served(
-        features=("search_files.substring",),
+        features=("search_files.substring", "search_files.indexed_only"),
         tool="git",
         optional_features=workspace_fuzzy.features,
     ),

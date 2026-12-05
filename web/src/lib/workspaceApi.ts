@@ -621,6 +621,11 @@ export interface FileSearchOptions {
   limit: number;
   /** Search what Git ignores too, as REST does; otherwise only what Git lists. */
   includeGitIgnored?: boolean;
+  /**
+   * Search only Git's index, never walking the disk, so a large checkout answers at once:
+   * untracked and ignored files are left out, and the result says files may be missing.
+   */
+  indexedOnly?: boolean;
 }
 
 /**
@@ -634,7 +639,14 @@ export interface FileSearchOptions {
 export function searchFilesViaWorkspaceApi(
   sessionId: string,
   query: string,
-  { path, include, exclude, limit, includeGitIgnored = true }: FileSearchOptions,
+  {
+    path,
+    include,
+    exclude,
+    limit,
+    includeGitIgnored = true,
+    indexedOnly = false,
+  }: FileSearchOptions,
   signal?: AbortSignal,
 ): Promise<FoundEntries | null> {
   return viaWorkspaceApi(
@@ -651,6 +663,7 @@ export function searchFilesViaWorkspaceApi(
           exclude: splitGlobList(exclude),
           // The REST search walks ignored files too, so by default they stay findable.
           includeGitIgnored,
+          indexedOnly,
         },
         { signal },
       );
@@ -714,7 +727,15 @@ export function rankFilesViaWorkspaceApi(
     "searchFiles",
     async (client) => {
       const response = await client.searchFiles(
-        { query, mode: FileSearchMode.FUZZY, maximumResults: limit, path, includeGitIgnored },
+        {
+          query,
+          mode: FileSearchMode.FUZZY,
+          maximumResults: limit,
+          path,
+          includeGitIgnored,
+          // Ranking is for typing, so it never waits on walking the disk.
+          indexedOnly: true,
+        },
         { signal },
       );
       if (response.refreshing) return null;
