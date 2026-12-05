@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from unittest.mock import patch
+
+import pytest
 
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import terminal_pane_environment
@@ -71,3 +74,31 @@ def test_inherit_env_false_ignores_parent_even_in_sandbox() -> None:
             sandbox_policy=_sandbox(env_passthrough=["CUSTOM_ALLOWED"]),
         )
     assert "CUSTOM_ALLOWED" not in env
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_pane_resolves_env_template_against_its_launch_directory(
+    monkeypatch: pytest.MonkeyPatch, active: bool
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", "/repo")
+    monkeypatch.delenv("OMNIGENT_SESSION_WORKSPACE", raising=False)
+    policy = replace(
+        _sandbox(),
+        active=active,
+        env_template={
+            "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data",
+            "ENABLE_TOOL_SEARCH": "false",
+        },
+    )
+
+    env = terminal_pane_environment(
+        inherit_env=True,
+        env={"ENABLE_TOOL_SEARCH": "true"},
+        env_unset=[],
+        sandbox_policy=policy,
+        session_workspace="/repo-worktrees/x",
+    )
+
+    assert env["EDATA_OUTPUT_DIR"] == "/repo-worktrees/x/data"
+    # Omnigent's own terminal env wins over a template.
+    assert env["ENABLE_TOOL_SEARCH"] == "true"
