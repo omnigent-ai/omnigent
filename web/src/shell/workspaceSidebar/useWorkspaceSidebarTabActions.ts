@@ -9,6 +9,7 @@ import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  FULL_STRIP_SWITCH_APP_REASON,
   PINNED_SWITCH_APP_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
@@ -32,6 +33,7 @@ import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabSteppin
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   isBatchClosable,
   isOnlyEmptyNewTab,
@@ -210,10 +212,12 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       focusStripTab(tabId);
     });
   };
-  // Why `tab` can't give its place to a New tab: it can't, it's pinned, or it can't close.
+  // Why `tab` can't give its place to a New tab: it can't, it's pinned, Reopen would find no
+  // room for it in a full sidebar, or it can't close.
   const switchAppRefusalFor = (tab: WorkspaceTab): string | undefined =>
     newTabPageRefusal(tab) ??
     (isPinnedTab(tab) ? PINNED_SWITCH_APP_REASON : undefined) ??
+    (snapshot.tabs.length >= MAX_WORKSPACE_TABS ? FULL_STRIP_SWITCH_APP_REASON : undefined) ??
     closeRefusalFor?.(tab.id);
   // Closes the tab as Close does, so Reopen closed tab brings it back, with a New tab in its spot.
   const switchApp = (tabId: TabId) => {

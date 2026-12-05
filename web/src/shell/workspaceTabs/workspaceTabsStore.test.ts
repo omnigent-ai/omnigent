@@ -1671,7 +1671,7 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     ).toBe("That tab shows a side chat.");
   });
 
-  it("closes the tab and shows a New tab in its spot; Reopen puts the tab back in place of it", async () => {
+  it("closes the tab and shows a New tab in its spot; Reopen brings the tab back before it", async () => {
     const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
     expect(await store.close("P", { newTabInPlace: true })).toEqual({ ok: true });
     const [, newTab] = store.tabs();
@@ -1683,23 +1683,24 @@ describe("Switch app: a New tab in a closed tab's place", () => {
 
     const reopened = store.reopenClosed();
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "pulls" });
-    expect(ids(store)).toEqual(["F", reopened, "C"]);
+    expect(ids(store)).toEqual(["F", reopened, newTab.id, "C"]);
     expect(store.selectedTabId()).toBe(reopened);
     expectInvariant(store);
   });
 
-  it("leaves another empty New tab where it was when Reopen undoes a switch", async () => {
+  it("leaves both empty New tabs when Reopen brings the tab back among them", async () => {
     const blank: WorkspaceTab = { id: "N", place: NEW_TAB_PAGE, openedBy: "restore" };
     const { store } = makeStore({ initial: initial([blank, files], "F") });
     await store.close("F", { newTabInPlace: true });
+    const newTab = store.selectedTabId()!;
 
     const reopened = store.reopenClosed();
-    expect(ids(store)).toEqual(["N", reopened]);
+    expect(ids(store)).toEqual(["N", reopened, newTab]);
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "files" });
     expectInvariant(store);
   });
 
-  it("keeps the New tab once an app opened in it, and Reopen puts the tab back before it", async () => {
+  it("keeps the New tab once an app opened in it, and Reopen puts the tab back at its old index", async () => {
     const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
     await store.close("P", { newTabInPlace: true });
     const newTab = store.selectedTabId()!;
@@ -1710,27 +1711,15 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(store.findTab(newTab)?.place).toEqual({ kind: "tasks" });
     expectInvariant(store);
 
-    // Moved since, it still has the tab back right before it, not at the old spot.
+    // Moved since, the tab comes back at its old index, as any Reopen does.
     const moved = makeStore({ initial: initial([files, pulls, changes], "F") }).store;
     await moved.close("P", { newTabInPlace: true });
     const movedTab = moved.selectedTabId()!;
     moved.fillNewTab(movedTab, { kind: "tasks" });
     moved.move(movedTab, 0);
     const reopenedBefore = moved.reopenClosed();
-    expect(ids(moved)).toEqual([reopenedBefore, movedTab, "F", "C"]);
+    expect(ids(moved)).toEqual([movedTab, reopenedBefore, "F", "C"]);
     expectInvariant(moved);
-  });
-
-  it("puts the tab back where its empty New tab was moved to", async () => {
-    const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
-    await store.close("P", { newTabInPlace: true });
-    const newTab = store.selectedTabId()!;
-    store.move(newTab, 2);
-    expect(ids(store)).toEqual(["F", "C", newTab]);
-
-    const reopened = store.reopenClosed();
-    expect(ids(store)).toEqual(["F", "C", reopened]);
-    expectInvariant(store);
   });
 
   it("lets a lone tab take a fresh sidebar New tab's place while Switch app's is in a pane", async () => {
@@ -1767,7 +1756,7 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expectInvariant(store);
   });
 
-  it("puts the tab back in Switch app's spot when it's picked from another New tab's Recent", async () => {
+  it("puts the tab back at its old index when it's picked from another New tab's Recent", async () => {
     const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
     await store.close("P", { newTabInPlace: true });
     const switched = store.selectedTabId()!;
@@ -1778,12 +1767,10 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     const otherTab = other.ok ? other.tabId : "";
     expect(ids(store)).toEqual(["F", switched, "C", otherTab]);
 
-    // Switch app's New tab gives the tab its spot back, and the one it was picked from goes as
-    // a picked New tab always does: the strip is as it was before Switch app.
+    // The New tab it was picked from goes, as a picked New tab always does; Switch app's stays.
     const result = store.openRecent(otherTab, placeIdentity(pulls.place)!);
     const reopened = result.ok ? result.tabId : "";
-    expect(ids(store)).toEqual(["F", reopened, "C"]);
-    expect(store.findTab(switched)).toBeUndefined();
+    expect(ids(store)).toEqual(["F", reopened, switched, "C"]);
     expect(store.findTab(otherTab)).toBeUndefined();
     expect(store.selectedTabId()).toBe(reopened);
     expectInvariant(store);
@@ -1800,48 +1787,6 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(ids(store)).toEqual(["F", reopened, newTab, "C"]);
     expectInvariant(store);
     release();
-  });
-
-  it.each([
-    ["is still empty, takes the tab back in its place", "empty", true],
-    ["shows an app, still leaves no room", "filled", false],
-    ["was pinned since, still leaves no room", "pinned", false],
-  ] as const)("in a full strip, Switch app's New tab that %s", async (_name, state, room) => {
-    const many = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
-      id: `t${index}`,
-      place: file(`f${index}.ts`),
-      openedBy: "restore" as const,
-    }));
-    const { store } = makeStore({ initial: initial(many, "t0") });
-    await store.close("t5", { newTabInPlace: true });
-    const newTab = store.selectedTabId()!;
-    if (state === "filled") store.fillNewTab(newTab, { kind: "tasks" });
-    if (state === "pinned") store.setPinned([newTab], true);
-    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
-
-    const reopened = store.reopenClosed();
-    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
-    if (!room) {
-      expect(reopened).toBeNull();
-      expect(store.findTab(newTab)).toBeDefined();
-      return;
-    }
-    expect(store.tabs()[5]).toMatchObject({ id: reopened, place: file("f5.ts") });
-    expect(store.findTab(newTab)).toBeUndefined();
-    expectInvariant(store);
-  });
-
-  it("keeps a lone New tab that was pinned since, and Reopen puts the tab back beside it", async () => {
-    const { store } = makeStore({ initial: initial([files], "F") });
-    await store.close("F", { newTabInPlace: true });
-    const newTab = store.selectedTabId()!;
-    store.setPinned([newTab], true);
-
-    const reopened = store.reopenClosed();
-    expect(ids(store)).toEqual([newTab, reopened]);
-    expect(store.findTab(newTab)).toMatchObject({ place: NEW_TAB_PAGE, pinned: true });
-    expect(store.findTab(reopened!)?.place).toEqual({ kind: "files" });
-    expectInvariant(store);
   });
 
   it("leaves only the New tab for a lone tab, and Reopen puts the strip back as it was", async () => {

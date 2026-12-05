@@ -404,6 +404,8 @@ export const OPEN_AS_PANE_LABEL = "Open as Pane";
 export const SWITCH_APP_LABEL = "Switch app";
 export const SWITCH_APP_COMMAND_LABEL = `${SWITCH_APP_LABEL} in workspace tab`;
 export const PINNED_SWITCH_APP_REASON = "Pinned tabs keep their app. Unpin this tab to switch it.";
+export const FULL_STRIP_SWITCH_APP_REASON =
+  "The sidebar holds as many tabs as it can, so Reopen couldn't bring this tab back. Close a tab first.";
 
 /** Each group close: its ⌘K label, its heading's label, and why it can't run with none to close. */
 const GROUP_CLOSES: Record<

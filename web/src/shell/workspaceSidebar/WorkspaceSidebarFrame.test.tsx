@@ -11,12 +11,18 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 import { commandRegionProps } from "../commandContext";
+import {
+  FULL_STRIP_SWITCH_APP_REASON,
+  SWITCH_APP_LABEL,
+  tabActionCommandFor,
+} from "../workspaceCommands/model";
 import { useTabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import { StripTab, StripTabMenu } from "../workspaceTabs/WorkspaceStripTab";
 import type { WorkspacePlace } from "../workspaceTabs/workspacePlace";
 import { reorderStripEntries } from "../workspaceTabs/stripReorder";
 import { isPinnedTab } from "../workspaceTabs/pinnedTabs";
-import { isUnknownTab } from "../workspaceTabs/workspaceTab";
+import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   createWorkspaceTabsStore,
   type WorkspaceTabsStore,
@@ -29,7 +35,10 @@ const LEAVE_WINDOW = TAB_STRIP_MOTION.leaveMs + TAB_STRIP_MOTION.settleSlackMs;
 const REFLOW_WINDOW = TAB_STRIP_MOTION.reflowMs + TAB_STRIP_MOTION.settleSlackMs;
 // dnd-kit's pointer sensor removes its click guard 50ms after a drag; a little longer here.
 const DRAG_CLICK_GUARD_MS = 60;
-import { useWorkspaceSidebarTabActions } from "./useWorkspaceSidebarTabActions";
+import {
+  useWorkspaceSidebarTabActions,
+  type WorkspaceSidebarTabActions,
+} from "./useWorkspaceSidebarTabActions";
 import { WorkspaceSidebarFrame, WorkspaceSidebarTabPanel } from "./WorkspaceSidebarFrame";
 
 const pull = (number: number): WorkspacePlace => ({
@@ -38,14 +47,20 @@ const pull = (number: number): WorkspacePlace => ({
   view: "summary",
 });
 
-function makeStore(): WorkspaceTabsStore {
+/** A store with `pullCount` pull request tabs open, the first selected. */
+function makeStore(pullCount = 0): WorkspaceTabsStore {
   let next = 0;
+  const tabs: WorkspaceTab[] = Array.from({ length: pullCount }, (_, index) => ({
+    id: `p${index + 1}`,
+    place: pull(index + 1),
+    openedBy: "restore",
+  }));
   return createWorkspaceTabsStore({
     scopeId: "test-page",
     resting: "empty",
     initial: {
-      tabs: [],
-      selectedTabId: null,
+      tabs,
+      selectedTabId: tabs[0]?.id ?? null,
       timeline: [],
       cursor: 0,
       closed: [],
@@ -61,10 +76,13 @@ function Host({
   store,
   pinsStayPut,
   closeEntry,
+  onActions,
 }: {
   store: WorkspaceTabsStore;
   pinsStayPut?: boolean;
   closeEntry?: (tabId: string) => Promise<{ ok: boolean }> | null;
+  /** Receives the tab actions each render, for the commands ⌘K and the menus share. */
+  onActions?: (actions: WorkspaceSidebarTabActions) => void;
 }) {
   const { tabs, selectedTabId, canReopen } = useSyncExternalStore(store.subscribe, store.snapshot);
   const stripWidth = useTabStripWidth(tabs.length, 0);
@@ -84,6 +102,7 @@ function Host({
     selectedLabel: selectedTabId ? `#${label(selectedTabId)}` : undefined,
     closeEntry,
   });
+  onActions?.(actions);
   return (
     <TooltipProvider>
       <aside aria-label="Sidebar" {...commandRegionProps("workspace")} className="flex flex-col">
@@ -147,7 +166,8 @@ const command = (label: string) => {
   if (!found) throw new Error(`No ⌘K command "${label}"`);
   return found;
 };
-const stripTab = (number: number) => screen.getByRole("tab", { name: new RegExp(`#${number}`) });
+const stripTab = (number: number) =>
+  screen.getByRole("tab", { name: new RegExp(`#${number}(?!\\d)`) });
 
 afterEach(() => {
   cleanup();
@@ -238,16 +258,42 @@ describe("a workspace sidebar without a session", () => {
     await waitFor(() => expect(stripTab(2)).toBeInTheDocument());
   });
 
-  it("moves a focused tab with ⌥⇧→ and from its menu", async () => {
-    const store = makeStore();
-    render(<Host store={store} />);
-    await act(() => store.open({ place: pull(1) }, { opener: "link" }));
-    await act(() => store.open({ place: pull(2) }, { opener: "link" }));
-    fireEvent.keyDown(stripTab(1), { key: "ArrowRight", altKey: true, shiftKey: true });
-    expect(store.tabs().map((tab) => tab.id)).toEqual(["t2", "t1"]);
+  it("refuses Switch app in a full sidebar, where Reopen would find no room for the tab", async () => {
+    const store = makeStore(MAX_WORKSPACE_TABS);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    // ⌘K's row keeps the command, saying why it can't run.
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: false,
+      reason: FULL_STRIP_SWITCH_APP_REASON,
+    });
     fireEvent.contextMenu(stripTab(1));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Move left/ }));
-    expect(store.tabs().map((tab) => tab.id)).toEqual(["t1", "t2"]);
+    await screen.findByRole("menuitem", { name: /Move right/ });
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    act(() => actions!.switchApp("p1"));
+    expect(store.findTab("p1")?.place).toEqual(pull(1));
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("offers Switch app one tab short of a full sidebar, and Reopen then fills it", async () => {
+    const store = makeStore(MAX_WORKSPACE_TABS - 1);
+    let actions: WorkspaceSidebarTabActions | undefined;
+    render(<Host store={store} onActions={(each) => (actions = each)} />);
+    expect(tabActionCommandFor(actions!.commands, "switch-app").availability).toEqual({
+      available: true,
+    });
+    fireEvent.contextMenu(stripTab(1));
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab("p1")).toBeUndefined());
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS - 1);
+    expect(store.tabs()[0]).toMatchObject({ place: { kind: "new" } });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual(pull(1));
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
 });
 

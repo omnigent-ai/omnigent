@@ -758,7 +758,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     selectedTabId = null;
   }
 
-  function removeTab(tabId: TabId, reopenable: boolean, replacedBy?: TabId) {
+  function removeTab(tabId: TabId, reopenable: boolean) {
     const index = indexOf(tabId);
     if (index === -1) return;
     const removed = tabs[index];
@@ -770,12 +770,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       removed.binding?.kind !== "terminal" &&
       removed.place.kind !== "new"
     ) {
-      const entry: ClosedTab = {
-        tab: withoutMarks(removed),
-        index,
-        ...(replacedBy ? { replacedBy } : {}),
-      };
-      closed = [...closed, entry].slice(-MAX_CLOSED_TABS);
+      closed = [...closed, { tab: withoutMarks(removed), index }].slice(-MAX_CLOSED_TABS);
     }
     const restore = history.removeTab(tabId);
     if (removed.id === selectedTabId) landAfterRemoval(index, restore);
@@ -816,8 +811,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     // The resource is gone now, so its tab goes even if something moved during teardown.
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: true };
     transact(() => {
-      const replacedBy = closeOptions.newTabInPlace ? showNewTabInPlaceOf(tabId) : undefined;
-      removeTab(tabId, true, replacedBy);
+      if (closeOptions.newTabInPlace) showNewTabInPlaceOf(tabId);
+      removeTab(tabId, true);
       commit();
     });
     releaseDetached(closeOptions.release, tabId);
@@ -826,15 +821,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
 
   /**
    * Put a selected New tab right after `tabId`, so removing it next lands nowhere else and the
-   * New tab ends up in its spot; Reopen closed tab puts the old tab back in its place.
+   * New tab ends up in its spot; Reopen closed tab brings the old tab back before it.
    */
-  function showNewTabInPlaceOf(tabId: TabId): TabId {
+  function showNewTabInPlaceOf(tabId: TabId) {
     const index = indexOf(tabId);
     const tab: WorkspaceTab = { id: newTabId(), place: NEW_TAB_PAGE, openedBy: "user" };
     tabs = [...tabs.slice(0, index + 1), tab, ...tabs.slice(index + 1)];
     markSelected(tab.id);
     history.recordStep(visitOf(tab));
-    return tab.id;
   }
 
   /**
@@ -1032,20 +1026,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (tab.role === "files" && knownTabs().some((existing) => existing.role === "files")) {
       delete tab.role;
     }
-    // The tab goes back where Switch app's New tab is now, in its place while it's still empty.
-    const replacement = replacementOf(entry);
-    const anchor =
-      replacement && !isShownElsewhere(replacement.id) ? indexOf(replacement.id) : entry.index;
-    if (replacement && isConsumableReplacement(replacement)) {
-      tabs = tabs.filter((each) => each.id !== replacement.id);
-      recentlySelected = recentlySelected.filter((id) => id !== replacement.id);
-      history.removeTab(replacement.id);
-    } else if (!replacement || isShownElsewhere(replacement.id)) {
-      // Reopening after the last tab closed takes the empty sidebar's place, as it does while
-      // Switch app's New tab is in a pane and the sidebar holds only a fresh one.
-      takeEmptyNewTabsPlace();
-    }
-    const at = Math.min(anchor, tabs.length);
+    // Reopening after the last tab closed puts the strip back as it was.
+    takeEmptyNewTabsPlace();
+    const at = Math.min(entry.index, tabs.length);
     tabs = [...tabs.slice(0, at), tab, ...tabs.slice(at)];
     markSelected(tab.id);
     history.recordStep(visitOf(tab));
@@ -1055,33 +1038,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
 
   /** Bring back the last closed tab at its position; shells and gone resources are skipped. */
   function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
+    if (tabs.length >= MAX_WORKSPACE_TABS) return null;
     for (let index = closed.length - 1; index >= 0; index -= 1) {
-      if (closedEntryRefusal(closed[index], isLive) !== null) continue;
-      // A full strip has room only where Switch app's New tab gives the tab its spot back.
-      const replacement = replacementOf(closed[index]);
-      const consumes = replacement !== undefined && isConsumableReplacement(replacement);
-      if (tabs.length >= MAX_WORKSPACE_TABS && !consumes) return null;
-      return reopenClosedEntry(index);
+      if (closedEntryRefusal(closed[index], isLive) === null) return reopenClosedEntry(index);
     }
     return null;
-  }
-
-  /** The New tab Switch app put in `entry`'s spot, while it's still open in any form. */
-  function replacementOf(entry: ClosedTab): WorkspaceTab | undefined {
-    return entry.replacedBy === undefined ? undefined : findTab(entry.replacedBy);
-  }
-
-  /**
-   * Whether Reopen may take `replacement`'s place: it's still an empty New tab in the sidebar.
-   * A pinned one, or one shown as a pane, is the user's to keep.
-   */
-  function isConsumableReplacement(replacement: WorkspaceTab): boolean {
-    return (
-      replacement.place.kind === "new" &&
-      replacement.place.app === undefined &&
-      !isPinnedTab(replacement) &&
-      !isShownElsewhere(replacement.id)
-    );
   }
 
   /**
