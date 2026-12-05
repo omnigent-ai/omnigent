@@ -820,6 +820,25 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("reads screen rows with faint text blanked and stamps input and output", async () => {
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    socket.open();
+    await new Promise<void>((resolve) => {
+      term.write("❯ 漢字 typed \x1b[2mhint\x1b[22m", resolve);
+    });
+
+    const { rows, typedRows } = session.readScreen();
+    expect(rows[0].trimEnd()).toBe("❯ 漢字 typed hint");
+    expect(typedRows[0].trimEnd()).toBe("❯ 漢字 typed");
+    const { inputAt, outputAt } = session.lastActivity();
+    expect(inputAt).toBe(0);
+    expect(outputAt).toBeGreaterThan(0);
+    term.input("x");
+    expect(session.lastActivity().inputAt).toBeGreaterThanOrEqual(outputAt);
+    session.dispose();
+  });
+
   describe("pasteCommand", () => {
     function inputFrames(socket: FakeWebSocket) {
       return socket.sent.flatMap((frame) =>
