@@ -615,14 +615,18 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
     assert len(runtime._ticket_listeners) == listeners
 
 
-async def test_cleanup_request_stops_at_its_batch_cap(board: Any) -> None:
+async def test_cleanup_request_stops_at_its_batch_cap(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Cleanup stops at its batch cap and reports more work for oversized ticket histories."""
     from omnigent.db.db_models import SqlProjectTicketEvent
-    from omnigent.factory.ticket_routes import DELETE_BATCHES_PER_REQUEST
+    from omnigent.factory import ticket_routes
 
+    # Isolate the batch cap from the independent deadline on slower databases.
+    monkeypatch.setattr(ticket_routes, "DELETE_REQUEST_SECONDS", 3600.0)
     store = board.factory.tickets
     filed = await board.request("POST", title="Large history")
-    count = ticket_store.DELETE_BATCH * DELETE_BATCHES_PER_REQUEST
+    count = ticket_store.DELETE_BATCH * ticket_routes.DELETE_BATCHES_PER_REQUEST
     with store._engine.begin() as connection:
         template = dict(
             connection.execute(
