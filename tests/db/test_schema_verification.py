@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 @pytest.mark.parametrize("boundary", ["primary", "conversation", "fts"])
@@ -33,12 +33,7 @@ def test_verify_policy_refuses_missing_schema_without_writes(tmp_path, boundary)
                 utils._ensure_conversation_tables(engine, schema_policy="verify")
             else:
                 utils.ensure_fts_table(engine, schema_policy="verify")
-        assert not any(
-            statement.lstrip()
-            .upper()
-            .startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
-            for statement in statements
-        )
+        assert not any(is_write_statement(statement) for statement in statements)
         assert sa.inspect(engine).get_table_names() == []
     finally:
         engine.dispose()
@@ -53,12 +48,7 @@ def test_verify_retry_refuses_missing_schema_without_writes(tmp_path: Path) -> N
         pytest.raises(RuntimeError, match="This server requires a ready database"),
     ):
         utils.run_migrations_with_retry(uri, schema_policy="verify")
-    assert not any(
-        statement.lstrip()
-        .upper()
-        .startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
-        for statement in statements
-    )
+    assert not any(is_write_statement(statement) for statement in statements)
 
 
 @pytest.mark.parametrize("revision_state", ["matching", "older", "newer"])

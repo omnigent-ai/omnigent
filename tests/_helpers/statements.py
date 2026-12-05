@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +12,38 @@ from typing import Any
 import sqlalchemy as sa
 
 from omnigent.db.utils import get_or_create_engine
+
+
+def is_write_statement(statement: str) -> bool:
+    """Classify DDL and DML, including CTE writes, without reading comments or literals."""
+    sql = re.sub(
+        r"--[^\r\n]*|/\*.*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`"
+        r"|\$(?P<tag>[A-Za-z_]\w*|)\$.*?\$(?P=tag)\$",
+        " ",
+        statement,
+        flags=re.DOTALL,
+    )
+    for part in sql.upper().split(";"):
+        head = re.match(r"\s*([A-Z]+)\b", part)
+        if head is None:
+            continue
+        if head[1] in {
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "MERGE",
+            "REPLACE",
+            "TRUNCATE",
+        }:
+            return True
+        if head[1] == "WITH" and re.search(
+            r"\b(INSERT|UPDATE|DELETE|MERGE)\b|\bREPLACE\s+INTO\b", part
+        ):
+            return True
+    return False
 
 
 @contextmanager

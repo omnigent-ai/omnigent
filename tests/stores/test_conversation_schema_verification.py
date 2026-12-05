@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from omnigent.db import utils
 from omnigent.db.db_models import ConversationBase
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 @pytest.mark.parametrize("prepared", ["missing", "tables-only", "complete"])
@@ -36,12 +36,7 @@ def test_conversation_verification_never_writes(
                         db_uri, conversation_storage_location=uri, schema_policy="verify"
                     )
         assert statements
-        assert not any(
-            statement.lstrip()
-            .upper()
-            .startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
-            for statement in statements
-        )
+        assert not any(is_write_statement(statement) for statement in statements)
         assert sa.inspect(engine).get_table_names() == before
     finally:
         engine.dispose()
