@@ -12,6 +12,7 @@ import type * as NativeBridge from "@/lib/nativeBridge";
 import type * as Identity from "@/lib/identity";
 import { resolveIdentity } from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBrowserViewAttachmentForTests } from "@/lib/browserViewAttachment";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { BrowserPane } from "./BrowserPane";
@@ -123,6 +124,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetBrowserViewAttachmentForTests();
   resetDesktopCommandsForTests();
   desktop.enabled = false;
   vi.clearAllMocks();
@@ -298,6 +300,61 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(getSessionSlim).not.toHaveBeenCalled();
     },
   );
+
+  describe("a pane leaving the screen, while the window shows one page at a time", () => {
+    const withPages = () =>
+      installBridge({
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
+      });
+    const pages = (pane: boolean, sidebar: boolean) => (
+      <>
+        {sidebar && <BrowserPane conversationId="conv_sidebar" active />}
+        <BrowserPane conversationId="conv_pane" active={pane} />
+      </>
+    );
+
+    it("keeps the sidebar's page on screen when it was shown after the pane's", async () => {
+      const bridge = withPages();
+      const { rerender } = render(pages(true, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+
+      // The pane goes behind a maximized pane; the sidebar's page is the one showing.
+      rerender(pages(false, true));
+      await act(async () => {});
+      expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
+    });
+
+    it("takes its own page off when it was shown last, whatever the desktop app reports late", async () => {
+      let report: ((payload: { conversationId: string | null }) => void) | undefined;
+      const bridge = installBridge({
+        onBrowserHostActiveChanged: vi.fn((callback) => {
+          report = callback;
+          return () => {};
+        }),
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
+      });
+      // The sidebar's page shows first, then the pane's.
+      const { rerender } = render(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
+      rerender(pages(true, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      // The report of the sidebar's earlier attach arrives only now.
+      act(() => report?.({ conversationId: "conv_sidebar" }));
+
+      rerender(pages(false, true));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+    });
+
+    it("takes a lone pane's page off", async () => {
+      const bridge = withPages();
+      const { rerender } = render(pages(true, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
+      rerender(pages(false, false));
+      await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
+    });
+  });
 
   it("reattaches the retained page without navigating when its rail is reopened", async () => {
     let fireActive: ((p: { conversationId: string | null }) => void) | undefined;
