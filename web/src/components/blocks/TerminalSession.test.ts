@@ -306,6 +306,22 @@ describe("terminalTheme", () => {
     expect(theme.brightBlack).toBe("#71717a");
   });
 
+  it("draws selected text as the app's own selection does", () => {
+    document.documentElement.setAttribute("data-theme", "solarized");
+    try {
+      const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
+      for (const isDark of [false, true]) {
+        const tokens = solarized.tokens[isDark ? "dark" : "light"];
+        expect(terminalTheme(isDark)).toMatchObject({
+          selectionBackground: tokens.selectionBackground,
+          selectionForeground: tokens.selectionForeground,
+        });
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
   it("takes its background and text from the theme on screen", () => {
     document.documentElement.setAttribute("data-theme", "nord");
     try {

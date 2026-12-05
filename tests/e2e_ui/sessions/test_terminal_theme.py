@@ -26,10 +26,11 @@ from __future__ import annotations
 import io
 import json
 import re
+import time
 
 import pytest
 from PIL import Image
-from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import Locator, Page, WebSocket, expect
 
 from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.conftest import open_right_rail
@@ -215,7 +216,11 @@ def _expect_terminal_on_the_theme_background(terminal: Locator) -> None:
         want = _theme_background(page)
         screen_box = screen.bounding_box()
         terminal_box = terminal.bounding_box()
-        assert screen_box is not None and terminal_box is not None
+        if screen_box is None or terminal_box is None:
+            # xterm lays its screen out a moment after the attach connects.
+            last = {"theme": want, "laid_out": False}
+            page.wait_for_timeout(100)
+            continue
         last = {
             "theme": want,
             "xterm": _painted(
@@ -268,6 +273,10 @@ def test_terminal_follows_a_custom_theme_and_changes_with_it(
         f"for (const [key, value] of Object.entries({json.dumps(stored)})) "
         "window.localStorage.setItem(key, value);"
     )
+    # Each terminal attach the page opens, the agent's own included, to tell a re-theme from a
+    # reconnect: xterm draws on a canvas, so the shell's text can't be read back from the page.
+    attaches: list[WebSocket] = []
+    page.on("websocket", lambda socket: "/attach" in socket.url and attaches.append(socket))
     page.goto(f"{base_url}/c/{session_id}")
     expect(page.locator("html")).to_have_attribute("data-theme", "custom", timeout=30_000)
     open_right_rail(page)
@@ -283,8 +292,28 @@ def test_terminal_follows_a_custom_theme_and_changes_with_it(
     expect(terminal).to_have_attribute("data-terminal-theme", appearance)
 
     _expect_terminal_on_the_theme_background(terminal)
+    shell_attach = f"/terminals/{terminal.get_attribute('data-terminal-id')}/attach"
 
-    # The open terminal follows a theme change, and the custom theme coming back.
+    def shell_attaches() -> list[WebSocket]:
+        return [socket for socket in attaches if shell_attach in socket.url]
+
+    # A shell that connected through the relay may move to the direct route a moment later, a
+    # re-dial of its own; the switches start once its attaches have held still for 2 s.
+    connected: list[WebSocket] = []
+    held_since = time.monotonic()
+    deadline = held_since + 30
+    while time.monotonic() < deadline:
+        current = shell_attaches()
+        if current != connected:
+            connected, held_since = current, time.monotonic()
+        elif connected and not connected[-1].is_closed() and time.monotonic() - held_since >= 2:
+            break
+        page.wait_for_timeout(200)
+    else:
+        raise AssertionError(f"the shell's attach never settled: {[s.url for s in connected]}")
+
+    # The open terminal follows a theme change, and the custom theme coming back, on the attach
+    # it already had.
     _pick_theme(page, "nord")
     expect(page.locator("html")).to_have_attribute("data-theme", "nord")
     _expect_terminal_on_the_theme_background(terminal)
@@ -292,3 +321,6 @@ def test_terminal_follows_a_custom_theme_and_changes_with_it(
     expect(page.locator("html")).to_have_attribute("data-theme", "custom")
     _expect_terminal_on_the_theme_background(terminal)
     expect(terminal).to_have_attribute("data-state", "connected")
+    # The shell opened no new attach, and the one it uses is still open.
+    assert shell_attaches() == connected, [socket.url for socket in shell_attaches()]
+    assert not connected[-1].is_closed(), "the shell's attach closed during the theme changes"
