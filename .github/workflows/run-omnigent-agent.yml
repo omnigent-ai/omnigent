@@ -62,62 +62,11 @@ jobs:
 
       - name: Start Interactive Session
         if: ${{ inputs.enable_ssh }}
-        shell: bash
-        run: |
-          # Install tmate
-          sudo apt-get update
-          sudo apt-get install -y tmate
-          
-          # Start tmate in background and capture output
-          tmate -F -v -S /tmp/tmate.sock new-session -d -x 200 -y 50
-          
-          # Wait for tmate to connect (max 60 seconds)
-          echo "Waiting for tmate to connect..."
-          for i in {1..60}; do
-            if tmate -S /tmp/tmate.sock wait tmate-ready 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          
-          # Get and display connection info
-          SSH_CMD=$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')
-          WEB_URL=$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')
-          
-          echo ""
-          echo "========================================================"
-          echo "  INTERACTIVE TERMINAL IS READY!"
-          echo "========================================================"
-          echo ""
-          echo "  OPTION 1 - WEB BROWSER (easiest):"
-          echo "  $WEB_URL"
-          echo ""
-          echo "  OPTION 2 - SSH:"
-          echo "  $SSH_CMD"
-          echo ""
-          echo "========================================================"
-          echo "  Run 'omnigent setup' to configure your API keys"
-          echo "========================================================"
-          echo ""
-          
-          # Also write to job summary for easy access
-          echo "## Interactive Terminal Ready" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Web Browser (easiest)" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "$WEB_URL" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### SSH" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "$SSH_CMD" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Run \`omnigent setup\` once connected." >> $GITHUB_STEP_SUMMARY
-          
-          # Keep session alive for 55 minutes (workflow timeout is 60)
-          echo "Session will stay open for 55 minutes..."
-          sleep 3300
+        uses: owenthereal/action-upterm@v1
+        with:
+          limit-access-to-actor: false
+          limit-access-to-users: ""
+          wait-timeout-minutes: 55
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
