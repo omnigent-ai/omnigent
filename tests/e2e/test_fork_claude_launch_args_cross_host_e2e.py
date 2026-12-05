@@ -1,7 +1,8 @@
 """A Claude Code fork launched on another host starts without its source's machine-local args.
 
 A launcher can start a Claude Code session with an ``--mcp-config`` file under
-that machine's home directory. A fork copies the session's stored launch args,
+that machine's home directory. Stored print-mode options must not make the
+interactive source terminal exit. A fork copies the session's stored launch args,
 so launching the fork on a different host replayed a path that isn't there, and
 Claude Code exited at startup on every launch. Two host daemons with separate
 home directories stand in for the two machines; the fork is launched the way the
@@ -89,6 +90,15 @@ def test_fork_launched_on_another_host_starts_without_the_source_hosts_args(
         other_workspace.mkdir()
         config = "mcp-inject.json"
         (source_workspace / config).write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        stored_args = [
+            "--mcp-config",
+            config,
+            "--print",
+            "--output-format=stream-json",
+            "--include-partial-messages",
+            "--no-session-persistence",
+            "--verbose",
+        ]
 
         created = client.post(
             "/v1/sessions",
@@ -96,7 +106,7 @@ def test_fork_launched_on_another_host_starts_without_the_source_hosts_args(
                 "agent_id": _claude_native_agent_id(client),
                 "host_id": source_host.host_id,
                 "workspace": str(source_workspace),
-                "terminal_launch_args": ["--mcp-config", config],
+                "terminal_launch_args": stored_args,
             },
             timeout=60.0,
         )
@@ -122,4 +132,4 @@ def test_fork_launched_on_another_host_starts_without_the_source_hosts_args(
         fork = client.get(f"/v1/sessions/{fork_id}", timeout=10.0).json()
         assert config not in (fork.get("terminal_launch_args") or [])
         source = client.get(f"/v1/sessions/{source_id}", timeout=10.0).json()
-        assert source.get("terminal_launch_args") == ["--mcp-config", config]
+        assert source.get("terminal_launch_args") == stored_args
