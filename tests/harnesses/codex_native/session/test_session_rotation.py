@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -401,8 +402,11 @@ class _CapturedSessionEvent:
     body: dict[str, Any]
 
 
+@pytest.mark.parametrize("unsubscribe", ["success", "error", "stall"])
 def test_supervise_forwarder_rotation_clears_unparented_pending_child_threads(
     tmp_path: Path,
+    unsubscribe: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     Parent thread rotation clears unregistered child-thread markers.
@@ -417,6 +421,7 @@ def test_supervise_forwarder_rotation_clears_unparented_pending_child_threads(
     _write_forwarder_bridge(
         tmp_path, session_id="conv_old", thread_id="thread_old", active_turn_id=None
     )
+    caplog.set_level(logging.INFO)
     unparented_child_started = {
         "method": "thread/started",
         "params": {
@@ -436,7 +441,22 @@ def test_supervise_forwarder_rotation_clears_unparented_pending_child_threads(
             "command": "date",
         },
     }
-    fake_client = _FakeCodexAppServerClient(
+
+    class _RotatingClient(_FakeCodexAppServerClient):
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "thread/unsubscribe" and unsubscribe != "success":
+                self.requests.append((method, params))
+                if unsubscribe == "error":
+                    raise RuntimeError("unsubscribe unsupported")
+                await asyncio.Event().wait()
+            return await super().request(method, params)
+
+        async def iter_events(self) -> Any:
+            async for event in super().iter_events():
+                yield event
+            await asyncio.sleep(0)
+
+    fake_client = _RotatingClient(
         events=[
             unparented_child_started,
             _thread_started_event("thread_new"),
@@ -524,6 +544,14 @@ def test_supervise_forwarder_rotation_clears_unparented_pending_child_threads(
     ]
     assert hook_posts == []
     assert fake_client.responses == []
+    assert ("thread/unsubscribe", {"threadId": "thread_old"}) in fake_client.requests
+    assert ("thread/unsubscribe", {"threadId": "thread_new"}) not in fake_client.requests
+    outcomes = [
+        record.attributes["outcome"]
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "codex_retired_thread_subscription"
+    ]
+    assert outcomes == {"success": ["released"], "error": ["failed"], "stall": []}[unsubscribe]
 
 
 def test_supervise_forwarder_relaunches_terminal_on_thread_it_started(
