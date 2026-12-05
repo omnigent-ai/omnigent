@@ -63,7 +63,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/files\b/;
 
 interface Recorded {
   method: string;
@@ -190,6 +190,7 @@ function serve({
     if (path === `${project}/factory`) {
       return optedIn ? [200, { ...settings, ...extraSettings?.() }] : [404, {}];
     }
+    if (path === `${project}/files` || path === `${project}/files/folders`) return [200, list([])];
     if (path === `${project}/tickets/summary`) {
       return [200, { stages: [{ id: "open", name: "Open", count: 1, more: false }] }];
     }
@@ -215,6 +216,7 @@ function serve({
       if (rest === "") return [200, ticket({ id })];
       if (rest === "/events") return [200, list(id === TICKET_ID ? events : [])];
       if (rest === "/sessions") return [200, list([])];
+      if (rest === "/attachments") return [200, list([])];
       if (rest === "/seen") return [200, { ticket_id: id, seen_position: 1 }];
       if (rest === "/comments") {
         return [200, { ticket: ticket({ id }), comment: { ...events[1], position: 2 } }];
@@ -590,19 +592,29 @@ describe("Factory project home gate", () => {
     },
   );
 
-  it("keeps the sessions board and makes no Factory request while the flag is off", async () => {
-    const recorded = serve({ owned: true, level: LEVEL_MANAGE });
-    renderHome(false);
-    expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
+  it.each([
+    "/projects/Payments",
+    "/projects/Payments?view=files",
+    `/projects/Payments?view=files&ticket=${TICKET_ID}`,
+  ])(
+    "keeps the sessions board and makes no Factory request while the flag is off: %s",
+    async (entry) => {
+      const recorded = serve({ owned: true, level: LEVEL_MANAGE });
+      renderHome(false, entry);
+      expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
       });
-    });
-    expect(factoryRequests(recorded)).toEqual([]);
-    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
-  });
+      expect(factoryRequests(recorded)).toEqual([]);
+      expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Attachments" })).toBeNull();
+    },
+  );
 
   it("lets a shared grantee enter when only the owner has the personal Factory flag", async () => {
     serve({ owned: false, level: LEVEL_READ });
@@ -616,6 +628,36 @@ describe("Factory project home gate", () => {
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
     expect(factoryRequests(recorded)).toEqual([]);
   });
+
+  it.each([{ detail: "Not Found" }, { error: { code: "not_found", message: "Not found" } }])(
+    "keeps tickets usable when an older Factory server lacks file routes: %j",
+    async (unmatched) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          /\/files(?:\/|$)|\/attachments$/.test(path) ? [404, unmatched] : undefined,
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      expect(await within(panel).findByText("It loops after sign-in.")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
+      );
+      expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
+      expect(within(panel).getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      expect(
+        await screen.findByText("Files are not available on this server."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+      expect(screen.queryByLabelText("Upload project file")).toBeNull();
+      expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
+    },
+  );
 
   it.each([false, undefined])(
     "keeps sessions without Factory requests when runtime availability is %s",
@@ -1815,21 +1857,222 @@ describe("Factory board cursor and draft handling", () => {
     ).toBe(false);
   });
 
-  it("offers New session in the New ticket split menu", async () => {
-    serve({ owned: true, level: LEVEL_EDIT });
-    renderHome(true);
-    expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
-    const create = screen.getByRole("button", { name: "New ticket" });
-    fireEvent.click(create);
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(create).toHaveFocus());
-    fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
-      key: "ArrowDown",
+  it.each(["/projects/Payments", "/projects/Payments?view=files"])(
+    "offers New session in the New ticket split menu from %s",
+    async (entry) => {
+      serve({ owned: true, level: LEVEL_EDIT });
+      renderHome(true, entry);
+      expect(await screen.findByRole("button", { name: "New ticket" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      const create = screen.getByRole("button", { name: "New ticket" });
+      fireEvent.click(create);
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(create).toHaveFocus());
+      fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
+        key: "ArrowDown",
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
+      expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      if (entry.includes("view=files"))
+        expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    },
+  );
+
+  it("returns from a file's Ticket link to its originating Files folder", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/files`
+          ? [
+              200,
+              {
+                data: [
+                  {
+                    id: "file",
+                    title: "Linked notes",
+                    filename: "notes.txt",
+                    folder: "design/research",
+                    content_type: "text/plain",
+                    bytes: 12,
+                    created_at: 0,
+                    ticket_id: TICKET_ID,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
+    renderHome(true, "/projects/Payments?view=files&folder=design%2Fresearch");
+    const files = await screen.findByRole("region", { name: "Project files" });
+    fireEvent.click(await within(files).findByRole("link", { name: "Ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+  });
+
+  it("opens a newly created ticket from Files", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, "/projects/Payments?view=files");
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Title" }), {
+      target: { value: "New work" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
+    expect(await screen.findByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
+  });
+
+  it("resets Files drafts when the selected project identity changes with cached settings", async () => {
+    const replacement = "ccccccccccccccccdddddddddddddddd";
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path.startsWith(`/v1/projects/${replacement}/`)
+          ? [200, path.endsWith("/summary") ? { stages: [] } : { data: [], next_cursor: null }]
+          : undefined,
+    });
+    const client = renderHome(true, "/projects/Payments?view=files");
+    fireEvent.click(await screen.findByRole("button", { name: "New folder" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
+      target: { value: "Previous project draft" },
+    });
+    act(() => {
+      client.setQueryData(factoryKeys.settings(replacement), {
+        ...client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID)),
+        project_id: replacement,
+      });
+      client.setQueryData(["projects"], [{ id: replacement, name: "Payments" }]);
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("textbox", { name: "New folder name" })).toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
+  });
+
+  it("keeps Files closed when a pending folder deletion finishes", async () => {
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
+    let deleteStarted = false;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (method, path) => {
+        if (path !== `/v1/projects/${PROJECT_ID}/files/folders`) return undefined;
+        if (method === "DELETE") {
+          deleteStarted = true;
+          await pendingDelete;
+          return [200, { deleted: true }];
+        }
+        return [200, { data: [{ path: "design/notes", created_at: 0 }], next_cursor: null }];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments?view=files&folder=design%2Fnotes");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove folder placeholder" }));
+    await waitFor(() => expect(deleteStarted).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Close files" }));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    finishDelete();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+  });
+
+  it.each([false, true])(
+    "keeps the board mounted when the Files tool opens and closes (phone=%s)",
+    async (phone) => {
+      viewport.phone = phone;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {
+          openRename: () => undefined,
+          openSettings: () => undefined,
+          openDelete: () => undefined,
+          onMenuOpen: () => undefined,
+          onMenuClose: () => undefined,
+          onCloseAutoFocus: () => undefined,
+        },
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      try {
+        let refuseSettings = false;
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          override: (_method, path) =>
+            refuseSettings && path === `/v1/projects/${PROJECT_ID}/factory`
+              ? [500, { error: { message: "Temporary settings failure" } }]
+              : undefined,
+        });
+        const client = renderHome(true);
+        const board = await screen.findByTestId("factory-ticket-board");
+        board.scrollLeft = 96;
+        const tool = screen.getByRole("button", { name: "Files" });
+        expect(tool.previousElementSibling).toBe(screen.getByRole("button", { name: "Team" }));
+        expect(screen.queryByRole("navigation", { name: "Project views" })).toBeNull();
+        expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
+        fireEvent.click(tool);
+        const panel = await screen.findByRole("complementary", { name: "Files" });
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]") !== null).toBe(phone);
+        expect(tool).toHaveAttribute("aria-expanded", "true");
+        expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
+        expect(within(panel).getByRole("button", { name: "New folder" })).toBeInTheDocument();
+        await waitFor(() =>
+          expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
+        );
+        fireEvent.click(within(panel).getByRole("button", { name: "New folder" }));
+        const draft = within(panel).getByRole("textbox", { name: "New folder name" });
+        fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
+        refuseSettings = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        expect(screen.getByRole("complementary", { name: "Files" })).toBe(panel);
+        expect(draft).toHaveValue("Keep during transient failure");
+        expect(draft).toBeInTheDocument();
+        refuseSettings = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        fireEvent.click(within(panel).getByRole("button", { name: "Close files" }));
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+        expect(board.closest("[hidden]")).toBeNull();
+        expect(board.scrollLeft).toBe(96);
+        expect(tool).toHaveFocus();
+        expect(tool).toHaveAttribute("aria-expanded", "false");
+        expect(screen.getByTestId("location")).not.toHaveTextContent("view=files");
+        fireEvent.click(tool);
+        await screen.findByRole("complementary", { name: "Files" });
+        fireEvent.keyDown(document.body, { key: "Escape" });
+        expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+        expect(tool).toHaveFocus();
+      } finally {
+        viewport.phone = false;
+      }
+    },
+  );
+
+  it("switches to Files while the session composer is open", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    useProjectComposerStore.getState().setOpen(true);
+    renderHome(true);
     expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Files" }));
+    expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   });
 
@@ -3447,10 +3690,57 @@ describe("Factory board retained state", () => {
 
   it("doesn't read or mark a ticket's activity while a chat covers it", async () => {
     const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const originalFile = {
+      id: "original-file",
+      filename: "notes.txt",
+      title: "Original attachment",
+      description: "",
+      kind: "artifact",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: "lead-1",
+      url: `/v1/projects/${PROJECT_ID}/files/original-file/content`,
+    };
+    const originalAttachment = {
+      event_id: "original-output",
+      position: 1,
+      output: { type: "file", file_id: originalFile.id, title: originalFile.title },
+      file: originalFile,
+    };
+    let attachmentsChanged = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
       override: (_method, path) => {
+        if (path === `${ticketPath}/attachments`)
+          return [
+            200,
+            {
+              object: "list",
+              next_cursor: null,
+              data: attachmentsChanged
+                ? [
+                    { ...originalAttachment, file: null },
+                    {
+                      ...originalAttachment,
+                      event_id: "new-output",
+                      position: 2,
+                      output: { type: "file", file_id: "added-file" },
+                      file: {
+                        ...originalFile,
+                        id: "added-file",
+                        title: "Added during chat",
+                        url: `/v1/projects/${PROJECT_ID}/files/added-file/content`,
+                      },
+                    },
+                  ]
+                : [originalAttachment],
+            },
+          ];
         if (path === `${ticketPath}/pull-requests`) {
           const linked = [{ url: "https://github.com/example/repo/pull/7" }];
           return [200, { object: "list", data: linked, next_cursor: null }];
@@ -3469,6 +3759,13 @@ describe("Factory board retained state", () => {
         "It loops after sign-in.",
       ),
     ).toBeInTheDocument();
+    expect(
+      await within(screen.getByTestId("factory-ticket-panel")).findByText("Original attachment"),
+    ).toBeInTheDocument();
+    const attachmentReads = () =>
+      recorded.filter((request) => request.path.split("?")[0] === `${ticketPath}/attachments`)
+        .length;
+    const attachmentReadsUnderChat = attachmentReads();
     const activity = () =>
       recorded.filter(
         (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
@@ -3489,6 +3786,7 @@ describe("Factory board retained state", () => {
     await waitFor(() => expect(statusReads()).toBeGreaterThan(0));
     const pullRequestReadsUnderChat = pullRequestReads();
     const statusReadsUnderChat = statusReads();
+    attachmentsChanged = true;
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
       expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
@@ -3498,6 +3796,10 @@ describe("Factory board retained state", () => {
     expect(ticketReads()).toBeGreaterThan(readsUnderChat);
     await waitFor(() => expect(pullRequestReads()).toBeGreaterThan(pullRequestReadsUnderChat));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(statusReadsUnderChat));
+    expect(await screen.findByRole("button", { name: /Added during chat/ })).toBeInTheDocument();
+    expect(screen.getByText(/Original attachment — File no longer available/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Original attachment/ })).toBeNull();
+    expect(attachmentReads()).toBeGreaterThan(attachmentReadsUnderChat);
   });
 
   it("keeps Escape inside a comment draft, and closes the panel when pressed outside text entry", async () => {

@@ -39,7 +39,9 @@ These instructions authorize no deployment or production change.
 An event too large for a full frozen manifest reserves only its recipient in its
 core ticket-event envelope, under the existing private `notification_batch` key.
 The compact version-1 shape is `{"version": 1, "singleton": "<session id>"}`. It
-copies no event text and uses no beta storage. The event row lock freezes the
+copies no event text and uses no beta storage. The store validates and
+canonicalizes the recipient through the deployment's SessionIdCodec; its public
+id is opaque metadata and need not be a UUID. The event row lock freezes the
 first recipient and pending state together. Retries retain that recipient after a
 router change and skip if that session is gone. The stable input ID remains based
 on the event, and the original 24-hour event deadline does not change.
@@ -54,8 +56,10 @@ shape is used only with `SINGLETON_PENDING`; ordinary batch manifests retain
 their existing version and author-only semantics. Older intermediate workers can
 ignore the compact recipient or expect the discarded beta reservation. Before a
 worker downgrade, fence writers and let a compact-aware worker drain or settle
-all pending singleton reservations. The existing fenced cleanup removes compact
-metadata too, after settlement. No beta document cleanup is required by this
+all pending singleton reservations. That worker must also understand the
+deployment's session codec: an older UUID-only worker cannot drain reservations
+for opaque public IDs. The existing fenced cleanup removes compact metadata too,
+after settlement. No beta document cleanup is required by this
 format, and no new table, column, index or code registry entry is introduced.
 
 ## Reservation expiry

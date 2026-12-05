@@ -94,6 +94,7 @@ export function QuickPickCommandPalette({
   onToggleRightSidebar,
   rightSidebarShortcutEnabled = true,
   onGoToSession,
+  onDismissTransientSidebar,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
   const isMobile = useIsMobileViewport();
@@ -121,6 +122,7 @@ export function QuickPickCommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    onDismissTransientSidebar,
   });
   const featureGroups = usePaletteCommandsStore((state) => state.groups);
   const context = useCommandContext();

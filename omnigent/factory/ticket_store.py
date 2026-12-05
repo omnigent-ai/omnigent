@@ -389,11 +389,7 @@ def notification_singleton_recipient(event: TicketEvent) -> str | None:
         return None
     try:
         recipient = metadata["singleton"]
-        if (
-            metadata["version"] != 1
-            or not isinstance(recipient, str)
-            or parse_id(recipient) != recipient
-        ):
+        if metadata["version"] != 1 or not isinstance(recipient, str) or not recipient:
             raise ValueError("invalid singleton")
         return recipient
     except (KeyError, TypeError, ValueError) as exc:
@@ -1759,8 +1755,9 @@ class SqlAlchemyProjectTicketStore:
         """
         if current_workspace_id() != event.workspace_id:
             raise EnvelopeWorkspaceError("notification reservation requires its workspace scope")
-        if not isinstance(session_id, str) or parse_id(session_id) != session_id:
-            raise TicketStoreError("invalid singleton recipient")
+        session_id = self._session_ids.to_public(
+            _stored_session(self._session_ids, session_id, "singleton recipient")
+        )
 
         def write(session: Session) -> TicketEvent | None:
             row = get_envelope_row(

@@ -1269,3 +1269,60 @@ def test_isolated_test_runtime_disables_usage_telemetry_without_ci_markers(tmp_p
         telemetry.init_client()
         assert telemetry.get_client() is None
         client.assert_not_called()
+
+
+# ── Space events ─────────────────────────────────────────────────────────────
+
+
+def test_build_record_space_events_carry_enums_and_promote_anon_user_id() -> None:
+    """Space events hold only an enum value and the anonymous user; no session is named."""
+    import omnigent.telemetry.client as _mod
+    from omnigent.telemetry.events import (
+        SpaceActionRequestedEvent,
+        SpaceCreatedEvent,
+        SpaceRevisionPublishedEvent,
+    )
+
+    events = [
+        SpaceCreatedEvent(
+            installation_id="inst-abc", anon_user_id="deadbeef01234567", source="draft"
+        ),
+        SpaceRevisionPublishedEvent(
+            installation_id="inst-abc", anon_user_id="deadbeef01234567", kind="first"
+        ),
+        SpaceActionRequestedEvent(
+            installation_id="inst-abc", anon_user_id="deadbeef01234567", caller="agent"
+        ),
+    ]
+    records = [_mod._build_record(event)["data"] for event in events]
+
+    assert [record["event_name"] for record in records] == [
+        "SpaceCreatedEvent",
+        "SpaceRevisionPublishedEvent",
+        "SpaceActionRequestedEvent",
+    ]
+    for record in records:
+        assert record["anon_user_id"] == "deadbeef01234567"
+        assert record["session_id"] == ""
+    params = [json.loads(record["params"]) for record in records]
+    assert params == [{"source": "draft"}, {"kind": "first"}, {"caller": "agent"}]
+
+
+@pytest.mark.parametrize(
+    ("event_class", "field_name", "value"),
+    [
+        ("SpaceCreatedEvent", "source", "Quarterly board"),
+        ("SpaceRevisionPublishedEvent", "kind", "last"),
+        ("SpaceActionRequestedEvent", "caller", "someone"),
+    ],
+)
+def test_space_events_refuse_values_outside_their_enums(
+    event_class: str, field_name: str, value: str
+) -> None:
+    """Each Space event has one enum field; a value outside it never reaches the wire."""
+    import omnigent.telemetry.events as events
+
+    with pytest.raises(ValueError, match=field_name):
+        getattr(events, event_class)(
+            installation_id=None, anon_user_id=None, **{field_name: value}
+        )
