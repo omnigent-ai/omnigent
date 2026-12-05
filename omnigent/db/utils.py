@@ -474,7 +474,7 @@ class SchemaOptions(TypedDict, total=False):
 
 
 def schema_options(schema_policy: SchemaPolicy) -> SchemaOptions:
-    """Forward only verification; keep default calls free of the new keyword."""
+    """Forward only the verify policy."""
     return {"schema_policy": "verify"} if schema_policy == "verify" else {}
 
 
@@ -502,6 +502,7 @@ def get_or_create_engine(db_uri: str, *, schema_policy: SchemaPolicy = "create")
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[db_uri] = engine
+                return engine
     if schema_policy == "verify":
         _initialize_or_verify_schema(_engine_cache[db_uri], db_uri, schema_policy="verify")
     return _engine_cache[db_uri]
@@ -551,14 +552,17 @@ def get_or_create_conversation_engine(
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[conv_uri] = engine
+                return engine
     if schema_policy == "verify":
-        _verify_conversation_schema(_engine_cache[conv_uri])
+        _ensure_conversation_tables(_engine_cache[conv_uri], schema_policy="verify")
     return _engine_cache[conv_uri]
 
 
 def _ensure_conversation_tables(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
     """Prepare conversation tables, or verify an existing schema without writes."""
     if schema_policy == "verify":
+        if is_cockroachdb(engine.dialect.name):
+            _verify_crdb_read_committed(engine, _crdb_server_version(engine))
         _verify_conversation_schema(engine)
         return  # Another server owns schema setup for this conversation database.
 
@@ -871,6 +875,8 @@ def _initialize_or_verify_schema(
         not bring the database to head.
     """
     if schema_policy == "verify":
+        if is_cockroachdb(engine.dialect.name):
+            _verify_crdb_read_committed(engine, _crdb_server_version(engine))
         current = _get_current_db_revision(engine)
         head = _get_head_db_revision(db_uri)
         _verify_db_revision_is_supported(db_uri, current, head)

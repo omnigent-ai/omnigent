@@ -68,6 +68,17 @@ def test_cockroachdb_uses_read_committed(db_uri: str) -> None:
     assert str(isolation).lower() == "read committed"
 
 
+def test_verification_rejects_serializable_isolation(db_uri: str) -> None:
+    # A live driver can silently substitute isolation even when the schema revision matches.
+    engine = _crdb_engine(db_uri)
+    with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+        _initialize_or_verify_schema(
+            engine.execution_options(isolation_level="SERIALIZABLE"),
+            db_uri,
+            schema_policy="verify",
+        )
+
+
 def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
     expected = {"ix_conversations_title_trgm"}
