@@ -355,8 +355,12 @@ function savedSpaceTab(conversationId: string): string | null {
 interface Chosen {
   conversationId: string;
   key: string | null;
-  /** On a phone: whether the chosen space covers the session. */
-  mobileOpen: boolean;
+  /**
+   * Whether the chosen space fills the screen: the side panel's full screen on a desktop, or the
+   * sheet covering the session on a phone. One state for both, so a layout change carries it
+   * across instead of reading the other layout's state.
+   */
+  fullScreen: boolean;
 }
 
 /**
@@ -420,16 +424,27 @@ export function useSpaceRailTabState(
   const [chosenState, setChosen] = useState<Chosen>(() => ({
     conversationId,
     key: savedSpaceTab(conversationId),
-    mobileOpen: false,
+    fullScreen: false,
   }));
   let chosen = chosenState;
   if (chosen.conversationId !== conversationId) {
-    chosen = { conversationId, key: savedSpaceTab(conversationId), mobileOpen: false };
+    // A session the panel's full screen already covers keeps covering it on a desktop.
+    chosen = {
+      conversationId,
+      key: savedSpaceTab(conversationId),
+      fullScreen: !mobile && maximized && showing,
+    };
     setChosen(chosen);
   }
+  // Leaves `fullScreen` as it is unless the caller says otherwise: a tab switch on a desktop keeps
+  // the panel's full screen, and on a phone a tab opens its sheet.
   const choose = useCallback(
-    (key: string | null, mobileOpen = false) => {
-      setChosen({ conversationId, key, mobileOpen });
+    (key: string | null, fullScreen?: boolean) => {
+      setChosen((current) => ({
+        conversationId,
+        key,
+        fullScreen: fullScreen ?? (current.conversationId === conversationId && current.fullScreen),
+      }));
       saveSessionWorkspaceState(conversationId, { selectedSpaceKey: key });
     },
     [conversationId],
@@ -452,7 +467,8 @@ export function useSpaceRailTabState(
         ? neighborOf(last.keys, chosen.key, tabKeys)
         : null;
   // A space that filled the screen gives the screen back to the session when it goes.
-  const mobileOpen = mobile && chosen.mobileOpen && selected !== null && !gone;
+  const fullScreen = selected !== null && !gone && chosen.fullScreen;
+  const mobileOpen = mobile && fullScreen;
 
   const onShowRef = useRef(onShow);
   onShowRef.current = onShow;
@@ -460,16 +476,17 @@ export function useSpaceRailTabState(
   onRevealRef.current = onReveal;
   const onMaximizedChangeRef = useRef(onMaximizedChange);
   onMaximizedChangeRef.current = onMaximizedChange;
-  const fullScreen = selected !== null && !gone && (mobile ? mobileOpen : maximized && showing);
   const fullScreenRef = useRef(fullScreen);
+  // Whether the full screen a request asked for keeps the sidebar, so a layout change keeps it too.
+  const fullScreenKeepsSidebarRef = useRef(false);
   fullScreenRef.current = fullScreen;
   // Whether the panel fills the screen for its space tabs, even once the selected one is gone.
   const panelFullScreenRef = useRef(false);
-  panelFullScreenRef.current = mobile ? chosen.mobileOpen : maximized && showing;
+  panelFullScreenRef.current = chosen.fullScreen;
   const closeMobile = useCallback(() => {
     // A request still kept would show the space again.
     clearSpaceRailRequest();
-    setChosen((current) => ({ ...current, mobileOpen: false }));
+    setChosen((current) => ({ ...current, fullScreen: false }));
   }, []);
   // The panel toggles full screen, so a second leave before it re-renders would enter it again.
   const leftFullScreenRef = useRef(false);
@@ -481,9 +498,37 @@ export function useSpaceRailTabState(
       closeMobile();
     } else if (!leftFullScreenRef.current) {
       leftFullScreenRef.current = true;
+      fullScreenKeepsSidebarRef.current = false;
+      setChosen((current) => ({ ...current, fullScreen: false }));
       onMaximizedChangeRef.current?.(false);
     }
   }, [mobile, closeMobile]);
+
+  // Carry full screen across layout changes; otherwise follow the desktop panel.
+  const layoutMobileRef = useRef(mobile);
+  useEffect(() => {
+    const switched = layoutMobileRef.current !== mobile;
+    layoutMobileRef.current = mobile;
+    if (mobile) return;
+    if (switched) {
+      if (fullScreenRef.current) {
+        if (!showing) onShowRef.current();
+        if (!maximized)
+          onMaximizedChangeRef.current?.(true, { keepSidebar: fullScreenKeepsSidebarRef.current });
+      } else if (maximized && showing) {
+        onMaximizedChangeRef.current?.(false);
+      }
+      return;
+    }
+    // The viewer toggled the panel's full screen, or showed another tab.
+    const desktopFullScreen = maximized && showing;
+    if (!desktopFullScreen) fullScreenKeepsSidebarRef.current = false;
+    setChosen((current) =>
+      current.fullScreen === desktopFullScreen
+        ? current
+        : { ...current, fullScreen: desktopFullScreen },
+    );
+  }, [mobile, maximized, showing]);
 
   const requested = useSpaceRailRequest((state) => state.requested);
   const attemptsRef = useRef<{ request: unknown; count: number; maximized: boolean }>({
@@ -496,12 +541,15 @@ export function useSpaceRailTabState(
     if (!tabs.some((tab) => tab.key === requested.key)) return undefined;
     if (attemptsRef.current.request !== requested)
       attemptsRef.current = { request: requested, count: 0, maximized: false };
-    // Full screen is asked for once: leaving it afterwards is the viewer's choice.
-    if (maximized) attemptsRef.current.maximized = true;
+    // Full screen is asked for once: leaving it afterwards is the viewer's choice. A phone
+    // reads only its sheet, since the desktop panel's maximized state can outlive it.
+    if (mobile ? chosen.fullScreen : maximized || chosen.fullScreen)
+      attemptsRef.current.maximized = true;
     const onTab = chosen.conversationId === conversationId && chosen.key === requested.key;
-    // A phone shows a requested space over the session, its only way to show one.
+    // A phone shows a requested space over the session, its only way to show one. Once the
+    // sheet has covered the session for this request, closing it is the viewer's choice too.
     const shown = mobile
-      ? onTab && chosen.mobileOpen
+      ? onTab && (chosen.fullScreen || attemptsRef.current.maximized)
       : showing && onTab && (!requested.maximize || attemptsRef.current.maximized);
     if (attemptsRef.current.count >= MAX_SHOW_ATTEMPTS) {
       clearSpaceRailRequest();
@@ -513,13 +561,17 @@ export function useSpaceRailTabState(
     }
     attemptsRef.current.count += 1;
     if (mobile) {
+      // A sheet a request opened without full screen keeps the sidebar where it is.
+      fullScreenKeepsSidebarRef.current = requested.maximize ? requested.keepSidebar : true;
       choose(requested.key, true);
       return undefined;
     }
-    choose(requested.key);
+    const entersFullScreen = requested.maximize && !attemptsRef.current.maximized;
+    if (entersFullScreen) fullScreenKeepsSidebarRef.current = requested.keepSidebar;
+    choose(requested.key, entersFullScreen ? true : undefined);
     onShowRef.current();
     onRevealRef.current?.();
-    if (requested.maximize && !attemptsRef.current.maximized)
+    if (entersFullScreen)
       onMaximizedChangeRef.current?.(true, { keepSidebar: requested.keepSidebar });
     return undefined;
   }, [requested, conversationId, tabs, showing, chosen, maximized, mobile, choose]);
@@ -690,7 +742,7 @@ export function useSpaceRailTabState(
     select: (key) => {
       // The viewer's own choice ends any request still being kept.
       clearSpaceRailRequest();
-      choose(key, mobile);
+      choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
     },
     close: (key) => {
@@ -704,7 +756,7 @@ export function useSpaceRailTabState(
           keys.filter((other) => other !== key),
         );
         if (next === null && fullScreen) leaveFullScreen();
-        choose(next, mobileOpen && next !== null);
+        choose(next, next === null ? false : undefined);
       }
       if (key === SPACE_DRAFT_KEY) {
         // Closing the tab cancels its build, as Cancel does.

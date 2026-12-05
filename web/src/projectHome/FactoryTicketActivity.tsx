@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -38,7 +39,9 @@ import {
 } from "./factoryTicketEvents";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
+import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
+import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -99,12 +102,14 @@ export function FactoryTicketActivity({
   projectId,
   ticketId,
   lastPosition,
+  firstUnreadPosition,
   viewerId = null,
   fileSessionId = null,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition?: number;
+  firstUnreadPosition: number | null;
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
@@ -118,7 +123,10 @@ export function FactoryTicketActivity({
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
-  const grouped = useMemo(() => groupAgentNotes(entries), [entries]);
+  const grouped = useMemo(
+    () => groupAgentNotes(entries, firstUnreadPosition),
+    [entries, firstUnreadPosition],
+  );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
   const [foldKeys, setFoldKeys] = useState<ReadonlyMap<string, string>>(new Map());
@@ -240,16 +248,27 @@ export function FactoryTicketActivity({
               current={entry.position === target}
             />
           );
-          return Array.isArray(group) ? (
-            <AgentNotesFold
-              key={nextFoldKeys.get(group[0].id)}
-              notes={group}
-              open={group.some((note) => openNotes.has(note.id))}
-              onOpenChange={(open) => setNotesOpen(group, open)}
-              renderEntry={renderEntry}
-            />
-          ) : (
-            renderEntry(group)
+          const firstEvent = Array.isArray(group) ? group[0] : group;
+          const groupKey = Array.isArray(group)
+            ? (nextFoldKeys.get(firstEvent.id) ?? firstEvent.id)
+            : firstEvent.id;
+          return (
+            <Fragment key={groupKey}>
+              <FactoryTicketUnreadDivider
+                firstUnreadPosition={firstUnreadPosition}
+                eventPosition={firstEvent.position}
+              />
+              {Array.isArray(group) ? (
+                <AgentNotesFold
+                  notes={group}
+                  open={group.some((note) => openNotes.has(note.id))}
+                  onOpenChange={(open) => setNotesOpen(group, open)}
+                  renderEntry={renderEntry}
+                />
+              ) : (
+                renderEntry(group)
+              )}
+            </Fragment>
           );
         })}
       </ol>
@@ -307,6 +326,7 @@ function ActivityEntry({
           · <SessionUpdatedLabel updatedAt={event.created_at} />
         </span>
       </span>
+      {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
       {body !== null && (
         <div className="rounded-md bg-muted/40 p-2">
           <FoldedTicketMarkdown sessionId={fileSessionId}>{body}</FoldedTicketMarkdown>
@@ -454,16 +474,33 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           (data) =>
             data && {
               ...data,
-              pages: data.pages.map((page) => ({
-                ...page,
-                unread: page.unread.filter(
-                  (id) =>
-                    id !== ticketId ||
-                    page.tickets.some(
-                      (ticket) => ticket.id === id && ticket.last_position > seen_position,
-                    ),
-                ),
-              })),
+              pages: data.pages.map((page) => {
+                const readState = page.readState?.find((row) => row.ticket_id === ticketId);
+                const ticketPosition = page.tickets.find(
+                  (ticket) => ticket.id === ticketId,
+                )?.last_position;
+                const effectiveSeen = Math.max(readState?.seen_position ?? -1, seen_position);
+                const effectiveLast = Math.max(
+                  readState?.last_position ?? -1,
+                  ticketPosition ?? -1,
+                );
+                return {
+                  ...page,
+                  readState: page.readState?.map((row) =>
+                    row.ticket_id === ticketId
+                      ? {
+                          ...row,
+                          last_position: effectiveLast,
+                          seen_position: effectiveSeen,
+                          unread: effectiveLast > effectiveSeen,
+                        }
+                      : row,
+                  ),
+                  unread: page.unread.filter(
+                    (id) => id !== ticketId || effectiveLast > effectiveSeen,
+                  ),
+                };
+              }),
             },
         );
         for (const { query, meta } of interrupted) {

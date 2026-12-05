@@ -41,7 +41,8 @@ DOC_KINDS = {
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None, 50000),
     "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30, 50000),
     "board_read_window": (115, 500, "id", "project", 2.0, 20, 2, 50000),
-    "merged_prs_cursor": (116, 2000, "hash", "project", 10, 50, 1, 50000),
+    "ticket_intake_window": (116, 500, "id", "project", 2.0, 20, 2, 50000),
+    "merged_prs_cursor": (120, 2000, "hash", "project", 10, 50, 1, 50000),
     "merged_prs_staging": (119, 2000, "id:id:hash", "project", 100, 200, None, 40000),
 }
 # Each workspace-wide claim, and the project document field that holds it.
@@ -54,6 +55,7 @@ EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
     "board_reads": (103, 30, 50000, 5.0, 50),
+    "ticket_intakes": (104, 30, 50000, 5.0, 50),
 }
 # Stream codes of removed streams, so no other stream may take them.
 RESERVED_STREAM_CODES = {101: "cost"}

@@ -841,6 +841,10 @@ _DEBBY_AGENT_NAME = "debby"
 _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
+# Start rows are skipped for Space RPC calls and action progress polls; failures still log.
+_POLLED_ROUTE_TEMPLATES = frozenset(
+    {"/v1/spaces/{app_id}/rpc", "/v1/spaces/{app_id}/actions/progress"}
+)
 
 # The exact message Starlette's BaseHTTPMiddleware.call_next raises when the
 # downstream app sent nothing and raised no Exception — which only a bare
@@ -2738,7 +2742,13 @@ def create_app(
         # Recover pending events across replicas, with every scan gated on Factory.
         factory_notifications = (
             FactoryNotifications(
-                app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
+                app.state.factory,
+                deliver_factory_turn,
+                owner_scope=factory_owner_scope,
+                batch_writes_enabled=lambda: deployment_gate_enabled(
+                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                    "factory_digest_writes",
+                ),
             )
             if app.state.factory is not None
             else None
@@ -2843,7 +2853,11 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+    app.state.host_sharded = host_sharded
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2862,6 +2876,8 @@ def create_app(
     )
 
     app.state.session_inputs = factory_inputs
+    # Deployments can replace this session-side boundary before workers start.
+    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -2872,20 +2888,23 @@ def create_app(
         automatic: str | None,
     ) -> bool | None:
         """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
-        if factory_inputs is None:
+        if factory_inputs is None or session.project_id is None:
             return False
         if actor.level_cap is not None:
             # A saved turn records only its user, whose own level the tools then use.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        return await deliver_turn(
-            app,
-            factory_inputs,
-            session,
-            text,
-            user_id=actor.user_id,
-            stable_id=stable_id,
-            automatic=automatic,
+        delivery: TurnDelivery = app.state.turn_delivery
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+                project_id=session.project_id,
+            ),
         )
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
@@ -3041,6 +3060,7 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            authenticated=auth_provider is not None,
             project_store=project_store,
             session_ids=lambda: (
                 getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
@@ -3480,8 +3500,9 @@ def create_app(
         # ``post_event`` is hit per streamed chunk (the harness echoes its own
         # output back), so a per-call ``start`` row is pure noise — emit only the
         # end row for it (and the handler suppresses even that for transient
-        # types). Every other operation keeps its real-time ``start``.
-        if operation != "post_event":
+        # types). The Space routes in ``_POLLED_ROUTE_TEMPLATES`` skip it too. Every
+        # other operation keeps its real-time ``start``.
+        if operation != "post_event" and audit_route not in _POLLED_ROUTE_TEMPLATES:
             _emit_audit_event(
                 operation,
                 "start",

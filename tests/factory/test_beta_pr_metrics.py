@@ -1775,7 +1775,7 @@ def test_merged_pr_cursor_slots_reuse_expire_and_enforce_caps(
         == 0
     )
     counts = _docs(db_uri, project, kinds.COUNTER_KIND_CODE)
-    assert counts[b"total"][0]["n"] == counts[(116).to_bytes(2, "big")][0]["n"] == 4
+    assert counts[b"total"][0]["n"] == counts[(120).to_bytes(2, "big")][0]["n"] == 4
     monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 4)
     with pytest.raises(BetaCapError, match="all kinds"):
         store.put_doc(project, "line_stats", SHA, {"v": 1})
@@ -1789,10 +1789,10 @@ def test_merged_pr_cursor_slots_reuse_expire_and_enforce_caps(
     monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs_cursor", spec)
     fresh = pr_metrics._start_cursor(store, other, None, generation, 1, position, int(clock.now))
     assert fresh
-    # Rollback: both deletion paths work with kind 116 absent from the registry.
+    # Rollback: both deletion paths work with kind 120 absent from the registry.
     monkeypatch.delitem(kinds.DOC_KINDS, "merged_prs_cursor")
     assert store.purge_steps()[0]().deleted == 5
-    assert len(_docs(db_uri, other, 116)) == 1
+    assert len(_docs(db_uri, other, 120)) == 1
     assert _docs(db_uri, project, kinds.COUNTER_KIND_CODE)[b"total"][0]["n"] == 0
     monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs_cursor", spec)
     clock.now += 1
@@ -1800,7 +1800,7 @@ def test_merged_pr_cursor_slots_reuse_expire_and_enforce_caps(
     monkeypatch.delitem(kinds.DOC_KINDS, "merged_prs_cursor")
     while store.delete_project(project):
         pass
-    assert _docs(db_uri, project, 116) == {}
+    assert _docs(db_uri, project, 120) == {}
 
 
 def test_merged_pr_cursor_races_and_rate_preserve_positions(

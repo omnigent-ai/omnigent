@@ -1182,6 +1182,38 @@ describe("startSpaceBridge", () => {
     ).toHaveLength(2);
   });
 
+  it("sends the app's look once with the context, then only when it changes", () => {
+    const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
+    const { port, bridge } = start({ context: { ...CONTEXT, theme } });
+    const themeEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.theme");
+    expect(port.posted).toContainEqual(
+      expect.objectContaining({ kind: "init", context: expect.objectContaining({ theme }) }),
+    );
+    // A scheme change is sent once; its duplicate is not.
+    bridge.setTheme(theme);
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    expect(themeEvents()).toEqual([
+      {
+        v: 1,
+        kind: "event",
+        event: "ui.theme",
+        theme: { colorScheme: "light", tokens: { "--omni-bg": "#0e0b19" } },
+      },
+    ]);
+    // A palette change with the scheme unchanged is a new look, sent once.
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    expect(themeEvents()).toHaveLength(2);
+    expect(themeEvents()[1]).toMatchObject({
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } },
+    });
+    bridge.dispose();
+    bridge.setTheme(theme);
+    expect(themeEvents()).toHaveLength(2);
+  });
+
   describe("watch cache", () => {
     const listPage = { items: [serverDocument], next_cursor: null };
     const watchList = (id: string, extra: Record<string, unknown> = {}) => ({

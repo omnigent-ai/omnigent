@@ -15,7 +15,9 @@ import {
   SpaceFrame,
   buildSpaceFrameDocument,
   buildSpaceHostDocument,
+  currentSpaceTheme,
   selectionPopupPosition,
+  watchSpaceTheme,
 } from "./SpaceFrame";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
@@ -23,7 +25,13 @@ import {
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
 } from "../sdk/spaceProtocol";
-import { setOmnigentHostConfig, type SpaceFrameHostProps } from "@/lib/host";
+import {
+  setEmbedRoot,
+  setEmbedScopeRoot,
+  setOmnigentHostConfig,
+  type SpaceFrameHostProps,
+} from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
@@ -218,6 +226,16 @@ describe("buildSpaceHostDocument", () => {
 });
 
 describe("buildSpaceFrameDocument", () => {
+  it("puts the design kit and an empty theme style before the bootstrap and the page", () => {
+    const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
+    const kit = document.indexOf('<style id="omni-kit">');
+    const theme = document.indexOf('<style id="omni-theme"></style>');
+    const bootstrap = document.indexOf("<script>window.boot = 1;</script>");
+    expect(kit).toBeGreaterThan(0);
+    expect(theme).toBeGreaterThan(kit);
+    expect(bootstrap).toBeGreaterThan(theme);
+    expect(document).toContain(".omni-page {");
+  });
   it("puts the CSP and the bootstrap first, after the doctype", () => {
     const document = buildSpaceFrameDocument(CONTENT.html, "window.boot = 1;");
 
@@ -1470,5 +1488,77 @@ describe("SpaceFrame", () => {
         expect.stringContaining("702 weekly signups"),
       ]);
     });
+  });
+});
+
+describe("app theme in an embedded app", () => {
+  afterEach(() => {
+    setEmbedRoot(null);
+    setEmbedScopeRoot(null);
+    document.body.replaceChildren();
+  });
+
+  it("reads the values and the scheme from the embedded roots, and reports a later change there", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+
+    expect(currentSpaceTheme().colorScheme).toBe("light");
+    expect(currentSpaceTheme().tokens["--omni-bg"]).toBe("#0e0b19");
+
+    const schemes: string[] = [];
+    const stop = watchSpaceTheme(() => schemes.push(currentSpaceTheme().colorScheme));
+    inner.classList.add("dark");
+    await waitFor(() => expect(schemes).toEqual(["dark"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
+  });
+
+  it("reports a palette change on its own, with the scheme unchanged", async () => {
+    const scope = document.createElement("div");
+    const inner = document.createElement("div");
+    scope.append(inner);
+    document.body.append(scope);
+    setEmbedScopeRoot(scope);
+    setEmbedRoot(inner);
+    inner.style.setProperty("--background", "#0e0b19");
+    inner.classList.add("dark");
+
+    const changes: string[] = [];
+    const stop = watchSpaceTheme(() => changes.push(currentSpaceTheme().tokens["--omni-bg"] ?? ""));
+    inner.style.setProperty("--background", "#1e1a2b");
+    await waitFor(() => expect(changes).toEqual(["#1e1a2b"]));
+    expect(currentSpaceTheme().colorScheme).toBe("dark");
+    stop();
+  });
+});
+
+describe("watchSpaceTheme", () => {
+  const originalMatchMedia = window.matchMedia;
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia;
+  });
+
+  it("reports a crossing of the mobile breakpoint and stops listening once stopped", () => {
+    const listeners = new Set<() => void>();
+    const query = {
+      addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+    };
+    const matchMedia = vi.fn().mockReturnValue(query);
+    window.matchMedia = matchMedia as unknown as typeof window.matchMedia;
+    const onChange = vi.fn();
+
+    const stop = watchSpaceTheme(onChange);
+    expect(matchMedia).toHaveBeenCalledWith(UI_FONT_SIZE_MOBILE_QUERY);
+    for (const listener of listeners) listener();
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    stop();
+    expect(listeners.size).toBe(0);
   });
 });

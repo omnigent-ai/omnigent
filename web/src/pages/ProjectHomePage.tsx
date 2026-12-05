@@ -29,7 +29,7 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { canCreateSession } = useFactoryProject(projectName);
+  const { projectId, canCreateSession } = useFactoryProject(projectName);
   const composerOpen =
     useProjectComposerStore((state) => state.open) && !isMobile && canCreateSession;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
@@ -86,8 +86,14 @@ export function ProjectHomePage() {
         className="overflow-hidden"
         maxWidthClassName="max-w-none"
         contentClassName="flex h-full"
-        // Clears the taller header the project title gets on desktop.
-        extraTop={isMobile ? "0.75rem" : "calc(3rem - var(--project-board-header-offset, 0px))"}
+        // Factory has one compact header row; session projects keep their taller title header.
+        extraTop={
+          isMobile
+            ? "0.75rem"
+            : projectId !== null
+              ? "0.5rem"
+              : "calc(3rem - var(--project-board-header-offset, 0px))"
+        }
         extraBottom="0px"
       >
         <FactoryProjectGate

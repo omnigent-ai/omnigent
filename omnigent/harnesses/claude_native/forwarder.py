@@ -4362,10 +4362,23 @@ def _stop_failure_context(
 
 
 def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None:
-    """Observe explicit API errors without manufacturing a failed status edge."""
-    if item.failure_context is None:
-        return
+    """Observe transcript failures without manufacturing a failed status edge."""
     try:
+        if (
+            item.item_type == "error"
+            and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+        ):
+            _logger.info(
+                "Claude UserPromptSubmit hook blocked an agent delivery",
+                extra=debug_event(
+                    "claude_hook_blocked_agent_message",
+                    session_id=session_id,
+                    response_id=item.response_id,
+                    item_code=AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
+                ),
+            )
+        if item.failure_context is None:
+            return
         context = {
             **item.failure_context,
             "failure_id": native_failure_id("claude_transcript", session_id, item.source_id),

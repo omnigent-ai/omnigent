@@ -35,6 +35,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.integration.conversation_helpers import set_created_at
 from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
 from tests.server.integration.test_managed_startup_inputs import (
     startup_permissions as startup_permissions,
@@ -3252,9 +3253,6 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
 async def test_siblings_are_private_roots_and_owner_only_in_lists(
     auth_client, auth_app, peers, db_uri, bundled, monkeypatch
 ):
-    from sqlalchemy import update
-
-    from omnigent.db.db_models import SqlConversation
     from omnigent.server.sharing_settings import DefaultPublicSessions
     from tests.server.integration.test_sessions_permissions import build_agent_bundle
 
@@ -3262,12 +3260,7 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     store = SqlAlchemyConversationStore(db_uri)
     # The target must sort ahead of the source even if they were created in the same second.
     source["created_at"] = min(source["created_at"], target["created_at"]) - 1
-    with store._conv_session("test_setup") as session:
-        session.execute(
-            update(SqlConversation)
-            .where(SqlConversation.id == source["id"])
-            .values(created_at=source["created_at"])
-        )
+    set_created_at(db_uri, source["id"], source["created_at"])
     invalid = await auth_client.patch(
         f"/v1/sessions/{source['id']}", json={"project_id": "", "family_pinned": True}
     )

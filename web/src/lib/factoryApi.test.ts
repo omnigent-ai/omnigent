@@ -1,18 +1,35 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { authenticatedFetch } from "./identity";
 import {
+  updateTicket,
   formatMicroUsd,
   formatUtcDay,
   getFactorySpend,
   getFactoryTelemetry,
+  addProjectFileComment,
   getTicketCounts,
   listCellTickets,
-  listTicketEvents,
   listTicketLanes,
   searchTickets,
   ticketGroupings,
   type FactorySettings,
+  createProjectFolder,
+  deleteProjectFile,
+  deleteProjectFileComment,
+  deleteProjectFolder,
+  getProjectFile,
+  factoryFilesUnsupported,
+  listProjectFileComments,
+  listProjectFiles,
+  listProjectFolders,
+  listTicketAttachments,
+  listTicketEvents,
+  moveProjectFile,
+  readProjectFileContent,
+  updateProjectFileComment,
+  uploadProjectFile,
 } from "./factoryApi";
-import { authenticatedFetch } from "./identity";
+import { ApiError } from "./sessionsApi";
 
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -26,6 +43,18 @@ it("requests project telemetry with its bounded UTC window", async () => {
     "/v1/projects/project%2Fname/telemetry?days=7",
     undefined,
   );
+});
+
+it("attaches PR outputs with an outputs-only ticket PATCH", async () => {
+  const outputs = [
+    { type: "pull_request" as const, url: "https://github.com/example/repo/pull/7/files?view=1" },
+  ];
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}"));
+  await updateTicket("project", "ticket", { outputs });
+  const [path, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
+  expect(path).toBe("/v1/projects/project/tickets/ticket");
+  expect(init?.method).toBe("PATCH");
+  expect(JSON.parse(String(init?.body))).toEqual({ outputs });
 });
 
 it.each([
@@ -158,5 +187,110 @@ describe("searchTickets", () => {
     expect(url.searchParams.get("q")).toBe("login redirect");
     expect(url.searchParams.get("after")).toBe("4:cursor+part");
     expect(init?.signal).toBe(controller.signal);
+  });
+});
+
+describe("Factory file contracts", () => {
+  it.each([
+    ["Not Found", null],
+    ["Not found", "not_found"],
+  ] as const)(
+    "distinguishes an unsupported route (%s, %s) from denied projects and deleted files",
+    (message, code) => {
+      expect(factoryFilesUnsupported(new ApiError(message, 404, code))).toBe(true);
+      expect(factoryFilesUnsupported(new ApiError("Project not found", 404, "not_found"))).toBe(
+        false,
+      );
+      expect(factoryFilesUnsupported(new ApiError("File not found", 404, "not_found"))).toBe(false);
+      expect(factoryFilesUnsupported(new ApiError("Not found.", 404, "not_found"))).toBe(false);
+      expect(factoryFilesUnsupported(new ApiError("Not Found", 403, "forbidden"))).toBe(false);
+    },
+  );
+  it.each([
+    [listProjectFiles, "/v1/projects/project/files"],
+    [listProjectFolders, "/v1/projects/project/files/folders"],
+    [
+      (project: string, after: string | null) => listTicketAttachments(project, "ticket/id", after),
+      "/v1/projects/project/tickets/ticket%2Fid/attachments",
+    ],
+    [
+      (project: string, after: string | null) => listProjectFileComments(project, "file/id", after),
+      "/v1/projects/project/files/file%2Fid/comments",
+    ],
+  ])("keeps the upstream cursor for %s", async (read, path) => {
+    const page = { data: [], next_cursor: "next" };
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify(page)));
+    await expect(read("project", "cursor +")).resolves.toEqual(page);
+    const url = new URL(
+      String(vi.mocked(authenticatedFetch).mock.calls[0]![0]),
+      "https://example.test",
+    );
+    expect(url.pathname).toBe(path);
+    expect(url.searchParams.get("after")).toBe("cursor +");
+  });
+
+  it("sends upstream folder, move, comment and deletion bodies unchanged", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () => new Response("{}"));
+    await getProjectFile("project", "file/id");
+    await createProjectFolder("project", "plans/design");
+    await deleteProjectFolder("project", "plans/design");
+    await moveProjectFile("project", "file/id", "");
+    await deleteProjectFile("project", "file/id");
+    await addProjectFileComment("project", "file/id", {
+      body: "Review",
+      start_index: 1,
+      end_index: 4,
+      anchor_content: null,
+    });
+    await updateProjectFileComment("project", "file/id", "comment/id", { status: "addressed" });
+    await deleteProjectFileComment("project", "file/id", "comment/id");
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.map(([path, init]) => [
+          path,
+          init?.method ?? "GET",
+          typeof init?.body === "string" ? JSON.parse(init.body) : null,
+        ]),
+    ).toEqual([
+      ["/v1/projects/project/files/file%2Fid", "GET", null],
+      ["/v1/projects/project/files/folders", "POST", { path: "plans/design" }],
+      ["/v1/projects/project/files/folders?path=plans%2Fdesign", "DELETE", null],
+      ["/v1/projects/project/files/file%2Fid", "PATCH", { folder: "" }],
+      ["/v1/projects/project/files/file%2Fid", "DELETE", null],
+      [
+        "/v1/projects/project/files/file%2Fid/comments",
+        "POST",
+        { body: "Review", start_index: 1, end_index: 4, anchor_content: null },
+      ],
+      [
+        "/v1/projects/project/files/file%2Fid/comments/comment%2Fid",
+        "PATCH",
+        { status: "addressed" },
+      ],
+      ["/v1/projects/project/files/file%2Fid/comments/comment%2Fid", "DELETE", null],
+    ]);
+  });
+
+  it("uploads a single project file with its folder, letting fetch set multipart headers", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response("{}"));
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    await uploadProjectFile("project", file, "design");
+    const [path, init] = vi.mocked(authenticatedFetch).mock.calls[0]!;
+    expect(path).toBe("/v1/projects/project/files");
+    expect(init?.headers).toBeUndefined();
+    expect((init!.body as FormData).get("folder")).toBe("design");
+    expect((init!.body as FormData).get("file")).toBe(file);
+  });
+
+  it("preserves errors when authorized content is no longer available", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: "File not found", code: "not_found" } }), {
+        status: 404,
+      }),
+    );
+    await expect(
+      readProjectFileContent("/v1/projects/project/files/file/content"),
+    ).rejects.toMatchObject({ status: 404 });
   });
 });

@@ -1955,9 +1955,12 @@ html[data-electron-mac] .breadcrumb-folder {
 
 /* Native shells render beneath the status bar at every width. Keep floating
  * chat controls and the pinned task preview below its safe area. Wide headers
- * have too little space around 44px controls to overlap the status-bar inset. */
+ * have too little space around 44px controls to overlap the status-bar inset.
+ * Devices with a corner status cluster (iPhone Duo) report it as a right inset,
+ * so the header's trailing controls clear it too. */
 :is([data-ios-native], [data-android-native]) .chat-header {
   top: max(0px, calc(var(--omnigent-safe-top) - var(--omnigent-header-top-overlap, 0px)));
+  padding-right: max(1rem, var(--omnigent-safe-right));
 }
 :is([data-ios-native], [data-android-native]) .chat-tasks-preview {
   margin-top: calc(var(--omnigent-header-height) + max(0px, var(--omnigent-safe-top) - 0.5rem));

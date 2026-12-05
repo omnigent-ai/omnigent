@@ -136,11 +136,11 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     );
   }
   return (
-    <>
+    <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
       <ProjectBoardSearch label={searchLabel} factory={projectId !== null} />
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
-    </>
+    </div>
   );
 }
 
