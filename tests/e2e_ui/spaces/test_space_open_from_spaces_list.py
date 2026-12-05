@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.spaces.space_setup import STORY, session, space_with_session, story
 
@@ -191,3 +191,40 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
         "Network.emulateNetworkConditions",
         {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1},
     )
+
+
+def test_reopen_navigates_without_waiting_for_the_session_lookup(
+    page: Page, spaces_server: str
+) -> None:
+    """The reopen's lookup of the viewer's space session is held until the space is open: the
+    space opens in the remembered session first, and the lookup then confirms it."""
+    base = spaces_server
+    name = f"Reopen lookup {time.time_ns() % 1_000_000}"
+    space_id, session_a = space_with_session(base, name)
+    session_b = session(base)
+    page.set_viewport_size({"width": 1280, "height": 800})
+
+    # The first open remembers the space's session.
+    page.goto(f"{base}/space", wait_until="load")
+    _open_from_spaces_list(page, name)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    _go_to_session(page, f"/c/{session_b}")
+
+    held: list[Route] = []
+
+    def hold_lookup(route: Route) -> None:
+        if route.request.method == "GET" and not held:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route(f"{base}/v1/spaces/{space_id}/session", hold_lookup)
+    _open_from_spaces_list(page, name)
+    expect(page).to_have_url(f"{base}/c/{session_a}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    assert len(held) == 1, "the lookup was not sent once"
+
+    # The lookup names the same session, so the space stays where it opened.
+    held[0].continue_()
+    expect(page).to_have_url(f"{base}/c/{session_a}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)

@@ -50,6 +50,24 @@ export function sessionSpaceChoicesKey(sessionId: string) {
   return [...SPACES_KEY, "choices", sessionId] as const;
 }
 
+/** The viewer's space session for a space, as this browser last saw it, kept in memory only. */
+export function spaceSessionKey(spaceId: string) {
+  return [...SPACES_KEY, "space-session", spaceId] as const;
+}
+
+/** Keeps the viewer's space session as the server answered; null forgets it. */
+export function rememberSpaceSession(
+  queryClient: QueryClient,
+  spaceId: string,
+  sessionId: string | null,
+): void {
+  if (sessionId === null) {
+    queryClient.removeQueries({ queryKey: spaceSessionKey(spaceId), exact: true });
+  } else {
+    queryClient.setQueryData(spaceSessionKey(spaceId), sessionId);
+  }
+}
+
 // A space's frame is recreated when the viewer leaves and returns, so its published content
 // stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
 const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;

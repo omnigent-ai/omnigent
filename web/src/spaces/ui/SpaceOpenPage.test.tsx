@@ -69,6 +69,8 @@ describe("a space's link", () => {
     );
     expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
       keepSidebar: false,
+      remembered: expect.anything(),
+      navigateLater: expect.any(Function),
     });
   });
 
@@ -90,6 +92,8 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
+        remembered: expect.anything(),
+        navigateLater: expect.any(Function),
       }),
     );
     // The session's page is a new entry, so it carries the decision on.
@@ -121,6 +125,8 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
+        remembered: expect.anything(),
+        navigateLater: expect.any(Function),
       }),
     );
   });

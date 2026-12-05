@@ -249,6 +249,129 @@ describe("space session", () => {
     expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
   });
 
+  /** A router stand-in: navigation moves `url`, which `isOnSession` reads. */
+  function fakeRouter() {
+    const location = { url: "" };
+    const navigateTo = vi.fn((url: string) => {
+      location.url = url;
+    });
+    const isOnSession = (sessionId: string) => location.url === `/c/${sessionId}`;
+    return { location, navigateTo, isOnSession };
+  }
+  const NEVER_ANSWERS = () =>
+    new Promise<MockResult>(() => {
+      // The lookup stays pending for the whole test.
+    });
+
+  it("opens a remembered session once its link answers, without waiting for the lookup", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, NEVER_ANSWERS),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const router = fakeRouter();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember: vi.fn(), isOnSession: router.isOnSession },
+    });
+
+    expect(router.navigateTo).toHaveBeenCalledWith("/c/s_1");
+    expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
+      maximize: true,
+      keepSidebar: false,
+    });
+  });
+
+  it("moves to the session the server names, once that session is linked", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_2", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+      rest.put(`${API}/app-1/sessions/s_2`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const router = fakeRouter();
+    const remember = vi.fn();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember, isOnSession: router.isOnSession },
+    });
+
+    await waitFor(() => expect(router.navigateTo).toHaveBeenCalledTimes(2));
+    expect(router.navigateTo.mock.calls.map(([url]) => url)).toEqual(["/c/s_1", "/c/s_2"]);
+    expect(remember).toHaveBeenCalledWith("s_2");
+    expect(server.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(1);
+  });
+
+  it("opens New session when the server names no space session", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: null, version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const router = fakeRouter();
+    const remember = vi.fn();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember, isOnSession: router.isOnSession },
+    });
+
+    await waitFor(() => expect(router.navigateTo).toHaveBeenCalledTimes(2));
+    const opened = parse(router.navigateTo.mock.calls[1][0]);
+    expect(opened.pathname).toBe("/");
+    expect(opened.searchParams.get("space_start")).toBe("app-1");
+    expect(remember).toHaveBeenCalledWith(null);
+    expect(setSpaceNewSessionTabMaximized).toHaveBeenCalledWith(true);
+  });
+
+  it("opens New session when the remembered session is gone and the server names none", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: null, version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.status(404), ctx.json({}))),
+    );
+    const router = fakeRouter();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember: vi.fn(), isOnSession: router.isOnSession },
+    });
+
+    expect(requestSpaceRailTab).not.toHaveBeenCalled();
+    expect(router.navigateTo).toHaveBeenCalledTimes(1);
+    const opened = parse(router.navigateTo.mock.calls[0][0]);
+    expect(opened.pathname).toBe("/");
+    expect(opened.searchParams.get("space_start")).toBe("app-1");
+  });
+
+  it("does not move the viewer when they navigated away before the lookup answered", async () => {
+    let answerLookup: () => void = () => undefined;
+    server.use(
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerLookup = () => resolve(res(ctx.json({ session_id: "s_2", version: "v" })));
+          }),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const router = fakeRouter();
+    const remember = vi.fn();
+
+    await openSpaceFullScreen(EDITOR, router.navigateTo, {
+      remembered: { sessionId: "s_1", remember, isOnSession: router.isOnSession },
+    });
+    expect(router.navigateTo).toHaveBeenCalledWith("/c/s_1");
+    // The viewer goes elsewhere, then the lookup answers.
+    router.location.url = "/inbox";
+    answerLookup();
+
+    await waitFor(() => expect(remember).toHaveBeenCalledWith("s_2"));
+    expect(router.navigateTo).toHaveBeenCalledTimes(1);
+    expect(server.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(0);
+  });
+
   it("opens the space in full screen beside New session when the space session is gone", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>

@@ -136,29 +136,40 @@ export async function openSpaceInSession(
  * A viewer who can edit starts it with the coordinator instructions in the composer. Opened from
  * the sidebar (`keepSidebar`), the sidebar stays open.
  */
-export async function openSpaceFullScreen(
+/**
+ * The viewer's space session as this browser last saw it, so a reopen need not wait for the
+ * lookup. Undefined when no session was seen.
+ */
+export interface RememberedSpaceSession {
+  sessionId: string | undefined;
+  /** Keeps what the server answered; null forgets it. */
+  remember: (sessionId: string | null) => void;
+  /** Whether the viewer is still on that session's page. */
+  isOnSession: (sessionId: string) => boolean;
+}
+
+/** Links the space to a session, then navigates to it; false when the session is gone. */
+async function linkAndOpen(
   app: SpaceInfo,
+  sessionId: string,
   navigate: SpaceNavigate,
-  { keepSidebar = false }: { keepSidebar?: boolean } = {},
-): Promise<void> {
-  const sessionId = app.permissions.publish
-    ? await getSpaceSession(app.id).catch(() => null)
-    : null;
-  if (sessionId !== null) {
-    try {
-      await showSpaceInSession(app.id, sessionId);
-      requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
-        maximize: true,
-        keepSidebar,
-      });
-      navigate(spaceSessionUrl(sessionId));
-      return;
-    } catch (error) {
-      if (!sessionGone(error)) {
-        throw error;
-      }
-    }
+  keepSidebar: boolean,
+  mayOpen: () => boolean = () => true,
+): Promise<boolean> {
+  try {
+    await showSpaceInSession(app.id, sessionId);
+  } catch (error) {
+    if (sessionGone(error)) return false;
+    throw error;
   }
+  if (!mayOpen()) return true;
+  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: true, keepSidebar });
+  navigate(spaceSessionUrl(sessionId));
+  return true;
+}
+
+/** Starts a New session for the space, which then gets it. */
+function openNewSession(app: SpaceInfo, navigate: SpaceNavigate): void {
   if (app.permissions.publish) {
     markPending(app.id);
   }
@@ -168,6 +179,92 @@ export async function openSpaceFullScreen(
       fullScreen: true,
     }),
   );
+}
+
+/**
+ * After a reopen has opened the remembered session, moves the viewer to the session the server
+ * names, if it names another one, unless the viewer has navigated away meanwhile.
+ */
+async function correctOpenedSession(
+  app: SpaceInfo,
+  openedId: string,
+  answer: string | null | undefined,
+  remembered: RememberedSpaceSession,
+  navigateLater: SpaceNavigate,
+  keepSidebar: boolean,
+): Promise<void> {
+  // The lookup failed: there is nothing to correct.
+  if (answer === undefined) return;
+  remembered.remember(answer);
+  if (answer === openedId) return;
+  const stillOpened = () => remembered.isOnSession(openedId);
+  if (!stillOpened()) return;
+  if (answer === null) {
+    openNewSession(app, navigateLater);
+    return;
+  }
+  const opened = await linkAndOpen(app, answer, navigateLater, keepSidebar, stillOpened);
+  if (!opened && stillOpened()) openNewSession(app, navigateLater);
+}
+
+/**
+ * Opens the space filling the screen, with a session behind it: the viewer's space session, or
+ * New session when they have none (or theirs is gone), which then gets the space once started.
+ * A viewer who can edit starts it with the coordinator instructions in the composer. Opened from
+ * the sidebar (`keepSidebar`), the sidebar stays open.
+ *
+ * With a remembered session, the space opens in it as soon as its link answers, without waiting
+ * for the lookup. The lookup runs alongside and corrects the open if the server names another
+ * session; `navigateLater` carries that correction, which only happens while the viewer is still
+ * on the opened session.
+ */
+export async function openSpaceFullScreen(
+  app: SpaceInfo,
+  navigate: SpaceNavigate,
+  {
+    keepSidebar = false,
+    remembered,
+    navigateLater = navigate,
+  }: {
+    keepSidebar?: boolean;
+    remembered?: RememberedSpaceSession;
+    navigateLater?: SpaceNavigate;
+  } = {},
+): Promise<void> {
+  if (!app.permissions.publish) {
+    openNewSession(app, navigate);
+    return;
+  }
+  if (remembered === undefined || remembered.sessionId === undefined) {
+    const sessionId = await getSpaceSession(app.id).catch(() => null);
+    remembered?.remember(sessionId);
+    if (sessionId !== null && (await linkAndOpen(app, sessionId, navigate, keepSidebar))) {
+      return;
+    }
+    openNewSession(app, navigate);
+    return;
+  }
+  const openedId = remembered.sessionId;
+  const lookup = getSpaceSession(app.id).catch(() => undefined);
+  if (await linkAndOpen(app, openedId, navigate, keepSidebar)) {
+    void lookup
+      .then((answer) =>
+        correctOpenedSession(app, openedId, answer, remembered, navigateLater, keepSidebar),
+      )
+      .catch(() => undefined);
+    return;
+  }
+  // The remembered session is gone: open what the server names, as a first open does.
+  const answer = (await lookup) ?? null;
+  remembered.remember(answer);
+  if (
+    answer !== null &&
+    answer !== openedId &&
+    (await linkAndOpen(app, answer, navigate, keepSidebar))
+  ) {
+    return;
+  }
+  openNewSession(app, navigate);
 }
 
 /**
