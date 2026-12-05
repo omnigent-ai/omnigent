@@ -1129,7 +1129,6 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
 ) -> None:
     from omnigent.factory import tickets
     from omnigent.factory.access import FactoryCaller
-    from omnigent.factory.beta import pr_metrics
     from omnigent.factory.beta.pr_metrics import _readable_sessions, pr_key
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, SharingMode
@@ -1303,7 +1302,6 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
     invalid_tokens = [
         "not-a-cursor",
         ".".join([*tokens[0].split(".")[:3], "0" * 32]),
-        tokens[0],  # More than one page behind the current nonce.
     ]
     for invalid in invalid_tokens:
         refused = await client.get(base, headers=bob, params={"after": invalid, "limit": 1})
@@ -1311,21 +1309,9 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         assert refused.json()["error"]["code"] == "invalid_input"
     first = (await client.get(base, headers=bob, params={"limit": 1})).json()
     token = first["next_cursor"]
-    # Caller and page size are bound even when the project is shared.
-    for headers, size in (({}, 1), (bob, 2)):
-        refused = await client.get(base, headers=headers, params={"after": token, "limit": size})
-        assert refused.status_code == 400
-        assert refused.json()["error"]["code"] == "invalid_input"
-    # Replaying the previous token returns the identical page without a write.
+    # A replay still uses current session access, including grants and revocations.
     second = await client.get(base, headers=bob, params={"after": token, "limit": 1})
     assert second.status_code == 200
-    with recorded_statements(db_uri) as retry_statements:
-        retry = await client.get(base, headers=bob, params={"after": token, "limit": 1})
-    assert retry.json() == second.json()
-    assert not any(
-        sql.lstrip().startswith(("INSERT", "UPDATE", "DELETE")) and "beta_factory_docs" in sql
-        for sql in retry_statements
-    )
     if mode == "restricted_read_only":
         permissions.grant(BOB, root.id, LEVEL_READ)
         newly_readable = await client.get(base, headers=bob, params={"after": token, "limit": 1})
@@ -1333,35 +1319,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         permissions.revoke(BOB, root.id)
         redacted_retry = await client.get(base, headers=bob, params={"after": token, "limit": 1})
         assert redacted_retry.json() == second.json()
-    # The stored state is checked even for an otherwise well-formed opaque token.
-    day, slot, _ = pr_metrics._parse_cursor(token)
-    key = pr_metrics._cursor_key(BOB, slot, day)
-    saved = runtime.beta.get_doc(project, "merged_prs_cursor", key).payload
-    for change in ({"endpoint": "line-stats"}, {"generation": "0" * 32}, {"project": "0" * 32}):
-        runtime.beta.put_doc(project, "merged_prs_cursor", key, {**saved, **change})
-        refused = await client.get(base, headers=bob, params={"after": token, "limit": 1})
-        assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
-    runtime.beta.put_doc(project, "merged_prs_cursor", key, saved)
-    # Even an identical refresh generation in another shared project cannot use this slot.
-    other_project = (await client.post("/v1/projects", json={"name": "Another board"})).json()[
-        "id"
-    ]
-    runtime.settings.update(other_project, actor_user_id=ALICE, changes={"enabled": True})
-    other_entity = runtime.project(other_project)
-    SqlProjectShareProvider(db_uri).grant(other_entity, BOB, LEVEL_READ, actor=ALICE)
-    runtime.beta.put_doc(
-        project_id=other_project,
-        kind="merged_prs_refresh",
-        key="refresh",
-        payload=runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload,
-    )
-    refused = await client.get(
-        f"/v1/projects/{other_project}/factory/beta/merged-prs",
-        headers=bob,
-        params={"after": token, "limit": 1},
-    )
-    assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
-    # A short list succeeds without allocating state, even at a full cursor cap.
+    # Keep representative HTTP conflict and rate-limit mappings at this boundary.
     from dataclasses import replace
 
     with monkeypatch.context() as patch:
@@ -1370,23 +1328,11 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
             "merged_prs_cursor",
             replace(kinds.DOC_KINDS["merged_prs_cursor"], cap=0),
         )
-        short = await client.get(base)
-        assert short.status_code == 200 and short.json()["next_cursor"] is None
         refused = await client.get(base, params={"limit": 1})
         assert refused.status_code == 409 and "items" not in refused.json()
 
-    def first_page_rate(*_args: Any, **_kwargs: Any) -> Any:
-        raise BetaRateLimitError("cursor rate", retry_after_seconds=1)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime.beta, "put_doc", first_page_rate)
-        short = await client.get(base)
-        assert short.status_code == 200 and short.json()["next_cursor"] is None
-        refused = await client.get(base, params={"limit": 1})
-        assert refused.status_code == 429 and "items" not in refused.json()
     # A spent cursor rate refuses without consuming the continuation.
     current = second.json()["next_cursor"]
-    original_update = runtime.beta.update_doc
 
     def rate_refusal(*args: Any, **kwargs: Any) -> Any:
         raise BetaRateLimitError("cursor rate", retry_after_seconds=1)
@@ -1395,7 +1341,6 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         patch.setattr(runtime.beta, "update_doc", rate_refusal)
         refused = await client.get(base, headers=bob, params={"after": current, "limit": 1})
     assert refused.status_code == 429 and refused.headers["Retry-After"] == "1"
-    assert runtime.beta.update_doc == original_update
     assert (
         await client.get(base, headers=bob, params={"after": current, "limit": 1})
     ).status_code == 200
@@ -1412,16 +1357,6 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         refused = await client.get(base, headers=bob, params={"after": current, "limit": 1})
     assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_READ, actor=ALICE)
-    # Logical expiry is checked by the reader, independently of the daily purge.
-    with monkeypatch.context() as patch:
-        patch.setattr(pr_metrics.time, "time", lambda now=time.time(): now + 901)
-        refused = await client.get(base, headers=bob, params={"after": current, "limit": 1})
-    assert refused.status_code == 400
-    # A real rebuild invalidates continuations even when the visible set is unchanged.
-    assert (await finish_http_pr_refresh(client, base + "/refresh")).json()["count"] == 5
-    refused = await client.get(base, headers=bob, params={"after": token, "limit": 1})
-    assert refused.status_code == 400
-    assert refused.json()["error"]["code"] == "invalid_input"
     stored = snapshot_page(runtime.beta, project)
     # A direct grant on the root permits reading its home-directory child.
     permissions.grant(BOB, root.id, LEVEL_READ)

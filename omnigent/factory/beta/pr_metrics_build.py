@@ -11,15 +11,11 @@ import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select
 
 from omnigent.db.db_models import (
     DEFAULT_WORKSPACE_ID,
-    SqlConversationMetadata,
-    current_workspace_id,
     workspace_scope,
 )
-from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.factory.beta import pr_metrics as metrics
 from omnigent.factory.beta.store import (
     BetaCapError,
@@ -68,6 +64,7 @@ class BuildState(BaseModel):
     served_at_start: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     phase: _Phase = "sessions"
     session_after: str | None = None
+    active_session: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     pr_after: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     ticket_after: str | None = None
     ticket: dict[str, Any] | None = None
@@ -83,6 +80,8 @@ class BuildState(BaseModel):
 
     @model_validator(mode="after")
     def valid_positions(self) -> BuildState:
+        if self.pr_after is not None and self.active_session is None:
+            raise ValueError("A partial PR position must identify its session")
         if (
             self.session_after is not None
             and re.fullmatch(r"[0-9a-f]{32}", self.session_after) is None
@@ -304,24 +303,16 @@ class Builder:
         prs = open_store(self.runtime.conversation_store)
         if prs is None:
             raise BetaStoreError("Session PR storage is unavailable")
-        session_db = make_named_managed_session_maker(
-            get_or_create_engine(prs.storage_location),
-            query_name_prefix="omnigent.factory.beta.pr_metrics",
-        )
+        conversations = self.runtime.conversation_store
+        if conversations is None:
+            raise BetaStoreError("Session storage is unavailable")
         page_size = min(BATCH, metrics.SESSION_PAGE_MAX)
-        query = (
-            select(SqlConversationMetadata.id)
-            .where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.project_id == self.project.id,
-            )
-            .order_by(SqlConversationMetadata.id)
-            .limit(page_size)
+        ids = conversations.list_project_conversation_ids_page(
+            self.project.id,
+            after=self.state.active_session or self.state.session_after,
+            include_after=self.state.active_session is not None,
+            limit=page_size,
         )
-        if self.state.session_after is not None:
-            query = query.where(SqlConversationMetadata.id > self.state.session_after)
-        with session_db("read_project_session_ids") as session:
-            ids = list(session.scalars(query))
         try:
             sources = prs.read_many(ids, strict=True)
         except UnreadablePullRequestsError as exc:
@@ -337,7 +328,8 @@ class Builder:
             if consumed >= BATCH:
                 flush()
                 return
-            if self.state.pr_after is None:
+            if self.state.active_session != session_id:
+                self.state.active_session, self.state.pr_after = session_id, None
                 self.state.sessions_read += 1
                 if self.state.sessions_read > metrics.SOURCE_MAX:
                     raise BetaCapError("PR source sessions per refresh", metrics.SOURCE_MAX)
@@ -381,7 +373,8 @@ class Builder:
                     row["item"]["session_id"] = session_id
                 row["applied_through"]["sessions"] = position
                 pending[key] = row
-            self.state.session_after, self.state.pr_after = session_id, None
+            self.state.session_after = session_id
+            self.state.active_session, self.state.pr_after = None, None
         flush()
         if len(ids) < page_size:
             self.state.phase = "tickets"
@@ -694,9 +687,9 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
                 )
             if state.phase == "switch":
                 result, completed = builder.switch(), True
-            else:
-                getattr(builder, state.phase)()
-                result = builder.response()
+                return result
+            getattr(builder, state.phase)()
+            result = builder.response()
         builder.check()
         with workspace_scope(DEFAULT_WORKSPACE_ID):
             store.checkpoint_lease(name, holder, 60, state=state.model_dump())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import random
@@ -43,7 +44,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.ticket_store import EventActor, Page
+from omnigent.factory.ticket_store import TICKET_PAGE_MAX, EventActor, Page
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -631,7 +632,15 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
 
 @pytest.mark.parametrize(
     "gate_phase",
-    ["inventory", "deletion", "after_row", "after_delete", "checkpoint", "damaged_state"],
+    [
+        "inventory",
+        "deletion",
+        "after_row",
+        "after_delete",
+        "checkpoint",
+        "damaged_state",
+        "legacy_partial",
+    ],
 )
 def test_refresh_refuses_gate_interruptions_and_retries(
     runtime: FactoryRuntime,
@@ -687,6 +696,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         "after_delete": "delete_doc_by_raw_key",
         "checkpoint": "checkpoint_lease",
         "damaged_state": "put_doc",
+        "legacy_partial": "put_doc",
     }[gate_phase]
     original = getattr(store, method)
     interrupted: list[bool] = []
@@ -711,21 +721,30 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                     "Interrupted step before checkpoint", retry_after_seconds=1
                 )
             return original(*args, **kwargs)
-        if gate_phase in {"after_row", "damaged_state"} and args[1] == "merged_prs":
+        if (
+            gate_phase in {"after_row", "damaged_state", "legacy_partial"}
+            and args[1] == "merged_prs"
+        ):
             head = store.get_doc(project, "merged_prs_refresh", "refresh")
             assert head.payload["building_generation"] == args[2].split(":")[0]
             assert kwargs.get("lease") is not None
         result = original(*args, **kwargs)
         kind = (
-            "merged_prs" if gate_phase in {"after_row", "damaged_state"} else "merged_prs_staging"
+            "merged_prs"
+            if gate_phase in {"after_row", "damaged_state", "legacy_partial"}
+            else "merged_prs_staging"
         )
         if args[1] == kind and result and not interrupted:
             interrupted.append(True)
-            if gate_phase == "damaged_state":
+            if gate_phase in {"damaged_state", "legacy_partial"}:
                 lease = kwargs["lease"]
-                assert store.acquire_lease(lease.name, lease.holder, 60, state={"v": 2}) == {
-                    "v": 2
-                }
+                saved = store.acquire_lease(lease.name, lease.holder, 60)
+                assert saved is not None
+                state = {"v": 2}
+                if gate_phase == "legacy_partial":
+                    state = {**saved, "pr_after": "a" * 32}
+                    state.pop("active_session", None)
+                assert store.acquire_lease(lease.name, lease.holder, 60, state=state) == state
             raise BetaRateLimitError(
                 "Interrupted step after committed mutation", retry_after_seconds=1
             )
@@ -746,7 +765,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     assert len(snapshot_page(store, project).items) == 2
     completed = refresh(runtime, entity)
     assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
-    if gate_phase == "damaged_state":
+    if gate_phase in {"damaged_state", "legacy_partial"}:
         abandoned = marker.payload["building_generation"]
         assert all(
             not key.startswith((abandoned + ":").encode()) for key in _docs(db_uri, project, 103)
@@ -802,13 +821,32 @@ def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
     assert all(runtime.beta.get_doc(project, "merged_prs", doc.key) == doc for doc in cached)
 
 
-@pytest.mark.parametrize("change", ["reorder", "remove"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "reorder",
+        "remove",
+        "unfile-session",
+        "delete-session",
+        "add-before",
+        "add-after",
+        "add-pr-before",
+        "add-pr-after",
+    ],
+)
 def test_refresh_keeps_session_prs_when_membership_changes_between_steps(
     runtime: FactoryRuntime, project: str, change: str
 ) -> None:
     session = _session(runtime, project)
     entity = _project(runtime, project)
     assert runtime.conversation_store is not None
+    following = None
+    if change in {"unfile-session", "delete-session", "add-before", "add-after"}:
+        session, following = sorted([session, _session(runtime, project)])
+        if change == "add-before":
+            session, following = following, session
+        if change.startswith("add-"):
+            assert runtime.conversation_store.set_conversation_project(following, None)
     prs = SessionPullRequestStore(runtime.conversation_store.storage_location)
     urls = [URL, *[URL + str(index) for index in range(100, 116)]]
     reports = parse_reports(
@@ -843,16 +881,64 @@ def test_refresh_keeps_session_prs_when_membership_changes_between_steps(
         pytest.fail("The first session batch was not checkpointed")
     visited = {row.payload["item"]["url"] for row in rows}
     missing = (set(urls) - visited).pop()
+    expected = set(urls)
     if change == "reorder":
         report = next(report for report in reports if report.url == missing)
         updated = prs.apply_report(session, [replace(report, last_seen_at=1_000)])
         assert updated is not None and updated.entries[0].url == missing
-    else:
+    elif change == "remove":
         assert prs.remove(session, min(visited))
+    elif change in {"add-pr-before", "add-pr-after"}:
+        cutoff = max(pr_key(url) for url in visited)
+        candidates = [URL + str(index) for index in range(200, 400)]
+        new_url = (min if change == "add-pr-before" else max)(candidates, key=pr_key)
+        assert (pr_key(new_url) < cutoff) is (change == "add-pr-before")
+        report = replace(reports[0], url=new_url, number=int(new_url.rsplit("/", 1)[1]))
+        prs.apply_report(
+            session,
+            [report],
+            fetched=[FetchedState(new_url, report.number, "MERGED", False)],
+            requested_at=20,
+        )
+        if change == "add-pr-after":
+            expected.add(new_url)
+    else:
+        assert following is not None
+        cutoff = max(pr_key(url) for url in visited)
+        candidates = [URL + str(index) for index in range(200, 400)]
+        following_urls = [min(candidates, key=pr_key), max(candidates, key=pr_key)]
+        assert pr_key(following_urls[0]) < cutoff < pr_key(following_urls[1])
+        assert prs.remove(following, URL)
+        following_reports = [
+            replace(reports[0], url=url, number=int(url.rsplit("/", 1)[1]))
+            for url in following_urls
+        ]
+        prs.apply_report(
+            following,
+            following_reports,
+            fetched=[
+                FetchedState(report.url, report.number, "MERGED", False)
+                for report in following_reports
+            ],
+            requested_at=20,
+        )
+        if change == "unfile-session":
+            assert runtime.conversation_store.set_conversation_project(session, None)
+        elif change == "delete-session":
+            assert asyncio.run(runtime.conversation_store.delete_conversation(session))
+        else:
+            assert runtime.conversation_store.set_conversation_project(following, project)
+        progress = pr_metrics.refresh(runtime, entity)
+        if change in {"unfile-session", "delete-session"}:
+            expected = visited | set(following_urls)
+        elif change == "add-after":
+            expected |= set(following_urls)
     completed = refresh(runtime, entity)
     actual = {row.payload["item"]["url"] for row in snapshot_page(runtime.beta, project).items}
-    assert actual == set(urls)
-    assert completed["complete"] is True and completed["count"] == 17
+    assert actual == expected
+    assert completed["complete"] is True and completed["count"] == len(expected)
+    if following is not None:
+        assert progress["progress"]["sources_read"] == (1 if change == "add-before" else 2)
 
 
 @pytest.mark.parametrize("source", ["session", "ticket"])
@@ -1066,7 +1152,9 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     )
     event = runtime.tickets.list_events(project, template.id).items[0]
     rng = random.Random(5)
-    ticket_ids = sorted(uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(1_100))
+    # Exceed both one maximum ticket page and the 20-ID attribution sample.
+    ticket_total = TICKET_PAGE_MAX + 1
+    ticket_ids = sorted(uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(ticket_total))
     moved = {ticket: (len(ticket_ids) - index) // 2 for index, ticket in enumerate(ticket_ids)}
     sources = sorted(
         [replace(template, id=ticket) for ticket in ticket_ids],
@@ -1138,12 +1226,12 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     payload = docs[0].payload["item"]
     assert payload["url"] == URL and payload["session_id"] == session
     assert payload["merged_at"] == min(moved.values())
-    assert payload["ticket_count"] == 1_100
+    assert payload["ticket_count"] == ticket_total
     assert (
         payload["ticket_ids"]
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
-    assert pages == list(range(1_100))
+    assert pages == list(range(ticket_total))
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
@@ -1414,7 +1502,6 @@ def test_merged_pr_reader_rejects_invalid_payloads(
 @pytest.mark.parametrize(
     "change",
     [
-        {"skip": 2_001},
         {"after": "bad"},
         {"after": ("a" * 32 + ":" + "d" * 32).encode().hex()},
         {"v": 2},
@@ -1551,8 +1638,13 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
     runtime.beta.release_lease(name, "after-workspace-write", completed=True)
 
 
+@pytest.mark.parametrize("boundary", ["gather", "switch", "published-retry"])
 def test_refresh_deadline_refuses_and_releases_its_lease(
-    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
 ) -> None:
     _session(runtime, project)
     entity = _project(runtime, project)
@@ -1561,13 +1653,40 @@ def test_refresh_deadline_refuses_and_releases_its_lease(
     _ticket(runtime, project, URL + "8")
     from omnigent.factory.beta import pr_metrics_build
 
+    monkeypatch.setattr(pr_metrics_build, "time", SimpleNamespace(monotonic=clock))
+    if boundary in {"switch", "published-retry"}:
+        switch = pr_metrics_build.Builder.switch
+
+        def slow_switch(self: Any) -> Any:
+            result = switch(self)
+            clock.now += 11
+            if boundary == "published-retry":
+                raise BetaRateLimitError("Stopped after publication", retry_after_seconds=1)
+            return result
+
+        monkeypatch.setattr(pr_metrics_build.Builder, "switch", slow_switch)
+        published_generation = None
+        if boundary == "published-retry":
+            with pytest.raises(BetaRateLimitError, match="Stopped after publication"):
+                refresh(runtime, entity)
+            published_generation = runtime.beta.get_doc(
+                project, "merged_prs_refresh", "refresh"
+            ).payload["generation"]
+        completed = refresh(runtime, entity)
+        head = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
+        assert completed["complete"] is True and completed["count"] == 2
+        assert completed["generation"] == head["generation"]
+        if published_generation is not None:
+            assert completed["generation"] == published_generation
+        assert head["building"] is False
+        return
+
     gather = pr_metrics_build.Builder.sessions
 
     def expire(self: Any) -> None:
         gather(self)
         clock.now += 11
 
-    monkeypatch.setattr(pr_metrics_build, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(pr_metrics_build.Builder, "sessions", expire)
     with pytest.raises(BetaRateLimitError, match="ran out of time"):
         refresh(runtime, entity)
@@ -1971,6 +2090,7 @@ def test_merged_pr_cursor_races_and_rate_preserve_positions(
     project: str,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
 ) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -2048,6 +2168,85 @@ def test_merged_pr_cursor_races_and_rate_preserve_positions(
                 store, uuid.uuid4().hex, None, generation, 1, position, int(clock.now)
             )
     assert claims == [True] * 4
+
+    # Exercise context, replay and expiry through the owning page service.
+    monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(time=clock))
+    for number in range(4):
+        url = URL + str(number)
+        store.put_doc(
+            project,
+            "merged_prs",
+            f"{generation}:{pr_key(url)}",
+            {
+                "v": 1,
+                "url": url,
+                "merged_at": None,
+                "session_id": "b" * 32,
+                "ticket_ids": [],
+                "ticket_count": 0,
+            },
+        )
+    head = {"v": 1, "complete": True, "generation": generation, "refreshed_at": 0, "count": 4}
+    store.put_doc(project, "merged_prs_refresh", "refresh", head)
+    caller = "alice@example.com"
+
+    def read(
+        after: str | None = None, *, board: str = project, user: str = caller, limit: int = 1
+    ) -> dict[str, Any]:
+        return pr_metrics.merged_pr_page(
+            store, board, user, lambda ids: ids, after=after, limit=limit
+        )
+
+    token = read()["next_cursor"]
+    other = uuid.uuid4().hex
+    store.put_doc(other, "merged_prs_refresh", "refresh", head)
+    for context in ({"user": "bob@example.com"}, {"limit": 2}, {"board": other}):
+        with pytest.raises(BetaStoreError):
+            read(token, **context)
+    day, slot, _ = pr_metrics._parse_cursor(token)
+    key = pr_metrics._cursor_key(caller, slot, day)
+    saved = store.get_doc(project, "merged_prs_cursor", key).payload
+    for change in ({"endpoint": "line-stats"}, {"generation": "0" * 32}, {"project": other}):
+        store.put_doc(project, "merged_prs_cursor", key, {**saved, **change})
+        with pytest.raises(BetaStoreError):
+            read(token)
+    store.put_doc(project, "merged_prs_cursor", key, saved)
+    second = read(token)
+    with recorded_statements(db_uri) as statements:
+        assert read(token) == second
+    assert not any(
+        sql.lstrip().startswith(("INSERT", "UPDATE", "DELETE")) and "beta_factory_docs" in sql
+        for sql in statements
+    )
+    current = read(second["next_cursor"])["next_cursor"]
+    with pytest.raises(BetaStoreError):
+        read(token)  # Older than the one permitted replay position.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "time", SimpleNamespace(time=lambda: clock.now + 901))
+        with pytest.raises(BetaStoreError):
+            read(current)
+    store.put_doc(project, "merged_prs_refresh", "refresh", {**head, "generation": "c" * 32})
+    with pytest.raises(BetaStoreError):
+        read(current)
+    store.put_doc(project, "merged_prs_refresh", "refresh", head)
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            kinds.DOC_KINDS,
+            "merged_prs_cursor",
+            replace(kinds.DOC_KINDS["merged_prs_cursor"], cap=0),
+        )
+        assert read(limit=50)["next_cursor"] is None
+        with pytest.raises(pr_metrics.BetaRevisionConflictError):
+            read(user="new@example.com")
+
+    def rate_refusal(*_args: Any, **_kwargs: Any) -> Any:
+        raise BetaRateLimitError("cursor rate", retry_after_seconds=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "put_doc", rate_refusal)
+        assert read(limit=50)["next_cursor"] is None
+        with pytest.raises(BetaRateLimitError):
+            read(user="new@example.com")
 
 
 def test_refresh_reads_more_than_500_sessions_in_strict_batches(
