@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { factoryKeys, listTicketEvents, type Ticket } from "@/lib/factoryApi";
+import {
+  factoryFilesUnsupported,
+  factoryKeys,
+  listTicketEvents,
+  type Ticket,
+} from "@/lib/factoryApi";
 import { readActivityPage, type ActivityData } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
 
@@ -102,6 +107,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
         factoryKeys.ticketPullRequests(projectId, ticketId),
         factoryKeys.ticketAttachments(projectId, ticketId),
       ]) {
+        if (factoryFilesUnsupported(client.getQueryState(listingKey)?.error)) continue;
         void client.invalidateQueries({ queryKey: listingKey, exact: true });
       }
     }
