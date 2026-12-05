@@ -614,13 +614,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "Start the Lead, then use Repair to set up its Slack manager"
             )
             return binding
-        agent_id = await manager_agent(request, caller)
+        loop = asyncio.get_running_loop()
+
+        def resolve_agent() -> str:
+            return asyncio.run_coroutine_threadsafe(manager_agent(request, caller), loop).result()
+
         found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager,
             request.app.state.factory,
             caller.project,
             key,
-            agent_id,
+            resolve_agent,
             placement=placement,
         )
         await sync_manager(request, found["manager_task_id"])

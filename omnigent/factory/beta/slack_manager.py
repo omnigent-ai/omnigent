@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -282,8 +283,8 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
         or source.agent_id != task.agent_id
     ):
         return None
-    placement = factory.slack_manager_session_placement
-    if placement is not None and placement(task, source) is not None:
+    problem = factory.slack_manager_session_problem
+    if problem is not None and problem(task, source) is not None:
         return None
     permissions = factory.slack_manager_permissions
     if permissions is None:
@@ -478,7 +479,7 @@ def ensure_manager(
     factory: FactoryRuntime,
     project: Project,
     binding_id: str,
-    agent_id: str,
+    agent_id: str | Callable[[], str],
     *,
     placement: ManagerPlacement,
 ) -> dict[str, Any]:
@@ -580,7 +581,7 @@ def _ensure_manager(
     factory: FactoryRuntime,
     project: Project,
     binding_id: str,
-    agent_id: str,
+    agent_id: str | Callable[[], str],
     *,
     paused: list[ScheduledTask],
     placement: ManagerPlacement,
@@ -613,14 +614,22 @@ def _ensure_manager(
     discard_routing = placement_changed or (
         task is not None and task.session_id is not None and session_id is None
     )
-    if (
-        task
+    replaces_task = (
+        task is not None
         and task.state != "deleted"
         and (
             has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
             or payload.get("created_manager_task_id") != task.id
         )
-    ):
+    )
+    if callable(agent_id):
+        agent_id = (
+            agent_id()
+            if task is None or task.state == "deleted" or session_id is None or replaces_task
+            else task.agent_id
+        )
+    if replaces_task:
+        assert task is not None
         # Save the intended state before stopping a task that must be replaced.
         if not store.update_claim_metadata(
             project.id,

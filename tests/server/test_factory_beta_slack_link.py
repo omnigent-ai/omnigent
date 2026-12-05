@@ -603,11 +603,13 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
         "paused",
         "worktree",
         "scope",
+        "scope-no-discovery",
         "deleted",
         "completed",
         "new-mode",
         "missing-session",
         "moved-continuation",
+        "context-full",
         "offline-host",
         "failed-update",
         "lost-binding",
@@ -653,15 +655,33 @@ async def test_manager_drift_is_visible_and_repairable(
         tasks.update(task_id, rrule="FREQ=HOURLY;UNTIL=20000101T000000Z")
         assert tasks.complete_schedule(tasks.get(task_id))
         assert tasks.get(task_id).state == "completed"
-    elif drift == "scope":
+    elif drift in ("scope", "scope-no-discovery"):
         task = tasks.get(task_id)
         tasks.update(task_id, prompt=task.prompt.replace(CHANNEL, "C0OTHER"))
+        if drift == "scope-no-discovery":
+            # Picker changes must not block in-place repair; this escaped the route grid.
+            kept_agent, kept_session = task.agent_id, task.session_id
+            app.state.picker_curation = replace(
+                app.state.picker_curation,
+                default_agent_name=None,
+                restrict_to_agent_names=("no-installed-agent",),
+            )
     elif drift == "new-mode":
         tasks.update(task_id, session_mode="new")
     elif drift == "moved-continuation":
         before_move = tasks.get(task_id)
         app.state.factory.conversation_store.set_host_id(
             before_move.session_id, uuid.uuid4().hex, workspace="/moved/workspace"
+        )
+    elif drift == "context-full":
+        # Durable failure labels must agree with manager health; dispatch already refuses them.
+        exhausted = tasks.get(task_id)
+        app.state.factory.conversation_store.set_labels(
+            exhausted.session_id,
+            {
+                "omnigent.last_task_error_code": "context_length_exceeded",
+                "omnigent.last_task_error_message": "Context limit reached",
+            },
         )
     elif drift == "worktree":
         from omnigent.server.routes._host_worktree import (
@@ -764,9 +784,14 @@ async def test_manager_drift_is_visible_and_repairable(
         )
     assert factory_target(task.prompt) == (project, binding["id"])
     assert CHANNEL in task.prompt
+    if drift == "scope-no-discovery":
+        assert (task.agent_id, task.session_id) == (kept_agent, kept_session)
     if drift == "moved-continuation":
         assert task.session_id != before_move.session_id
         assert task.host_id == before_move.host_id
+    if drift == "context-full":
+        assert task.id == exhausted.id and task.state == exhausted.state
+        assert task.session_id != exhausted.session_id
     if drift == "completed":
         assert task.rrule == "FREQ=MINUTELY;INTERVAL=60"
     if drift == "offline-host":
