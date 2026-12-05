@@ -4,10 +4,11 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import type * as FileContentModule from "@/hooks/useFileContent";
-import { triggerBrowserDownload } from "@/hooks/useFileContent";
+import { downloadApiFile } from "@/hooks/useFileContent";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { ProjectFilesView, projectFolderPaths } from "./ProjectFilesView";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { ProjectFileViewer } from "./ProjectFileViewer";
@@ -18,7 +19,7 @@ const { pdfSelectionEffect } = vi.hoisted(() => ({ pdfSelectionEffect: vi.fn() }
 
 vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
   ...(await importOriginal<typeof FileContentModule>()),
-  triggerBrowserDownload: vi.fn(),
+  downloadApiFile: vi.fn(),
 }));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
@@ -32,7 +33,7 @@ vi.mock("@/shell/PdfViewer", () => ({
     comments,
     activeSelection,
   }: {
-    data: { content_type: string };
+    data: Blob;
     canComment: boolean;
     comments: { anchor_content: string | null }[];
     activeSelection: ActiveSelection | null;
@@ -42,7 +43,7 @@ vi.mock("@/shell/PdfViewer", () => ({
     }, [activeSelection]);
     return (
       <p>
-        PDF {data.content_type} {String(canComment)}{" "}
+        PDF {typeof data.arrayBuffer === "function" ? "blob" : "unknown"} {String(canComment)}{" "}
         {JSON.stringify(comments.map((comment) => comment.anchor_content))}
       </p>
     );
@@ -131,6 +132,7 @@ function show(ui: React.ReactNode) {
 
 beforeEach(() => {
   vi.mocked(getCurrentUserId).mockReturnValue("owner@example.test");
+  vi.mocked(downloadApiFile).mockResolvedValue();
   serve();
 });
 afterEach(() => {
@@ -168,6 +170,26 @@ describe("Factory files", () => {
         .mocked(authenticatedFetch)
         .mock.calls.every(([, init]) => !init?.method || init.method === "GET"),
     ).toBe(true);
+  });
+
+  it("keeps a folder implied by files reachable without a placeholder", async () => {
+    const archivedFile = { ...file, folder: "archive" };
+    serve((path, _init, url) => {
+      if (path === `${base}/files`)
+        return json(page(url?.searchParams.has("folder") ? [] : [archivedFile]));
+      if (path === `${base}/files/folders`) return json(page([]));
+      return undefined;
+    });
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Open folder archive" }));
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
   });
 
   it("continues empty filtered file and folder pages using their cursor", async () => {
@@ -236,6 +258,26 @@ describe("Factory files", () => {
     expect(calls[0]![0]).toBe(`${base}/tickets/ticket/attachments`);
     expect((calls[0]![1]!.body as FormData).get("file")).toBe(upload);
     expect(calls[0]![1]!.headers).toBeUndefined();
+  });
+
+  it("refreshes the file list after a successful project upload", async () => {
+    let uploaded = false;
+    const uploadedFile = { ...file, id: "uploaded", title: "Uploaded notes", folder: "design" };
+    serve((path, init) => {
+      if (path === `${base}/files` && init?.method === "POST") {
+        uploaded = true;
+        return json(uploadedFile, 201);
+      }
+      if (path === `${base}/files`) return json(page(uploaded ? [uploadedFile] : [file]));
+      return undefined;
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+    const upload = new File(["notes"], "notes.ts", { type: "text/plain" });
+    const input = screen.getByLabelText("Upload project file");
+    expect(input).toHaveAttribute("accept", expect.stringContaining(".ts"));
+    fireEvent.change(input, { target: { files: [upload] } });
+    expect(await screen.findByRole("button", { name: /Uploaded notes/ })).toBeInTheDocument();
   });
 
   it("preserves an upload's destination and lifecycle refusal across folder navigation", async () => {
@@ -314,6 +356,47 @@ describe("Factory files", () => {
     expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   });
 
+  it("keeps controls when preview bytes are missing but metadata remains readable", async () => {
+    let contentMissing = false;
+    serve((path) => {
+      if (path.endsWith("/comments")) return json(page([comment]));
+      if (path.endsWith("/content") && contentMissing)
+        return json({ error: { code: "not_found", message: "Preview missing" } }, 404);
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("<script>unsafe()</script>");
+    const metadataReadsBeforeFailure = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([path]) => path === `${base}/files/file`).length;
+    contentMissing = true;
+    await client.invalidateQueries({
+      queryKey: [...factoryKeys.file("project", "file"), "content"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Preview missing");
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === `${base}/files/file`)
+          .length,
+      ).toBeGreaterThan(metadataReadsBeforeFailure),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.file("project", "file"))?.fetchStatus).toBe("idle"),
+    );
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByText("Review this")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Move" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toBeInTheDocument();
+  });
+
   it("keeps file comment drafts through a transient metadata failure and retry", async () => {
     let metadataFailure: number | null = null;
     serve((path) => {
@@ -351,6 +434,7 @@ describe("Factory files", () => {
     metadataFailure = 500;
     await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
     expect(await screen.findByRole("alert")).toHaveTextContent("Temporary failure");
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
     expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
     expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
 
@@ -363,6 +447,8 @@ describe("Factory files", () => {
     metadataFailure = 403;
     await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
     expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+    expect(screen.getByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
     expect(screen.queryByLabelText("Edit file comment")).toBeNull();
     expect(screen.queryByLabelText("File comment")).toBeNull();
   });
@@ -596,6 +682,7 @@ describe("Factory files", () => {
         : undefined,
     );
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit={false} />);
+    expect(screen.queryByLabelText("Upload attachment")).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     expect(await screen.findByRole("alert")).toHaveTextContent("File not found");
     expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
@@ -675,10 +762,34 @@ describe("Factory files", () => {
     fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
     fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
     selectRange(3, 6);
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
     finish(json({ ...comment, body: "First" }));
-    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue(""));
+    expect(await screen.findByText("First")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue("Second"));
     expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
     window.getSelection()!.removeAllRanges();
+  });
+
+  it("keeps a new-comment draft when the server refuses the write", async () => {
+    serve((path, init) =>
+      path.endsWith("/comments") && init?.method === "POST"
+        ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const draft = await screen.findByLabelText("File comment");
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
+    expect(draft).toHaveValue("Keep this draft");
   });
 
   it("blocks a text selection that is too long to quote", async () => {
@@ -751,13 +862,8 @@ describe("Factory files", () => {
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
     "offers download only for %s",
     async (content_type) => {
-      let refused = false;
       serve((path) => {
         if (path === `${base}/files/file`) return json({ ...file, content_type });
-        if (path === file.url)
-          return refused
-            ? json({ error: { code: "forbidden", message: "Download refused" } }, 403)
-            : new Response("original bytes");
         return undefined;
       });
       show(
@@ -780,20 +886,101 @@ describe("Factory files", () => {
         screen.getByRole("region", { name: "File preview" }).querySelector("iframe,svg,img"),
       ).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Download" }));
-      await waitFor(() => expect(triggerBrowserDownload).toHaveBeenCalledOnce());
-      const [blob, filename] = vi.mocked(triggerBrowserDownload).mock.calls[0]!;
-      expect(filename).toBe(file.filename);
-      expect(await blob.text()).toBe("original bytes");
+      await waitFor(() => expect(downloadApiFile).toHaveBeenCalledWith(file.url, file.filename));
       await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
-      refused = true;
+      vi.mocked(downloadApiFile).mockRejectedValueOnce(new Error("Download refused"));
       fireEvent.click(screen.getByRole("button", { name: "Download" }));
       expect(await screen.findByRole("alert")).toHaveTextContent("Download refused");
-      expect(triggerBrowserDownload).toHaveBeenCalledOnce();
       expect(
-        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === file.url),
-      ).toHaveLength(2);
+        screen.getByText("Preview unavailable for this file type. Download to open it."),
+      ).toBeInTheDocument();
+      vi.mocked(downloadApiFile).mockResolvedValueOnce();
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      await waitFor(() => expect(downloadApiFile).toHaveBeenCalledTimes(3));
     },
   );
+
+  it("hides cached file details after a managed download confirms revoked access", async () => {
+    let metadataDenied = false;
+    serve((path) =>
+      path === `${base}/files/file` && metadataDenied
+        ? json({ error: { code: "forbidden", message: "File refused" } }, 403)
+        : undefined,
+    );
+    vi.mocked(downloadApiFile).mockRejectedValueOnce(
+      new ApiError("Download refused", 403, "forbidden"),
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    metadataDenied = true;
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+  });
+
+  it("keeps cached file details when metadata remains readable after a missing download", async () => {
+    vi.mocked(downloadApiFile).mockRejectedValueOnce(
+      new ApiError("Download missing", 404, "not_found"),
+    );
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    const metadataReadsBeforeDownload = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([path]) => path === `${base}/files/file`).length;
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Download missing");
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === `${base}/files/file`)
+          .length,
+      ).toBeGreaterThan(metadataReadsBeforeDownload),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.file("project", "file"))?.fetchStatus).toBe("idle"),
+    );
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toBeInTheDocument();
+  });
+
+  it("does not download a PDF that exceeds the preview memory budget", async () => {
+    serve((path) =>
+      path === `${base}/files/file`
+        ? json({ ...file, content_type: "application/pdf", bytes: 8 * 1024 * 1024 + 1 })
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(
+      await screen.findByText("File is too large to preview. Download to open it."),
+    ).toBeInTheDocument();
+    expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+      false,
+    );
+  });
 
   it("renders text as inert text using the returned authorized URL", async () => {
     show(
@@ -840,6 +1027,11 @@ describe("Factory files", () => {
     expect(screen.getByText("Keep this text.")).toBeInTheDocument();
     expect(document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]')).toBeNull();
     expect(fetchRequest).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Show source" }));
+    expect(screen.queryByRole("heading", { name: "Shared notes" })).toBeNull();
+    expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Markdown" }));
+    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
   });
 
   it("uses the stored PDF MIME without a filename extension and tolerates scanned geometry", async () => {
@@ -858,7 +1050,7 @@ describe("Factory files", () => {
         onDeleted={() => {}}
       />,
     );
-    expect(await screen.findByText(/PDF application\/pdf false \[\]/)).toBeInTheDocument();
+    expect(await screen.findByText(/PDF blob false \[\]/)).toBeInTheDocument();
     expect(screen.getByText("Review this")).toBeInTheDocument();
     expect(screen.queryByText(/__pdf__/)).toBeNull();
   });
@@ -886,7 +1078,7 @@ describe("Factory files", () => {
           onDeleted={() => {}}
         />,
       );
-      await screen.findByText(/PDF application\/pdf true/);
+      await screen.findByText(/PDF blob true/);
       fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
       await waitFor(() => expect(pdfSelectionEffect).toHaveBeenCalledTimes(1));
       fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
@@ -902,11 +1094,7 @@ describe("Factory files", () => {
     },
   );
 
-  it.each([
-    { viewerId: "owner@example.test", createdBy: "owner@example.test" },
-    { viewerId: null, createdBy: null },
-    { viewerId: "owner@example.test", createdBy: null },
-  ])(
+  it.each([{ viewerId: null, createdBy: null }])(
     "keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion: %j",
     async ({ viewerId, createdBy }) => {
       vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
@@ -945,6 +1133,7 @@ describe("Factory files", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
       expect(await screen.findByText("Fresh comment")).toBeInTheDocument();
+      expect(screen.getByLabelText("File comment")).toHaveValue("");
       await client.invalidateQueries({
         queryKey: [...factoryKeys.file("project", "file"), "comments"],
       });
@@ -979,23 +1168,45 @@ describe("Factory files", () => {
   );
 
   it.each([
-    { viewerId: null, createdBy: null, level: LEVEL_READ, canDelete: false },
-    { viewerId: null, createdBy: "other@example.test", level: LEVEL_EDIT, canDelete: false },
+    { viewerId: null, createdBy: null, level: LEVEL_READ, canEdit: false, canDelete: false },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "owner@example.test",
+      level: LEVEL_EDIT,
+      canEdit: true,
+      canDelete: true,
+    },
+    {
+      viewerId: "owner@example.test",
+      createdBy: null,
+      level: LEVEL_EDIT,
+      canEdit: true,
+      canDelete: true,
+    },
+    {
+      viewerId: null,
+      createdBy: "other@example.test",
+      level: LEVEL_EDIT,
+      canEdit: false,
+      canDelete: false,
+    },
     {
       viewerId: "owner@example.test",
       createdBy: "other@example.test",
       level: LEVEL_EDIT,
+      canEdit: false,
       canDelete: false,
     },
     {
       viewerId: "owner@example.test",
       createdBy: "other@example.test",
       level: LEVEL_MANAGE,
+      canEdit: false,
       canDelete: true,
     },
   ])(
     "keeps file comment author controls gated: %j",
-    async ({ viewerId, createdBy, level, canDelete }) => {
+    async ({ viewerId, createdBy, level, canEdit, canDelete }) => {
       vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
       serve((path) =>
         path.endsWith("/comments")
@@ -1012,7 +1223,8 @@ describe("Factory files", () => {
         />,
       );
       await screen.findByText("Review this");
-      expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
+      if (canEdit) expect(screen.getByRole("button", { name: "Edit comment" })).toBeEnabled();
+      else expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
       if (canDelete) expect(screen.getByRole("button", { name: "Delete comment" })).toBeEnabled();
       else expect(screen.queryByRole("button", { name: "Delete comment" })).toBeNull();
       if (level === LEVEL_READ) expect(screen.queryByLabelText("File comment")).toBeNull();

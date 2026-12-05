@@ -8,6 +8,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { factoryFileAccept } from "@/lib/attachments";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { formatBytes } from "@/shell/fileStatusUtils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
@@ -117,7 +118,7 @@ export function ProjectFileUpload({
         ref={input}
         type="file"
         hidden
-        accept="image/*,application/pdf,text/*,.md,.json,.csv,.log"
+        accept={factoryFileAccept()}
         aria-label={ticketId ? "Upload attachment" : "Upload project file"}
         onChange={(event) => {
           const file = event.target.files?.[0];
