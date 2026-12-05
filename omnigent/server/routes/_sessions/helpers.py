@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import weakref
+from collections import deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -247,6 +248,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _RUNNER_FORWARD_TIMEOUT,
     _SERVER_STREAM_EVENT_ADAPTER,
     _SESSION_STREAM_HEARTBEAT_INTERVAL_S,
+    _SESSION_TURN_END_HISTORY_LIMIT,
     _SHARED_DISCOVERY_KEY,
     _SLASH_COMMAND_TYPE,
     _STOP_RUNNER_RESULT_TIMEOUT_S,
@@ -5426,9 +5428,9 @@ def _notify_status_turn_end(
     response_id: str | None = None,
     expected_revision: int | None = None,
 ) -> None:
-    """Notify once for a completed turn, even when its status publication is stale."""
+    """Notify once for a recent completed turn, even when its status is stale."""
     last_revision, notified_responses = _session_turn_end_notifications.get(
-        session_id, (-1, set())
+        session_id, (-1, deque(maxlen=_SESSION_TURN_END_HISTORY_LIMIT))
     )
     if response_id is not None and response_id in notified_responses:
         return
@@ -5441,8 +5443,7 @@ def _notify_status_turn_end(
     session_pull_requests.notify_turn_end(session_id)
     background_session_titles.notify_turn_end(session_id)
     if response_id is not None:
-        # Retain turn identities until this replica relinquishes the session.
-        notified_responses.add(response_id)
+        notified_responses.append(response_id)
     _session_turn_end_notifications[session_id] = (
         _session_status_revisions.get(session_id, 0),
         notified_responses,

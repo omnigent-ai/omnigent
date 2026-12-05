@@ -420,3 +420,28 @@ async def test_recovered_duplicate_idle_keeps_revision(
         await asyncio.gather(task, return_exceptions=True)
         orchestration._relinquish_session_live_state(session_id)
         session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_turn_end_history_is_bounded_and_latest_turn_stays_deduplicated(
+    status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = status_driver
+    notified, titled = Mock(), Mock()
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
+    monkeypatch.setattr(helpers.background_session_titles, "notify_turn_end", titled)
+    limit = common._SESSION_TURN_END_HISTORY_LIMIT
+    turn_count = 5 * limit + 1
+    for turn in range(turn_count):
+        driver.response_id = f"completed-turn-{turn}"
+        helpers._publish_status(driver.session_id, "running")
+        await driver.publish("idle")
+    _, remembered = common._session_turn_end_notifications[driver.session_id]
+    assert len(remembered) == limit
+    assert "completed-turn-0" not in remembered
+    assert driver.response_id in remembered
+    helpers._publish_status(driver.session_id, "running")
+    await driver.publish("idle")
+    assert notified.call_count == turn_count
+    assert titled.call_count == turn_count
+    assert len(common._session_turn_end_notifications[driver.session_id][1]) == limit
