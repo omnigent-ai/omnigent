@@ -16,6 +16,7 @@ import sqlalchemy as sa
 
 from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.factory import tickets as ticket_api
 from omnigent.factory.access import FactoryCaller
@@ -37,7 +38,14 @@ from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _BatchCipher
-from tests.factory._beta_helpers import URL, FakeClock, _session, opt_in_runtime, snapshot_key
+from tests.factory._beta_helpers import (
+    URL,
+    FakeClock,
+    _session,
+    opt_in_runtime,
+    recorded_build_budget,
+    snapshot_key,
+)
 from tests.factory._beta_helpers import finish_pr_refresh as refresh_pr_snapshot
 
 NOW = 1_800_000_000
@@ -1156,15 +1164,18 @@ def test_snapshot_step_replays_every_written_row(
 def test_snapshot_refresh_pages_and_cleanup(
     runtime: FactoryRuntime,
     project: str,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
 ) -> None:
     from omnigent.factory.beta import attribution_snapshot as snapshots
     from omnigent.factory.beta.store import (
+        WORKER_LEASE_RETENTION_SECONDS,
         BetaRateLimitError,
         BetaUnreadableDocumentError,
         WorkerLease,
     )
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     for role, amount in ((LEAD_IDENTITY_UUID, 17), ("a" * 32, 7)):
         root = runtime.conversation_store.create_conversation(
@@ -1307,13 +1318,46 @@ def test_snapshot_refresh_pages_and_cleanup(
             delete = runtime.beta.delete_doc_by_raw_key
             deleted = []
 
+            # One physical page takes longer than the step deadline. Its
+            # durable queue must survive the partially committed deletes.
+            for _ in range(60):
+                put(
+                    project,
+                    snapshots.ROWS_KIND,
+                    f"{old_generation}:t:{uuid.uuid4().hex}",
+                    {"v": 1, "micros": 0},
+                )
+            elapsed = [0.0]
+            slow_deletes = []
+
+            def slow_delete(*args: Any, **kwargs: Any) -> bool:
+                result = delete(*args, **kwargs)
+                slow_deletes.append(args[2])
+                elapsed[0] += 0.2
+                return result
+
+            queued = runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1")
+            assert queued is not None
+            with monkeypatch.context() as patch:
+                patch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+                patch.setattr(runtime.beta, "delete_doc_by_raw_key", slow_delete)
+                with pytest.raises(BetaRateLimitError, match="cleanup step ran out of time"):
+                    snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+            assert 0 < len(slow_deletes) < 60
+            assert snapshots.STEP_SECONDS <= elapsed[0] <= snapshots.STEP_SECONDS + 0.2
+            assert runtime.beta.get_doc(project, snapshots.HEAD_KIND, "1") == queued
+            assert (
+                snapshots.read_snapshot(runtime, project, dimension="role", days=1)["total_micros"]
+                == 33
+            )
+
             def interrupted_delete(*args: Any, **kwargs: Any) -> bool:
                 assert kwargs.get("lease") is not None
                 delete(*args, **kwargs)
                 deleted.append(args[2])
                 raise RuntimeError("Stopped after cleanup delete")
 
-            for _ in range(20):
+            for _ in range(100):
                 head = runtime.beta.get_doc(project, "spend_attribution_head", "1")
                 assert head is not None
                 if old_generation not in head.payload["pending_cleanup"]:
@@ -1403,8 +1447,10 @@ def test_snapshot_refresh_pages_and_cleanup(
     preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=1)
     assert preserved["generation"] == successors[1]["generation"]
     assert preserved["total_micros"] == 33
-    assert acquire(f"spend:{project}", "inspect", 60) == {}
-    runtime.beta.release_lease(f"spend:{project}", "inspect", completed=True)
+    assert acquire(f"spend:{current_workspace_id()}:{project}", "inspect", 60) == {}
+    runtime.beta.release_lease(
+        f"spend:{current_workspace_id()}:{project}", "inspect", completed=True
+    )
 
     # Legacy checkpoints can outlive either a newer served generation or a
     # lost head. Both recover without trying to publish the obsolete build.
@@ -1419,13 +1465,16 @@ def test_snapshot_refresh_pages_and_cleanup(
                 patch.setattr(runtime.beta, "list_docs", lose_head_during_read)
                 with pytest.raises(snapshots.SnapshotUnavailable, match="changed"):
                     snapshots.read_snapshot(runtime, project, dimension="role", days=1)
-        assert acquire(f"spend:{project}", "fixture", 60, state=stale_state) is not None
-        runtime.beta.release_lease(f"spend:{project}", "fixture")
+        assert (
+            acquire(f"spend:{current_workspace_id()}:{project}", "fixture", 60, state=stale_state)
+            is not None
+        )
+        runtime.beta.release_lease(f"spend:{current_workspace_id()}:{project}", "fixture")
         replacement = finish()
         assert replacement["generation"] != stale_state["generation"]
         assert replacement["total_micros"] == 33
 
-    lease = WorkerLease(f"spend:{project}", "another-holder")
+    lease = WorkerLease(f"spend:{current_workspace_id()}:{project}", "another-holder")
     assert runtime.beta.acquire_lease(lease.name, lease.holder, 60) is not None
     with pytest.raises(snapshots.SnapshotRefreshConflict, match="already running"):
         snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
@@ -1460,6 +1509,37 @@ def test_snapshot_refresh_pages_and_cleanup(
     with pytest.raises(snapshots.SnapshotUnavailable):
         snapshots.read_snapshot(runtime, project, dimension="role", days=1)
 
+    # Nondefault workspaces share global lease retention, but neither their
+    # checkpoint nor their snapshot rows may collide with the default workspace.
+    preserved = snapshots.read_snapshot(runtime, project, dimension="role", days=4)
+    with workspace_scope(7):
+        SqlAlchemyProjectStore(db_uri).create(project, "Snapshot board", None)
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+        snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
+        clock.now += snapshots.LEASE_SECONDS + 1
+        with pytest.raises(snapshots.SnapshotRefreshConflict, match="already running"):
+            snapshots.refresh_snapshot(runtime, project, days=2, now=NOW)
+        clock.now += WORKER_LEASE_RETENTION_SECONDS + snapshots.LEASE_SECONDS + 1
+        assert runtime.beta._purge_worker_leases() == 1
+        assert (
+            snapshots.refresh_snapshot(runtime, project, days=2, now=NOW)["building_generation"]
+            is not None
+        )
+        name = f"spend:{current_workspace_id()}:{project}"
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            saved_state = runtime.beta.acquire_lease(name, "inspect", 60)
+            assert saved_state and saved_state["days"] == 2
+            runtime.beta.release_lease(name, "inspect")
+        assert cleanup.delete_project(runtime.beta, project, max_batches=20)
+        assert runtime.beta.list_docs(project, snapshots.HEAD_KIND).raw_keys == ()
+        assert runtime.beta.list_docs(project, snapshots.ROWS_KIND).raw_keys == ()
+        clock.now += WORKER_LEASE_RETENTION_SECONDS + snapshots.LEASE_SECONDS + 1
+        assert runtime.beta._purge_worker_leases() == 1
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            assert runtime.beta.acquire_lease(name, "after-delete", 60) == {}
+            runtime.beta.release_lease(name, "after-delete", completed=True)
+    assert snapshots.read_snapshot(runtime, project, dimension="role", days=4) == preserved
+
 
 def test_snapshot_steps_bound_auxiliary_reads_and_writes(
     runtime: FactoryRuntime,
@@ -1487,21 +1567,9 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
         {total_key(TODAY - day, root.id): 100 for day in range(8)},
         field="micros",
     )
-    extra_rows, writes, deletes = [], [], []
-    list_docs = runtime.beta.list_docs
-    get_docs = runtime.beta.get_docs
+    writes, deletes = [], []
     put = runtime.beta.put_doc
     delete = runtime.beta.delete_doc_by_raw_key
-
-    def measured_docs(*args: Any, **kwargs: Any) -> Any:
-        page = list_docs(*args, **kwargs)
-        extra_rows.append(max(0, len(page.raw_keys) + int(page.next_cursor is not None) - 1))
-        return page
-
-    def measured_get_docs(*args: Any, **kwargs: Any) -> Any:
-        # Count even absent keys conservatively as physical rows for this bound.
-        extra_rows.append(max(0, len(args[2]) - 1))
-        return get_docs(*args, **kwargs)
 
     def measured_put(*args: Any, **kwargs: Any) -> bool:
         assert kwargs.get("lease") is not None
@@ -1513,47 +1581,24 @@ def test_snapshot_steps_bound_auxiliary_reads_and_writes(
         deletes.append(args[2])
         return delete(*args, **kwargs)
 
-    for method in ("list_tickets", "list_events", "ticket_sessions"):
-        read = getattr(runtime.tickets, method)
-
-        def measured_page(*args: Any, read: Any = read, **kwargs: Any) -> Any:
-            page = read(*args, **kwargs)
-            extra_rows.append(
-                max(
-                    0,
-                    len(page.items)
-                    + getattr(page, "unreadable", 0)
-                    + int(page.next_cursor is not None)
-                    - 1,
-                )
-            )
-            return page
-
-        monkeypatch.setattr(runtime.tickets, method, measured_page)
-    monkeypatch.setattr(runtime.beta, "list_docs", measured_docs)
-    monkeypatch.setattr(runtime.beta, "get_docs", measured_get_docs)
     monkeypatch.setattr(runtime.beta, "put_doc", measured_put)
     monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", measured_delete)
     phases = Counter()
     measurements = []
     for _ in range(100):
-        extra_rows.clear()
         writes.clear()
         deletes.clear()
-        with recorded_statements(
+        with recorded_build_budget(
             engines=[
                 runtime.beta._engine,
                 runtime.tickets._engine,
                 runtime.conversation_store._engine,
             ]
-        ) as statements:
+        ) as budget:
             result = snapshots.refresh_snapshot(runtime, project, days=8, now=NOW)
-        # Every SELECT counts, including leases, row-existence checks and both
-        # document counters inside writes. Range and IN reads pay their extra rows.
-        reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) + sum(
-            extra_rows
-        )
-        assert reads <= snapshots.STEP_READ_MAX, (reads, result, statements)
+        reads = budget["reads"]
+        assert reads <= snapshots.STEP_READ_MAX, (budget, result)
+        # SQL writes include counters and queue rows; these are logical documents.
         assert len(writes) <= snapshots.STEP_WRITE_MAX
         assert len(deletes) <= snapshots.CLEANUP_MAX
         measurements.append((reads, len(writes), len(deletes)))
@@ -1636,7 +1681,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
             phase="cost",
             started_at=NOW,
         )
-        lease_name = f"spend:{project}"
+        lease_name = f"spend:{current_workspace_id()}:{project}"
         assert (
             runtime.beta.acquire_lease(lease_name, "stopped-holder", 60, state=state.model_dump())
             is not None
@@ -1657,7 +1702,7 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
     list_docs = runtime.beta.list_docs
     delete = runtime.beta.delete_doc_by_raw_key
     run = snapshots.BuildStep.run
-    deleted, range_extras = [], []
+    deleted = []
     stopped = False
     source_steps = []
 
@@ -1672,32 +1717,28 @@ def test_snapshot_reset_preserves_other_windows_and_replays(
                 raise RuntimeError("Stopped during orphan reset")
         return result
 
-    def measured_docs(*args: Any, **kwargs: Any) -> Any:
-        page = list_docs(*args, **kwargs)
-        range_extras.append(max(0, len(page.raw_keys) + int(page.next_cursor is not None) - 1))
-        return page
-
     def source_step(step: Any) -> Any:
         assert list_docs(project, snapshots.ROWS_KIND, prefix=orphan + ":", limit=1).raw_keys == ()
         source_steps.append(step.state.phase)
         return run(step)
 
     monkeypatch.setattr(runtime.beta, "delete_doc_by_raw_key", interrupted_delete)
-    monkeypatch.setattr(runtime.beta, "list_docs", measured_docs)
     monkeypatch.setattr(snapshots.BuildStep, "run", source_step)
     for _ in range(100):
-        range_extras.clear()
         delete_start = len(deleted)
-        with recorded_statements(engines=[runtime.beta._engine]) as statements:
+        with recorded_build_budget(
+            engines=[
+                runtime.beta._engine,
+                runtime.tickets._engine,
+                runtime.conversation_store._engine,
+            ]
+        ) as budget:
             try:
                 result = snapshots.refresh_snapshot(runtime, project, days=1, now=NOW)
             except RuntimeError as exc:
                 assert str(exc) == "Stopped during orphan reset"
                 result = {"complete": False}
-        reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) + sum(
-            range_extras
-        )
-        assert reads <= snapshots.STEP_READ_MAX
+        assert budget["reads"] <= snapshots.STEP_READ_MAX, budget
         assert len(deleted) - delete_start <= snapshots.CLEANUP_MAX
         current = snapshots.read_snapshot(runtime, project, dimension="role", days=7)
         assert current == preserved

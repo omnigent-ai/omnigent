@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import (
@@ -843,6 +843,7 @@ def cleanup_step(
     groups while its staging prefixes are drained; retired generations lose all
     their rows. Deletes are fenced by the same lease as head writes.
     """
+    deadline = time.monotonic() + STEP_SECONDS
     pending = _cleanup_generations(saved)
     prefixes = [generation + ":" for generation in pending]
     served = _generation(saved.get("generation"))
@@ -866,6 +867,8 @@ def cleanup_step(
         require_enabled=True,
     )
     for key in page.raw_keys:
+        if time.monotonic() >= deadline:
+            raise BetaRateLimitError("The cleanup step ran out of time", retry_after_seconds=1)
         runtime.beta.delete_doc_by_raw_key(project, ROWS_KIND, key, lease=lease)
     if page.next_cursor is not None:
         return saved, len(page.raw_keys)
@@ -881,6 +884,8 @@ def cleanup_step(
             raise SnapshotUnavailable("The snapshot cleanup state cannot be read safely")
         payload["staging_parts"] = remaining[1:]
         payload["staging_cleanup"] = bool(remaining[1:])
+    if time.monotonic() >= deadline:
+        raise BetaRateLimitError("The cleanup step ran out of time", retry_after_seconds=1)
     runtime.beta.put_doc(project, HEAD_KIND, str(days), payload, lease=lease)
     return payload, len(page.raw_keys)
 
@@ -935,9 +940,10 @@ def refresh_snapshot(
         raise SnapshotCursorError("Invalid attribution days")
     now = time.time() if now is None else now
     holder = uuid.uuid4().hex
-    name = f"spend:{project}"
-    lease = WorkerLease(name, holder, current_workspace_id())
-    checkpoint = runtime.beta.acquire_lease(name, holder, LEASE_SECONDS)
+    name = f"spend:{current_workspace_id()}:{project}"
+    lease = WorkerLease(name, holder)
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        checkpoint = runtime.beta.acquire_lease(name, holder, LEASE_SECONDS)
     if checkpoint is None:
         raise SnapshotRefreshConflict("A refresh is already running")
     completed = False
@@ -1073,13 +1079,19 @@ def refresh_snapshot(
                 started_at=int(now),
                 phase="events" if finished is not None else "reset",
             )
-            runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                runtime.beta.checkpoint_lease(
+                    name, holder, LEASE_SECONDS, state=state.model_dump()
+                )
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
                 return _progress(saved, state)
         if state.phase == "reset":
             state = reset_step(runtime, project, state, lease, protected)
-            runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=state.model_dump())
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                runtime.beta.checkpoint_lease(
+                    name, holder, LEASE_SECONDS, state=state.model_dump()
+                )
             if state.phase != "reset":
                 saved = start_build(runtime, project, state, lease, saved)
             return _progress(saved, state)
@@ -1096,7 +1108,11 @@ def refresh_snapshot(
             _abandon(runtime, project, days, saved, lease)
             completed = True
             raise
-        runtime.beta.checkpoint_lease(name, holder, LEASE_SECONDS, state=next_state.model_dump())
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            runtime.beta.checkpoint_lease(
+                name, holder, LEASE_SECONDS, state=next_state.model_dump()
+            )
         return _progress(saved, next_state)
     finally:
-        runtime.beta.release_lease(name, holder, completed=completed)
+        with workspace_scope(DEFAULT_WORKSPACE_ID):
+            runtime.beta.release_lease(name, holder, completed=completed)
