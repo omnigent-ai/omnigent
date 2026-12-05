@@ -2853,7 +2853,11 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+    app.state.host_sharded = host_sharded
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.inprocess import InProcessTurnDelivery
+    from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2872,6 +2876,8 @@ def create_app(
     )
 
     app.state.session_inputs = factory_inputs
+    # Deployments can replace this session-side boundary before workers start.
+    app.state.turn_delivery = InProcessTurnDelivery(app, factory_inputs)
 
     async def deliver_factory_turn(
         session: "Conversation",
@@ -2882,20 +2888,23 @@ def create_app(
         automatic: str | None,
     ) -> bool | None:
         """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
-        if factory_inputs is None:
+        if factory_inputs is None or session.project_id is None:
             return False
         if actor.level_cap is not None:
             # A saved turn records only its user, whose own level the tools then use.
             _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
             return False
-        return await deliver_turn(
-            app,
-            factory_inputs,
-            session,
-            text,
-            user_id=actor.user_id,
-            stable_id=stable_id,
-            automatic=automatic,
+        delivery: TurnDelivery = app.state.turn_delivery
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+                project_id=session.project_id,
+            ),
         )
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:

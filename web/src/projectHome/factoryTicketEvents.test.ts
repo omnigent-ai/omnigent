@@ -187,4 +187,19 @@ describe("activity text, tags and agent notes", () => {
       middle.id,
     ]);
   });
+
+  it("keeps the anchored fold key unique when a grown run splits", () => {
+    const [older, middle, newer] = [1, 2, 3].map(() =>
+      event("comment", { text: "Note", audience: "agents" }, "eng-1"),
+    );
+    const remembered = agentNoteFoldKeys([[middle]], new Map());
+    const grown = agentNoteFoldKeys([[older, middle, newer]], remembered);
+    const groups = [[older], [middle, newer]];
+    const split = agentNoteFoldKeys(groups, grown);
+
+    expect(split.get(middle.id)).toBe(middle.id);
+    expect(split.get(older.id)).toBe(older.id);
+    expect(new Set([split.get(older.id), split.get(middle.id)]).size).toBe(2);
+    expect(agentNoteFoldKeys(groups, split)).toEqual(split);
+  });
 });
