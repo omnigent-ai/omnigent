@@ -23,8 +23,16 @@ export async function managerSetupFetch(path: string, init: RequestInit): Promis
   const headers = new Headers(init.headers);
   // An explicit empty key prevents modal-host affinity from overriding a keyless retry.
   headers.set(SLICE_KEY_HEADER, refusal.slice_key ?? "");
-  const retried = await authenticatedFetch(path, { ...init, headers });
-  if ((await routingRefusal(retried)) !== null) {
+  let retried = await authenticatedFetch(path, { ...init, headers });
+  let repeated = await routingRefusal(retried);
+  if (refusal.slice_key && repeated?.slice_key === null) {
+    init.signal?.throwIfAborted();
+    const keylessHeaders = new Headers(headers);
+    keylessHeaders.set(SLICE_KEY_HEADER, "");
+    retried = await authenticatedFetch(path, { ...init, headers: keylessHeaders });
+    repeated = await routingRefusal(retried);
+  }
+  if (repeated !== null) {
     throw new Error("Your host just moved; try again.");
   }
   return retried;

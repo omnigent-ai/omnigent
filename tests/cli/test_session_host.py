@@ -296,25 +296,38 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
         ("/v1/scheduled-tasks/task", "PATCH"),
     ],
 )
-@pytest.mark.parametrize("moved_again", [False, True])
+@pytest.mark.parametrize(
+    "refusals,succeeds",
+    [
+        (("host-owner",), True),
+        (("host-owner", "host-owner"), False),
+        (("host-owner", None), True),
+        ((None, None), False),
+        (("host-owner", None, None), False),
+    ],
+    ids=["named", "repeated-named", "named-keyless", "repeated-keyless", "named-repeated-keyless"],
+)
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
     method: str,
-    moved_again: bool,
+    refusals: tuple[str | None, ...],
+    succeeds: bool,
 ) -> None:
+    """A named refusal can demote to the default route; bodies and retry limits must survive."""
     from omnigent.session_host import SessionRoutingTransport
 
     requests = []
 
     def respond(request: httpx.Request) -> httpx.Response:
+        index = len(requests)
         requests.append((request.headers.get(OMNIGENT_SLICE_KEY_HEADER), request.content))
-        if len(requests) == 1 or moved_again:
+        if index < len(refusals):
             return httpx.Response(
                 400,
                 json={
                     "error": {
                         "code": "wrong_replica",
-                        "slice_key": "host-owner",
+                        "slice_key": refusals[index],
                         "message": "Wrong replica",
                     }
                 },
@@ -326,8 +339,10 @@ async def test_manager_setup_retries_a_named_host_only_once(
         base_url="http://localhost",
     ) as client:
         response = await client.request(method, path, json={"session_id": None})
-    assert len(requests) == 2
-    assert requests[1] == ("host-owner", requests[0][1])
-    assert response.status_code == (400 if moved_again else 200)
-    if moved_again:
+    assert len(requests) == len(refusals) + int(succeeds)
+    expected_keys = refusals if succeeds else refusals[:-1]
+    assert [key for key, _ in requests[1:]] == list(expected_keys)
+    assert all(body == requests[0][1] for _, body in requests)
+    assert response.status_code == (200 if succeeds else 400)
+    if not succeeds:
         assert response.json()["error"]["message"] == "Your host just moved; try again."

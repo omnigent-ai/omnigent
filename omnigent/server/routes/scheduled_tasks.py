@@ -2799,18 +2799,16 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            # Enabled Factory prepares before the swap. Off-gate edits keep core behavior;
-            # a bound manager left sessionless is paused by preflight when Factory returns.
+            # Enabled Factory prepares before the swap. While it is off, a task
+            # left marked and sessionless stays paused unless it is deleted.
             manager_prompt = (
                 fields["prompt"] if fields.get("prompt") is not None else existing.prompt
             )
-            desired_target = (
-                factory_target(manager_prompt) if manager_preparation_enabled else None
-            )
+            desired_target = factory_target(manager_prompt)
             loses_session = fields.get("session_id", existing.session_id) is None and (
                 "session_id" in fields or fields.get("state") == "active"
             )
-            if loses_session and desired_target is not None:
+            if loses_session and desired_target is not None and manager_preparation_enabled:
                 if fields.get("session_mode", existing.session_mode) != "continue":
                     raise OmnigentError(
                         "Slack managers must continue a private session", code=ErrorCode.CONFLICT
@@ -2848,6 +2846,13 @@ def create_scheduled_tasks_router(
                     raise OmnigentError(
                         "Slack manager preparation is unavailable", code=ErrorCode.CONFLICT
                     )
+            if (
+                not manager_preparation_enabled
+                and desired_target is not None
+                and (fields.get("state") or existing.state) != "deleted"
+                and fields.get("session_id", existing.session_id) is None
+            ):
+                fields["state"] = "paused"
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(

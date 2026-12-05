@@ -263,6 +263,16 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             _readdress_to_refused_host(request, base_url, named or "")
             response = await self._send(request)
             repeated = await _wrong_replica_refusal(response)
+            if (
+                named
+                and repeated is not None
+                and "slice_key" in repeated
+                and repeated["slice_key"] is None
+            ):
+                await response.aclose()
+                address_request(request, base_url, "")
+                response = await self._send(request)
+                repeated = await _wrong_replica_refusal(response)
             if repeated is not None:
                 await response.aclose()
                 return httpx.Response(

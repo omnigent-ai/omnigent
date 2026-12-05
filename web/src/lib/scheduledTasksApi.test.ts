@@ -516,27 +516,36 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
-  it.each([false, true])(
-    "retries a manager reset once (host moves again: %s)",
-    async (movedAgain) => {
-      const refusal = () =>
-        new Response(
-          JSON.stringify({ error: { code: "wrong_replica", slice_key: "owner-host" } }),
-          { status: 400 },
-        );
-      fetchMock
-        .mockResolvedValueOnce(refusal())
-        .mockResolvedValueOnce(movedAgain ? refusal() : mockResponse(TASK_WIRE));
-      const resetting = updateScheduledTask("st_1", { sessionId: null });
-      if (movedAgain) await expect(resetting).rejects.toThrow("Your host just moved; try again.");
-      else await expect(resetting).resolves.toMatchObject({ id: "st_1" });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(
-        new Headers(fetchMock.mock.calls[1][1].headers).get("x-databricks-omnigent-slice-key"),
-      ).toBe("owner-host");
-      expect(fetchMock.mock.calls[1][1].body).toBe(fetchMock.mock.calls[0][1].body);
-    },
-  );
+  it.each([
+    ["named", ["owner-host"], true],
+    ["repeated named", ["owner-host", "owner-host"], false],
+    ["named then keyless", ["owner-host", null], true],
+    ["repeated keyless", [null, null], false],
+    ["named then repeated keyless", ["owner-host", null, null], false],
+  ] as const)("routes a manager reset with bounded retries (%s)", async (_, refusals, succeeds) => {
+    // Host demotion is a second routing transition; it must preserve the body and stop bound.
+    for (const sliceKey of refusals) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "wrong_replica", slice_key: sliceKey } }), {
+          status: 400,
+        }),
+      );
+    }
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    const resetting = updateScheduledTask("st_1", { sessionId: null });
+    if (succeeds) await expect(resetting).resolves.toMatchObject({ id: "st_1" });
+    else await expect(resetting).rejects.toThrow("Your host just moved; try again.");
+    expect(fetchMock).toHaveBeenCalledTimes(refusals.length + Number(succeeds));
+    const expectedKeys = (succeeds ? refusals : refusals.slice(0, -1)).map((key) => key ?? "");
+    expect(
+      fetchMock.mock.calls
+        .slice(1)
+        .map(([, init]) => new Headers(init.headers).get("x-databricks-omnigent-slice-key")),
+    ).toEqual(expectedKeys);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init.body).toBe(fetchMock.mock.calls[0][1].body);
+    }
+  });
 
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));

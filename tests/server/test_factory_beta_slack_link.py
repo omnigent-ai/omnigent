@@ -1505,55 +1505,16 @@ async def test_old_executor_reuses_provisioned_private_manager(
         tasks.update(task_id, state="paused", session_id=None)
     if "-off-" in operation:
         gate = "_may_be_enabled" if operation.startswith("deployment") else "_enabled_for"
-        original_gate = getattr(app.state.factory, gate)
         setattr(app.state.factory, gate, lambda *args: False)
         response = await client.patch(
             f"/v1/scheduled-tasks/{task_id}",
             json={"state": "active"} if "resume" in operation else {"session_id": None},
         )
         assert response.status_code == 200, response.text
-        assert tasks.get(task_id).session_id is None
-        setattr(app.state.factory, gate, original_gate)
-        task = tasks.get(task_id)
-        created = []
-        create = app.state.factory.conversation_store.create_conversation
-
-        def remember(**fields: Any) -> Any:
-            created.append(fields)
-            return create(**fields)
-
-        monkeypatch.setattr(app.state.factory.conversation_store, "create_conversation", remember)
-        deps = _deps(
-            tasks,
-            app_state=app.state,
-            agent_store=app.state.agent_store,
-            agent_cache=app.state.factory.agent_cache,
-            conversation_store=app.state.factory.conversation_store,
-            permission_store=app.state.permission_store,
-            host_store=app.state.host_store,
-            host_registry=app.state.host_registry,
-        )
-        launched = []
-
-        async def launch_after_reenable(conv: Any, current: Any) -> None:
-            launched.append(conv.id)
-
-        await fire.build_on_fire(deps, launch_dispatch=launch_after_reenable)(
-            task.workspace_id, task.id
-        )
-        await _drain()
-        assert tasks.get(task_id).state == "paused"
-        assert tasks.get(task_id).session_id is None
-        assert created == [] and launched == []
-        row = (await client.get(_links(project))).json()["data"][0]
-        assert row["manager_state"] == "needs_repair"
-        assert "Repair, then Resume" in tasks.list_runs(task_id)[0][0].error
-        return
-    if "resume" in operation:
+    elif "resume" in operation:
         response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json={"state": "active"})
         assert response.status_code == 200, response.text
     task = tasks.get(task_id)
-    assert task.session_id is not None
     launched, made_public = [], []
 
     async def old_public_grant(deps: Any, current: Any, conversation_id: str) -> None:
@@ -1563,24 +1524,32 @@ async def test_old_executor_reuses_provisioned_private_manager(
         deps.permission_store.grant(RESERVED_USER_PUBLIC, conversation_id, LEVEL_READ)
 
     async def launch(conv: Any, current: Any) -> None:
-        assert conv.id == task.session_id
-        assert _usable_manager_session(app.state.factory, tasks.get(task_id)) == conv.id
         launched.append(conv.id)
 
     deps = _deps(
         tasks,
         agent_store=app.state.agent_store,
+        agent_cache=app.state.factory.agent_cache,
         conversation_store=app.state.factory.conversation_store,
         permission_store=app.state.permission_store,
+        host_store=app.state.host_store,
+        host_registry=app.state.host_registry,
     )
     # Old executors have neither the Factory preflight nor its default-public exemption.
     deps.app_state = SimpleNamespace(default_public_sessions=lambda: "all")
     monkeypatch.setattr(fire, "_grant_default_public", old_public_grant)
     await fire.build_on_fire(deps, launch_dispatch=launch)(task.workspace_id, task.id)
     await _drain()
-    assert launched == [task.session_id]
     assert made_public == []
-    assert _usable_manager_session(app.state.factory, tasks.get(task_id)) == task.session_id
+    saved = tasks.get(task_id)
+    if "-off-" in operation:
+        assert not getattr(app.state.factory, gate)(ALICE)
+        assert saved.state == "paused" and saved.session_id is None
+        assert launched == []
+    else:
+        assert task.session_id is not None
+        assert launched == [task.session_id]
+        assert _usable_manager_session(app.state.factory, saved) == task.session_id
 
 
 @pytest.mark.asyncio
@@ -1631,7 +1600,8 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bypass", ["flag-off", "owner-off", "ordinary"])
+@pytest.mark.parametrize("bypass", ["flag-off", "owner-off"])
+@pytest.mark.parametrize("marked", [False, True], ids=["ordinary", "marked"])
 @pytest.mark.parametrize(
     "reset",
     [
@@ -1641,24 +1611,41 @@ async def test_failed_manager_preparation_leaves_paused_task_and_no_session(
         {"state": "active"},
         {"prompt": None},
         {"prompt": None, "session_id": None},
+        {"name": "Owner edit"},
+        {"rrule": "FREQ=HOURLY;INTERVAL=2"},
+        {"name": "Completed task edit"},
+        {"prompt": "__add_factory_marker__"},
     ],
 )
 async def test_automation_reset_skips_manager_hook_without_beta_reads(
-    make: Any, db_uri: str, bypass: str, reset: dict[str, Any]
+    make: Any, db_uri: str, bypass: str, marked: bool, reset: dict[str, Any]
 ) -> None:
+    """A flag-off PATCH must keep old executors from launching a public manager."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
+    manager_prompt = tasks.get(task_id).prompt
+    adds_marker = reset.get("prompt") == "__add_factory_marker__"
+    completed = "rrule" in reset or reset.get("name") == "Completed task edit" or adds_marker
     if "state" in reset:
         tasks.update(task_id, state="paused", session_id=None)
+    if "name" in reset:
+        tasks.update(task_id, session_id=None)
+    if not marked or adds_marker:
+        tasks.update(task_id, prompt="An ordinary task")
+    if completed:
+        tasks.update(task_id, session_id=None, rrule="FREQ=HOURLY;UNTIL=20000101T000000Z")
+        assert tasks.complete_schedule(tasks.get(task_id))
+    if adds_marker:
+        # Trigger changes refresh completed schedules in the real store too.
+        tasks.configure_trigger_polling(120)
+        reset = {"prompt": manager_prompt if marked else "An ordinary edited task"}
     if bypass == "flag-off":
         app.state.factory._may_be_enabled = lambda: False
-    elif bypass == "owner-off":
-        app.state.factory._enabled_for = lambda *args: False
     else:
-        tasks.update(task_id, prompt="An ordinary task")
+        app.state.factory._enabled_for = lambda *args: False
 
     def unexpected(*args: Any) -> None:
         pytest.fail("Manager preparation must not run")
@@ -1672,9 +1659,19 @@ async def test_automation_reset_skips_manager_hook_without_beta_reads(
     with _statements([get_or_create_engine(db_uri)]) as statements:
         response = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=reset)
     assert response.status_code == 200, response.text
-    assert tasks.get(task_id).session_id == (
-        before.session_id if reset == {"prompt": None} else None
-    )
+    current = tasks.get(task_id)
+    expected_session = before.session_id if reset == {"prompt": None} else None
+    assert current.session_id == expected_session
+    ordinary_state = "completed" if completed and "rrule" not in reset else "active"
+    assert current.state == ("paused" if marked and expected_session is None else ordinary_state)
+    assert response.json()["state"] == current.state
+    assert not marked or current.state != "active" or current.session_id is not None
+    for field, value in reset.items():
+        if field == "state":
+            continue
+        assert getattr(current, field) == (
+            before.prompt if field == "prompt" and value is None else value
+        )
     assert not [statement for statement in statements if "factory_" in statement]
 
 
