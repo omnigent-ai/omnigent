@@ -25,6 +25,7 @@ import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDr
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
+import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -1112,11 +1113,11 @@ function SidebarImpl({
     const bridge = window as unknown as {
       omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
     };
-    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const canSetActive = bridge.omnigentDesktop?.browserSetActive !== undefined;
     const viewId = document
       .querySelector("[data-native-browser-view]")
       ?.getAttribute("data-native-browser-view");
-    if (!setActive || !viewId) return;
+    if (!canSetActive || !viewId) return;
     const replay = new window.MouseEvent("click", event.nativeEvent);
     event.preventDefault();
     event.stopPropagation();
@@ -1139,7 +1140,7 @@ function SidebarImpl({
                 .querySelector("[data-native-browser-view]")
                 ?.getAttribute("data-native-browser-view") === viewId
             )
-              return setActive(viewId);
+              return attachBrowserView(viewId);
             return undefined;
           })
           .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
@@ -1154,7 +1155,7 @@ function SidebarImpl({
         resolve();
       };
       void Promise.resolve()
-        .then(() => setActive(null))
+        .then(() => detachBrowserViews())
         .then(finish, (error) => {
           console.warn("[Sidebar] native browser detach failed:", error);
           finish();
@@ -1297,11 +1298,17 @@ function SidebarImpl({
   // clear the legacy key so this runs at most once.
   useMigrateLocalPinsToServer(serverPinnedIdSet, pinnedLoaded, pinnedFilterHonored, ownedPinIds);
 
-  // Desktop-only drag-to-resize, mirroring the right rail. The width is
-  // exposed as a CSS variable consumed by the ``md:w-[var(--sidebar-width)]``
-  // class so it only applies on desktop — on mobile the sidebar is a
-  // full-screen overlay (``fixed inset-0``) and the variable is ignored.
-  const { width: sidebarWidth, resizing, handleProps: resizeHandleProps } = useResizableSidebar();
+  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
+  // the chat instead of over it.
+  const sideBySide = useIsSideBySideSidebarViewport();
+  // Drag-to-resize, mirroring the right rail. The width is exposed as a CSS
+  // variable for the desktop and docked mobile widths; the phone overlay drawer
+  // (``fixed inset-0``) ignores it. Docked, dragging past the floor closes it.
+  const {
+    width: sidebarWidth,
+    resizing,
+    handleProps: resizeHandleProps,
+  } = useResizableSidebar({ onCollapse: sideBySide ? onClose : undefined });
   const floatingPanes = useFloatingPanes();
 
   // On the mobile layout, a leftward swipe on the open drawer slides it shut and
@@ -1312,9 +1319,6 @@ function SidebarImpl({
   const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
   const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
   const mobileLayout = useIsMobileViewport();
-  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
-  // the chat instead of over it.
-  const sideBySide = useIsSideBySideSidebarViewport();
   const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
@@ -1475,6 +1479,21 @@ function SidebarImpl({
           style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
+      {/* Docked beside the chat, a pointer-only band runs along the divider over
+        the chat. Fingers aim at or just inside the divider, so for touch it also
+        reaches 16px back over the sidebar, short of its buttons; a mouse keeps
+        the session list's scrollbar there. The separator inside the aside stays
+        the keyboard and screen-reader handle. */}
+      {sideBySide && effectiveOpen && (
+        <div
+          aria-hidden
+          data-sidebar-resize-handle=""
+          data-testid="sidebar-resize-gutter"
+          onPointerDown={resizeHandleProps.onPointerDown}
+          className="absolute inset-y-0 z-40 w-[18px] cursor-col-resize touch-none md:hidden pointer-coarse:-ml-4 pointer-coarse:w-[34px]"
+          style={{ left: sidebarWidth }}
+        />
+      )}
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
@@ -1528,8 +1547,10 @@ function SidebarImpl({
           // and collapsing by width like the desktop sidebar.
           sideBySide && [
             "max-md:relative max-md:inset-auto max-md:z-auto max-md:shrink-0 max-md:translate-x-0 max-md:overflow-hidden",
-            "max-md:transition-[width,opacity] max-md:duration-200 max-md:ease-in-out",
-            effectiveOpen ? "max-md:w-80" : "max-md:w-0 max-md:border-0 max-md:opacity-0",
+            !resizing && "max-md:transition-[width,opacity] max-md:duration-200 max-md:ease-in-out",
+            effectiveOpen
+              ? "max-md:w-[var(--sidebar-width)]"
+              : "max-md:w-0 max-md:border-0 max-md:opacity-0",
           ],
           // Desktop: a full-height panel flush to the window edge, carrying
           // the brand gradient canvas (see html:not(.dark) .conversations-sidebar
@@ -1584,17 +1605,19 @@ function SidebarImpl({
             className="sidebar-glass-surface -z-10"
           />
         )}
-        {/* Right-edge resize handle (desktop only), mirroring the right rail's
-          left-edge handle. Hidden on mobile, where the sidebar is a
-          full-screen overlay with no resize affordance; the parent's ``inert``
-          when closed also keeps it from being draggable while collapsed.
-          Hidden while peeking too — the peek card is a fixed-width flyout, not
-          a resizable panel. */}
+        {/* Right-edge resize handle, mirroring the right rail's left-edge
+          handle. Shown on desktop and beside a docked mobile sidebar, where a
+          wider strip takes a finger; hidden on the phone overlay drawer. The
+          parent's ``inert`` when closed keeps it from being draggable while
+          collapsed. Hidden while peeking too — the peek card is a fixed-width
+          flyout, not a resizable panel. */}
         {!peek && (
           <div
             {...resizeHandleProps}
+            data-sidebar-resize-handle=""
             className={cn(
-              "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
+              "absolute inset-y-0 right-0 z-10 hidden w-1 cursor-col-resize touch-none transition-colors hover:bg-primary/30 active:bg-primary/50 md:block",
+              sideBySide && "max-md:block",
               // Where the panes float, 48rem and wider, the cursor band spans the gap with no bar.
               floatingPanes &&
                 "min-[48rem]:w-[calc(var(--pane-gap)+5px)] min-[48rem]:hover:bg-transparent min-[48rem]:active:bg-transparent",

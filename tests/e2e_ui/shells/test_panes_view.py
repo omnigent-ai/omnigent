@@ -109,9 +109,12 @@ def panes_session(
             respawned_runner.wait(timeout=10)
 
 
-def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
+def _set_flag(
+    page: Page, enabled: bool, *, floating: bool = False, header_splits: bool = False
+) -> None:
     """Answer ``/v1/info`` with the server's own payload and the flag set to ``enabled``; with
-    ``floating``, the ``floating_panes`` policy on too."""
+    ``floating``, the ``floating_panes`` policy on too, and with ``header_splits`` the classic
+    Terminal view's ``splittable_terminal_view_ui``."""
 
     def answer(route: Route) -> None:
         response = route.fetch()
@@ -119,6 +122,8 @@ def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
         features = {**(info.get("features") or {}), "workspace_sidebar_v2": enabled}
         if floating:
             features["floating_panes"] = True
+        if header_splits:
+            features["splittable_terminal_view_ui"] = True
         info["features"] = features
         route.fulfill(response=response, json=info)
 
@@ -126,10 +131,16 @@ def _set_flag(page: Page, enabled: bool, *, floating: bool = False) -> None:
 
 
 def _open(
-    page: Page, base_url: str, session_id: str, *, flag: bool = True, floating: bool = False
+    page: Page,
+    base_url: str,
+    session_id: str,
+    *,
+    flag: bool = True,
+    floating: bool = False,
+    header_splits: bool = False,
 ) -> None:
     page.add_init_script(_REPORT_MAC)
-    _set_flag(page, flag, floating=floating)
+    _set_flag(page, flag, floating=floating, header_splits=header_splits)
     page.set_viewport_size(_DESKTOP)
     page.goto(f"{base_url}/c/{session_id}")
 
@@ -171,12 +182,15 @@ def _split_from(page: Page, panes: Locator, keyboard: Locator) -> Locator:
 def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """⌘D splits, ⌘⌥← and ⌘⌥→ move between panes, ⌘K lists Panes, and a strip's menu closes one."""
+    """⌘D splits, ⌘⌥← and ⌘⌥→ move between panes, ⌘K lists Panes, and a strip's menu closes one.
+    With the classic view's header splits on too, only the panes offer splits, not the header."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id)
+    _open(page, base_url, session_id, header_splits=True)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    expect(page.get_by_test_id("pane-strip-split-right")).to_have_count(1, timeout=60_000)
+    expect(_header_splits(page)).to_have_count(0)
 
     shell = _split_from(page, panes, agent)
     expect(shell).to_be_focused(timeout=30_000)
@@ -282,11 +296,13 @@ def test_chat_keeps_a_split_on_screen_and_splits_from_its_composer(
     )
 
 
+@pytest.mark.parametrize("keyboard", ["composer", "transcript"])
 @pytest.mark.parametrize("chord", ["Meta+d", "Meta+Shift+d"])
 def test_a_lone_chat_splits_with_cmd_d(
-    page: Page, panes_session: tuple[str, str], chord: str
+    page: Page, panes_session: tuple[str, str], chord: str, keyboard: str
 ) -> None:
-    """In Chat, before any split, ⌘D and ⇧⌘D from the composer open a shell beside the chat."""
+    """In Chat, before any split, ⌘D and ⇧⌘D open a shell beside the chat: from the composer, and
+    after a click on the chat's transcript leaves no element with the keyboard."""
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
     _select_view(page, "chat")
@@ -297,7 +313,12 @@ def test_a_lone_chat_splits_with_cmd_d(
     expect(agent.get_by_test_id("terminal-view")).to_have_attribute(
         "data-state", "connected", timeout=60_000
     )
-    composer.focus()
+    if keyboard == "composer":
+        composer.focus()
+    else:
+        transcript = page.locator("[data-main-view] main[data-session-id]")
+        transcript.click(position={"x": 200, "y": 200})
+        expect(page.locator("body")).to_be_focused()
     page.keyboard.press(chord)
     panes = _main_panes(page)
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=60_000)
@@ -466,16 +487,25 @@ def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_clos
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh · "))).to_have_count(0)
 
 
+def _header_splits(page: Page) -> Locator:
+    """The session header's Split right and Split down, from the classic view's header splits."""
+    return page.get_by_test_id("terminal-split-controls").get_by_role(
+        "button", name=re.compile(r"^Split (right|down)$")
+    )
+
+
 def test_flag_off_keeps_the_classic_terminal_view(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """With ``-workspace_sidebar_v2`` the same session shows the classic Terminal view."""
+    """With ``-workspace_sidebar_v2`` the same session shows the classic Terminal view, whose
+    header keeps Split right and Split down."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, flag=False)
+    _open(page, base_url, session_id, flag=False, header_splits=True)
     _select_view(page, "terminal")
     _connected(page.locator(".main-terminal-view").get_by_test_id("terminal-view").first)
     expect(page.get_by_test_id("split-panes-main-view")).to_have_count(0)
     expect(page.locator("[data-pane-strip]")).to_have_count(0)
+    expect(_header_splits(page)).to_have_count(2, timeout=30_000)
 
 
 def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(

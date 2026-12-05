@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
+import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
@@ -29,6 +30,7 @@ import {
   useAppPaneTitles,
   openTabAsPane,
   resetAppPanes,
+  setAppPaneHidden,
   setAppPaneHost,
   usePendingAppPaneDrop,
 } from "../appPanes";
@@ -154,7 +156,9 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
   };
 });
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
-  BrowserPane: () => <div data-testid="browser-pane-stub" />,
+  BrowserPane: ({ active }: { active?: boolean }) => (
+    <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
@@ -923,6 +927,123 @@ describe("a browser view's tab", () => {
       Reflect.deleteProperty(window, "omnigentDesktop");
       localStorage.clear();
     }
+  });
+});
+
+describe("the desktop app's Close (⌘W)", () => {
+  type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+  let sendCommand: CommandListener = () => {};
+  const close = (focusedViewId: string | null = null) =>
+    act(() => sendCommand({ command: "close", browserViewId: focusedViewId }));
+
+  beforeEach(() => {
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+        browserClose: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    });
+  });
+
+  afterEach(() => {
+    resetDesktopCommandsForTests();
+    Reflect.deleteProperty(window, "omnigentDesktop");
+  });
+
+  /** Two tabs open, Files then Diffs, which the strip selects; and the session's own Close. */
+  async function twoTabs(conversationId: string, overrides: Partial<PanelOverrides> = {}) {
+    const leaveSession = vi.fn();
+    renderHook(() => useDesktopCommand("close", leaveSession));
+    renderPanels([{ conversationId, ...overrides }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const kinds = () => store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"));
+    return { store, kinds, leaveSession };
+  }
+
+  it("closes the selected tab while focus is in the sidebar, and keeps the session", async () => {
+    const { store, kinds, leaveSession } = await twoTabs("s-desktop-close");
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close();
+    await waitFor(() => expect(kinds()).not.toContain("changes"));
+    expect(kinds()).toContain("files");
+    expect(leaveSession).not.toHaveBeenCalled();
+    // Focus stays in the sidebar, so the next Close closes the tab shown next.
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Workspace" })).toContainElement(
+        document.activeElement as HTMLElement,
+      ),
+    );
+    const next = store.snapshot().selectedTabId;
+    expect(next).not.toBeNull();
+
+    close();
+    await waitFor(() => expect(store.tabs().map((tab) => tab.id)).not.toContain(next));
+    expect(leaveSession).not.toHaveBeenCalled();
+  });
+
+  it("leaves Close to the session while focus is elsewhere", async () => {
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere");
+    const outside = document.body.appendChild(document.createElement("button"));
+    onTestFinished(() => outside.remove());
+    act(() => outside.focus());
+
+    close();
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["files", "changes"]));
+  });
+
+  it("closes a web page's tab while the page has focus, and only the sidebar's own pages", async () => {
+    const conversationId = "s-desktop-close-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId);
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    expect(kinds()).toContain("web");
+
+    // Another session's page passes Close on.
+    close(browserViewId("s-other", "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toContain("web");
+
+    close(browserViewId(conversationId, "v1"));
+    await waitFor(() => expect(kinds()).not.toContain("web"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Close from a web page shown as a pane to the session, though the sidebar has focus", async () => {
+    panesGate.shown = true;
+    const conversationId = "s-desktop-close-pane-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId, {
+      appPaneAgentKey: PANE_AGENT_KEY,
+    });
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    const pageTab = store.snapshot().selectedTabId!;
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    act(() => {
+      openTabAsPane(conversationId, pageTab, { agentKey: PANE_AGENT_KEY });
+      setAppPaneHost(conversationId, pageTab, host);
+    });
+    // The page shows in its pane; the renderer's focus is still on a sidebar tab.
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close(browserViewId(conversationId, "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["web", "changes"]));
   });
 });
 
@@ -2315,6 +2436,26 @@ describe("dragging a tab onto the session's panes", () => {
       setAppPaneHost(conversationId, tabId, host);
     });
   }
+
+  it("detaches a browser tab's page while its pane is hidden, as behind a maximized pane", async () => {
+    const conversationId = "s-browser-pane-hidden";
+    renderPanels([{ conversationId, appPaneAgentKey: PANE_AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "web", url: "https://example.com" } }, { opener: "user" });
+    });
+    const tabId = store.snapshot().selectedTabId!;
+    showAsPane(conversationId, tabId);
+    const page = await screen.findByTestId("browser-pane-stub");
+    // On screen beside the chat, though the sidebar shows another tab.
+    expect(page).toHaveAttribute("data-active", "true");
+
+    act(() => setAppPaneHidden(conversationId, tabId, true));
+    expect(page).toHaveAttribute("data-active", "false");
+
+    act(() => setAppPaneHidden(conversationId, tabId, false));
+    expect(page).toHaveAttribute("data-active", "true");
+  });
 
   it("reorders the strip by a drag while another tab shows as a pane", async () => {
     const conversationId = "s-drag-reorder-with-pane";

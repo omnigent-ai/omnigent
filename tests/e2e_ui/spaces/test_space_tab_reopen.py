@@ -1,5 +1,8 @@
 """E2E: a session's space tab can be hidden and shown again, and a space opened from Spaces shows.
 
+A full screen space also stays full screen when the window crosses the phone breakpoint, in
+either direction, with its session's URL still naming it.
+
 Hiding a space from a session's side panel (its ×) takes it off that session only. Opening the
 space again from the Spaces list, the panel's "Open new" menu, the session's "Show space…" menu, or
 a ``?space=`` link must show it in that session, not just open the session. Runs on a dedicated
@@ -12,12 +15,15 @@ import os
 import secrets
 
 import httpx
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 
 _UI_MS = 20_000
+_DESKTOP = {"width": 1280, "height": 800}
+_PHONE = {"width": 1000, "height": 800}
 # Set to a directory to save screenshots of each step.
 _SHOTS = os.environ.get("SPACE_TAB_REOPEN_SHOTS")
 _STORY = "Quarterly signups climbed sharply after the spring launch."
@@ -173,3 +179,35 @@ def test_a_space_link_to_a_hidden_space_shows_it_again(page: Page, spaces_server
     page.goto(f"{base}/c/{session_id}?space={space_id}")
     expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
     assert _shown_in(base, session_id) == [space_id]
+
+
+def _workspace_toolbar_open_sidebar(page: Page):
+    """The panel's "Open sidebar" button, shown while a desktop full screen hides the sidebar."""
+    return page.get_by_role("toolbar", name="Workspace tabs").get_by_label("Open sidebar")
+
+
+@pytest.mark.parametrize(
+    ("start", "then"),
+    [
+        pytest.param(_DESKTOP, [_PHONE, _DESKTOP], id="desktop-first"),
+        pytest.param(_PHONE, [_DESKTOP, _PHONE], id="phone-first"),
+    ],
+)
+def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
+    page: Page, spaces_server: str, start: dict[str, int], then: list[dict[str, int]]
+) -> None:
+    """Each resize keeps the space shown and the URL naming it; desktop shows the open sidebar."""
+    base = spaces_server
+    space_id, session_id = _space_with_session(base, f"Breakpoint {start['width']}")
+    url = f"{base}/c/{session_id}?space={space_id}"
+    page.set_viewport_size(start)
+    page.goto(url)
+    for viewport in then:
+        expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
+        expect(page).to_have_url(url, timeout=_UI_MS)
+        page.set_viewport_size(viewport)
+        if viewport == _DESKTOP:
+            # The desktop panel is full screen: its sidebar is closed behind it.
+            expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
+    expect(_story(page)).to_have_text(_STORY, timeout=_UI_MS)
+    expect(page).to_have_url(url, timeout=_UI_MS)

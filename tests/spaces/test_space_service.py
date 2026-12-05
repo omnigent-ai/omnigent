@@ -15,7 +15,7 @@ from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
-from omnigent.spaces.documents import StoreLimits
+from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     CapacityExceeded,
@@ -4768,3 +4768,23 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     assert service.list_owned() == {"items": [], "next_cursor": None}
     user_dir = spaces.store._user_dir(person(1))
     assert not [path for path in user_dir.rglob("*") if path.is_file()]
+
+
+def test_only_the_request_that_creates_an_action_reports_it(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two requests with one operation ID can both miss the existence check before either
+    # writes. The later write is answered from the earlier one, which is no new action.
+    service = spaces.service()
+    app = publish_actions_board(service)
+    request = {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "req-race"}
+    creator, replayer = WriteOutcome(), WriteOutcome()
+
+    first = service.request_action(app["id"], request, outcome=creator)
+    monkeypatch.setattr(
+        SpaceService, "_requested_action", lambda self, ledger, record_id, body: None
+    )
+    late = service.request_action(app["id"], request, outcome=replayer)
+
+    assert late["id"] == first["id"]
+    assert (creator.created, replayer.created) == (True, False)

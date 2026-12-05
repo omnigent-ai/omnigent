@@ -567,3 +567,33 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
         record_property("continuation_plans", str(vm_plans))
         assert max(vm_steps.values()) < 1000, (vm_steps, vm_plans)
         assert vm_steps[10000] <= vm_steps[1000] * 2 + 100, (vm_steps, vm_plans)
+
+
+def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
+    project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    actor = EventActor(user_id=OWNER)
+    ticket = store.create_ticket(
+        project,
+        title="Work",
+        description="",
+        stage_id="open",
+        actor=actor,
+        labels=[
+            {"key": "kind", "value": "bug"},
+            {"key": "assignee", "value": "identity:" + "a" * 32},
+        ],
+    )
+    store.update_ticket(project, ticket.id, actor=actor, title="Updated")
+    store.update_ticket(project, ticket.id, actor=actor, stage_id="done")
+    for stage, index in (
+        (None, "ix_project_tickets_created"),
+        ("done", "ix_project_tickets_stage"),
+    ):
+        page = _query_hints(
+            store._engine,
+            partial(store.list_tickets, project, stage_id=stage),
+            {("project_tickets", index)},
+        )
+        assert [item.id for item in page.items] == [ticket.id]

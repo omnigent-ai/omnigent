@@ -511,7 +511,7 @@ function MainSplitPanes({
         paneDragOutside={sidebarDrop}
         bodySlot={chatInPane ? { paneKey: agentKey, ref: setChatBodyHost } : undefined}
         strip={{ paneOf: stripPaneOf }}
-        renderPane={(paneKey, focused) => {
+        renderPane={(paneKey, focused, shown) => {
           const appTabId = appPaneTabId(paneKey);
           if (appTabId !== null) {
             return (
@@ -519,6 +519,7 @@ function MainSplitPanes({
                 conversationId={conversationId}
                 tabId={appTabId}
                 onFocusIn={() => focusPane(paneKey)}
+                shown={visible && shown}
                 active={visible && active && focused}
                 focusOnActivate={focusOnActivate}
                 focusRequest={requestFor(paneKey)}

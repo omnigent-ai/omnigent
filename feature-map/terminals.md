@@ -67,10 +67,13 @@ with their own terminal retain the switcher.
 - On desktop with `grid_sessions_display_ui` on (the default), use each grid cell's header switch.
   The shortcut targets the active cell; shells remain in the shared Workspace.
 - On desktop with `splittable_terminal_view_ui` enabled, use the header's "Split
-  right" / "Split down" buttons in Terminal view and pick a shell type. Drag a
-  divider (or focus it and use the arrow keys along its axis) to resize. "Close
-  pane" kills the focused shell at once when it's idle, and asks first otherwise; the agent pane
-  cannot be closed. Panes are saved per session in this browser and show only
+  right" / "Split down" buttons in the classic Terminal view and pick a shell type.
+  They and their chords don't show in the panes view below, which splits from its
+  panes; they do while the classic view stands in for a panes view that failed to
+  render. Drag a divider (or focus it and use the arrow keys along its axis) to
+  resize. "Close pane" kills the focused shell at once when it's idle, and asks
+  first otherwise; the agent pane cannot be closed. Panes are saved per session in
+  this browser and show only
   for desktop owners outside grid cells. ⌘/Ctrl+Alt+Shift+\ splits right and
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
@@ -81,7 +84,9 @@ with their own terminal retain the switcher.
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
   pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
-  composer splits again. With the flag off, the classic Terminal view above stays.
+  composer splits again. Before any split, ⌘D and ⇧⌘D in Chat split the lone chat
+  too, from its composer or after a click on its transcript, unless a fullscreen
+  view is open over it. With the flag off, the classic Terminal view above stays.
 - With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
   pane by the band around its title strip's handle; a double-click elsewhere on the strip
   maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A

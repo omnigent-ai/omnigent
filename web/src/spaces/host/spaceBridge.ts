@@ -18,6 +18,7 @@ import type {
   SpaceSessionListRequest,
   SpaceViewerSession,
   SpaceResponseMessage,
+  SpaceTheme,
   SpaceWireError,
 } from "../sdk/spaceProtocol";
 import {
@@ -136,6 +137,8 @@ export interface SpaceBridge {
   setPendingInput: (items: SpacePendingInputItem[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
+  /** Tells the frame the app's look changed, when it did. */
+  setTheme: (theme: SpaceTheme) => void;
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -745,6 +748,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   // Whether the frame asked to be told of pending input changes, and what it was last told.
   let pendingInputSubscribed = false;
   let pendingInputSent = "";
+  // The look the frame was last sent: its init context, then each change.
+  let themeSent = context.theme ? JSON.stringify(context.theme) : "";
 
   function respond(message: SpaceResponseMessage): void {
     if (closed) {
@@ -1105,6 +1110,18 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "sessions.pendingInput",
         items,
+      });
+    },
+    setTheme: (theme) => {
+      if (closed) return;
+      const key = JSON.stringify(theme);
+      if (key === themeSent) return;
+      themeSent = key;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "ui.theme",
+        theme,
       });
     },
     pendingInputClosed: (token, answered) => {

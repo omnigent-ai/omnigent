@@ -132,6 +132,7 @@ import {
   setAppPaneTitle,
   setPendingAppPaneDrop,
   useAppPaneHosts,
+  useHiddenAppPanes,
 } from "../appPanes";
 import { paneDividerDrag } from "../paneDividerDrag";
 import { usePaneSplit } from "../paneSplitStore";
@@ -414,6 +415,7 @@ function WorkspaceTabsPanelImpl({
   const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
   // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
   const appPaneHosts = useAppPaneHosts(conversationId);
+  const hiddenAppPanes = useHiddenAppPanes(conversationId);
   // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
   const mainSplit = usePaneSplit(conversationId);
   const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
@@ -1006,6 +1008,14 @@ function WorkspaceTabsPanelImpl({
       showToast("Open the session's terminal first, then try again.");
     }
   };
+  // The web pages the sidebar shows itself, not those shown as panes.
+  const sidebarBrowserViewIds = new Set(
+    knownTabs.flatMap((tab) =>
+      tab.binding?.kind === "browser-view" && !isShownAsPane(tab.id)
+        ? [browserViewId(conversationId, tab.binding.viewKey)]
+        : [],
+    ),
+  );
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1052,6 +1062,11 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
+    ownsDesktopClose: (event) =>
+      event.browserViewId !== null
+        ? sidebarBrowserViewIds.has(event.browserViewId)
+        : railRef.current?.contains(document.activeElement) === true,
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {
@@ -1410,8 +1425,8 @@ function WorkspaceTabsPanelImpl({
       : sidebarSelectedTabId;
 
   const renderTabContent = (tab: WorkspaceTab, selected: boolean, inPane = false): ReactNode => {
-    // A pane beside the chat is on screen whether or not the sidebar is.
-    const active = inPane || (selected && open && !inert);
+    // A pane beside the chat is on screen whether or not the sidebar is, unless it's hidden.
+    const active = inPane ? !hiddenAppPanes.has(tab.id) : selected && open && !inert;
     const { place } = tab;
     switch (place.kind) {
       case "new":
@@ -1469,6 +1484,7 @@ function WorkspaceTabsPanelImpl({
           <PaletteCommandScope enabled={ownsKeyboard}>
             <WorkspacePlaceView
               conversationId={conversationId}
+              tabId={tab.id}
               place={place}
               filesTab={tab.role === "files"}
               active={active}

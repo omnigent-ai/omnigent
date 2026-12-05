@@ -1,25 +1,34 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { useState, type ComponentProps } from "react";
 import type * as IdentityModule from "@/lib/identity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as WorkspaceFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import type { FactoryStage } from "@/lib/factoryApi";
+import { factoryKeys, type FactoryStage } from "@/lib/factoryApi";
+import { resetWorkspaceDraftOwnerForTests } from "@/lib/workspaceDraftOwner";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { clearFactoryDraftsForTests, useFactoryDraft } from "./factoryTicketDrafts";
 
 const mocks = vi.hoisted(() => ({
   viewer: "ann.lee@example.com" as string | null,
   phone: false,
   copyText: vi.fn(async (_text: string) => undefined),
+  identityListeners: new Set<() => void>(),
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
 // Drafts are kept once the server has said who's signed in.
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
-  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+  getIdentityStatus: () => ({ kind: "signedIn", userId: mocks.viewer }),
+  getCurrentUserId: () => mocks.viewer,
+  subscribeIdentity: (listener: () => void) => {
+    mocks.identityListeners.add(listener);
+    return () => mocks.identityListeners.delete(listener);
+  },
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: mocks.copyText }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => mocks.phone }));
@@ -113,7 +122,10 @@ function serve(
     if (path === TICKET && method === "GET") return [200, ticket(shown)];
     if (path === TICKET && method === "PATCH") return [200, ticket(shown)];
     if (path === `${TICKET}/events`) return [200, list([])];
+    if (path === `${TICKET}/pull-requests`) return [200, list([])];
+    if (path === `${TICKET}/pull-requests/status`) return [200, list([])];
     if (path === `${TICKET}/sessions`) return [200, list([])];
+    if (path === `${TICKET}/attachments`) return [200, list([])];
     if (path === `${TICKET}/seen`) return [200, { ticket_id: TICKET_ID, seen_position: 0 }];
     if (path === `${TICKET}/comments`) return [200, { ticket: ticket(shown), comment: {} }];
     if (path === `${PROJECT}/identities`) return [200, IDENTITIES];
@@ -136,7 +148,12 @@ function serve(
   return recorded;
 }
 
-function renderPanel(canEdit: boolean, client = newClient()) {
+function renderPanel(
+  canEdit: boolean,
+  client = newClient(),
+  overrides: Partial<ComponentProps<typeof FactoryTicketPanel>> = {},
+  readyTitle = "Fix the login redirect",
+) {
   render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
@@ -145,18 +162,7 @@ function renderPanel(canEdit: boolean, client = newClient()) {
             <Routes>
               <Route
                 path="/projects/:projectName"
-                element={
-                  <FactoryTicketPanel
-                    projectId={PROJECT_ID}
-                    ticketId={TICKET_ID}
-                    stages={STAGES}
-                    canEdit={canEdit}
-                    boardHref="?"
-                    expanded={false}
-                    onExpandedChange={() => undefined}
-                    onClose={() => undefined}
-                  />
-                }
+                element={<Panel canEdit={canEdit} overrides={overrides} />}
               />
               <Route path="/c/:sessionId" element={<SessionPage />} />
             </Routes>
@@ -165,7 +171,46 @@ function renderPanel(canEdit: boolean, client = newClient()) {
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  return screen.findByRole("heading", { name: "Fix the login redirect" }).then(() => client);
+  return screen.findByRole("region", { name: readyTitle }).then(() => client);
+}
+
+function Panel({
+  canEdit,
+  overrides,
+}: {
+  canEdit: boolean;
+  overrides: Partial<ComponentProps<typeof FactoryTicketPanel>>;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <FactoryTicketPanel
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      stages={STAGES}
+      canEdit={canEdit}
+      boardHref="?"
+      expanded={expanded}
+      onExpandedChange={setExpanded}
+      onClose={() => undefined}
+      {...overrides}
+    />
+  );
+}
+
+function NewerDraft({ title, description }: { title?: string; description?: string }) {
+  const [, setTitle] = useFactoryDraft(PROJECT_ID, TICKET_ID, "title");
+  const [, setDescription] = useFactoryDraft(PROJECT_ID, TICKET_ID, "description");
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        if (title !== undefined) setTitle(title);
+        if (description !== undefined) setDescription(description);
+      }}
+    >
+      Newer edit
+    </button>
+  );
 }
 
 /** Where a session link landed. */
@@ -194,7 +239,10 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   // Ticket drafts outlive a render, so each test starts without another's.
+  clearFactoryDraftsForTests();
+  resetWorkspaceDraftOwnerForTests();
   sessionStorage.clear();
+  vi.restoreAllMocks();
 });
 
 describe("Factory ticket details", () => {
@@ -208,6 +256,462 @@ describe("Factory ticket details", () => {
     expect(mocks.copyText.mock.calls[0][0]).toMatch(
       new RegExp(`/projects/Payments\\?ticket=${TICKET_ID}$`),
     );
+  });
+
+  it("enters the chosen field, returns focus on cancel, and keeps the comment draft", async () => {
+    serve({});
+    await renderPanel(true);
+    const comment = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Keep my comment" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    const title = screen.getByRole("textbox", { name: "Title" });
+    expect(title).toHaveFocus();
+    fireEvent.change(title, { target: { value: "Unsent title" } });
+    fireEvent.keyDown(title, { key: "Escape" });
+    expect(screen.getByRole("button", { name: /^Edit title: / })).toHaveFocus();
+    expect(comment).toHaveValue("Keep my comment");
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Edit description" })).toHaveFocus();
+    cleanup();
+    await renderPanel(true);
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Keep my comment");
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+  });
+
+  it("adds an empty description and blocks a blank title without losing entered text", async () => {
+    const recorded = serve({ description: "" });
+    await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Add description" }));
+    const description = screen.getByRole("textbox", { name: "Description" });
+    expect(description).toHaveFocus();
+    fireEvent.change(description, { target: { value: "New **details**" } });
+    const title = screen.getByRole("textbox", { name: "Title" });
+    fireEvent.change(title, { target: { value: " " } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(description.closest("form")!);
+    await act(async () => {});
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(0);
+    expect(description).toHaveValue("New **details**");
+    fireEvent.keyDown(description, { key: "Escape" });
+    expect(screen.getByRole("button", { name: "Add description" })).toHaveFocus();
+  });
+
+  it("retains fields and caret through expanded widths, and resumes a draft without stealing focus", async () => {
+    serve({});
+    let width = 1000;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => width);
+    const client = await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    const description = screen.getByRole("textbox", { name: "Description" }) as HTMLTextAreaElement;
+    fireEvent.change(description, { target: { value: "Unsent description" } });
+    description.setSelectionRange(3, 3);
+    fireEvent.click(screen.getByRole("button", { name: "Expand ticket" }));
+    expect(screen.getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveFocus();
+    expect(description.selectionStart).toBe(3);
+    width = 500;
+    fireEvent.click(screen.getByRole("button", { name: "Restore ticket panel" }));
+    expect(screen.getByRole("textbox", { name: "Description" })).toBe(description);
+    expect(description).toHaveValue("Unsent description");
+    fireEvent.change(description, { target: { value: "Retained description" } });
+    cleanup();
+    render(<button type="button">Tools</button>);
+    const tools = screen.getByRole("button", { name: "Tools" });
+    tools.focus();
+    await renderPanel(true, client);
+    expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(
+      "Retained description",
+    );
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
+    expect(tools).toHaveFocus();
+    screen.getByTestId("factory-ticket-panel").setAttribute("hidden", "");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel", hidden: true }));
+    expect(tools).toHaveFocus();
+  });
+
+  it.each([
+    { name: "nonempty", title: "  Updated title  ", description: "Keep **all** input" },
+    { name: "cleared description", title: null, description: "" },
+    { name: "expired failure", title: null, description: "Keep this input", expireCache: true },
+  ])(
+    "preserves a pending $name save and its refusal after remount, posts once, and retries without taking tool focus",
+    async ({ title, description: text, expireCache }) => {
+      if (expireCache) vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let finish!: (reply: Reply) => void;
+        let fail = true;
+        const recorded = serve({}, (method, path) =>
+          method === "PATCH" && path === TICKET && fail
+            ? new Promise<Reply>((resolve) => {
+                finish = resolve;
+              })
+            : undefined,
+        );
+        const client = await renderPanel(true);
+        fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+        if (title !== null)
+          fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+            target: { value: title },
+          });
+        const description = screen.getByRole("textbox", { name: "Description" });
+        fireEvent.change(description, { target: { value: text } });
+        fireEvent.submit(description.closest("form")!);
+        await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+        cleanup();
+        await renderPanel(true, client);
+        const resumed = screen.getByRole("textbox", { name: "Description" });
+        expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+        fireEvent.submit(resumed.closest("form")!);
+        await act(async () => {});
+        expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
+        await act(async () => {
+          finish([403, { error: { message: "Editor access required" } }]);
+        });
+        expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
+        expect(resumed).toHaveValue(text);
+        cleanup();
+        if (expireCache)
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(6 * 60_000);
+          });
+        await renderPanel(true, client);
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(text);
+        expect(await screen.findByRole("alert")).toHaveTextContent("Editor access required");
+        const editKey = [...factoryKeys.ticket(PROJECT_ID, TICKET_ID), "edit"];
+        const otherSubmission = {
+          sent: { title: "Other account draft" },
+          sender: { owner: "other@example.test", known: true },
+          scope: JSON.stringify(["other@example.test", PROJECT_ID, TICKET_ID]),
+        };
+        const otherFailure = expireCache
+          ? client.getMutationCache().build(client, {
+              mutationKey: editKey,
+              gcTime: Number.POSITIVE_INFINITY,
+              mutationFn: async (_submission: typeof otherSubmission) => {
+                throw new Error("Other account refusal");
+              },
+            })
+          : null;
+        if (otherFailure) {
+          await act(async () => {
+            await expect(otherFailure.execute(otherSubmission)).rejects.toThrow(
+              "Other account refusal",
+            );
+          });
+          expect(screen.getByRole("alert")).toHaveTextContent("Editor access required");
+        }
+        render(<button type="button">Tools</button>);
+        const tools = screen.getByRole("button", { name: "Tools" });
+        tools.focus();
+        fail = false;
+        fireEvent.submit(screen.getByRole("textbox", { name: "Description" }).closest("form")!);
+        await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
+        const sent = { ...(title !== null ? { title: title.trim() } : {}), description: text };
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([sent, sent]);
+        expect(tools).toHaveFocus();
+        if (otherFailure) {
+          const attempts = client.getMutationCache().findAll({ mutationKey: editKey, exact: true });
+          expect(attempts.filter((attempt) => attempt.state.status === "error")).toEqual([
+            otherFailure,
+          ]);
+          expect(attempts.filter((attempt) => attempt.state.status === "success")).toHaveLength(1);
+        }
+      } finally {
+        if (expireCache) vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["Sent description", ""])(
+    "clears a detached save's unchanged %j sibling and preserves newer drafts",
+    async (description) => {
+      let finish!: (reply: Reply) => void;
+      let firstSave = true;
+      const shown = { title: "Fix the login redirect", description: "It loops after **sign-in**." };
+      const recorded = serve(shown, (method, path, body) => {
+        if (method !== "PATCH" || path !== TICKET) return;
+        if (!firstSave) {
+          Object.assign(shown, body);
+          return;
+        }
+        firstSave = false;
+        return new Promise<Reply>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Sent title" },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+        target: { value: description },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+      cleanup();
+      render(<NewerDraft title="Newer title" />);
+      fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      cleanup();
+      act(() => {
+        mocks.viewer = "other@example.test";
+        for (const notify of [...mocks.identityListeners]) notify();
+      });
+      await renderPanel(true, client);
+      const mountedPanel = screen.getByTestId("factory-ticket-panel");
+      expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+      const otherWriter = render(<NewerDraft title="Sent title" />);
+      fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      otherWriter.unmount();
+      expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Sent title");
+      await act(async () => {
+        Object.assign(shown, { title: "Sent title", description });
+        finish([200, ticket(shown)]);
+      });
+      expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Sent title");
+      await act(async () => {
+        shown.description = "A newer description from the server";
+        await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+      });
+      act(() => {
+        mocks.viewer = "ann.lee@example.com";
+        for (const notify of [...mocks.identityListeners]) notify();
+      });
+      expect(screen.getByTestId("factory-ticket-panel")).toBe(mountedPanel);
+      expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Newer title");
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(2));
+      expect(writes(recorded, "PATCH", TICKET)).toEqual([
+        { title: "Sent title", description },
+        { title: "Newer title" },
+      ]);
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
+      act(() => {
+        mocks.viewer = "other@example.test";
+        for (const notify of [...mocks.identityListeners]) notify();
+      });
+      expect(screen.getByTestId("factory-ticket-panel")).toBe(mountedPanel);
+      expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Sent title");
+    },
+  );
+
+  it("does not revive a dirty local copy when another form discards the shared draft", async () => {
+    serve({});
+    await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Dirty local copy" },
+    });
+    render(<NewerDraft title="" description="" />);
+    fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
+  });
+
+  it.each(["previously local", "from another form"] as const)(
+    "does not recreate a cleared %s sibling draft when typing in the other field",
+    async (source) => {
+      const shown = { description: "Original server description" };
+      const recorded = serve(shown);
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+      if (source === "previously local") {
+        fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+          target: { value: "First title edit" },
+        });
+        fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+          target: { value: "Local description" },
+        });
+      }
+      const external = render(
+        <NewerDraft
+          description={source === "previously local" ? "" : "Other form's description"}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      if (source === "previously local") {
+        shown.description = "First newer server description";
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+        });
+      }
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Latest title edit" },
+      });
+      if (source === "from another form") {
+        external.rerender(<NewerDraft description="" />);
+        fireEvent.click(screen.getByRole("button", { name: "Newer edit" }));
+      }
+      expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description);
+      shown.description = "Final server description";
+      cleanup();
+      await renderPanel(true, client);
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue(shown.description),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([{ title: "Latest title edit" }]),
+      );
+    },
+  );
+
+  it("does not persist an untouched server snapshot or submit it after a remote update", async () => {
+    const shown = { title: "Fix the login redirect", description: "Original description" };
+    const recorded = serve(shown);
+    const client = await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("textbox", { name: "Description" }).closest("form")!);
+    await act(async () => {});
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(0);
+    shown.description = "Newer server description";
+    cleanup();
+    await renderPanel(true, client);
+    await waitFor(() =>
+      expect(screen.getByTestId("factory-ticket-description")).toHaveTextContent(
+        "Newer server description",
+      ),
+    );
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    const description = screen.getByRole("textbox", { name: "Description" });
+    expect(description).toHaveValue("Newer server description");
+    fireEvent.change(description, { target: { value: "Temporary edit" } });
+    fireEvent.change(description, { target: { value: "Newer server description" } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+  });
+
+  it("keeps a dismissed save refusal dismissed after cancel and remount", async () => {
+    serve({}, (method, path) =>
+      method === "PATCH" && path === TICKET
+        ? [409, { error: { message: "Save refused" } }]
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+      target: { value: "Keep the comment" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "Changed title" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Save refused");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Keep the comment");
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "New edit after cancel" },
+    });
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("New edit after cancel");
+  });
+
+  it.each(["title", "description"] as const)(
+    "saves only a drafted %s after an untouched sibling changes on the server",
+    async (field) => {
+      const shown = { title: "Fix the login redirect", description: "Original description" };
+      const recorded = serve(shown);
+      const client = await renderPanel(true);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: field === "title" ? /^Edit title: / : "Edit description",
+        }),
+      );
+      fireEvent.change(
+        screen.getByRole("textbox", { name: field === "title" ? "Title" : "Description" }),
+        { target: { value: "My edited text" } },
+      );
+      cleanup();
+      if (field === "title") shown.description = "Newer server description";
+      else shown.title = "Server rename";
+      await renderPanel(true, client, {}, shown.title);
+      const sibling = screen.getByRole("textbox", {
+        name: field === "title" ? "Description" : "Title",
+      });
+      await waitFor(() =>
+        expect(sibling).toHaveValue(field === "title" ? shown.description : shown.title),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([{ [field]: "My edited text" }]),
+      );
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull());
+    },
+  );
+
+  it.each([
+    { name: "the open form", remount: false, title: null },
+    { name: "a remounted form", remount: true, title: null },
+    { name: "a remounted title edit", remount: true, title: "Renamed ticket" },
+  ])(
+    "can clear a description in $name without patching untouched fields",
+    async ({ remount, title }) => {
+      const recorded = serve({});
+      const client = await renderPanel(true);
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      if (title !== null)
+        fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+          target: { value: title },
+        });
+      fireEvent.change(screen.getByRole("textbox", { name: "Description" }), {
+        target: { value: "" },
+      });
+      if (remount) {
+        cleanup();
+        await renderPanel(true, client);
+      }
+      expect(screen.getByRole("textbox", { name: "Description" })).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(writes(recorded, "PATCH", TICKET)).toEqual([
+          { ...(title !== null ? { title } : {}), description: "" },
+        ]),
+      );
+    },
+  );
+
+  it("keeps different projects' inline edits apart", async () => {
+    const otherProject = "a".repeat(32);
+    const otherTicket = `/v1/projects/${otherProject}/tickets/${TICKET_ID}`;
+    serve({}, (method, path) =>
+      method === "GET" && path === otherTicket
+        ? [200, ticket({ project_id: otherProject })]
+        : undefined,
+    );
+    const client = await renderPanel(true);
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+      target: { value: "First project draft" },
+    });
+    cleanup();
+    await renderPanel(true, client, { projectId: otherProject });
+    expect(screen.queryByRole("textbox", { name: "Title" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Edit title: / }));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Fix the login redirect");
+    cleanup();
+    await renderPanel(true, client);
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("First project draft");
   });
 
   it("adds and removes labels, and shows the server's refusal of a protected one", async () => {
@@ -452,16 +956,29 @@ describe("Factory ticket details", () => {
   });
 
   it("shows a Viewer the labels and assignee without editing controls", async () => {
-    serve({
-      labels: [
-        { key: "assignee", value: "Engineer", identity_id: ENGINEER_ID },
-        { key: "approved", value: "0123456789abcdef0123456789abcdef01234567" },
-      ],
-    });
+    const url = "https://github.com/example/repo/pull/7";
+    serve(
+      {
+        labels: [
+          { key: "assignee", value: "Engineer", identity_id: ENGINEER_ID },
+          { key: "approved", value: "0123456789abcdef0123456789abcdef01234567" },
+        ],
+      },
+      (method, path) =>
+        method === "GET" && path === `${TICKET}/pull-requests` ? [200, list([{ url }])] : undefined,
+    );
     await renderPanel(false);
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    expect(await within(section).findByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+      "href",
+      url,
+    );
+    expect(within(section).queryByRole("button", { name: "Attach PR" })).not.toBeInTheDocument();
     const labels = screen.getByTestId("factory-ticket-labels");
     expect(within(labels).getByText("approved: 0123456")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit labels" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Edit title: / })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit description" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Assignee" })).toBeNull();
     expect(
       within(screen.getByTestId("factory-ticket-assignee")).getByText("Engineer"),
@@ -583,6 +1100,172 @@ describe("Factory ticket details", () => {
     expect(writes(recorded, "POST", `${TICKET}/comments`)).toHaveLength(1);
   });
 
+  it("attaches from the empty PR section, keeps a rejected URL across reopening and leaves comments independent", async () => {
+    let refused = true;
+    let urls: string[] = [];
+    const canonical = "https://github.com/example/repo/pull/7";
+    const recorded = serve({}, (method, path) => {
+      if (method === "GET" && path === `${TICKET}/pull-requests`) {
+        return [200, list(urls.map((url) => ({ url })))];
+      }
+      if (method === "PATCH" && path === TICKET) {
+        if (refused)
+          return [
+            400,
+            { error: { code: "invalid_input", message: "Check the pull request URL." } },
+          ];
+        urls = [canonical];
+        return [200, ticket()];
+      }
+      return undefined;
+    });
+    const client = await renderPanel(true);
+    const comment = screen.getByRole("textbox", { name: "Comment" });
+    fireEvent.change(comment, { target: { value: "Unsent comment" } });
+    const section = await screen.findByRole("region", { name: "Pull requests" });
+    expect(section).toHaveTextContent("No pull requests attached.");
+    fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+    const input = within(section).getByRole("textbox", { name: "Pull request URL" });
+    fireEvent.change(input, { target: { value: "https://example.test/not-a-pr" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Attach" }));
+    expect(await within(section).findByRole("alert")).toHaveTextContent(
+      "Check the pull request URL.",
+    );
+    cleanup();
+    await renderPanel(true, client);
+    const reopened = await screen.findByRole("region", { name: "Pull requests" });
+    const restored = within(reopened).getByRole("textbox", { name: "Pull request URL" });
+    expect(restored).toHaveValue("https://example.test/not-a-pr");
+    expect(within(reopened).getByRole("alert")).toHaveTextContent("Check the pull request URL.");
+    expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent comment");
+    const url = `${canonical}/files?view=1#diff`;
+    fireEvent.change(restored, { target: { value: ` ${url} ` } });
+    refused = false;
+    fireEvent.keyDown(restored, { key: "Enter" });
+    await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+    expect(await within(reopened).findByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+      "href",
+      canonical,
+    );
+    expect(writes(recorded, "PATCH", TICKET)).toEqual([
+      { outputs: [{ type: "pull_request", url: "https://example.test/not-a-pr" }] },
+      { outputs: [{ type: "pull_request", url }] },
+    ]);
+    // An already listed URL still goes to the server, which owns deduplication.
+    fireEvent.click(within(reopened).getByRole("button", { name: "Attach PR" }));
+    fireEvent.change(within(reopened).getByRole("textbox"), { target: { value: canonical } });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Attach" }));
+    await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+    expect(within(reopened).getAllByRole("link")).toHaveLength(1);
+    expect(writes(recorded, "PATCH", TICKET)).toHaveLength(3);
+    expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([]);
+    const keptComment = screen.getByRole("textbox", { name: "Comment" });
+    expect(keptComment).toHaveValue("Unsent comment");
+    fireEvent.keyDown(keptComment, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([{ text: "Unsent comment" }]),
+    );
+  });
+
+  it.each([false, true])(
+    "guards an attachment across remount, preserving newer comment text after success=%s",
+    async (success) => {
+      let finish!: (reply: Reply) => void;
+      let defer = true;
+      let attached = false;
+      const url = "https://github.com/example/repo/pull/7";
+      const recorded = serve({}, (method, path) => {
+        if (method === "GET" && path === `${TICKET}/pull-requests`)
+          return [200, list(attached ? [{ url }] : [])];
+        if (method === "PATCH" && path === TICKET && defer)
+          return new Promise<Reply>((resolve) => {
+            finish = resolve;
+          });
+        return undefined;
+      });
+      const client = await renderPanel(true);
+      const section = await screen.findByRole("region", { name: "Pull requests" });
+      fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+        target: { value: "A thought" },
+      });
+      fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+      fireEvent.change(within(section).getByRole("textbox"), { target: { value: url } });
+      fireEvent.click(within(section).getByRole("button", { name: "Attach" }));
+      await waitFor(() => expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1));
+      cleanup();
+      await renderPanel(true, client);
+      const reopened = await screen.findByRole("region", { name: "Pull requests" });
+      expect(within(reopened).getByRole("textbox")).toHaveValue(url);
+      expect(within(reopened).getByRole("textbox")).toHaveAttribute("readonly");
+      expect(within(reopened).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(within(reopened).getByRole("button", { name: "Attaching…" })).toBeDisabled();
+      fireEvent.submit(within(reopened).getByRole("form"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Comment" }), {
+        target: { value: "A newer thought" },
+      });
+      await act(async () => {
+        attached = success;
+        finish(success ? [200, ticket()] : [500, { error: { message: "Try later" } }]);
+      });
+      if (!success) {
+        expect(await within(reopened).findByRole("alert")).toHaveTextContent("Try later");
+        expect(within(reopened).getByRole("textbox")).toHaveValue(url);
+        expect(writes(recorded, "PATCH", TICKET)).toHaveLength(1);
+        defer = false;
+        attached = true;
+        fireEvent.click(within(reopened).getByRole("button", { name: "Attach" }));
+      }
+      await waitFor(() => expect(within(reopened).queryByRole("form")).not.toBeInTheDocument());
+      expect(
+        await within(reopened).findByRole("link", { name: /example\/repo #7/ }),
+      ).toHaveAttribute("href", url);
+      expect(writes(recorded, "PATCH", TICKET)).toEqual(
+        Array.from({ length: success ? 1 : 2 }, () => ({
+          outputs: [{ type: "pull_request", url }],
+        })),
+      );
+      expect(writes(recorded, "POST", `${TICKET}/comments`)).toEqual([]);
+      cleanup();
+      await renderPanel(true, client);
+      const completed = await screen.findByRole("region", { name: "Pull requests" });
+      fireEvent.click(within(completed).getByRole("button", { name: "Attach PR" }));
+      expect(within(completed).getByRole("textbox")).toHaveValue("");
+      expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("A newer thought");
+    },
+  );
+
+  it.each([false, true])(
+    "returns focus after deferred attachment unless it moved to the comment (%s)",
+    async (moved) => {
+      let finish!: (reply: Reply) => void;
+      serve({}, (method, path) =>
+        method === "PATCH" && path === TICKET
+          ? new Promise<Reply>((resolve) => {
+              finish = resolve;
+            })
+          : undefined,
+      );
+      await renderPanel(true);
+      const comment = screen.getByRole("textbox", { name: "Comment" });
+      fireEvent.change(comment, { target: { value: "Unposted thought" } });
+      const section = await screen.findByRole("region", { name: "Pull requests" });
+      const trigger = within(section).getByRole("button", { name: "Attach PR" });
+      fireEvent.click(trigger);
+      const input = within(section).getByRole("textbox");
+      fireEvent.change(input, { target: { value: "https://github.com/example/repo/pull/7" } });
+      input.focus();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(await within(section).findByRole("button", { name: "Attaching…" })).toBeDisabled();
+      if (moved) comment.focus();
+      await act(async () => {
+        finish([200, ticket()]);
+      });
+      await waitFor(() => expect(within(section).queryByRole("form")).not.toBeInTheDocument());
+      await waitFor(() => expect(moved ? comment : trigger).toHaveFocus());
+      expect(comment).toHaveValue("Unposted thought");
+    },
+  );
+
   it("suggests the project's roles after @, and picks one with Enter", async () => {
     serve({});
     await renderPanel(true);
@@ -659,26 +1342,34 @@ describe("Factory ticket details", () => {
 
   it.each([
     [403, "drops", 0],
-    [401, "keeps, for after signing in again,", 1],
-  ])("on a %i reading the ticket, %s its unsent comment", async (status, _what, kept) => {
-    let refused = false;
-    serve({}, (method, path) =>
-      refused && method === "GET" && path === TICKET
-        ? [status, { error: { message: "No" } }]
-        : undefined,
-    );
-    const client = await renderPanel(true);
-    fireEvent.change(await screen.findByRole("textbox", { name: "Comment" }), {
-      target: { value: "Half a thought" },
-    });
-    const drafts = () =>
-      Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
-    expect(drafts()).toHaveLength(1);
-    refused = true;
-    await act(() => client.invalidateQueries({ queryKey: ["factory"] }));
-    expect(await screen.findByText("Couldn’t load this ticket.")).toBeInTheDocument();
-    await waitFor(() => expect(drafts()).toHaveLength(kept));
-  });
+    [401, "keeps, for after signing in again,", 2],
+  ])(
+    "on a %i reading the ticket, %s its unsent comment and PR URL",
+    async (status, _what, kept) => {
+      let refused = false;
+      serve({}, (method, path) =>
+        refused && method === "GET" && path === TICKET
+          ? [status, { error: { message: "No" } }]
+          : undefined,
+      );
+      const client = await renderPanel(true);
+      fireEvent.change(await screen.findByRole("textbox", { name: "Comment" }), {
+        target: { value: "Half a thought" },
+      });
+      const section = await screen.findByRole("region", { name: "Pull requests" });
+      fireEvent.click(within(section).getByRole("button", { name: "Attach PR" }));
+      fireEvent.change(within(section).getByRole("textbox"), {
+        target: { value: "https://github.com/example/repo/pull/7" },
+      });
+      const drafts = () =>
+        Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+      expect(drafts()).toHaveLength(2);
+      refused = true;
+      await act(() => client.invalidateQueries({ queryKey: ["factory"] }));
+      expect(await screen.findByText("Couldn’t load this ticket.")).toBeInTheDocument();
+      await waitFor(() => expect(drafts()).toHaveLength(kept));
+    },
+  );
 
   it("shows each role's actual session status and marks the one awaiting a response", async () => {
     serve(

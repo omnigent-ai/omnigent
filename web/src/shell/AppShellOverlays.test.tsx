@@ -88,6 +88,7 @@ async function renderOverlays(
     setCommandPaletteOpen: vi.fn(),
     toggleLeftSidebar: vi.fn(),
     toggleRightPanel: vi.fn(),
+    dismissTransientSidebar: vi.fn(),
     goToSession: vi.fn(),
     gridRoute: false,
     serverConversationId: "c1",

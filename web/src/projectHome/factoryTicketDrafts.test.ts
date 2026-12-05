@@ -8,6 +8,7 @@ import {
   dropFactoryDrafts,
   factoryDraftSender,
   useFactoryDraft,
+  useFactoryDraftValue,
   type FactoryDraftField,
 } from "./factoryTicketDrafts";
 
@@ -46,6 +47,11 @@ afterEach(() => {
 });
 
 const stored = () => Object.keys(sessionStorage).filter((key) => key.includes("factory-tickets"));
+/** The stored drafts' text, read from storage itself, since a form opening can move early text. */
+const storedText = () =>
+  stored().map(
+    (key) => (JSON.parse(sessionStorage.getItem(key) ?? "{}") as { value?: string }).value,
+  );
 /** Who made a read, as a request captures it once sign-in is known. */
 const signedIn = (owner: string) => ({ owner, known: true });
 
@@ -429,17 +435,28 @@ describe("Factory ticket drafts", () => {
     ).toBe("Typed early");
   });
 
-  it("stops listening for sign-in once the last early text is cleared", () => {
+  it("listens for sign-in while any early text is left, and stops once the last is cleared or dropped", () => {
     person.owner = "(signed out)";
     person.known = false;
-    const { result, unmount } = renderHook(() =>
-      useFactoryDraft("project-1", "ticket-1", "comment"),
-    );
-    act(() => result.current[1]("Typed early"));
-    unmount();
+    const first = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
+    const second = renderHook(() => useFactoryDraft("project-1", "ticket-2", "comment"));
+    act(() => {
+      first.result.current[1]("One");
+      second.result.current[1]("Two");
+    });
+    first.unmount();
+    second.unmount();
     expect(person.listeners.size).toBe(1);
-    // A post that lands late clears it, so there's nothing left to wait for.
-    act(() => result.current[1](""));
+    // A post that lands late clears one; the other still waits for sign-in.
+    act(() => first.result.current[1](""));
+    expect(person.listeners.size).toBe(1);
+    // Clearing the last lets go.
+    act(() => second.result.current[1](""));
+    expect(person.listeners.size).toBe(0);
+    // So does dropping it.
+    act(() => second.result.current[1]("Three"));
+    expect(person.listeners.size).toBe(1);
+    act(() => dropFactoryDrafts("project-1", "ticket-2", "(signed out)"));
     expect(person.listeners.size).toBe(0);
   });
 
@@ -481,6 +498,19 @@ describe("Factory ticket drafts", () => {
     expect(early.comment.current[0]).toBe("Ann's draft\n\nTyped early");
   });
 
+  it("takes the newest early value for a field that holds one, such as a link, instead of joining", () => {
+    const link = "pullRequestUrl";
+    const saved = renderHook(() => useFactoryDraft("project-1", "ticket-1", link));
+    act(() => saved.result.current[1]("https://github.example.com/org/repo/pull/1"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const early = renderHook(() => useFactoryDraft("project-1", "ticket-1", link));
+    act(() => early.result.current[1]("https://github.example.com/org/repo/pull/2"));
+    signInSettles("ann@example.com");
+    expect(early.result.current[0]).toBe("https://github.example.com/org/repo/pull/2");
+    expect(stored()).toHaveLength(1);
+  });
+
   it("keeps text typed while a known person's sign-in couldn't be checked for that person alone", () => {
     const anns = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => anns.result.current[1]("Ann's draft"));
@@ -506,13 +536,6 @@ describe("Factory ticket drafts", () => {
     const typing = renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment"));
     act(() => typing.result.current[1]("Typed while unchecked"));
     typing.unmount();
-    // Read from storage itself, since a form opening would move the text on its own.
-    const storedText = () =>
-      Object.keys(sessionStorage)
-        .filter((key) => key.includes("factory-tickets"))
-        .map(
-          (key) => (JSON.parse(sessionStorage.getItem(key) ?? "{}") as { value?: string }).value,
-        );
     signInSettles("sam@example.com");
     expect(storedText()).toEqual(["Ann's draft"]);
     signInSettles("ann@example.com");
@@ -544,5 +567,244 @@ describe("Factory ticket drafts", () => {
     expect(
       renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")).result.current[0],
     ).toBe("Typed early");
+  });
+});
+
+describe("Factory ticket drafts that tell none from cleared", () => {
+  const value = (field: FactoryDraftField = "description") =>
+    renderHook(() => useFactoryDraftValue("project-1", "ticket-1", field)).result;
+
+  it("tells a draft cleared on purpose from no draft, across a reload, and keeps blanks as written", () => {
+    const editor = value();
+    expect(editor.current[0]).toBeNull();
+    act(() => editor.current[1](""));
+    expect(editor.current[0]).toBe("");
+    // A reload reads it back as cleared, not missing.
+    expect(value().current[0]).toBe("");
+    expect(stored()).toHaveLength(1);
+    // The plain hook shows it as blank.
+    expect(
+      renderHook(() => useFactoryDraft("project-1", "ticket-1", "description")).result.current[0],
+    ).toBe("");
+    act(() => editor.current[1]("  "));
+    expect(value().current[0]).toBe("  ");
+    expect(stored()).toHaveLength(1);
+    // Written through the plain hook, blank text is shown but no longer kept.
+    const plain = renderHook(() => useFactoryDraft("project-1", "ticket-1", "description"));
+    act(() => plain.result.current[1]("  "));
+    expect(plain.result.current[0]).toBe("  ");
+    expect(stored()).toEqual([]);
+    // And written as a value again, it's kept again.
+    act(() => editor.current[1]("  "));
+    expect(stored()).toHaveLength(1);
+    act(() => editor.current[1](null));
+    expect(editor.current[0]).toBeNull();
+    expect(stored()).toEqual([]);
+  });
+
+  it("keeps a value storage refuses in the form, without a stale copy coming back on reload", () => {
+    const editor = value();
+    act(() => editor.current[1]("First version"));
+    expect(stored()).toHaveLength(1);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    act(() => editor.current[1]("A long pasted log"));
+    expect(editor.current[0]).toBe("A long pasted log");
+    // The older copy is gone, so a reload can't show it as the current draft.
+    expect(stored()).toEqual([]);
+  });
+
+  it("stops keeping a blank the plain hook writes over one kept before sign-in", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const editor = value();
+    act(() => editor.current[1]("  "));
+    const plain = renderHook(() => useFactoryDraft("project-1", "ticket-1", "description"));
+    act(() => plain.result.current[1]("  "));
+    signInSettles("ann@example.com");
+    // Written last through the plain hook, the blank is shown but not kept.
+    expect(stored()).toEqual([]);
+  });
+
+  it("leaves a cleared field as it is when a blank sent before sign-in settled doesn't match it", () => {
+    const editor = value();
+    act(() => editor.current[1](""));
+    person.owner = "(signed out)";
+    person.known = false;
+    const sender = factoryDraftSender();
+    signInSettles("ann@example.com");
+    act(() => clearSentFactoryDrafts("project-1", "ticket-1", { description: "  " }, sender));
+    expect(value().current[0]).toBe("");
+    expect(stored()).toHaveLength(1);
+  });
+
+  it("clears what an edit saved back to no draft, a cleared field included", () => {
+    const title = value("title");
+    const description = value();
+    act(() => {
+      title.current[1]("Fix the login loop");
+      description.current[1]("");
+    });
+    const sender = factoryDraftSender();
+    act(() =>
+      clearSentFactoryDrafts(
+        "project-1",
+        "ticket-1",
+        { title: "Fix the login loop", description: "" },
+        sender,
+      ),
+    );
+    expect(title.current[0]).toBeNull();
+    expect(description.current[0]).toBeNull();
+    expect(stored()).toEqual([]);
+  });
+
+  it("keeps a draft cleared before sign-in settled, but never over a saved one", () => {
+    const saved = renderHook(() => useFactoryDraft("project-1", "ticket-2", "description"));
+    act(() => saved.result.current[1]("Saved text"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const cleared = value();
+    const overSaved = renderHook(() =>
+      useFactoryDraftValue("project-1", "ticket-2", "description"),
+    ).result;
+    act(() => {
+      cleared.current[1]("");
+      overSaved.current[1]("");
+    });
+    expect(cleared.current[0]).toBe("");
+    expect(stored()).toHaveLength(1);
+    signInSettles("ann@example.com");
+    expect(value().current[0]).toBe("");
+    expect(
+      renderHook(() => useFactoryDraftValue("project-1", "ticket-2", "description")).result
+        .current[0],
+    ).toBe("Saved text");
+    expect(stored()).toHaveLength(2);
+  });
+
+  it("lets a value written before sign-in settled replace the saved one, instead of joining it", () => {
+    const saved = value("title");
+    act(() => saved.current[1]("Fix login loop"));
+    person.owner = "(signed out)";
+    person.known = false;
+    const editor = value("title");
+    act(() => editor.current[1]("Fix login"));
+    signInSettles("ann@example.com");
+    expect(value("title").current[0]).toBe("Fix login");
+    expect(stored()).toHaveLength(1);
+  });
+
+  it("drops the saved link or edit an early one replaced, once it's sent before sign-in settles", () => {
+    const forms = () => ({
+      link: renderHook(() => useFactoryDraft("project-1", "ticket-1", "pullRequestUrl")),
+      title: renderHook(() => useFactoryDraftValue("project-1", "ticket-1", "title")),
+      description: renderHook(() => useFactoryDraftValue("project-1", "ticket-1", "description")),
+      comment: renderHook(() => useFactoryDraft("project-1", "ticket-1", "comment")),
+    });
+    const close = (open: ReturnType<typeof forms>) => {
+      for (const form of Object.values(open)) form.unmount();
+    };
+    const saved = forms();
+    act(() => {
+      saved.link.result.current[1]("https://github.example.com/org/repo/pull/1");
+      saved.title.result.current[1]("Fix login loop");
+      saved.description.result.current[1]("Who changed what");
+      saved.comment.result.current[1]("Ann's draft");
+    });
+    close(saved);
+    person.owner = "(signed out)";
+    person.known = false;
+    const pullRequestUrl = "https://github.example.com/org/repo/pull/2";
+    const early = forms();
+    act(() => {
+      early.link.result.current[1](pullRequestUrl);
+      early.title.result.current[1]("Fix login");
+      // Cleared on purpose in the editor, so the saved description goes once that's sent.
+      early.description.result.current[1]("");
+      early.comment.result.current[1]("LGTM");
+    });
+    close(early);
+    // Each lands before sign-in settles, with every form closed.
+    const sender = factoryDraftSender();
+    act(() => {
+      clearSentFactoryDrafts("project-1", "ticket-1", { pullRequestUrl }, sender);
+      clearSentFactoryDrafts("project-1", "ticket-1", { title: "Fix login" }, sender);
+      clearSentFactoryDrafts("project-1", "ticket-1", { description: "" }, sender);
+      clearSentFactoryDrafts("project-1", "ticket-1", { comment: "LGTM" }, sender);
+    });
+    // Text typed since, then erased or discarded, doesn't bring them back.
+    const again = forms();
+    act(() => {
+      again.link.result.current[1]("https://github.example.com/org/repo/pull/3");
+      again.title.result.current[1]("Fix login again");
+    });
+    act(() => {
+      again.link.result.current[1]("");
+      again.title.result.current[1](null);
+    });
+    close(again);
+    signInSettles("ann@example.com");
+    // The link and edits they replaced go; a sent comment never replaced the saved one.
+    expect(storedText()).toEqual(["Ann's draft"]);
+    expect(person.listeners.size).toBe(0);
+  });
+
+  it("keeps a draft written after an early link was sent, even the saved one again", () => {
+    const link = (ticketId: string) =>
+      renderHook(() => useFactoryDraft("project-1", ticketId, "pullRequestUrl"));
+    const pull = (number: number) => `https://github.example.com/org/repo/pull/${number}`;
+    const anns = { open: link("ticket-1"), closed: link("ticket-2") };
+    act(() => {
+      anns.open.result.current[1](pull(1));
+      anns.closed.result.current[1](pull(1));
+    });
+    anns.closed.unmount();
+    // identity.ts never unsettles a known person today; this guards that a newer draft stays if so.
+    person.known = false;
+    const sender = factoryDraftSender();
+    for (const ticketId of ["ticket-1", "ticket-2"]) {
+      const early = link(ticketId);
+      act(() => early.result.current[1](pull(2)));
+      act(() => clearSentFactoryDrafts("project-1", ticketId, { pullRequestUrl: pull(2) }, sender));
+    }
+    // Before sign-in settles, an open form writes a newer link; a closed one, the saved link again.
+    act(() => {
+      anns.open.result.current[1](pull(3));
+      anns.closed.result.current[1](pull(1));
+    });
+    signInSettles("ann@example.com");
+    expect(storedText().sort()).toEqual([pull(1), pull(3)]);
+  });
+
+  it("drops a cleared draft with the rest when the viewer is refused the ticket", () => {
+    const { result, unmount } = renderHook(() =>
+      useFactoryDraftValue("project-1", "ticket-1", "description"),
+    );
+    act(() => result.current[1](""));
+    unmount();
+    act(() =>
+      dropDraftsOnRefusal(new ApiError("No", 403, null), signedIn(person.owner), "project-1"),
+    );
+    expect(stored()).toEqual([]);
+    // A setter kept from before the drop can't bring it back.
+    act(() => result.current[1]("Written late"));
+    expect(value().current[0]).toBeNull();
+    expect(stored()).toEqual([]);
+  });
+
+  it("stores a field cleared before sign-in once it settles, with every form closed, then stops listening", () => {
+    person.owner = "(signed out)";
+    person.known = false;
+    const { result, unmount } = renderHook(() =>
+      useFactoryDraftValue("project-1", "ticket-1", "description"),
+    );
+    act(() => result.current[1](""));
+    unmount();
+    expect(person.listeners.size).toBe(1);
+    signInSettles("ann@example.com");
+    expect(storedText()).toEqual([""]);
+    expect(person.listeners.size).toBe(0);
   });
 });
