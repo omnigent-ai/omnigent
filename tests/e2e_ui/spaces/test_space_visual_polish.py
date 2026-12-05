@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import UTC, datetime
 
 import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.spaces.space_setup import space_with_session
 from tests.e2e_ui.spaces.test_space_data_story_column import _create_data_story, _story_frame
+from tests.e2e_ui.spaces.test_space_hill_climber_add_and_plan import _now, _seed_climb
 from tests.e2e_ui.spaces.test_space_hill_climber_evaluation import (
     _create_hill_climber,
     _rpc,
@@ -26,13 +26,17 @@ _UI_MS = 20_000
 _PHONE = {"width": 390, "height": 844}
 # An iPhone's home indicator inset, which the browser reports through the safe-area override.
 _HOME_INDICATOR_INSET_PX = 34
+_PLANNED_PLAN = {
+    "revision": 1,
+    "summary": "Cache the job summaries and batch the run lookups.",
+    "markdown": "Measure five runs.\n\n### Approach\n\nChange one thing at a time.",
+    "loop": ["Measure the baseline", "Change one thing", "Measure again"],
+    "budget": "Five iterations, then stop.",
+    "risks": ["Cache results can go stale"],
+}
 _LONG_SOURCE = "warehouse.weekly_active_accounts_by_region_and_plan_tier_snapshot"
 # Between two cards: a text line (20.8 px) with the composer's 6 px gap above and below it.
 _MAX_QUOTE_GAP_PX = 34.0
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _box(locator) -> dict:
@@ -90,7 +94,7 @@ def test_data_story_source_chips_stay_inside_their_card(page: Page, spaces_serve
 def test_hill_climber_header_stays_on_one_line_on_a_phone(page: Page, spaces_server: str) -> None:
     base = spaces_server
     space_id = _create_hill_climber(page, base)
-    _seed_planned_climb(base, space_id)
+    _seed_climb(base, space_id, "planned", _PLANNED_PLAN)
     page.set_viewport_size(_PHONE)
     page.goto(f"{base}/space/{space_id}")
     frame = _space_frame(page)
@@ -106,7 +110,7 @@ def test_hill_climber_header_stays_on_one_line_on_a_phone(page: Page, spaces_ser
 def test_hill_climber_plan_headings_share_one_style(page: Page, spaces_server: str) -> None:
     base = spaces_server
     space_id = _create_hill_climber(page, base)
-    _seed_planned_climb(base, space_id)
+    _seed_climb(base, space_id, "planned", _PLANNED_PLAN)
     page.goto(f"{base}/space/{space_id}")
     frame = _space_frame(page)
     expect(frame.get_by_role("button", name="Go: start climbing")).to_be_visible(timeout=60_000)
@@ -182,46 +186,4 @@ def _open_reply_sheet(page: Page) -> float:
     expect(sheet).to_be_visible(timeout=_UI_MS)
     return float(
         sheet.evaluate("(element) => parseFloat(getComputedStyle(element).paddingBottom)")
-    )
-
-
-def _seed_planned_climb(base: str, space_id: str) -> None:
-    """A planned climb with a plan that has every section the plan card shows."""
-    _rpc(
-        base,
-        space_id,
-        "data.v1.create",
-        {
-            "collection": "climbs",
-            "id": "c1",
-            "value": {
-                "title": "p95 latency of the ListJobs API",
-                "source": "suggested",
-                "stage": "planned",
-                "metric": {
-                    "name": "p95 latency",
-                    "unit": "ms",
-                    "direction": "lower",
-                    "baseline": 640,
-                    "target": 500,
-                },
-                "feasibility": {
-                    "verdict": "feasible",
-                    "clear_metric": "yes",
-                    "environment": "local",
-                },
-                "plan": {
-                    "revision": 1,
-                    "summary": "Cache the job summaries and batch the run lookups.",
-                    "markdown": (
-                        "Measure five runs.\n\n### Approach\n\nChange one thing at a time."
-                    ),
-                    "loop": ["Measure the baseline", "Change one thing", "Measure again"],
-                    "budget": "Five iterations, then stop.",
-                    "risks": ["Cache results can go stale"],
-                },
-                "updated_at": _now(),
-            },
-            "operation_id": uuid.uuid4().hex,
-        },
     )

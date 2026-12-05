@@ -35,7 +35,10 @@ const IDEAS = {
       question: "How did weekly signups change after the launch?",
       why: "Two sessions queried signups by week.",
       effort: "quick",
-      sources: [{ name: "signups", kind: "table" }],
+      sources: [
+        { name: "signups", kind: "table" },
+        { name: "signup events", kind: "table", detail: "one row per signup" },
+      ],
       sessions: [{ id: "s1", title: "Launch metrics", quote: "signups are **up**" }],
     },
     { id: "latency", title: "Slow dashboards", question: "Which dashboards are slowest?" },
@@ -241,6 +244,13 @@ describe("data story template", () => {
     // Quotes come from session messages, so their Markdown marks are dropped.
     expect(cards[0].textContent).toContain("Launch metrics: “signups are up”");
     expect(cards[0].textContent).toContain("Quick");
+    // A chip shows its source's name, and its tooltip the full name, with the detail when there is one.
+    const chips = [...cards[0].querySelectorAll(".chip")];
+    expect(chips.map((chip) => chip.getAttribute("title"))).toEqual([
+      null,
+      "signups",
+      "signup events: one row per signup",
+    ]);
 
     (cards[0].querySelector("button.build") as HTMLButtonElement).click();
     const field = byId("custom-text") as HTMLInputElement;
