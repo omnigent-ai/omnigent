@@ -30,15 +30,13 @@ _DELIVERY_TIMEOUT_S = 200.0
 
 
 def _wait_terminal_connected(page: Page, timeout_ms: int) -> None:
-    """Wait until the session's terminal pane reports ``connected``.
-
-    The ``terminal-view`` element stays mounted (hidden) after switching to
-    chat, so this asserts its ``data-state`` rather than its visibility.
+    """Open the Terminal view and wait until the session's pane reports ``connected``.
 
     :param page: The Playwright page on the session surface.
     :param timeout_ms: Milliseconds to wait for the connected state.
     """
     expect(page.get_by_test_id("view-mode-toggle")).to_be_visible(timeout=timeout_ms)
+    page.get_by_test_id("view-mode-terminal").click()
     expect(page.locator(_TERMINAL_VIEW).last).to_have_attribute(
         "data-state", "connected", timeout=timeout_ms
     )

@@ -178,7 +178,7 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `--browser-ui-skip-build --reruns 0 --video=on`.
   Grid cells: `tests/browser_ui/chat/test_session_grid.py` covers two real xterm
   surfaces against mocked terminal WebSockets, independent input, per-cell
-  switches and keeping connections across view changes. Run without a server
+  switches, and a fresh attach each time a cell returns from Chat view. Run without a server
   using `--browser-ui-skip-build --reruns 0 --video=on`.
   `tests/e2e_ui/shells/test_new_shell.py::test_starting_terminal_view_shows_loading_without_resume`,
   `tests/e2e_ui/shells/test_new_shell.py::test_stopped_terminal_view_keeps_resume`.
