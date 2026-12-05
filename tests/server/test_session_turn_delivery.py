@@ -49,7 +49,7 @@ def _input_wait(
     try:
         yield
     except (AssertionError, TimeoutError) as error:
-        details = [f"wait_timed_out_monotonic={time.monotonic():.6f}"]
+        details = [f"failure_monotonic={time.monotonic():.6f}"]
         try:
             trace = error.__traceback__
             while trace is not None:
@@ -63,7 +63,7 @@ def _input_wait(
                 for name in ("_drains", "_deliveries", "_receipt_watches", "_runner_workers")
             }
             details.extend([f"{state=}", f"{sent=}"])
-            # Show what each remaining drain is awaiting when delivery times out.
+            # Show what each remaining drain is awaiting when a delivery assertion fails.
             for task, _wake in inputs._drains.values():
                 awaiting: list[Any] = [task]
                 seen: set[int] = set()
@@ -105,7 +105,8 @@ def _input_wait(
                 (item.status, item.id)
                 for item in inputs.conversations.list_pending_inputs(session_id)
             ]
-            details.append(f"{pending=}")
+            failed_stable_ids = [item_id for status, item_id in pending if status == "failed"]
+            details.extend([f"{pending=}", f"{failed_stable_ids=}"])
             names = {thread.ident: thread.name for thread in threading.enumerate()}
             for ident, frame in sys._current_frames().items():
                 details.append(f"Thread {ident} ({names.get(ident, 'unknown')}):")
@@ -375,21 +376,22 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         with _input_wait(inputs, session.id, sent):
             await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
         await _settled(inputs, session.id, sent)
+        with _input_wait(inputs, session.id, sent):
+            assert sent == [
+                "One",
+                "Two",
+                "After Stop",
+                "Submitted",
+                "After receipt",
+                "Before disconnect",
+                "After reconnect",
+            ]
+            pending = conversations.list_pending_inputs(session.id)
+            assert [(item.id, item.status) for item in pending] == (
+                [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
+            )
     finally:
         await inputs.shutdown()
-    assert sent == [
-        "One",
-        "Two",
-        "After Stop",
-        "Submitted",
-        "After receipt",
-        "Before disconnect",
-        "After reconnect",
-    ]
-    pending = conversations.list_pending_inputs(session.id)
-    assert [(item.id, item.status) for item in pending] == (
-        [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
-    )
 
 
 @pytest.mark.asyncio
