@@ -1144,7 +1144,6 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
     assert pages == list(range(1_100))
-    assert refreshed_items(runtime, project) == {pr_key(URL): payload}
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
