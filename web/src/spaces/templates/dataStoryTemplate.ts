@@ -226,12 +226,16 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .headline-card .delta[data-tone='good'] { color: var(--up); }
 .headline-card .delta[data-tone='bad'] { color: var(--down); }
 .headline-card .context { color: var(--muted); font-size: 13px; }
-.summary-text { font-size: 16px; line-height: 1.6; max-width: 720px; margin: 0; }
-.section { display: grid; gap: 10px; }
+.summary-text { font-size: 16px; line-height: 1.6; max-width: var(--story-column); margin: 0; }
+.section { display: grid; gap: 10px; max-width: var(--story-column); }
+/* One reading column: the text, charts, cards and sources share it. A narrower page fills its width. */
+main { --story-column: 720px; }
+.headline-card, .about, .building { max-width: var(--story-column); }
+.column { height: 0; max-width: var(--story-column); }
 .section h2 { font-size: 18px; margin: 0; }
-.section .body { margin: 0; max-width: 720px; line-height: 1.6; }
-.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: 720px; }
-.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; }
+.section .body { margin: 0; max-width: var(--story-column); line-height: 1.6; }
+.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: var(--story-column); }
+.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; max-width: var(--story-column); }
 .chart-box h3 { font-size: 13px; margin: 0 0 6px; color: var(--muted); font-weight: 600; }
 .chart.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .chart .grid { stroke: var(--faint); stroke-width: 1; }
@@ -574,12 +578,21 @@ ${SPACE_KIT_HELPERS}
     return node;
   }
 
+  // The width a chart's drawing is laid out at: the story column less the chart box's own padding and
+  // border, so the SVG is drawn at its CSS size and its labels keep their size.
+  var CHART_BOX_CHROME = 30;
+  function chartWidth(options) {
+    if (options && options.width) return Math.max(280, Math.min(900, options.width));
+    var column = $('column').clientWidth || $('view').clientWidth || 640;
+    return Math.max(280, column - CHART_BOX_CHROME);
+  }
+
   // A chart for one series record: line, area, bar or column, with annotations, a legend that
   // hides and shows series, and each point's value on hover or focus.
   function chart(chartId, options) {
     var data = seriesById()[chartId];
     if (!data) return el('p', { class: 'muted', text: 'No data for this chart yet.' });
-    var width = Math.max(280, Math.min(900, (options && options.width) || $('view').clientWidth || 640));
+    var width = chartWidth(options);
     var height = (options && options.height) || Math.round(Math.max(180, Math.min(300, width * 0.42)));
     var pad = { l: 46, r: 16, t: 16, b: 28 };
     var visible = data.series.filter(function (entry) { return !hiddenSeries[chartId + '/' + entry.name]; });
@@ -1147,6 +1160,7 @@ const KIT_BODY = `
   </section>
 
   <div id="content" hidden>
+    <div id="column" class="column" aria-hidden="true"></div>
     <div id="view" class="view"></div>
     <section id="about" class="about" hidden></section>
   </div>
@@ -1221,6 +1235,10 @@ scale(d0, d1, r0, r1) is a linear scale; color(index) is a series color; tip(nod
 hover and focus tooltip; openSession(id); ref(path) for data-omnigent-ref; ago(iso);
 wrap(text, maxChars, maxLines) splits text for SVG; plain(text) drops Markdown marks; calm is
 true when the viewer prefers reduced motion; canAct, canWrite.
+
+The story has one reading column, 720px wide at most (the full width in a narrow page): its text,
+charts and cards use it. Size any wide element of your own, such as a table, to var(--story-column)
+so it lines up with them.
 
 Colors: var(name) with name one of text, muted, line, faint, surface, bg, accent, accent-soft,
 s1 to s6 (series), up, down, and done, waiting, blocked with their -soft forms; the kit switches
