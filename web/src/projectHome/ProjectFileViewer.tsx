@@ -35,6 +35,7 @@ import {
 import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
@@ -117,6 +118,7 @@ export function ProjectFileViewer({
             level={level}
             selectionActionContainer={selectionActionContainer}
             onDeleted={onDeleted}
+            onReadDenied={file.refetch}
           />
         )}
       </DialogContent>
@@ -130,12 +132,14 @@ function FileBody({
   level,
   selectionActionContainer,
   onDeleted,
+  onReadDenied,
 }: {
   projectId: string;
   file: ProjectFile;
   level: number;
   selectionActionContainer: HTMLElement | null;
   onDeleted: (fileId: string) => void;
+  onReadDenied: () => Promise<unknown>;
 }) {
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
@@ -162,11 +166,9 @@ function FileBody({
   const isText =
     (mime.startsWith("text/") && mime !== "text/html") ||
     ["application/json", "application/xml"].includes(mime);
-  const previewLimit = isPdf
-    ? PDF_PREVIEW_MAX_BYTES
-    : isImage
-      ? IMAGE_PREVIEW_MAX_BYTES
-      : TEXT_PREVIEW_MAX_BYTES;
+  let previewLimit = TEXT_PREVIEW_MAX_BYTES;
+  if (isPdf) previewLimit = PDF_PREVIEW_MAX_BYTES;
+  else if (isImage) previewLimit = IMAGE_PREVIEW_MAX_BYTES;
   const supportedPreview = isImage || isPdf || isText;
   const previewable = supportedPreview && file.bytes <= previewLimit;
   const content = useQuery({
@@ -214,6 +216,9 @@ function FileBody({
     getNextPageParam: (page) => page.next_cursor,
     retry: false,
   });
+  useEffect(() => {
+    if (fileReadDenied(content.error) || fileReadDenied(comments.error)) void onReadDenied();
+  }, [comments.error, content.error, onReadDenied]);
   useEffect(() => {
     const loadedIds = new Set(
       comments.data?.pages.flatMap((page) => page.data.map((comment) => comment.id)),
@@ -298,6 +303,9 @@ function FileBody({
   });
   const download = useMutation({
     mutationFn: () => downloadApiFile(file.url, file.filename),
+    onError: (error) => {
+      if (fileReadDenied(error)) void onReadDenied();
+    },
   });
   const entries = [
     ...new Map(
@@ -306,7 +314,9 @@ function FileBody({
       ),
     ).values(),
   ].sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
-  const lostAccess = [content.error, comments.error].some(fileReadDenied);
+  const lostAccess = [content.error, comments.error].some(
+    (error) => error instanceof ApiError && [401, 403].includes(error.status),
+  );
   // A redacted PDF anchor may retain offsets but no longer contain valid geometry.
   const pdfComments = entries.filter((comment) => decodePdfAnchor(comment.anchor_content) !== null);
   const pdfSelection = useMemo(
