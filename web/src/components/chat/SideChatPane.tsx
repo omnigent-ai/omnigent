@@ -1,3 +1,5 @@
+import { isTempConvId } from "@/lib/tempConversationId";
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
@@ -309,6 +311,17 @@ const EMPTY_STATE_BODY = "Ask a question here without affecting the main convers
  * @param childId The child conversation id, or a `pending:` placeholder.
  * @param onStart Create the fork from a pending tab's first message.
  */
+/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
+function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
+  return (
+    <ConversationScopeContext.Provider value={childId}>
+      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
+        {children}
+      </ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  );
+}
+
 export function SideChatPane({
   childId,
   selectionParentId,
@@ -604,7 +617,7 @@ export function SideChatPane({
   };
 
   return (
-    <ConversationScopeContext.Provider value={childId}>
+    <SideChatScopes childId={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
       {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
       <div
@@ -754,7 +767,7 @@ export function SideChatPane({
           </div>
         )}
       </div>
-    </ConversationScopeContext.Provider>
+    </SideChatScopes>
   );
 }
 

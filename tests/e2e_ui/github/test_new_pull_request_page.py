@@ -395,6 +395,31 @@ def test_a_chat_pull_request_link_opens_its_menu(
     )
 
 
+def test_a_chat_pull_request_link_shows_its_hover_card(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Hovering the agent's PR link shows the PR's title and state, read through the host.
+
+    The link takes the PR's state, and the card's action shows the PR in a sidebar tab.
+    """
+    session = pull_request_session
+    link = _open_chat_pull_request_link(page, session)
+    link.hover()
+    card = page.get_by_test_id("pull-request-reference-card")
+    expect(card).to_be_visible(timeout=30_000)
+    expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(
+        _TITLE, timeout=30_000
+    )
+    expect(card.get_by_test_id("pull-request-reference-card-state")).to_have_text("Open")
+    expect(link).to_have_attribute("data-pull-request-state", "open")
+    card.get_by_test_id("pull-request-reference-open-in-sidebar").click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:

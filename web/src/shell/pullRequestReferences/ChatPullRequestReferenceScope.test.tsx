@@ -1,0 +1,205 @@
+// A PR link in a session's chat, with Pull Requests v2, shows the PR's status and a hover card
+// read through the session's host, around the chat's own PR menu. Rendered through the real chat
+// markdown and reference scope; the host's lookup and method check are stubbed.
+
+import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
+
+const host = vi.hoisted(() => ({
+  pullRequestsV2: true,
+  serves: true,
+  lookups: [] as { session: string; url: string; answer: (data: unknown) => void }[],
+}));
+
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => host.pullRequestsV2 }));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  usePullRequestMethodServed: (_session: string, method: string) =>
+    host.serves && method === "lookupPullRequest",
+}));
+vi.mock("@/lib/githubAutomaticReads", () => ({
+  useAutomaticReadsAllowed: () => true,
+  automaticReadsAllowed: () => true,
+}));
+vi.mock("@/lib/pullRequestReferences/nearViewport", () => ({
+  useHasBeenNearViewport: () => true,
+}));
+vi.mock("@/lib/hostPullRequestReads", () => ({
+  readPullRequestLookupOnHost: (session: string, url: string) =>
+    new Promise((resolve) => {
+      host.lookups.push({ session, url, answer: resolve });
+    }),
+}));
+vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionPullRequestsModule>()),
+  useSessionPullRequests: () => ({ data: { prs: [], synced: true } }),
+}));
+
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { FileViewerContext } from "@/shell/FileViewerContext";
+
+import { cardCommand } from "../pullRequestLinks/chatPullRequestLinkBehavior";
+import { ChatPullRequestReferenceScope } from "./ChatPullRequestReferenceScope";
+
+const PR_URL = "https://github.com/acme/app/pull/12";
+const MESSAGE = `I opened [the fix](${PR_URL}).`;
+const FOUND = {
+  url: PR_URL,
+  number: 12,
+  title: "Teach the parser to strip input",
+  state: "OPEN",
+  is_draft: false,
+  repository: "acme/app",
+  updated_at: null,
+};
+
+const viewer = {
+  openFile: vi.fn(),
+  openGithubTab: vi.fn(),
+  isChangedPath: () => false,
+  conversationId: "conv_1",
+  workspaceRoot: null,
+  workspaceHome: null,
+};
+
+let queryClient: QueryClient;
+
+/** A session's chat, in its reference scope unless `scoped` is false; a side chat's in its own. */
+function renderChat({ scoped = true, sideChat }: { scoped?: boolean; sideChat?: string } = {}) {
+  const message = <FilePathAwareMessageResponse>{MESSAGE}</FilePathAwareMessageResponse>;
+  const chat = sideChat ? (
+    <ConversationScopeContext.Provider value={sideChat}>
+      <ChatPullRequestReferenceScope sessionId={sideChat}>{message}</ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  ) : scoped ? (
+    <ChatPullRequestReferenceScope sessionId="conv_1">{message}</ChatPullRequestReferenceScope>
+  ) : (
+    message
+  );
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <FileViewerContext.Provider value={viewer}>{chat}</FileViewerContext.Provider>
+    </QueryClientProvider>,
+  );
+}
+
+async function answer(data: unknown) {
+  await waitFor(() => expect(host.lookups).toHaveLength(1));
+  await act(async () => host.lookups[0]!.answer(data));
+}
+
+beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  Object.assign(host, { pullRequestsV2: true, serves: true, lookups: [] });
+});
+
+afterEach(async () => {
+  cleanup();
+  await act(async () => {
+    for (const lookup of host.lookups) lookup.answer(null);
+  });
+  queryClient.clear();
+});
+
+describe("a chat PR link's hover card", () => {
+  it("shows the PR's status and card, read once through the session's host", async () => {
+    const user = userEvent.setup();
+    renderChat();
+    await answer(FOUND);
+    expect(host.lookups.map(({ session, url }) => [session, url])).toEqual([["conv_1", PR_URL]]);
+
+    const link = await screen.findByRole("link", {
+      name: "the fix, Open: Teach the parser to strip input",
+    });
+    expect(link).toHaveAttribute("data-pull-request-state", "open");
+    expect(link).toHaveAttribute("href", PR_URL);
+    expect(link).toHaveTextContent(/^the fix$/);
+
+    await user.tab();
+    const card = await screen.findByTestId("pull-request-reference-card");
+    expect(within(card).getByText("Teach the parser to strip input")).toBeInTheDocument();
+    expect(within(card).getByLabelText("Pull request status: Open")).toBeInTheDocument();
+    // Without pull request tabs in this chat's sidebar, the card opens the PR on GitHub.
+    expect(within(card).getByTestId("pull-request-reference-open-on-provider")).toHaveTextContent(
+      "Open on GitHub",
+    );
+  });
+
+  it("keeps the chat's PR menu on the link, before and after its status arrives", async () => {
+    renderChat();
+    expect(fireEvent.contextMenu(screen.getByRole("link", { name: /the fix/ }))).toBe(false);
+    expect(await screen.findByTestId("chat-pull-request-link-menu")).toBeVisible();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await answer(FOUND);
+    const link = await screen.findByRole("link", { name: /the fix, Open/ });
+    expect(fireEvent.contextMenu(link)).toBe(false);
+    expect(await screen.findByTestId("chat-pull-request-link-menu")).toBeVisible();
+  });
+
+  it("reads a side chat's PR links through the side chat's own session", async () => {
+    renderChat({ sideChat: "conv_side" });
+    await answer(FOUND);
+    expect(host.lookups.map(({ session }) => session)).toEqual(["conv_side"]);
+  });
+
+  it("keeps the chat it wraps mounted when the view moves to another session", async () => {
+    const mounts = vi.fn();
+    function Transcript() {
+      useEffect(() => mounts(), []);
+      return <FilePathAwareMessageResponse>{MESSAGE}</FilePathAwareMessageResponse>;
+    }
+    const tree = (sessionId: string) => (
+      <QueryClientProvider client={queryClient}>
+        <FileViewerContext.Provider value={viewer}>
+          <ChatPullRequestReferenceScope sessionId={sessionId}>
+            <Transcript />
+          </ChatPullRequestReferenceScope>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    const view = render(tree("conv_1"));
+    await waitFor(() => expect(host.lookups).toHaveLength(1));
+    view.rerender(tree("conv_2"));
+    // The new session's view reads its links through its own host, in the same mounted chat.
+    await waitFor(() => expect(host.lookups.map(({ session }) => session)).toContain("conv_2"));
+    expect(mounts).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["without Pull Requests v2", { pullRequestsV2: false }, {}],
+    ["outside a chat's reference scope", {}, { scoped: false }],
+    ["where the session's host can't look PRs up", { serves: false }, {}],
+  ])("keeps a plain link and looks nothing up %s", async (_case, hostState, options) => {
+    Object.assign(host, hostState);
+    renderChat(options);
+    const link = screen.getByRole("link", { name: /the fix/ });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(host.lookups).toEqual([]);
+    expect(link).not.toHaveAttribute("data-pull-request-state");
+    expect(link).toHaveAttribute("data-streamdown", "link");
+  });
+});
+
+describe("cardCommand", () => {
+  const pullRequest = {
+    provider: "github" as const,
+    host: "github.com",
+    repository: "acme/app",
+    number: 12,
+    url: PR_URL,
+  };
+
+  it("opens the PR in the sidebar where the chat shows PR tabs, else on its host", () => {
+    expect(cardCommand(pullRequest, true)?.id).toBe("open-in-workspace");
+    expect(cardCommand(pullRequest, false)?.id).toBe("open-on-provider");
+  });
+});
