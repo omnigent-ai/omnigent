@@ -446,6 +446,35 @@ def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     assert _branch_exists(git_repo, "feature/keep")
 
 
+def test_remove_worktree_without_force_removes_clean_worktree(git_repo: Path) -> None:
+    """A worktree nothing has written to since its create is removed without ``--force``."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/clean")
+    remove_worktree(
+        worktree_path=created.worktree_path,
+        branch="feature/clean",
+        delete_branch=True,
+        force=False,
+    )
+    assert not Path(created.worktree_path).exists()
+    assert not _branch_exists(git_repo, "feature/clean")
+
+
+def test_remove_worktree_without_force_keeps_untracked_files(git_repo: Path) -> None:
+    """Without ``--force``, git keeps a worktree holding files someone wrote."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/busy")
+    notes = Path(created.worktree_path) / "notes.txt"
+    notes.write_text("work in progress\n")
+    with pytest.raises(WorktreeError):
+        remove_worktree(
+            worktree_path=created.worktree_path,
+            branch="feature/busy",
+            delete_branch=True,
+            force=False,
+        )
+    assert notes.read_text() == "work in progress\n"
+    assert _branch_exists(git_repo, "feature/busy")
+
+
 @pytest.mark.parametrize("branch", ["--all", "feature name", "feature..guard"])
 def test_remove_worktree_rejects_invalid_branch_before_removing(
     git_repo: Path, branch: str

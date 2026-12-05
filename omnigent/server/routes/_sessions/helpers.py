@@ -11133,7 +11133,8 @@ async def _remove_session_worktree_best_effort(
     exclude_conversation_id: str | None = None,
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
-) -> None:
+    force: bool = True,
+) -> bool:
     """
     Best-effort removal of a session's git worktree.
 
@@ -11168,6 +11169,10 @@ async def _remove_session_worktree_best_effort(
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
         host cannot be reached to run git. Create-rollback leaves this
         ``False`` so a failed create still surfaces its original error.
+    :param force: When ``False``, the host keeps a worktree with modified or
+        untracked files.
+    :returns: ``True`` once the host confirms the removal; ``False`` when the
+        worktree was kept or the removal failed.
     """
     from omnigent.server.routes._host_worktree import (
         WorktreeHostUnavailableError,
@@ -11184,7 +11189,7 @@ async def _remove_session_worktree_best_effort(
         if host is not None and host.sandbox_provider is not None:
             # Shared sandbox files live until last-binding teardown, including
             # admissions racing this optional worktree cleanup.
-            return
+            return False
 
     # A fork reusing the source's directory, or several sessions attached to
     # one existing worktree, all run in the same cwd. Removing it under them
@@ -11198,7 +11203,7 @@ async def _remove_session_worktree_best_effort(
             _logger.warning(
                 "Workspace %s no longer matches its recorded cleanup root", worktree_path
             )
-            return
+            return False
         shared = await asyncio.to_thread(
             conversation_store.has_other_live_session_in_workspace,
             host_id=host_id,
@@ -11213,7 +11218,7 @@ async def _remove_session_worktree_best_effort(
                 worktree_path,
                 reason,
             )
-            return
+            return False
 
     if host_registry is None:
         if fail_if_unavailable:
@@ -11221,7 +11226,7 @@ async def _remove_session_worktree_best_effort(
                 "host registry is not configured; cannot delete a worktree",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        return
+        return False
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         if fail_if_unavailable:
@@ -11235,7 +11240,7 @@ async def _remove_session_worktree_best_effort(
             worktree_path,
             host_id,
         )
-        return
+        return False
     try:
         if conversation_store is not None and exclude_conversation_id is not None:
             worktrees = await list_worktrees_on_host(
@@ -11260,7 +11265,7 @@ async def _remove_session_worktree_best_effort(
                 _logger.warning(
                     "No matching linked worktree for %s; skipping cleanup", worktree_path
                 )
-                return
+                return False
             worktree_path = max(roots, key=len)
         await remove_worktree_on_host(
             host_registry=host_registry,
@@ -11268,7 +11273,9 @@ async def _remove_session_worktree_best_effort(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=force,
         )
+        return True
     except WorktreeHostUnavailableError as exc:
         if fail_if_unavailable:
             raise OmnigentError(
@@ -11288,6 +11295,7 @@ async def _remove_session_worktree_best_effort(
             worktree_path,
             exc_info=True,
         )
+    return False
 
 
 def _resolve_subagent_spec(
@@ -13712,6 +13720,7 @@ __all__ = [
     "_registered_runner_id",
     "_reject_reserved_cost_control_label_seed",
     "_reject_server_reserved_label_seed",
+    "_relaunch_locks",
     "_relay_persist",
     "_relay_persist_error_once",
     "_remove_session_worktree_best_effort",
