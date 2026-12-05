@@ -65,7 +65,7 @@ jobs:
         shell: bash
         run: |
           # Install upterm
-          curl -sL https://github.com/owenthereal/upterm/releases/latest/download/upterm_linux_amd64.tar.gz | sudo tar xzf - -C /usr/local/bin
+          curl -sL https://github.com/owenthereal/upterm/releases/download/v0.41.1/upterm_linux_amd64.tar.gz | sudo tar xzf - -C /usr/local/bin
           
           # Generate SSH key for upterm
           mkdir -p ~/.ssh
