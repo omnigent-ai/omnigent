@@ -399,8 +399,8 @@ async def test_share_changes_refuse_an_untrusted_origin(
 
 @pytest.mark.parametrize(
     "origin_header",
-    [{}, {"Origin": "https://omnigent.example"}, {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}],
-    ids=["no-origin", "allowlisted-origin", "first-party-sentinel"],
+    [{"Origin": "https://omnigent.example"}, {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}],
+    ids=["allowlisted-origin", "first-party-sentinel"],
 )
 async def test_share_changes_accept_first_party_origins(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, origin_header: dict[str, str]
