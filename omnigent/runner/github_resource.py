@@ -67,7 +67,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
@@ -214,7 +214,8 @@ class GhInvocation:
     """
 
     argv: list[str]
-    env: dict[str, str] | None
+    # Out of the repr, since it can hold GH_TOKEN.
+    env: dict[str, str] | None = field(repr=False)
     host: str | None = None
 
 
