@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import itertools
 import json
 import math
 import re
@@ -20,7 +19,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-import cachetools
 import httpx
 from fastapi import (
     HTTPException,
@@ -2671,16 +2669,15 @@ async def _persist_external_session_usage(
         session_id,
         label_updates,
     )
-    context_report: int | None = None
-    if raw_tokens is not None or raw_window is not None:
-        context_report = next(_context_report_ids)
-        _latest_context_reports[session_id] = context_report
     if not has_cumulative:
         # A context-only report persists no usage, so no subtree total moved:
         # publish its context fields and let every badge keep its cost.
         _publish_session_context(session_id, raw_tokens, raw_window)
         return raw_tokens
     root_conversation_id = conv.root_conversation_id if conv is not None else None
+    # Context fields a newer report from this session publishes during the tree
+    # read below; those stay as the newer report set them.
+    superseded: set[str] = set()
 
     async def publish_now() -> None:
         # The displayed cost is this session's SUBTREE total (itself + its
@@ -2708,13 +2705,10 @@ async def _persist_external_session_usage(
             "type": "session.usage",
             "conversation_id": session_id,
         }
-        # A newer report from this session may have published its context
-        # while this one read the tree; don't overwrite it with older fields.
-        if _latest_context_reports.get(session_id) == context_report:
-            if raw_tokens is not None:
-                event_payload["context_tokens"] = raw_tokens
-            if raw_window is not None:
-                event_payload["context_window"] = raw_window
+        if raw_tokens is not None and "context_tokens" not in superseded:
+            event_payload["context_tokens"] = raw_tokens
+        if raw_window is not None and "context_window" not in superseded:
+            event_payload["context_window"] = raw_window
         if subtree_cost is not None:
             event_payload["total_cost_usd"] = subtree_cost
         if cost_display_hidden():
@@ -2730,6 +2724,10 @@ async def _persist_external_session_usage(
         # top-level session (no ancestors). Threaded: it sums the tree per ancestor.
         await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
 
+    async def publish_now_watched() -> None:
+        with _watching_superseded_context(session_id, superseded):
+            await publish_now()
+
     async def publish_batch(session_ids: list[str]) -> None:
         await asyncio.to_thread(
             _publish_subtree_costs_for_sessions,
@@ -2744,7 +2742,7 @@ async def _persist_external_session_usage(
     ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
         f"{current_workspace_id()}:{root_conversation_id or session_id}",
         session_id,
-        publish_now,
+        publish_now_watched,
         publish_batch,
         getattr(conversation_store, "create_background_task", None),
     )
@@ -2778,6 +2776,31 @@ def _publish_session_context(
         payload["cost_hidden"] = True
     event = SessionUsageEvent(**payload)
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
+    published = {name for name in ("context_tokens", "context_window") if name in payload}
+    for watching in _superseded_context.get(session_id, ()):
+        watching.update(published)
+
+
+@contextlib.contextmanager
+def _watching_superseded_context(session_id: str, superseded: set[str]) -> Iterator[None]:
+    """
+    Collect into *superseded* the context fields published for *session_id* meanwhile.
+
+    An inline roll-up holds this across its tree read, so a newer report's
+    context, published at once, isn't overwritten by the roll-up's older fields.
+
+    :param session_id: The session whose roll-up is running.
+    :param superseded: Receives ``"context_tokens"`` / ``"context_window"``.
+    :returns: A context manager; the watch ends when it exits.
+    """
+    watches = _superseded_context.setdefault(session_id, [])
+    watches.append(superseded)
+    try:
+        yield
+    finally:
+        watches.remove(superseded)
+        if not watches:
+            _superseded_context.pop(session_id, None)
 
 
 # One usage roll-up per spawn tree at a time, and at most one per second; a
@@ -2786,12 +2809,9 @@ _SUBTREE_USAGE_ROLLUPS = TrailingBatchThrottle(
     min_interval_s=1.0, duration_multiple=10.0, max_interval_s=30.0
 )
 
-# Each session's newest report carrying context fields, so an inline roll-up
-# that finishes after a newer report published context leaves that context be.
-_context_report_ids = itertools.count(1)
-_latest_context_reports: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=4096)
-)
+# Per session, the context fields each running inline roll-up must not
+# overwrite. Entries live only while a roll-up runs.
+_superseded_context: WorkspaceScopedCache[str, list[set[str]]] = WorkspaceScopedCache()
 
 
 def _publish_subtree_costs_for_sessions(
