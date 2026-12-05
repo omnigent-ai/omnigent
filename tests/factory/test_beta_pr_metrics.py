@@ -1452,31 +1452,27 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
 
 
 @pytest.mark.parametrize(
-    "change",
+    "arguments",
     [
-        {"sha": "a" * 39},
-        {"sha": "A" * 40},
-        {"sha": "g" * 40},
-        {"added": -1},
-        {"files": True},
-        {"removed": "1"},
-        {"raw_added": 1},
-        {"raw_removed": 0},
-        {"files": 2**63},
-        {"unknown": 1},
+        {"stats": [{**COUNTS, "sha": "a" * 39}]},
+        {"stats": [{**COUNTS, "sha": "A" * 40}]},
+        {"stats": [{**COUNTS, "sha": "g" * 40}]},
+        {"stats": [{**COUNTS, "added": -1}]},
+        {"stats": [{**COUNTS, "files": True}]},
+        {"stats": [{**COUNTS, "removed": "1"}]},
+        {"stats": [{**COUNTS, "raw_added": 1}]},
+        {"stats": [{**COUNTS, "raw_removed": 0}]},
+        {"stats": [{**COUNTS, "files": 2**63}]},
+        {"stats": [{**COUNTS, "unknown": 1}]},
+        pytest.param({"stats": []}, id="empty-batch"),
+        pytest.param({"stats": [COUNTS] * 51}, id="oversized-batch"),
     ],
 )
 def test_line_stats_reject_invalid_shas_counts_and_fields(
-    change: dict[str, Any],
+    arguments: dict[str, Any],
 ) -> None:
     with pytest.raises(ValidationError):
-        RecordLineStats.model_validate({"stats": [{**COUNTS, **change}]})
-
-
-@pytest.mark.parametrize("stats", [[], [COUNTS] * 51])
-def test_line_stats_bound_the_input_batch(stats: list[dict[str, Any]]) -> None:
-    with pytest.raises(ValidationError):
-        RecordLineStats.model_validate({"stats": stats})
+        RecordLineStats.model_validate(arguments)
 
 
 @pytest.mark.parametrize(
