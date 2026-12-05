@@ -401,10 +401,13 @@ export function ProjectInsightsSection({
   projectId,
   statusWindow,
   isOwner,
+  action,
 }: {
   projectId: string;
   statusWindow: ProjectStatusWindow;
   isOwner: boolean;
+  /** A control at the end of the title row, such as the Summary's window picker. */
+  action?: ReactNode;
 }) {
   const telemetry = useQuery({
     queryKey: projectTelemetryKey(projectId, statusWindow),
@@ -413,7 +416,7 @@ export function ProjectInsightsSection({
   });
   return (
     <section aria-label="Insights" className="space-y-3" data-testid="project-insights">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="min-w-0 flex-1 text-[length:calc(var(--text-ui)+2px)] font-bold">
           Insights
         </h2>
@@ -422,6 +425,7 @@ export function ProjectInsightsSection({
             <Link to="/insights">All your projects</Link>
           </Button>
         )}
+        {action}
       </div>
       <TicketLoadError
         error={telemetry.error}

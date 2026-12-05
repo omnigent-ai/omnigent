@@ -68,9 +68,14 @@ export function projectHomeView(
     : "board";
 }
 
-/** The project's "How this project works" page. */
-export function projectRulesPath(projectName: string): string {
-  return `${projectHomePath(projectName)}?${PROJECT_TAB_PARAM}=${PROJECT_RULES_TAB}`;
+/** The Rules and Summary views' query parameter naming the section shown; absent is the first. */
+export const PROJECT_SECTION_PARAM = "section";
+
+/** The project's "How this project works" page, optionally open on one of its sections. */
+export function projectRulesPath(projectName: string, section?: string): string {
+  const search = new URLSearchParams({ [PROJECT_TAB_PARAM]: PROJECT_RULES_TAB });
+  if (section) search.set(PROJECT_SECTION_PARAM, section);
+  return `${projectHomePath(projectName)}?${search}`;
 }
 
 /** The project home's query parameter naming the session in its side panel. */

@@ -21,6 +21,7 @@ import {
 } from "@/projectHome/projectHomeNavigation";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
+import type * as ProjectTransferModule from "@/shell/ProjectTransfer";
 import { usePhoneHeaderBackAction } from "@/shell/phoneHeaderBack";
 
 const mocks = vi.hoisted(() => ({
@@ -162,6 +163,14 @@ vi.mock("@/projectHome/ProjectSummary", async (importOriginal) => ({
   ProjectSummary: () => <p>Summary body</p>,
 }));
 vi.mock("@/projectHome/ProjectRules", () => ({ ProjectRules: () => <p>Rules body</p> }));
+vi.mock("@/shell/ProjectTransfer", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectTransferModule>()),
+  ProjectTransferBanner: ({ onReview }: { onReview: () => void }) => (
+    <button type="button" onClick={onReview}>
+      Review ownership offer
+    </button>
+  ),
+}));
 vi.mock("@/projectHome/ProjectFilesView", () => ({
   ProjectFilesView: () => <p>Files body</p>,
 }));
@@ -341,6 +350,17 @@ describe("ProjectHomePage views", () => {
     expect(screen.queryByRole("separator", { name: "Resize project sidebar" })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     expect(sidebar).toHaveStyle({ width: "560px" });
+  });
+
+  it("opens an ownership offer where it lives, in the Rules page's People section", () => {
+    mocks.ticketsEnabled = true;
+    mocks.projectId = "p".repeat(32);
+    renderPage("/projects/Payments?tab=summary");
+    fireEvent.click(screen.getByRole("button", { name: "Review ownership offer" }));
+    expect(screen.getByText("Rules body")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/projects/Payments?tab=rules&section=people",
+    );
   });
 
   it("opens, switches and collapses project tools while keeping Summary selected", () => {

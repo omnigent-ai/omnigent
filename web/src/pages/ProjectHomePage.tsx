@@ -36,6 +36,7 @@ import {
   type ProjectHomeView,
   projectHomeView,
   PROJECT_BOARD_TAB,
+  PROJECT_SECTION_PARAM,
   PROJECT_TAB_PARAM,
   isLegacyOrchestratorLink,
   projectHomePath,
@@ -360,7 +361,7 @@ function ProjectHomeMain({
   const view = selectedView === "files" ? "board" : selectedView;
   const rulesBadge = usePendingMandateProposals(tickets ? (projectId ?? null) : null);
   // Main views drop the board selection while retaining an open project tool.
-  const showTab = (nextView: ProjectHomeView) => {
+  const showTab = (nextView: ProjectHomeView, section?: string) => {
     if (nextView === "files") {
       const next = new URLSearchParams(searchParams);
       next.set("panel", nextView);
@@ -378,6 +379,7 @@ function ProjectHomeMain({
     // A bare link opens the Home page, so the board names itself.
     else if (nextView === "board" && hasHome) next.set(PROJECT_TAB_PARAM, PROJECT_BOARD_TAB);
     else next.delete(PROJECT_TAB_PARAM);
+    if (section) next.set(PROJECT_SECTION_PARAM, section);
     navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`);
   };
 
@@ -388,7 +390,7 @@ function ProjectHomeMain({
   // The member an ownership offer waits on sees it above every view but Rules, which holds it.
   const transferBanner =
     projectId && view !== "rules" ? (
-      <ProjectTransferBanner projectId={projectId} onReview={() => showTab("rules")} />
+      <ProjectTransferBanner projectId={projectId} onReview={() => showTab("rules", "people")} />
     ) : null;
   // Phones keep these tools in the top bar.
   // Phones hold the project's actions in a labelled row of their own, above the tabs.

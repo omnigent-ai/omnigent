@@ -2,15 +2,23 @@
 // The owner (and, for the Mandate, product approvers) edits through the existing
 // dialogs; everyone else reads. Nothing here changes who may edit what.
 
-import { AlertTriangleIcon, EyeIcon, PencilIcon, Settings2Icon } from "lucide-react";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import {
+  AlertTriangleIcon,
+  BadgeCheckIcon,
+  EyeIcon,
+  FileTextIcon,
+  ListOrderedIcon,
+  PencilIcon,
+  Settings2Icon,
+  UsersIcon,
+} from "lucide-react";
+import { type ReactNode, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useViewerId } from "@/hooks/useViewerId";
 import { isCancelledStage, type TicketStage } from "@/lib/projectTicketsApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { cn } from "@/lib/utils";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import {
   ProjectBoardReadersSection,
@@ -23,14 +31,15 @@ import {
   canEditMandate,
   canEditStages,
   ProjectMandateDialog,
+  usePendingMandateProposals,
   useProjectMandate,
 } from "./ProjectMandateDialog";
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
+import { type SectionNavItem, SectionNavLayout, useSelectedSection } from "./SectionNav";
 import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
 import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketProject, useTicketStages, useTicketStagesEnabled } from "./useProjectTickets";
-import { nearestScrollParent } from "@/lib/scrollParent";
 
 /** What each sign-off label means, in the owner's and a teammate's terms. */
 const SIGN_OFFS: { label: string; name: string; when: string; who: string }[] = [
@@ -60,37 +69,29 @@ const SIGN_OFFS: { label: string; name: string; when: string; who: string }[] = 
   },
 ];
 
-/** Page sections, in reading order; ids double as in-page anchors. */
+/** Page sections, in reading order; the side list shows one at a time. */
 type SectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
-const SECTION_LABELS: Record<SectionKey, string> = {
-  mandate: "Mandate",
-  stages: "Stages",
-  approvals: "Who approves what",
-  people: "People",
-  advanced: "Advanced",
+const SECTIONS: Record<SectionKey, Omit<SectionNavItem<SectionKey>, "attention">> = {
+  mandate: { key: "mandate", label: "Mandate", icon: FileTextIcon },
+  stages: { key: "stages", label: "Stages", icon: ListOrderedIcon },
+  approvals: { key: "approvals", label: "Who approves what", icon: BadgeCheckIcon },
+  people: { key: "people", label: "People", icon: UsersIcon },
+  advanced: { key: "advanced", label: "Advanced", icon: Settings2Icon },
 };
-const sectionAnchor = (key: SectionKey) => `project-rules-section-${key}`;
 
 function RulesSection({
   title,
-  section,
   action,
   children,
   testId,
 }: {
   title: string;
-  section: SectionKey;
   action?: ReactNode;
   children: ReactNode;
   testId: string;
 }) {
   return (
-    <section
-      id={sectionAnchor(section)}
-      aria-label={title}
-      className="scroll-mt-14 space-y-3 border-t border-border pt-6 first:border-t-0 first:pt-0"
-      data-testid={testId}
-    >
+    <section aria-label={title} className="max-w-[48rem] space-y-3" data-testid={testId}>
       <div className="flex min-h-8 items-center gap-2">
         <h2 className="min-w-0 flex-1 text-[length:calc(var(--text-ui)+2px)] font-semibold">
           {title}
@@ -99,56 +100,6 @@ function RulesSection({
       </div>
       {children}
     </section>
-  );
-}
-
-/** Section anchors: a sticky side list on desktop, a scrolling chip row on phones. */
-function RulesNav({ sections }: { sections: SectionKey[] }) {
-  const jump = (event: MouseEvent<HTMLAnchorElement>, key: SectionKey) => {
-    // Scroll in place; the router owns the URL, so leave the hash alone.
-    event.preventDefault();
-    const section = document.getElementById(sectionAnchor(key));
-    if (!section) return;
-    const scroller = nearestScrollParent(section);
-    if (!scroller) {
-      section.scrollIntoView({ block: "start" });
-      return;
-    }
-    // Scroll only the content box. scrollIntoView would also scroll the app's outer layout,
-    // which shifts the whole window when that layout is taller than the window.
-    const sectionOffset =
-      section.getBoundingClientRect().top -
-      (scroller.getBoundingClientRect().top + scroller.clientTop);
-    const scrollMargin = parseFloat(getComputedStyle(section).scrollMarginTop) || 0;
-    scroller.scrollTo({ top: scroller.scrollTop + sectionOffset - scrollMargin });
-  };
-  return (
-    <nav
-      aria-label="Rules sections"
-      className={cn(
-        "sticky top-0 z-10 -mx-1 bg-background/95 px-1 py-2 backdrop-blur",
-        "@min-[48rem]/rules:top-4 @min-[48rem]/rules:mx-0 @min-[48rem]/rules:self-start @min-[48rem]/rules:bg-transparent @min-[48rem]/rules:p-0 @min-[48rem]/rules:backdrop-blur-none",
-      )}
-      data-testid="project-rules-nav"
-    >
-      <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/rules:flex-col @min-[48rem]/rules:gap-0.5 @min-[48rem]/rules:overflow-visible">
-        {sections.map((key) => (
-          <li key={key} className="shrink-0">
-            <a
-              href={`#${sectionAnchor(key)}`}
-              onClick={(event) => jump(event, key)}
-              className={cn(
-                "block rounded-full border border-border px-3 py-1 text-xs whitespace-nowrap text-muted-foreground",
-                "hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                "@min-[48rem]/rules:rounded-md @min-[48rem]/rules:border-0 @min-[48rem]/rules:px-2 @min-[48rem]/rules:py-1.5 @min-[48rem]/rules:text-sm",
-              )}
-            >
-              {SECTION_LABELS[key]}
-            </a>
-          </li>
-        ))}
-      </ul>
-    </nav>
   );
 }
 
@@ -162,7 +113,6 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
   return (
     <RulesSection
       title="Mandate"
-      section="mandate"
       testId="project-rules-mandate"
       action={
         <Button
@@ -210,7 +160,7 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
       {project.isPending ? (
         <Spinner aria-label="Loading mandate" />
       ) : mandate ? (
-        <div className="max-h-96 overflow-y-auto rounded-md bg-muted/50 px-4 py-3">
+        <div className="rounded-md bg-muted/50 px-4 py-3">
           <TicketMarkdown className="text-sm leading-relaxed">{mandate}</TicketMarkdown>
         </div>
       ) : (
@@ -222,6 +172,8 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
     </RulesSection>
   );
 }
+
+const REVIEW_STAGE_HINT = "Tickets moved here go to the project's Reviewer";
 
 /** An end stage's tag on the Rules page: what finishing there counts as. */
 function endStageTag(stage: TicketStage): string {
@@ -243,7 +195,6 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
   return (
     <RulesSection
       title="Stages"
-      section="stages"
       testId="project-rules-stages"
       action={
         stages.supported &&
@@ -298,8 +249,8 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
               )}
               {stage.id === reviewStageId && (
                 <span
-                  className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground"
-                  title="Tickets moved here go to the project's Reviewer"
+                  className="rounded-full border border-border px-2 py-px text-xs font-normal whitespace-nowrap text-muted-foreground @min-[40rem]/rules:hidden"
+                  title={REVIEW_STAGE_HINT}
                   data-testid="project-rules-review-stage"
                 >
                   Review stage
@@ -315,12 +266,22 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
                 <p className="text-sm text-muted-foreground">No instructions</p>
               )}
             </div>
-            {stage.is_complete && (
-              <span
-                aria-hidden
-                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground @min-[40rem]/rules:block"
-              >
-                {endStageTag(stage)}
+            {/* Wide rows keep the tags in their own column, clear of the stage name. */}
+            {(stage.is_complete || stage.id === reviewStageId) && (
+              <span aria-hidden className="hidden gap-1 self-start @min-[40rem]/rules:flex">
+                {stage.id === reviewStageId && (
+                  <span
+                    className="rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground"
+                    title={REVIEW_STAGE_HINT}
+                  >
+                    Review stage
+                  </span>
+                )}
+                {stage.is_complete && (
+                  <span className="rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground">
+                    {endStageTag(stage)}
+                  </span>
+                )}
               </span>
             )}
           </li>
@@ -335,7 +296,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
 
 function ApprovalRules({ projectId }: { projectId: string }) {
   return (
-    <RulesSection title="Who approves what" section="approvals" testId="project-rules-approvals">
+    <RulesSection title="Who approves what" testId="project-rules-approvals">
       <p className="text-sm text-muted-foreground">
         A change lands only once it has every sign-off it needs. The Reviewer gives the review
         approval; only people can give the others, never agents.
@@ -384,7 +345,7 @@ function ApprovalRules({ projectId }: { projectId: string }) {
 function AdvancedRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <RulesSection title="Advanced" section="advanced" testId="project-rules-advanced">
+    <RulesSection title="Advanced" testId="project-rules-advanced">
       <p className="text-sm text-muted-foreground">
         Where new sessions run by default: host, working directory, worktree and agent.
       </p>
@@ -416,6 +377,15 @@ export function ProjectRules({ projectName }: { projectName: string }) {
   const info = useServerInfo();
   const stagesEnabled = useTicketStagesEnabled();
   const mandateEnabled = info !== "loading" && info.project_mandate === true;
+  const proposals = usePendingMandateProposals(projectId);
+  const keys: SectionKey[] = [
+    ...(mandateEnabled ? (["mandate"] as const) : []),
+    ...(stagesEnabled ? (["stages"] as const) : []),
+    "approvals",
+    "people",
+    "advanced",
+  ];
+  const selected = useSelectedSection(keys);
   if (projects.isLoading) return <Spinner aria-label="Loading project" />;
   if (projectId === null)
     return (
@@ -423,40 +393,41 @@ export function ProjectRules({ projectName }: { projectName: string }) {
         <TicketLoadError error={projects.error ?? new Error("Project not found.")} />
       </div>
     );
-  const sections: SectionKey[] = [
-    ...(mandateEnabled ? (["mandate"] as const) : []),
-    ...(stagesEnabled ? (["stages"] as const) : []),
-    "approvals",
-    "people",
-    "advanced",
-  ];
+  const items = keys.map((key) =>
+    key === "mandate" && proposals > 0
+      ? {
+          ...SECTIONS.mandate,
+          attention: proposals === 1 ? "1 proposed change" : `${proposals} proposed changes`,
+        }
+      : SECTIONS[key],
+  );
   return (
     <div
       className="@container/rules mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
       data-testid="project-rules"
     >
-      <header className="space-y-1 pb-4 @min-[48rem]/rules:pb-6">
-        <h1 className="text-[length:calc(var(--text-ui)+8px)] font-bold tracking-tight">
-          How this project works
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          The rules every agent here follows, and who can change them.
-        </p>
-      </header>
-      <div className="@min-[48rem]/rules:grid @min-[48rem]/rules:grid-cols-[10rem_minmax(0,48rem)] @min-[48rem]/rules:gap-10">
-        <RulesNav sections={sections} />
-        <div className="mt-4 space-y-8 @min-[48rem]/rules:mt-0">
-          {mandateEnabled && <MandateRules projectName={projectName} projectId={projectId} />}
-          {stagesEnabled && <StageRules projectName={projectName} projectId={projectId} />}
-          <ApprovalRules projectId={projectId} />
-          <RulesSection title="People" section="people" testId="project-rules-people">
+      <SectionNavLayout
+        label="Rules sections"
+        items={items}
+        selected={selected}
+        testId="project-rules-nav"
+        // The Rules tab names the page; like Summary, it opens straight onto its sections.
+        header={<h1 className="sr-only">How this project works</h1>}
+      >
+        {selected === "mandate" && <MandateRules projectName={projectName} projectId={projectId} />}
+        {selected === "stages" && <StageRules projectName={projectName} projectId={projectId} />}
+        {selected === "approvals" && <ApprovalRules projectId={projectId} />}
+        {selected === "people" && (
+          <RulesSection title="People" testId="project-rules-people">
             <ProjectSharingSection projectId={projectId} />
             <ProjectTransferSection projectId={projectId} />
             <ProjectBoardReadersSection projectId={projectId} />
           </RulesSection>
+        )}
+        {selected === "advanced" && (
           <AdvancedRules projectName={projectName} projectId={projectId} />
-        </div>
-      </div>
+        )}
+      </SectionNavLayout>
     </div>
   );
 }
