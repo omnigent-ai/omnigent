@@ -6,9 +6,9 @@ import asyncio
 import logging
 from pathlib import Path
 
-from omnigent.cli_auth import databricks_request_headers
 from omnigent.harnesses.pi_native.auth_command import supervise_model_auth
 from omnigent.harnesses.pi_native.bridge import refresh_config_auth_headers
+from omnigent.runner.session_credentials import binding_token_header_drop, harness_server_headers
 
 _logger = logging.getLogger(__name__)
 
@@ -25,19 +25,23 @@ async def supervise_pi_credentials(
     auth_dir: Path | None,
     workspace: Path,
     refresh_bridge: bool,
+    session_id: str | None = None,
 ) -> None:
     """Keep model and bridge credentials under the runner's existing lifecycle."""
     async with asyncio.TaskGroup() as tasks:
         if auth_dir is not None:
             tasks.create_task(supervise_model_auth(auth_dir, workspace=workspace))
         if refresh_bridge:
-            tasks.create_task(supervise_pi_auth_refresh(bridge_dir, server_url))
+            tasks.create_task(
+                supervise_pi_auth_refresh(bridge_dir, server_url, session_id=session_id)
+            )
 
 
 async def supervise_pi_auth_refresh(
     bridge_dir: Path,
     server_url: str,
     *,
+    session_id: str | None = None,
     interval_s: float = PI_AUTH_REFRESH_INTERVAL_S,
     timeout_s: float = PI_AUTH_REFRESH_TIMEOUT_S,
 ) -> None:
@@ -73,8 +77,16 @@ async def supervise_pi_auth_refresh(
                 await asyncio.wait_for(asyncio.to_thread(factory), timeout_s) if factory else None
             )
             if token:
-                headers = databricks_request_headers(server_url, bearer_token=token)
-                refresh_config_auth_headers(bridge_dir, headers)
+                headers = harness_server_headers(
+                    server_url, bearer_token=token, session_id=session_id
+                )
+                refresh_config_auth_headers(
+                    bridge_dir,
+                    headers,
+                    drop_names=binding_token_header_drop(
+                        bearer_token=token, session_id=session_id
+                    ),
+                )
                 failing = False
             else:
                 # A managed mint can latch a temporary refusal without raising.

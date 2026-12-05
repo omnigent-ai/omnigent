@@ -109,6 +109,24 @@ def harness_needs_binding_token(*, bearer_token: str | None, session_id: str | N
     return not (bearer_token and session_id and _latest.get(session_id))
 
 
+def binding_token_header_drop(
+    *, bearer_token: str | None, session_id: str | None
+) -> tuple[str, ...]:
+    """Header names a harness config must stop carrying, given its current credentials.
+
+    Once the bearer and the session credential stand in for the binding token, a config
+    written earlier with that token must drop it, not keep it through a merge.
+
+    :returns: ``("X-Omnigent-Runner-Tunnel-Token",)`` when the token is no longer needed,
+        otherwise an empty tuple.
+    """
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    if harness_needs_binding_token(bearer_token=bearer_token, session_id=session_id):
+        return ()
+    return (RUNNER_TUNNEL_TOKEN_HEADER,)
+
+
 def acting_session() -> str | None:
     """The session whose work the current task is doing, or ``None``."""
     return _acting_session.get()

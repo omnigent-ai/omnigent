@@ -2950,6 +2950,33 @@ async def _resolve_pi_resume_session(
     return None
 
 
+def _pi_config_credential_rewrite(
+    bridge_dir: Path, *, bearer_token: str | None, session_id: str
+) -> Callable[[str], bool]:
+    """Return the rewrite that puts a new session credential into Pi's extension config.
+
+    A first credential also retires a binding token written at launch, where a bearer
+    stands in for it; a guest-on-shared-host config, with no bearer, keeps the token.
+
+    :param bridge_dir: Native Pi bridge directory.
+    :param bearer_token: The launch bearer, or ``None`` on a guest-on-shared-host runner.
+    :param session_id: The Pi session.
+    :returns: A callable taking the new credential, ``True`` when it rewrote the config.
+    """
+    from omnigent.harnesses.pi_native.bridge import refresh_config_auth_headers
+    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+    from omnigent.runner.session_credentials import binding_token_header_drop
+
+    def rewrite(credential: str) -> bool:
+        return refresh_config_auth_headers(
+            bridge_dir,
+            {SESSION_CREDENTIAL_HEADER: credential},
+            drop_names=binding_token_header_drop(bearer_token=bearer_token, session_id=session_id),
+        )
+
+    return rewrite
+
+
 async def _auto_create_pi_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -3023,9 +3050,10 @@ async def _auto_create_pi_terminal(
         launch_config.server_url, bearer_token=auth_token, session_id=session_id
     )
     # A guest-on-shared-host runner authenticates the extension's out-of-process
-    # posts with the tunnel binding token, not a Databricks bearer; the per-turn
-    # refresh runs env-scrubbed and can only preserve this header, so bake it in
-    # here at launch (harmless additive header on bearer-authenticated servers).
+    # posts with the tunnel binding token, not a Databricks bearer, so the token
+    # stays in its config. Known limit: a guest runner's Pi config holds the binding
+    # token until the runner is restarted. Bearer-authenticated servers drop it once
+    # the session credential is known (see binding_token_header_drop).
     from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 
@@ -3074,8 +3102,6 @@ async def _auto_create_pi_terminal(
         tools=pi_tools,
         usage_baseline=launch_config.native_usage_baseline,
     )
-    from omnigent.harnesses.pi_native.bridge import refresh_config_auth_headers
-    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
     from omnigent.runner.session_credentials import watch_session_credential
 
     # Pi re-reads its config on every request, so a new credential (after a server
@@ -3083,9 +3109,7 @@ async def _auto_create_pi_terminal(
     watch_session_credential(
         session_id,
         "pi-config",
-        lambda credential: refresh_config_auth_headers(
-            bridge_dir, {SESSION_CREDENTIAL_HEADER: credential}
-        ),
+        _pi_config_credential_rewrite(bridge_dir, bearer_token=auth_token, session_id=session_id),
     )
     pi_command = resolve_pi_executable()
     # One ``pi --version`` probe feeds both the floor gate and the --approve
@@ -3322,6 +3346,7 @@ async def _auto_create_pi_terminal(
                     auth_dir=model_auth_dir,
                     workspace=launch_config.workspace,
                     refresh_bridge=bool(auth_token),
+                    session_id=session_id,
                 ),
                 name=f"pi-auth-refresh-{session_id}",
             ),

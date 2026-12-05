@@ -10,7 +10,7 @@ import os
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -429,7 +429,12 @@ def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path
     return path
 
 
-def refresh_config_auth_headers(bridge_dir: Path, auth_headers: dict[str, str]) -> bool:
+def refresh_config_auth_headers(
+    bridge_dir: Path,
+    auth_headers: dict[str, str],
+    *,
+    drop_names: Iterable[str] = (),
+) -> bool:
     """
     Merge fresh headers into the ``authHeaders`` of an existing extension config.
 
@@ -443,12 +448,15 @@ def refresh_config_auth_headers(bridge_dir: Path, auth_headers: dict[str, str]) 
 
     Headers are **merged** (fresh values win on collision) rather than replaced,
     so launch-written headers such as ``X-Omnigent-Runner-Tunnel-Token`` — set
-    when the binding token was available in the runner-main process env and
-    needed for guest-on-shared-host self-access — survive every bearer rotation.
+    when the binding token was available in the runner-main process and needed
+    for guest-on-shared-host self-access — survive every bearer rotation unless
+    *drop_names* lists them.
 
     :param bridge_dir: Native Pi bridge directory.
     :param auth_headers: Fresh outbound auth headers to merge in, e.g.
         ``{"Authorization": "Bearer <token>"}``.
+    :param drop_names: Header names to remove from the stored set, e.g. the binding
+        token header once a session credential stands in for it.
     :returns: ``True`` when the config was rewritten; ``False`` when
         *auth_headers* is empty (local/unauthenticated), the config is
         missing/unreadable, or the merged result is unchanged.
@@ -465,7 +473,12 @@ def refresh_config_auth_headers(bridge_dir: Path, auth_headers: dict[str, str]) 
     existing = payload.get("authHeaders") or {}
     # Header names are case-insensitive: a fresh "User-Agent" replaces a stored "user-agent".
     fresh_names = {name.lower() for name in auth_headers}
-    merged = {key: value for key, value in existing.items() if key.lower() not in fresh_names}
+    dropped_names = {name.lower() for name in drop_names}
+    merged = {
+        key: value
+        for key, value in existing.items()
+        if key.lower() not in fresh_names and key.lower() not in dropped_names
+    }
     merged.update(auth_headers)
     if merged == existing:
         return False
