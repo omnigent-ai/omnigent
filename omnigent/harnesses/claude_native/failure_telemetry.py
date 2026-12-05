@@ -13,6 +13,7 @@ from omnigent.native.failure_telemetry import (
 )
 
 _API_ERROR = re.compile(r"^\s*API Error:\s*([1-5][0-9]{2})\b")
+_HOOK_API_ERROR = re.compile(r"^\s*(?:API Error:\s*)?([1-5][0-9]{2})\b")
 _API_ERROR_BODY_MAX_CHARS = 16384
 
 
@@ -49,11 +50,19 @@ def claude_failure_context(
     if error is None:
         error = message.get("error")
     envelope = entry
+    error_prefix = _API_ERROR
+    # StopFailure's dedicated field may omit the terminal's "API Error:" prefix.
+    if (
+        entry.get("hook_event_name") == "StopFailure"
+        and error_text is not None
+        and error_text == entry.get("error_details")
+    ):
+        error_prefix = _HOOK_API_ERROR
     if isinstance(error, dict):
         context["inference_detail_source"] = "structured_error"
     elif (
         error_text is not None
-        and (match := _API_ERROR.match(error_text[:_API_ERROR_BODY_MAX_CHARS])) is not None
+        and (match := error_prefix.match(error_text[:_API_ERROR_BODY_MAX_CHARS])) is not None
     ):
         context["http_status"] = int(match[1])
         context["inference_detail_source"] = "api_error_text"
