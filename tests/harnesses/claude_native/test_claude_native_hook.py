@@ -1775,12 +1775,8 @@ def test_build_hook_settings_registers_policy_hooks_when_omnigent_server_url_set
         "PreToolUse hook not registered — native tools bypass TOOL_CALL policy evaluation"
     )
     assert "PermissionRequest" in hooks
-    # PreToolUse carries only the catch-all policy hook. AskUserQuestion rides
-    # the PermissionRequest hook; a dedicated PreToolUse forwarder parked a
-    # second elicitation for the same question and the web showed two cards.
-    assert len(hooks["PreToolUse"]) == 1, (
-        f"Expected 1 PreToolUse entry (catch-all policy), got {len(hooks['PreToolUse'])}"
-    )
+    # Only one hook handles all tools. AskUserQuestion goes through PermissionRequest.
+    assert len([entry for entry in hooks["PreToolUse"] if "matcher" not in entry]) == 1
     assert not any(
         "ask-user-question" in str(hook.get("command", ""))
         for groups in hooks.values()

@@ -1839,10 +1839,12 @@ async def test_agent_switch_replaces_relay_in_same_bridge_dir(
     """
     agent_a, agent_b = "ag_terminals", "ag_plain"
     server_client = _SwitchableServerClient(agent_a)
+    plain_spec = _spec_without_terminals()
+    plain_spec.tool_groups.memory = False
     app = _switch_app(
         tmp_path,
         server_client,
-        {agent_a: _spec_with_terminals(), agent_b: _spec_without_terminals()},
+        {agent_a: _spec_with_terminals(), agent_b: plain_spec},
     )
 
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
@@ -1854,16 +1856,41 @@ async def test_agent_switch_replaces_relay_in_same_bridge_dir(
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
             await _launch_bridged(c, session_id)
-            before = _relay_tool_names(relay_file)
-            # Precondition: agent A's spec gate really did grant the family.
-            assert {n for n in before if n.startswith("sys_terminal_")}, (
-                f"agent A declares terminals but advertised no sys_terminal_*: {before}"
-            )
+            listed = bridge._handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+            assert {
+                t["name"] for t in listed if t.get("annotations") == {"readOnlyHint": True}
+            } == {"memory_get", "memory_list", "memory_search"}
+            relay_info = json.loads(relay_file.read_text())
+            async with httpx.AsyncClient(
+                base_url=relay_info["url"],
+                headers={"Authorization": f"Bearer {relay_info['token']}"},
+            ) as relay_client:
 
-            server_client.agent_id = agent_b
-            await _reset_state(c, session_id)
-            await _launch_bridged(c, session_id)
+                async def permission() -> dict[str, Any]:
+                    response = await relay_client.post(
+                        "/hook/claude/memory-permission",
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "permission_mode": "dontAsk",
+                            "tool_name": "mcp__omnigent__memory_write",
+                            "mcp_server": {"name": "omnigent", "source": "dynamic"},
+                        },
+                    )
+                    response.raise_for_status()
+                    return response.json()
 
+                assert (await permission())["hookSpecificOutput"]["permissionDecision"] == "allow"
+                before = _relay_tool_names(relay_file)
+                # Precondition: agent A's spec gate really did grant the family.
+                assert {n for n in before if n.startswith("sys_terminal_")}, (
+                    f"agent A declares terminals but advertised no sys_terminal_*: {before}"
+                )
+
+                server_client.agent_id = agent_b
+                await _reset_state(c, session_id)
+                await _launch_bridged(c, session_id)
+
+                assert await permission() == {}
             after = _relay_tool_names(relay_file)
             # The whole point of the fix: a stale relay would still be
             # advertising agent A's terminal family here.
