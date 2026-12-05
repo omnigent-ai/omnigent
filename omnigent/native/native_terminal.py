@@ -16,6 +16,10 @@ from omnigent.util.http_retry import bounded_retry_after_seconds
 DAEMON_HOST_ONLINE_TIMEOUT_S = 30.0
 DAEMON_RUNNER_ONLINE_TIMEOUT_S = 60.0
 DAEMON_TERMINAL_READY_TIMEOUT_S = 60.0
+# Cold resume reads history before the first message reaches the relaunched
+# terminal. The runner's server client never times out reads, so without a
+# per-page bound a stalled server holds that message until a proxy gives up.
+RESUME_HISTORY_PAGE_TIMEOUT = httpx.Timeout(10.0, read=30.0)
 _HTTP_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
 _HTTP_429_MAX_RETRY_AFTER_S = 10.0
 _sleep = asyncio.sleep
