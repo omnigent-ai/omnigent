@@ -59,6 +59,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
+    xdg_state_home_for_bridge_dir,
 )
 from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MAX_VERSION_EXCLUSIVE,
@@ -333,6 +334,7 @@ def filtered_server_env(
     env.update(extra_env or {})
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
+    env["XDG_STATE_HOME"] = str(xdg_state_home_for_bridge_dir(bridge_dir))
     env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
     env[OPENCODE_PASSWORD_ENV_VAR] = auth_secret
     env[OPENCODE_SERVER_PASSWORD_ENV_VAR] = auth_secret
@@ -344,6 +346,7 @@ def opencode_terminal_env(
     *,
     xdg_data_home: Path | None = None,
     xdg_config_home: Path | None = None,
+    xdg_state_home: Path | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for the OpenCode TUI terminal process.
@@ -353,6 +356,9 @@ def opencode_terminal_env(
         out of the user's global OpenCode data dir; ``None`` leaves it unset.
     :param xdg_config_home: Per-session ``XDG_CONFIG_HOME``; ``None`` leaves it
         unset.
+    :param xdg_state_home: Per-session ``XDG_STATE_HOME`` so the TUI does not
+        reopen tabs from an earlier session of the same workspace; ``None``
+        leaves it unset.
     :returns: Env carrying the password as ``OPENCODE_PASSWORD`` and the legacy
         ``OPENCODE_SERVER_PASSWORD``.
     """
@@ -364,6 +370,8 @@ def opencode_terminal_env(
         env["XDG_DATA_HOME"] = str(xdg_data_home)
     if xdg_config_home is not None:
         env["XDG_CONFIG_HOME"] = str(xdg_config_home)
+    if xdg_state_home is not None:
+        env["XDG_STATE_HOME"] = str(xdg_state_home)
     return env
 
 
@@ -409,6 +417,7 @@ class OpenCodeNativeServer:
         self.auth_secret = ensure_auth_secret(bridge_dir)
         self.xdg_data_home = xdg_data_home_for_bridge_dir(bridge_dir)
         self.xdg_config_home = xdg_config_home_for_bridge_dir(bridge_dir)
+        self.xdg_state_home = xdg_state_home_for_bridge_dir(bridge_dir)
         self.port: int | None = port
         self.process: subprocess.Popen[bytes] | None = None
         self.version: str | None = None

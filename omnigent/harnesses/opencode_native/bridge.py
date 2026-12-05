@@ -15,6 +15,7 @@ Layout (per bridge id):
         auth.secret         # OPENCODE_PASSWORD for this server
         xdg-data/           # XDG_DATA_HOME for the per-session opencode
         xdg-config/         # XDG_CONFIG_HOME for the per-session opencode
+        xdg-state/          # XDG_STATE_HOME for the per-session opencode (TUI tabs)
 
 State (server URL, opencode session id, active message) is written by the
 runner-owned server manager / forwarder and read by the harness executor;
@@ -68,6 +69,7 @@ _STATE_FILE = "state.json"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
+_XDG_STATE_DIR = "xdg-state"
 # Token file the shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` reads to
 # boot (filename MUST match ``claude_native_bridge._CONFIG_FILE``). opencode
 # launches that serve-mcp as a ``{type:"local"}`` MCP server which relays the
@@ -367,6 +369,7 @@ def prepare_bridge_dir(bridge_id: str) -> Path:
         os.chmod(bridge_dir, 0o700)
         xdg_data_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         xdg_config_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        xdg_state_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         # Owner-pid marker for the periodic dead-owner prune; refreshed every
         # turn so it always names the current runner. See native_bridge_common.
         native_bridge_common.write_owner_pid_marker(bridge_dir)
@@ -472,6 +475,18 @@ def xdg_config_home_for_bridge_dir(bridge_dir: Path) -> Path:
     :returns: Absolute ``XDG_CONFIG_HOME`` directory.
     """
     return bridge_dir / _XDG_CONFIG_DIR
+
+
+def xdg_state_home_for_bridge_dir(bridge_dir: Path) -> Path:
+    """
+    Return the per-session ``XDG_STATE_HOME`` for *bridge_dir*.
+
+    The OpenCode TUI keeps its open session tabs there, keyed by directory.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: Absolute ``XDG_STATE_HOME`` directory.
+    """
+    return bridge_dir / _XDG_STATE_DIR
 
 
 def opencode_db_path_for_bridge_dir(bridge_dir: Path) -> Path:

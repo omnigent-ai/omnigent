@@ -144,6 +144,7 @@ def test_filtered_server_env_sets_xdg_and_password(
     env = filtered_server_env(bridge_dir=tmp_path, auth_secret="pw")
     assert env["XDG_DATA_HOME"] == str(tmp_path / "xdg-data")
     assert env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg-config")
+    assert env["XDG_STATE_HOME"] == str(tmp_path / "xdg-state")
     assert env["OPENCODE_PASSWORD"] == "pw"
     assert env["OPENCODE_SERVER_PASSWORD"] == "pw"
     assert "OPENCODE_SERVER_USERNAME" not in env
@@ -324,13 +325,17 @@ def test_base_url_and_auth_headers(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 def test_terminal_env_carries_password_under_both_names(tmp_path: Path) -> None:
     env = opencode_terminal_env(
-        "pw", xdg_data_home=tmp_path / "data", xdg_config_home=tmp_path / "config"
+        "pw",
+        xdg_data_home=tmp_path / "data",
+        xdg_config_home=tmp_path / "config",
+        xdg_state_home=tmp_path / "state",
     )
     assert env == {
         "OPENCODE_PASSWORD": "pw",
         "OPENCODE_SERVER_PASSWORD": "pw",
         "XDG_DATA_HOME": str(tmp_path / "data"),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
     }
 
 
