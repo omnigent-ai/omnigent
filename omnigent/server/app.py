@@ -250,6 +250,7 @@ from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
 
 if TYPE_CHECKING:
+    from omnigent.db.utils import SchemaOptions
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
@@ -2017,6 +2018,7 @@ def create_app(
     base_path: str | None = None,
     host_sharded: bool = False,
     *,
+    plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
@@ -2228,6 +2230,7 @@ def create_app(
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
         root deployment.
+    :param plane: Route and worker ownership: all (default), session or project.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -2238,9 +2241,9 @@ def create_app(
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
     """
-    from omnigent.server.server_config import server_plane
-
-    plane = server_plane()
+    if plane not in ("all", "session", "project"):
+        raise ValueError("plane must be session, project or all")
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
 
@@ -2436,6 +2439,9 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+
+        if plane != "all":
+            logging.getLogger(__name__).info("Starting server plane: %s", plane)
 
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
@@ -6310,7 +6316,9 @@ def create_app(
         ):
             from omnigent.server.device_grant_store import DeviceGrantStore
 
-            device_grant_store = DeviceGrantStore(permission_store.storage_location)
+            device_grant_store = DeviceGrantStore(
+                permission_store.storage_location, **schema_kwargs
+            )
             auth_provider.set_grant_revocation_check(device_grant_store.is_revoked)
 
         if (
@@ -6356,7 +6364,9 @@ def create_app(
             ):
                 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
-                oidc_account_store = SqlAlchemyAccountStore(permission_store.storage_location)
+                oidc_account_store = SqlAlchemyAccountStore(
+                    permission_store.storage_location, **schema_kwargs
+                )
 
             app.include_router(
                 create_auth_router(

@@ -16,7 +16,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
@@ -283,6 +283,7 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
     uses a shorter ``pool_recycle`` window; otherwise the static URI (and its
     baked-in password, if any) is used unchanged.
 
+    :param schema_policy: Create or migrate by default; verify requires a prepared schema.
     :param db_uri: SQLAlchemy database connection string, e.g.
         ``"sqlite:///mydb.db"`` or
         ``"postgresql://<user>:<password>@host/dbname"``.
@@ -463,7 +464,16 @@ def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> Mo
     return ModuleNotFoundError(message, name=exc.name)
 
 
-def get_or_create_engine(db_uri: str) -> Engine:
+SchemaPolicy = Literal["create", "verify"]
+
+
+class SchemaOptions(TypedDict, total=False):
+    """Explicit initialization policy for concrete store builders."""
+
+    schema_policy: SchemaPolicy
+
+
+def get_or_create_engine(db_uri: str, *, schema_policy: SchemaPolicy = "create") -> Engine:
     """
     Return a cached engine for the given URI, creating one if needed.
 
@@ -482,11 +492,13 @@ def get_or_create_engine(db_uri: str) -> Engine:
         with _engine_lock:
             if db_uri not in _engine_cache:
                 engine = _create_engine(db_uri)
-                _initialize_or_verify_schema(engine, db_uri)
+                _initialize_or_verify_schema(engine, db_uri, schema_policy=schema_policy)
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[db_uri] = engine
+    if schema_policy == "verify":
+        _initialize_or_verify_schema(_engine_cache[db_uri], db_uri, schema_policy="verify")
     return _engine_cache[db_uri]
 
 
@@ -508,7 +520,9 @@ def create_small_pool_engine(db_uri: str, *, pool_size: int, pool_timeout: float
     return engine
 
 
-def get_or_create_conversation_engine(conv_uri: str) -> Engine:
+def get_or_create_conversation_engine(
+    conv_uri: str, *, schema_policy: SchemaPolicy = "create"
+) -> Engine:
     """
     Return a cached engine for the Agent Platform DB URI.
 
@@ -518,6 +532,7 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
     For the common case where AP DB == Omnigent DB, callers should
     use :func:`get_or_create_engine` directly and share the engine.
 
+    :param schema_policy: Create tables by default, or verify without schema writes.
     :param conv_uri: SQLAlchemy database URI for the AP DB.
     :returns: A :class:`~sqlalchemy.engine.Engine` for the given URI.
     """
@@ -526,21 +541,21 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
         with _engine_lock:
             if conv_uri not in _engine_cache:
                 engine = _create_engine(conv_uri)
-                _ensure_conversation_tables(engine)
+                _ensure_conversation_tables(engine, schema_policy=schema_policy)
                 from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
 
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[conv_uri] = engine
+    if schema_policy == "verify":
+        _verify_conversation_schema(_engine_cache[conv_uri])
     return _engine_cache[conv_uri]
 
 
-def _ensure_conversation_tables(engine: Engine) -> None:
-    """Prepare conversation tables, or verify them without writes on the project plane."""
-    from omnigent.server.server_config import server_plane
-
-    if server_plane() == "project":
+def _ensure_conversation_tables(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
+    """Prepare conversation tables, or verify an existing schema without writes."""
+    if schema_policy == "verify":
         _verify_conversation_schema(engine)
-        return  # The session plane owns schema setup for a separate conversation database.
+        return  # Another server owns schema setup for this conversation database.
 
     from omnigent.db.db_models import ConversationBase
 
@@ -649,6 +664,7 @@ def _run_migrations(engine: Engine, db_uri: str) -> None:
 def run_migrations_with_retry(
     db_uri: str,
     *,
+    schema_policy: SchemaPolicy = "create",
     max_attempts: int = 8,
     backoff_seconds: float = 3.0,
     engine_factory: Callable[[str], Engine] | None = None,
@@ -694,14 +710,11 @@ def run_migrations_with_retry(
 
     from sqlalchemy.exc import OperationalError
 
-    from omnigent.server.server_config import server_plane
-
-    plane = server_plane()
     for attempt in range(1, max_attempts + 1):
         engine = engine_factory(db_uri)
         try:
-            if plane == "project":
-                _initialize_or_verify_schema(engine, db_uri)
+            if schema_policy == "verify":
+                _initialize_or_verify_schema(engine, db_uri, schema_policy=schema_policy)
             else:
                 _run_migrations(engine, db_uri)
             return
@@ -826,7 +839,9 @@ def _verify_db_revision_is_supported(
         ) from exc
 
 
-def _initialize_or_verify_schema(engine: Engine, db_uri: str) -> None:
+def _initialize_or_verify_schema(
+    engine: Engine, db_uri: str, *, schema_policy: SchemaPolicy = "create"
+) -> None:
     """
     Bring a fresh or stale database to head before the server starts.
 
@@ -850,9 +865,7 @@ def _initialize_or_verify_schema(engine: Engine, db_uri: str) -> None:
     :raises RuntimeError: If automatic schema migration fails or does
         not bring the database to head.
     """
-    from omnigent.server.server_config import server_plane
-
-    if server_plane() == "project":
+    if schema_policy == "verify":
         current = _get_current_db_revision(engine)
         head = _get_head_db_revision(db_uri)
         if current != head:
@@ -1555,21 +1568,19 @@ def _verify_conversation_schema(engine: Engine) -> None:
         )
 
 
-def ensure_fts_table(engine: Engine) -> None:
+def ensure_fts_table(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
     """
     Create the FTS5 virtual table on SQLite-family dialects. Idempotent.
 
-    The project plane only verifies the existing conversation schema. Other
-    planes create FTS5 where supported; without FTS5 they do nothing.
+    The verify policy only inspects the existing conversation schema. The
+    default creates FTS5 where supported; without FTS5 it does nothing.
 
     :param engine: The SQLAlchemy engine whose dialect is inspected.
         On a SQLite-family dialect (SQLite or Cloudflare D1) the
         ``conversation_items_fts`` virtual table is created if absent.
     """
-    from omnigent.server.server_config import server_plane
-
     # Store construction calls this independently of the ordinary schema setup.
-    if server_plane() == "project":
+    if schema_policy == "verify":
         _verify_conversation_schema(engine)
         return
 

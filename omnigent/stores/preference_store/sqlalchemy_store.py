@@ -22,6 +22,7 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
@@ -105,9 +106,11 @@ def _decode(raw: bytes | str | memoryview, model: type[_Model]) -> _Model:
 
 
 class SqlAlchemyPreferenceStore:
-    def __init__(self, storage_location: str, *, authority_id: str) -> None:
+    def __init__(
+        self, storage_location: str, *, schema_policy: SchemaPolicy = "create", authority_id: str
+    ) -> None:
         self._authority = _Metadata(authority_id=authority_id).authority_id
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, schema_policy=schema_policy)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.preference_store"
         )

@@ -119,9 +119,6 @@ from omnigent.host.local_server import (
     stop_local_omnigent_server,
     stop_untracked_local_server,
 )
-from omnigent.host.local_server import (
-    require_all_plane_for_background as _require_all_plane_for_daemon,
-)
 from omnigent.inner import _proc, ui
 from omnigent.integration_daemon import IntegrationDaemon
 from omnigent.onboarding.sandboxes import available_providers as _sandbox_providers
@@ -141,6 +138,7 @@ from omnigent.util.uuid import normalize_uuid
 if TYPE_CHECKING:
     import httpx
 
+    from omnigent.db.utils import SchemaOptions, SchemaPolicy
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
     from omnigent.inner.databricks_executor import _DatabricksBearerAuth
     from omnigent.install_ledger import InstallLedger
@@ -1566,7 +1564,13 @@ def _apply_bind_auth_defaults(host: str) -> None:
             click.echo(f"  ⚠ {_exposure}", err=True)
 
 
-def _create_memory_store(backend: str | None, db_uri: str, memory_config: object) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
+def _create_memory_store(
+    backend: str | None,
+    db_uri: str,
+    memory_config: object,
+    *,
+    schema_policy: SchemaPolicy = "create",
+) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
     """
     Create the long-term memory backend.
 
@@ -1592,7 +1596,7 @@ def _create_memory_store(backend: str | None, db_uri: str, memory_config: object
     if chosen == "sqlalchemy":
         from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 
-        return SqlAlchemyMemoryStore(db_uri)
+        return SqlAlchemyMemoryStore(db_uri, schema_policy=schema_policy)
     if chosen != "hindsight":
         raise click.ClickException(
             f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
@@ -1947,32 +1951,6 @@ class _OmnigentCLI(click.Group):
     clean. Only the top-level group overrides help; subcommand help
     (``omnigent run --help``) is untouched.
     """
-
-    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        """Apply the plane restriction before option callbacks or command dispatch."""
-        from omnigent.server.server_config import server_plane
-
-        try:
-            plane = server_plane()
-        except ValueError as exc:
-            raise click.UsageError(str(exc)) from exc
-        if plane != "all" and not ctx.resilient_parsing:
-            # Parser-only probes classify flags without running their callbacks.
-            root_options, remaining, _ = self.make_parser(ctx).parse_args(list(args))
-            if any(
-                option.is_eager and option.name in root_options for option in self.get_params(ctx)
-            ):
-                _require_all_plane_for_daemon()
-            if remaining and remaining[0] == "server":
-                command = self.commands["server"]
-                with click.Context(command, parent=ctx) as server_ctx:
-                    options, subcommands, _ = command.make_parser(server_ctx).parse_args(
-                        remaining[1:]
-                    )
-                if not subcommands and not options.get("background"):
-                    return super().parse_args(ctx, args)
-            _require_all_plane_for_daemon()
-        return super().parse_args(ctx, args)
 
     def format_usage(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Render the usage line with an accent-colored ``Usage:`` prefix."""
@@ -3278,13 +3256,6 @@ def _reuse_existing_daemon_record(target: str) -> _DaemonReuseDecision:
     :param target: Normalized daemon target, e.g. ``"local"``.
     :returns: A :class:`_DaemonReuseDecision`.
     """
-    if target == _LOCAL_DAEMON_MARKER:
-        from omnigent.host.local_server import require_local_server_plane
-        from omnigent.server.server_config import server_plane
-
-        # Refuse a plane change before either starting a daemon or stopping its server.
-        require_local_server_plane(server_plane())
-
     existing = _find_daemon_record(target)
     if existing is None:
         return _DaemonReuseDecision(reuse=False, config_changed=False)
@@ -3927,7 +3898,6 @@ def _ensure_host_daemon(server_url: str | None) -> bool:
         rather than continue this command mid-restart. ``False`` for a plain
         reuse, a transparent tunnel-health heal, or a first spawn.
     """
-    _require_all_plane_for_daemon()
     ensure_started_at = time.monotonic()
     target = _normalize_daemon_target(server_url)
     existing_before = _find_daemon_record(target)
@@ -4740,7 +4710,26 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         yield listener
 
 
-@cli.group("server", invoke_without_command=True)
+class _ServerGroup(click.Group):
+    """Validate foreground-only plane selection before server dispatch."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        remaining = super().parse_args(ctx, args)
+        if ctx.params.get("plane", "all") != "all" and (
+            ctx.params.get("background") or ctx._protected_args
+        ):
+            raise click.UsageError("A non-all --plane is supported only for a foreground server.")
+        return remaining
+
+
+@cli.group("server", cls=_ServerGroup, invoke_without_command=True)
+@click.option(
+    "--plane",
+    type=click.Choice(["all", "session", "project"]),
+    default="all",
+    show_default=True,
+    help="Select the routes and workers for this foreground server.",
+)
 @click.option(
     "--host",
     default="127.0.0.1",
@@ -4852,6 +4841,7 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 @click.pass_context
 def server(
     ctx: click.Context,
+    plane: str,
     host: str,
     port: int,
     database_uri: str | None,
@@ -4910,14 +4900,9 @@ def server(
         # below is the server path for the bare ``server`` group.
         return
 
-    from omnigent.server.server_config import server_plane
-
-    try:
-        plane = server_plane()
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
     if plane == "project" and agent_dirs:
-        raise click.UsageError("Agent registration is unavailable with OMNIGENT_PLANE=project")
+        raise click.UsageError("Agent registration is unavailable with --plane project")
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
 
     # Socket binds use bare IPv6 addresses; URLs use brackets.
     if host.startswith("[") and host.endswith("]"):
@@ -4990,7 +4975,8 @@ def server(
     # Likewise a non-loopback bind (`--host 0.0.0.0`, a real deploy) is exempt
     # and binds the exact port.
     _is_canonical_local_server = (
-        host in ("127.0.0.1", "localhost")
+        plane == "all"
+        and host in ("127.0.0.1", "localhost")
         and database_uri is None
         and artifact_location is None
         and not port_was_explicit
@@ -5005,12 +4991,10 @@ def server(
         from omnigent.host.local_server import (
             local_server_url_if_healthy,
             pick_local_port,
-            require_local_server_plane,
         )
 
         _existing = local_server_url_if_healthy()
         if _existing is not None:
-            require_local_server_plane(plane)
             click.echo(
                 f"A local server is already running at {_existing} — reusing it.\n"
                 "Stop it first if you want to start a fresh one "
@@ -5098,22 +5082,24 @@ def server(
         SqlAlchemyScheduledTaskStore,
     )
 
-    agent_store = SqlAlchemyAgentStore(db_uri, conv_db_uri)
-    file_store = SqlAlchemyFileStore(db_uri)
-    conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
-    comment_store = SqlAlchemyCommentStore(db_uri)
-    inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
-    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
-    policy_store = SqlAlchemyPolicyStore(db_uri)
-    permission_store = SqlAlchemyPermissionStore(db_uri)
-    scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
-    project_store = SqlAlchemyProjectStore(db_uri)
-    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"))
+    agent_store = SqlAlchemyAgentStore(db_uri, conv_db_uri, **schema_kwargs)
+    file_store = SqlAlchemyFileStore(db_uri, **schema_kwargs)
+    conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri, **schema_kwargs)
+    comment_store = SqlAlchemyCommentStore(db_uri, **schema_kwargs)
+    inbox_item_store = SqlAlchemyInboxItemStore(db_uri, **schema_kwargs)
+    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri, **schema_kwargs)
+    policy_store = SqlAlchemyPolicyStore(db_uri, **schema_kwargs)
+    permission_store = SqlAlchemyPermissionStore(db_uri, **schema_kwargs)
+    scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri, **schema_kwargs)
+    project_store = SqlAlchemyProjectStore(db_uri, **schema_kwargs)
+    memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
     preference_store = None
     if authority_id is not None:
         from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
 
-        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
+        preference_store = SqlAlchemyPreferenceStore(
+            db_uri, authority_id=authority_id, **schema_kwargs
+        )
     artifact_store = _create_artifact_store(art_loc)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
@@ -5207,7 +5193,7 @@ def server(
 
     from omnigent.stores.host_store import HostStore
 
-    host_store = HostStore(db_uri)
+    host_store = HostStore(db_uri, **schema_kwargs)
 
     # Managed sandbox hosts (host_type="managed" sessions): parse the
     # config's `sandbox:` section up front so an operator typo stops
@@ -5307,7 +5293,7 @@ def server(
     if isinstance(auth_provider, _UAP) and auth_provider._source == "accounts":
         from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
-        account_store = SqlAlchemyAccountStore(db_uri)
+        account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
     from omnigent.process_logging import configure_process_logging
 
@@ -5317,6 +5303,7 @@ def server(
     )
 
     app = create_app(
+        plane=plane,
         host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
@@ -5474,7 +5461,6 @@ def _run_background_server() -> None:
 
     :returns: None.
     """
-    _require_all_plane_for_daemon()
     startup = ensure_local_omnigent_server()
     verb = (
         "Started background server at"

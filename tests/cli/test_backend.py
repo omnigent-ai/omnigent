@@ -197,26 +197,6 @@ def test_ensure_host_daemon_remote_spawns_server_flag(
     )
 
 
-@pytest.mark.parametrize("plane", ["session", "project"])
-@pytest.mark.parametrize("server_url", [None, "https://server.example.com"])
-def test_host_daemon_refuses_non_all_planes_before_lifecycle_work(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, plane: str, server_url: str | None
-) -> None:
-    captured: dict[str, object] = {}
-    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    stopped = []
-    monkeypatch.setattr(cli, "stop_local_omnigent_server", lambda: stopped.append(True))
-    monkeypatch.setattr(cli, "_terminate_daemon", lambda *args, **kwargs: stopped.append(True))
-
-    with pytest.raises(click.ClickException, match="supported only for a foreground"):
-        _ensure_host_daemon(server_url)
-
-    assert stopped == []
-    assert "args" not in captured
-    assert not (tmp_path / "host.pid").exists()
-
-
 def test_ensure_host_daemon_local_spawns_local_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -225,7 +205,6 @@ def test_ensure_host_daemon_local_spawns_local_flag(
     The pidfile target is the ``"local"`` marker so a later local-mode
     invocation reuses it (and a remote request respawns).
     """
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
 
@@ -567,9 +546,25 @@ def test_ensure_host_daemon_local_daemon_serves_requested_url_is_noop(
     assert "args" not in captured  # reused, not respawned
 
 
-@pytest.mark.parametrize("server_record", ["all", "legacy", "missing"])
+@pytest.mark.parametrize("pid_bytes", [b"\xff\xfe", b"bad\nport\n", b"", None])
+def test_default_daemon_reconciliation_tolerates_bad_server_record(
+    monkeypatch, tmp_path, pid_bytes
+):
+    from omnigent.host import local_server
+
+    monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
+    path = tmp_path / "server.pid"
+    if pid_bytes is not None:
+        path.write_bytes(pid_bytes)
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", path)
+    monkeypatch.setattr(cli, "_find_daemon_record", lambda target: None)
+    decision = cli._reuse_existing_daemon_record("local")
+    assert not decision.reuse and not decision.config_changed
+    assert local_server._read_local_server_pid_file() is None
+
+
 def test_ensure_host_daemon_reuses_healthy_background_daemon(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, server_record: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A live background daemon with matching config + online host is reused.
 
@@ -578,20 +573,6 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     """
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    from omnigent.host import local_server
-
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    pid_file = tmp_path / "local_server.pid"
-    if server_record != "missing":
-        pid_file.write_text("4243\n8123\n" + ("all\n" if server_record == "all" else ""))
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
-    probes = []
-
-    def health_probe():
-        probes.append("health")
-        return
-
-    monkeypatch.setattr(local_server, "local_server_url_if_healthy", health_probe)
     sig = cli.server_config_signature()
     _write_daemon_registry_record(
         tmp_path,
@@ -618,8 +599,6 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
 
     assert "args" not in captured  # reused, not respawned
     assert torn_down == []  # healthy daemon not torn down
-
-    assert probes == []
 
 
 def test_ensure_host_daemon_respawns_on_host_identity_change(
@@ -698,72 +677,6 @@ def test_ensure_host_daemon_reuses_equivalent_host_identity(
 
     assert "args" not in captured
     assert torn_down == []
-
-
-@pytest.mark.parametrize("daemon_state", ["absent", "matching", "identity-changed"])
-def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, daemon_state: str
-) -> None:
-    from omnigent.host import local_server
-
-    captured: dict[str, object] = {}
-    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
-    if daemon_state != "absent":
-        _write_daemon_registry_record(
-            tmp_path,
-            pid=4242,
-            target="local",
-            mode="local",
-            server_url=None,
-            log_path=str(tmp_path / "daemon.log"),
-            started_at=1_000_000,
-            host_id="host_old" if daemon_state == "identity-changed" else "host_abc",
-            config_sig=cli.server_config_signature(),
-            resolved_server_url="http://127.0.0.1:8123",
-        )
-    pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text("4243\n8123\nproject\n")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
-    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
-    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: pid == 4243)
-    monkeypatch.setattr("httpx.get", lambda *a, **kw: SimpleNamespace(status_code=200))
-    terminated = []
-    stopped = []
-    monkeypatch.setattr(
-        cli, "_terminate_daemon", lambda record, *, force: terminated.append(record.pid)
-    )
-    monkeypatch.setattr(cli, "stop_local_omnigent_server", lambda: stopped.append(True))
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-
-    with pytest.raises(click.ClickException, match=r"Running server plane.*Stop the server"):
-        _ensure_host_daemon(None)
-
-    assert terminated == []
-    assert stopped == []
-    assert "args" not in captured
-    assert pid_file.read_text() == "4243\n8123\nproject\n"
-    record = cli._find_daemon_record("local")
-    if daemon_state == "absent":
-        assert record is None
-    else:
-        assert record is not None and record.pid == 4242
-
-
-def test_all_daemon_recovers_after_a_project_server_dies(monkeypatch, tmp_path):
-    from omnigent.host import local_server
-
-    captured = {}
-    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    pid_file = tmp_path / "server.pid"
-    pid_file.write_text("4243\n8123\nproject\n")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
-    monkeypatch.setattr(local_server, "_pid_alive", lambda pid: False)
-
-    _ensure_host_daemon(None)
-
-    assert "args" in captured
 
 
 def test_ensure_host_daemon_respawns_on_config_drift(

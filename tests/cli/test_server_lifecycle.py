@@ -4,15 +4,127 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
+import click
 import pytest
 from click import ClickException
 from click.testing import CliRunner
 
 from omnigent.cli import _HostDaemonRecord, _SessionPagesResult, cli
 from omnigent.host.local_server import LocalServerInfo, LocalServerStartup
+
+
+@pytest.mark.parametrize("plane", ["project", "session"])
+@pytest.mark.parametrize("order", ["plane-first", "background-first", "alias"])
+def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, order):
+    spawn = Mock()
+    monkeypatch.setattr("omnigent.cli._run_background_server", spawn)
+    options = ["--plane", plane, "--background"]
+    if order == "background-first":
+        options = ["--background", "--plane", plane]
+    elif order == "alias":
+        options = ["--plane", plane, "start"]
+    result = CliRunner().invoke(cli, ["server", *options])
+    assert result.exit_code != 0
+    assert "foreground" in result.output
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [["--plane", "unknown"], ["--plane", "project", "--agent"]])
+def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
+    spawn = Mock()
+    monkeypatch.setattr("omnigent.cli._run_background_server", spawn)
+    if args[-1] == "--agent":
+        args = [*args, str(tmp_path)]
+    result = CliRunner().invoke(cli, ["server", *args])
+    assert result.exit_code != 0
+    assert ("Invalid value" if "unknown" in args else "Agent registration") in result.output
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("plane", [None, "all", "project", "session"])
+def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, db_uri, plane):
+    import uvicorn.server
+
+    from omnigent.host import local_server
+    from omnigent.server import app as app_module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    SqlAlchemyConversationStore(db_uri)  # Prepare the database as an all server would.
+
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")  # Obsolete configuration has no effect.
+    monkeypatch.setattr("omnigent.cli._default_db_uri", lambda: db_uri)
+    monkeypatch.setattr(
+        "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
+    )
+    monkeypatch.setattr(local_server, "pick_local_port", lambda port: port)
+    lookup = Mock(return_value=None)
+    register = Mock()
+    clear = Mock()
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lookup)
+    monkeypatch.setattr(local_server, "register_local_server", register)
+    monkeypatch.setattr(local_server, "clear_local_server_record", clear)
+    run = Mock()
+    monkeypatch.setattr(uvicorn.server.Server, "run", run)
+    monkeypatch.setattr("omnigent.cli._server_uvicorn_log_config", lambda path: None)
+    apps = []
+    original = app_module.create_app
+
+    def build(**kwargs):
+        assert kwargs["plane"] == (plane or "all")
+        app = original(**kwargs)
+        apps.append(app)
+        return app
+
+    monkeypatch.setattr(app_module, "create_app", build)
+    try:
+        result = CliRunner().invoke(
+            cli, ["server", "--no-open", *(["--plane", plane] if plane else [])]
+        )
+        assert result.exit_code == 0, result.output
+        run.assert_called_once()
+        if plane in (None, "all"):
+            lookup.assert_called_once()
+            register.assert_called_once()
+            clear.assert_called_once()
+        else:
+            lookup.assert_not_called()
+            register.assert_not_called()
+            clear.assert_not_called()
+    finally:
+        for app in apps:
+            if app.state.factory is not None:
+                app.state.factory.close()
+
+
+@pytest.mark.parametrize(
+    "args", [["--help"], ["run"], ["--debug", "server"], ["--log-to-stderr", "server"]]
+)
+@pytest.mark.parametrize("obsolete_plane", ["project", "session"])
+def test_obsolete_plane_environment_does_not_restrict_cli(monkeypatch, args, obsolete_plane):
+    monkeypatch.setenv("OMNIGENT_PLANE", obsolete_plane)
+    calls = []
+    if args[0] != "--help":
+        command = "run" if args[0] == "run" else "server"
+        monkeypatch.setattr(cli.commands[command], "callback", lambda **kw: calls.append(command))
+    runner = CliRunner()
+    if args[0] in ("--debug", "--log-to-stderr"):
+        from omnigent import cli as cli_module
+
+        monkeypatch.setattr(sys, "argv", ["omnigent", *args])
+        monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+        monkeypatch.setattr(cli_module, "_migrate_legacy_state_dir", lambda: None)
+        monkeypatch.setattr("omnigent.cli_diagnostics.setup_cli_logging", lambda argv: None)
+        monkeypatch.setenv(cli_module.LOG_LEVEL_ENV_VAR, "INFO")
+        monkeypatch.setenv(cli_module.LOG_TO_STDERR_ENV_VAR, "0")
+        result = runner.invoke(click.Command("console", callback=cli_module.main))
+    else:
+        result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert calls == ([] if args[0] == "--help" else [command])
 
 
 def _record(
@@ -482,169 +594,3 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
 
     assert result.exit_code == 0, result.output
     assert "Stopped the background server." in result.output
-
-
-@pytest.mark.parametrize(
-    "plane,agents,message",
-    [
-        ("unknown", [], "OMNIGENT_PLANE"),
-        ("project", ["--agent", "."], "supported only for a foreground"),
-    ],
-)
-def test_background_validates_plane_before_dispatch(monkeypatch, plane, agents, message):
-    called = []
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    monkeypatch.setattr("omnigent.cli._run_background_server", lambda: called.append(True))
-    result = CliRunner().invoke(cli, ["server", "--background", *agents])
-    assert result.exit_code != 0
-    assert message in result.output
-    assert called == []
-
-
-@pytest.mark.parametrize(
-    "running,requested,compatible",
-    [
-        ("all", "project", False),
-        ("project", None, False),
-        ("all", None, True),
-        ("project", "project", True),
-    ],
-)
-def test_foreground_server_checks_plane_before_reuse(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    running: str,
-    requested: str | None,
-    compatible: bool,
-) -> None:
-    from omnigent.host import local_server
-
-    pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text(f"4242\n8123\n{running}\n")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
-    monkeypatch.setattr(
-        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
-    )
-    if requested is None:
-        monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
-    else:
-        monkeypatch.setenv("OMNIGENT_PLANE", requested)
-    stop = Mock()
-    spawn = Mock()
-    detach = Mock()
-    monkeypatch.setattr(local_server, "stop_local_omnigent_server", stop)
-    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", stop)
-    monkeypatch.setattr(local_server, "_spawn_local_server", spawn)
-    monkeypatch.setattr("omnigent.cli._run_background_server", detach)
-
-    result = CliRunner().invoke(cli, ["server"])
-
-    if compatible:
-        assert result.exit_code == 0, result.output
-        assert "reusing it" in result.output
-    else:
-        assert result.exit_code != 0
-        assert "Running server plane" in result.output
-        assert "Stop the server" in result.output
-        assert "reusing it" not in result.output
-    stop.assert_not_called()
-    spawn.assert_not_called()
-    detach.assert_not_called()
-
-
-@pytest.mark.parametrize("plane", ["session", "project"])
-@pytest.mark.parametrize("command", [["server", "--background"], ["server", "start"]])
-def test_background_server_refuses_non_all_planes(monkeypatch, plane, command):
-    called = []
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    monkeypatch.setattr(
-        "omnigent.cli.ensure_local_omnigent_server", lambda: called.append("start")
-    )
-    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", lambda: called.append("stop"))
-
-    result = CliRunner().invoke(cli, command)
-
-    assert result.exit_code != 0
-    assert f"OMNIGENT_PLANE={plane}" in result.output
-    assert "supported only for a foreground" in result.output
-    assert called == []
-
-
-@pytest.mark.parametrize("plane", ["session", "project"])
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["--help", "server"],
-        ["--version", "server"],
-        ["--profiling", "server"],
-        ["--debug", "server"],
-        ["--log-to-stderr", "server"],
-        ["server", "--help"],
-    ],
-)
-def test_split_plane_refuses_root_eager_options(monkeypatch, plane, args):
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    calls = []
-    for option in cli.params:
-        if option.is_eager and option.name != "version":
-            monkeypatch.setattr(
-                option,
-                "callback",
-                lambda ctx, param, value: calls.append("option") if value else None,
-            )
-    monkeypatch.setattr(cli.commands["server"], "callback", lambda **kw: calls.append("server"))
-
-    result = CliRunner().invoke(cli, args)
-
-    if args == ["server", "--help"]:
-        assert result.exit_code == 0, result.output
-        assert "Usage:" in result.output
-    else:
-        assert result.exit_code != 0, result.output
-        assert "supported only for a foreground" in result.output
-    assert calls == []
-
-
-@pytest.mark.parametrize("plane", ["all", "project", "session"])
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["host"],
-        ["host", "--server", "https://server.example.com"],
-        ["usage"],
-        ["session", "export", "--id", "session_test"],
-        ["run"],
-        ["server", "--background"],
-        ["server", "stop"],
-        ["server"],
-        ["server", "--database-uri", "stop"],
-    ],
-)
-def test_plane_is_checked_before_command_dispatch(monkeypatch, plane, args):
-    from omnigent import cli as cli_module
-
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    calls = []
-    command = cli.commands[args[0]]
-    if args[:2] == ["session", "export"]:
-        command = command.commands["export"]
-    elif args[:2] == ["server", "stop"]:
-        command = command.commands["stop"]
-        monkeypatch.setattr(cli.commands["server"], "callback", lambda **kwargs: None)
-    monkeypatch.setattr(command, "callback", lambda **kwargs: calls.append("command"))
-    monkeypatch.setattr(
-        cli_module, "_ensure_databricks_server_auth", lambda *a, **kw: calls.append("auth")
-    )
-    monkeypatch.setattr(cli_module, "ensure_local_omnigent_server", lambda: calls.append("spawn"))
-    monkeypatch.setattr(cli_module, "stop_local_omnigent_server", lambda: calls.append("stop"))
-
-    result = CliRunner().invoke(cli, args)
-
-    foreground = args == ["server"] or args[:2] == ["server", "--database-uri"]
-    if plane == "all" or foreground:
-        assert result.exit_code == 0, result.output
-        assert calls == ["command"]
-    else:
-        assert result.exit_code != 0
-        assert "supported only for a foreground" in result.output
-        assert calls == []

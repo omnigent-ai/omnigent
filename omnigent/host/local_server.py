@@ -196,9 +196,6 @@ def server_config_signature(*, include_features: bool = True) -> str:
       ``omnigent run``, ``connect``, ...) never looks like drift back to the
       origin root and silently drops a configured subpath.
 
-    The server plane is also part of the signature. A plane change is refused
-    before the config-drift restart path; it requires an explicit stop.
-
     Deliberately narrow otherwise, so unrelated env churn does not force
     needless restarts.
 
@@ -212,7 +209,7 @@ def server_config_signature(*, include_features: bool = True) -> str:
 
     from omnigent.server.auth import resolve_auth_source
     from omnigent.server.feature_flags import resolve_feature_flags
-    from omnigent.server.server_config import server_plane, session_title_instructions
+    from omnigent.server.server_config import session_title_instructions
 
     title_instructions = None
     if include_features:
@@ -233,7 +230,6 @@ def server_config_signature(*, include_features: bool = True) -> str:
         {
             "auth": resolve_auth_source(),
             "base_path": base_path,
-            "plane": server_plane() if include_features else None,
             "features": (resolve_feature_flags().enabled_names() if include_features else ()),
             "session_title_instructions": title_instructions,
             "version": version,
@@ -267,7 +263,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read_local_server_pid_file() -> tuple[int, int] | None:
-    """Read the PID and port from the first two lines of the server record.
+    """Read the local server pidfile (two lines: PID and port).
 
     :returns: ``(pid, port)`` if well-formed, ``None`` otherwise.
     """
@@ -404,10 +400,7 @@ def _write_local_server_record(
     else:
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_LOG_REF_PATH.unlink()
-    from omnigent.server.server_config import server_plane
-
-    # Keep PID and port first for readers of the original two-line record.
-    _atomic_write(_LOCAL_SERVER_PID_PATH, f"{pid}\n{port}\n{server_plane()}\n")
+    _atomic_write(_LOCAL_SERVER_PID_PATH, f"{pid}\n{port}\n")
 
 
 def _read_local_server_log_path() -> Path | None:
@@ -613,38 +606,6 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
-def require_all_plane_for_background() -> None:
-    """Refuse background lifecycle work for foreground-only split planes."""
-    from omnigent.server.server_config import server_plane
-
-    plane = server_plane()
-    if plane != "all":
-        raise click.ClickException(
-            f"OMNIGENT_PLANE={plane} is supported only for a foreground `omnigent server`."
-        )
-
-
-def require_local_server_plane(plane: str) -> None:
-    """Refuse reuse when the recorded server runs on a different plane.
-
-    :param plane: Requested server plane, already validated at startup.
-    :raises click.ClickException: If the recorded plane differs. The running
-        server is neither stopped nor replaced.
-    """
-    try:
-        lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
-    except FileNotFoundError:
-        return
-    # Servers predating plane selection ran in the default all mode.
-    running_plane = lines[2] if len(lines) > 2 else "all"
-    # Matching records keep the default path free of additional health probes.
-    if running_plane != plane and local_server_url_if_healthy() is not None:
-        raise click.ClickException(
-            f"Running server plane is {running_plane!r}, requested {plane!r}. "
-            "Stop the server before changing OMNIGENT_PLANE."
-        )
-
-
 def ensure_local_omnigent_server() -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
@@ -668,15 +629,10 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
-    require_all_plane_for_background()
-    from omnigent.server.server_config import server_plane
-
-    plane = server_plane()
     desired_sig = server_config_signature()
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
-        require_local_server_plane(plane)
         if _read_local_server_sig() == desired_sig:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()
@@ -817,7 +773,6 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
     :returns: The spawned subprocess plus its log path and base URL; the
         caller awaits readiness via :func:`_wait_for_local_omnigent_server`.
     """
-    require_all_plane_for_background()
     data_dir = _local_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "artifacts").mkdir(exist_ok=True)

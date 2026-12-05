@@ -26,8 +26,6 @@ one on this machine's connected host.
 
 ## How to get to it (user POV)
 
-With `OMNIGENT_PLANE=session` or `project`, the CLI permits only a foreground `omnigent server` and its own options; remote launch commands and root options such as `--help` and `--version` are refused.
-
 - Interactive: `omnigent run --server <url>`; choose a registered agent and type
   a prompt. Repeat after a conversation exists to check unused registrations.
 - Explicit selection: `omnigent run --server <url> --agent <name>`.

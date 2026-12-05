@@ -165,10 +165,6 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(
     monkeypatch.setattr(
         local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
     )
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text("4242\n8123\nall\n")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     # Stamp the sidecar with the signature this invocation will compute, so
     # the reuse path sees a config match.
     sig_file = tmp_path / "local_server.sig"
@@ -516,7 +512,7 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     assert "8765" in args
     # Pidfile records PID then port — the contract _read_local_server_pid_file
     # parses; a wrong order silently breaks reuse on the next run.
-    assert pid_file.read_text() == "9001\n8765\nall\n"
+    assert pid_file.read_text() == "9001\n8765\n"
     # The config-signature sidecar is stamped so a later differently-configured
     # invocation respawns instead of reusing this server.
     assert sig_file.read_text().strip() == local_server.server_config_signature()
@@ -837,7 +833,7 @@ def test_register_then_clear_local_server_round_trip(
     )
 
     local_server.register_local_server(8000)
-    assert pid_file.read_text() == f"{os.getpid()}\n8000\nall\n"
+    assert pid_file.read_text() == f"{os.getpid()}\n8000\n"
     # The sig sidecar is written alongside the pidfile.
     assert sig_file.exists()
 
@@ -1320,7 +1316,7 @@ def test_ensure_respawns_on_free_port_when_foreign_server_owns_preferred_port(
     assert result.url == "http://127.0.0.1:9111"
     assert result.spawned is True
     # The pidfile records the respawn, so later reuse finds the real server.
-    assert (tmp_path / "local_server.pid").read_text() == "9002\n9111\nall\n"
+    assert (tmp_path / "local_server.pid").read_text() == "9002\n9111\n"
 
 
 def test_ensure_retries_when_child_dies_and_foreign_owner_holds_port(
@@ -1495,7 +1491,7 @@ def test_ensure_does_not_advertise_pidfile_before_ownership_confirmed(
 
     assert result.url == "http://127.0.0.1:6767"
     # Once confirmed, the record IS advertised for reuse/discovery.
-    assert pid_file.read_text() == "9001\n6767\nall\n"
+    assert pid_file.read_text() == "9001\n6767\n"
 
 
 def test_wait_adopts_a_slow_boot_while_the_process_is_alive(
@@ -1893,71 +1889,3 @@ def test_runtime_module_subprocesses_use_safe_import_paths() -> None:
                         options.append(option.value)
     assert launches > 0
     assert violations == []
-
-
-@pytest.mark.parametrize(
-    "running,requested", [("all", "project"), ("project", "session"), (None, "project")]
-)
-def test_local_server_refuses_plane_drift(monkeypatch, tmp_path, running, requested):
-    pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text("4242\n8123\n" + (f"{running}\n" if running else ""))
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
-    monkeypatch.setattr(
-        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
-    )
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    sig = local_server.server_config_signature()
-    monkeypatch.setenv("OMNIGENT_PLANE", requested)
-    monkeypatch.setattr(local_server, "_read_local_server_sig", lambda: sig)
-    calls = []
-    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: calls.append("stop"))
-    monkeypatch.setattr(local_server, "_spawn_local_server", lambda *args: calls.append("spawn"))
-    with pytest.raises(click.ClickException, match=r"plane.*Stop.*server"):
-        local_server.require_local_server_plane(requested)
-    assert calls == []
-
-
-def test_server_signature_includes_plane(monkeypatch):
-    monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
-    default = local_server.server_config_signature()
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    assert local_server.server_config_signature() == default
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
-    assert local_server.server_config_signature() != default
-
-
-def test_local_server_reuse_rejects_unknown_plane(monkeypatch):
-    monkeypatch.setattr(
-        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
-    )
-    monkeypatch.setattr(
-        local_server, "_read_local_server_sig", lambda: local_server.server_config_signature()
-    )
-    monkeypatch.setenv("OMNIGENT_PLANE", "unknown")
-    with pytest.raises(ValueError, match="OMNIGENT_PLANE"):
-        local_server.ensure_local_omnigent_server()
-
-
-@pytest.mark.parametrize("plane", ["session", "project"])
-@pytest.mark.parametrize("entrypoint", ["spawn", "cold", "drift"])
-def test_split_plane_helper_refuses_before_stop_or_spawn(monkeypatch, tmp_path, plane, entrypoint):
-    monkeypatch.setenv("OMNIGENT_PLANE", plane)
-    monkeypatch.setattr(local_server, "_local_data_dir", lambda: tmp_path / "data")
-    monkeypatch.setattr(
-        local_server,
-        "local_server_url_if_healthy",
-        lambda: "http://127.0.0.1:8123" if entrypoint == "drift" else None,
-    )
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "server.pid")
-    monkeypatch.setattr(local_server, "_read_local_server_sig", lambda: "old-config")
-    calls = []
-    monkeypatch.setattr(local_server, "stop_local_omnigent_server", lambda: calls.append("stop"))
-    monkeypatch.setattr(local_server.subprocess, "Popen", lambda *a, **kw: calls.append("spawn"))
-
-    with pytest.raises(click.ClickException, match="supported only for a foreground"):
-        if entrypoint == "spawn":
-            local_server._spawn_local_server(8123, "")
-        else:
-            local_server.ensure_local_omnigent_server()
-    assert calls == []
-    assert not (tmp_path / "data").exists()

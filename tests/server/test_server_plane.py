@@ -24,11 +24,7 @@ def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pyte
     opened = []
 
     def build(plane: str | None, features: str = "factory") -> FastAPI:
-        if plane is None:
-            monkeypatch.delenv("OMNIGENT_PLANE", raising=False)
-        else:
-            monkeypatch.setenv("OMNIGENT_PLANE", plane)
-        app, _ = _app(db_uri, tmp_path, features)
+        app, _ = _app(db_uri, tmp_path, features, plane=plane)
         opened.append(app)
         return app
 
@@ -66,6 +62,43 @@ def test_default_and_all_mount_the_same_routes(plane_app) -> None:
     assert describe(default) == describe(explicit)
     assert any(path == "/v1/sessions" for path, _, _ in _routes(default))
     assert any(path == FACTORY_PATH and "GET" in methods for path, methods, _ in _routes(default))
+
+
+def test_obsolete_environment_does_not_select_app_plane(plane_app, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")
+    app = plane_app(None)
+    assert any(path == "/v1/sessions" for path, _, _ in _routes(app))
+
+
+@pytest.mark.parametrize("boundary", ["primary", "conversation", "fts"])
+def test_verify_policy_refuses_missing_schema_without_writes(tmp_path, boundary):
+    from omnigent.db import utils
+
+    uri = f"sqlite:///{tmp_path / 'missing.db'}"
+    engine = utils._create_engine(uri)
+    statements = []
+    sa.event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cursor, statement, *a: statements.append(statement),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="requires a ready"):
+            if boundary == "primary":
+                utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
+            elif boundary == "conversation":
+                utils._ensure_conversation_tables(engine, schema_policy="verify")
+            else:
+                utils.ensure_fts_table(engine, schema_policy="verify")
+        assert not any(
+            statement.lstrip()
+            .upper()
+            .startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
+            for statement in statements
+        )
+        assert sa.inspect(engine).get_table_names() == []
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -138,13 +171,13 @@ async def test_project_plane_keeps_existing_factory_gates(
 
 
 def test_unknown_plane_refuses_startup(plane_app) -> None:
-    with pytest.raises(ValueError, match=r"OMNIGENT_PLANE.*session.*project.*all"):
+    with pytest.raises(ValueError, match=r"plane.*session.*project.*all"):
         plane_app("unknown")
 
 
 @pytest.mark.asyncio
 async def test_project_lifespan_starts_no_application_workers(
-    plane_app, monkeypatch: pytest.MonkeyPatch
+    plane_app, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     from omnigent.factory.notifications import FactoryNotifications
     from omnigent.factory.runtime import FactoryRuntime
@@ -163,6 +196,7 @@ async def test_project_lifespan_starts_no_application_workers(
     monkeypatch.setattr(FactoryRuntime, "start_beta_retention", forbidden)
     monkeypatch.setattr(ManagedSandboxReaper, "start", forbidden)
     monkeypatch.setattr(app_module, "_ensure_default_agents", forbidden)
+    caplog.set_level("INFO", logger=app_module.__name__)
     app = plane_app("project")
     async with app.router.lifespan_context(app):
         assert started == []
@@ -174,6 +208,7 @@ async def test_project_lifespan_starts_no_application_workers(
         ):
             assert getattr(app.state, name, None) is None
     assert started == []
+    assert caplog.messages.count("Starting server plane: project") == 1
 
 
 def test_project_plane_does_not_initialize_a_database(
@@ -183,10 +218,9 @@ def test_project_plane_does_not_initialize_a_database(
 
     uri = f"sqlite:///{tmp_path / 'unprepared.db'}"
     engine = _create_engine(uri)
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
     try:
         with pytest.raises(RuntimeError, match=r"project plane.*ready|project.*prepared"):
-            _initialize_or_verify_schema(engine, uri)
+            _initialize_or_verify_schema(engine, uri, schema_policy="verify")
         assert sa.inspect(engine).get_table_names() == []
     finally:
         engine.dispose()
@@ -238,11 +272,12 @@ def test_project_plane_skips_other_schema_entrypoints(
         called.append(1)
         raise AssertionError("project plane attempted schema setup")
 
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
     if entrypoint == "retry":
         monkeypatch.setattr(utils, "_run_migrations", forbid)
         with pytest.raises(RuntimeError, match="project plane requires a ready database"):
-            utils.run_migrations_with_retry(f"sqlite:///{tmp_path / 'unprepared.db'}")
+            utils.run_migrations_with_retry(
+                f"sqlite:///{tmp_path / 'unprepared.db'}", schema_policy="verify"
+            )
     else:
         from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -250,7 +285,9 @@ def test_project_plane_skips_other_schema_entrypoints(
         engine = utils._create_engine(uri)
         try:
             with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
-                SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
+                SqlAlchemyConversationStore(
+                    db_uri, conversation_storage_location=uri, schema_policy="verify"
+                )
             assert sa.inspect(engine).get_table_names() == []
         finally:
             engine.dispose()
@@ -272,12 +309,15 @@ def test_project_plane_verifies_conversation_fts_without_writes(
         if prepared == "complete":
             utils.ensure_fts_table(engine)
         before = sa.inspect(engine).get_table_names()
-        monkeypatch.setenv("OMNIGENT_PLANE", "project")
         if prepared == "complete":
-            SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
+            SqlAlchemyConversationStore(
+                db_uri, conversation_storage_location=uri, schema_policy="verify"
+            )
         else:
             with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
-                SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
+                SqlAlchemyConversationStore(
+                    db_uri, conversation_storage_location=uri, schema_policy="verify"
+                )
         assert sa.inspect(engine).get_table_names() == before
     finally:
         engine.dispose()
@@ -296,12 +336,11 @@ def test_project_plane_checks_existing_database_revision(
         with engine.begin() as conn:
             conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(64))"))
             conn.execute(sa.text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": revision})
-        monkeypatch.setenv("OMNIGENT_PLANE", "project")
         if matching:
-            utils._initialize_or_verify_schema(engine, uri)
+            utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         else:
             with pytest.raises(RuntimeError, match="project plane requires a ready database"):
-                utils._initialize_or_verify_schema(engine, uri)
+                utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
         assert utils._get_current_db_revision(engine) == revision
         assert sa.inspect(engine).get_table_names() == ["alembic_version"]
     finally:
