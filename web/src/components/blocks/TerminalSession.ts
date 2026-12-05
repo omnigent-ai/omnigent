@@ -60,7 +60,6 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#22d3ee",
         cursorAccent: bg,
         selectionBackground: selection,
-        // Selected text as the app's own selection draws it over that wash.
         selectionForeground,
         black: "#09090b",
         brightBlack: "#71717a",
@@ -71,7 +70,6 @@ export function terminalTheme(isDark: boolean): ITheme {
         cursor: "#0891b2",
         cursorAccent: bg,
         selectionBackground: selection,
-        // Selected text as the app's own selection draws it over that wash.
         selectionForeground,
         black: "#18181b",
         brightBlack: "#e4e4e7",

@@ -91,12 +91,19 @@ export interface TerminalSurfacePalette {
 }
 
 let cachedPalette: { key: string; palette: TerminalSurfacePalette } | null = null;
+/** Every subscriber, notified by one shared observer of the theme roots. */
+const listeners = new Set<() => void>();
+let observer: MutationObserver | null = null;
+/** Whether the cache may be out of date: after a root changed, and always while unobserved. */
+let stale = true;
 
 /**
  * The terminal's colors in both appearances of the theme on screen, as one object that stays
- * the same until the theme changes, so React can read it as an external store.
+ * the same until the theme changes, so React can read it as an external store. While the roots
+ * are observed, a read between their changes reuses it without reading the theme again.
  */
 export function readTerminalSurfacePalette(): TerminalSurfacePalette {
+  if (cachedPalette && !stale) return cachedPalette.palette;
   const selection = activeThemeSelection();
   const key =
     selection === "custom"
@@ -108,23 +115,43 @@ export function readTerminalSurfacePalette(): TerminalSurfacePalette {
       palette: { light: terminalSurfaceColors(false), dark: terminalSurfaceColors(true) },
     };
   }
+  // Only a live observer can say nothing changed since.
+  stale = observer === null;
   return cachedPalette.palette;
 }
 
-/** Calls `listener` when the palette on screen, or a custom theme's colors, may have changed. */
-export function subscribeTerminalSurfaceColors(listener: () => void): () => void {
-  if (typeof MutationObserver === "undefined") return () => {};
+function observeThemeRoots(): MutationObserver {
+  const rootObserver = new MutationObserver(() => {
+    stale = true;
+    for (const listener of [...listeners]) listener();
+  });
   // Standalone, one element is both the theme root and the style root; observing it twice
   // would replace its first filter, so each element is observed once for all it carries.
   const watched = new Map<HTMLElement, string[]>();
   for (const root of getThemeRoots()) watched.set(root, ["data-theme"]);
   const styleRoot = getStyleRoot();
   if (styleRoot) watched.set(styleRoot, [...(watched.get(styleRoot) ?? []), "style"]);
-  const observer = new MutationObserver(listener);
   for (const [element, attributeFilter] of watched) {
-    observer.observe(element, { attributes: true, attributeFilter });
+    rootObserver.observe(element, { attributes: true, attributeFilter });
   }
-  return () => observer.disconnect();
+  return rootObserver;
+}
+
+/** Calls `listener` when the palette on screen, or a custom theme's colors, may have changed. */
+export function subscribeTerminalSurfaceColors(listener: () => void): () => void {
+  if (typeof MutationObserver === "undefined") return () => {};
+  listeners.add(listener);
+  if (!observer) {
+    observer = observeThemeRoots();
+    stale = true;
+  }
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size > 0 || !observer) return;
+    observer.disconnect();
+    observer = null;
+    stale = true;
+  };
 }
 
 /**
