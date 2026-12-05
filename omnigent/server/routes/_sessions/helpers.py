@@ -35,11 +35,11 @@ import httpx
 from fastapi import (
     HTTPException,
     Request,
-    UploadFile,
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
+from starlette.datastructures import UploadFile
 
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id
@@ -11821,6 +11821,12 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+
+    if MANAGER_TARGET_LABEL in labels:
+        raise OmnigentError(
+            "Factory manager labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 

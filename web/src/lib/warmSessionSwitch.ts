@@ -4,7 +4,7 @@ import { useRebasePath, type RoutingApi } from "@/lib/routing";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { isConversationStreamCurrent, useChatStore } from "@/store/chatStore";
 
-function conversationIdFromPath(
+export function conversationIdFromPath(
   pathname: string,
   rebasePath: RoutingApi["rebasePath"],
 ): string | undefined {

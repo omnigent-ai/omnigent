@@ -123,6 +123,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
+- `project-factory-slack-links`: Project settings show **Slack channels · Beta**
+  only to the project owner when Factory and beta storage are available. The
+  owner can page through linked channels and link or unlink one immediately,
+  independently of the project form. Conflicts and other failures retain the
+  current list and form draft; unavailable or older servers make no Slack-link
+  request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -177,8 +183,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `slash_command` so it runs on an in-process harness. A built-in the session
   doesn't offer (e.g. `/compact` or `/model` where gated off) is not handled
   locally: a skill of the same name runs, otherwise the text is sent. `/side`
-  is the exception: outside Codex native it always opens a side chat. A native
-  terminal side chat shows no menu and sends slash text to the vendor TUI.
+  is the exception: outside Codex native it always opens a side chat. Where it is
+  offered, a bare `/side` opens an empty side-chat tab at once on every harness,
+  and its first question creates the side chat; `/side <question>` creates it
+  before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
@@ -443,10 +451,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
-- `space-quotes`: selecting text inside a space offers **Reply**, **Ask in
-  side chat** and **Add comment**; the first two quote the selection, with where it
+- `space-quotes`: selecting text inside a space, with the mouse, the keyboard or
+  touch, offers **Reply**, **Ask in side chat** and **Add comment**; the first two
+  quote the selection, with where it
   is in the space, in the session's composer or a side chat, and the third saves a
-  comment on it in the space's Comments. New session opened from a full screen
+  comment on it in the space's Comments. Scrolling the space does not dismiss them;
+  Escape and a collapsing selection do. New session opened from a full screen
   space keeps the space full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
   While a space fills the screen beside a session, **Reply** keeps it there:
@@ -648,6 +658,9 @@ and opens the composer with its prompt`).
 - Open a project's actions menu in the sidebar → **Project settings**, pick
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
+- As the project owner with Factory and beta storage enabled, open **Project
+  settings** and use **Slack channels · Beta** to page, link and unlink. Confirm
+  changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
   URL appears, while provisioning is still in progress. Reopen that URL after
@@ -877,6 +890,11 @@ composer with its prompt`).
   `tests/e2e_ui/sessions/test_project_settings_model_default.py::test_project_settings_model_and_effort_defaults_round_trip`;
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
+- **`project-factory-slack-links`:**
+  `web/src/projectHome/FactorySlackLinksSettings.test.tsx` covers owner and
+  capability gating, pagination, immediate link/unlink, conflicts, retained
+  drafts, reconciliation and failures; the server authorization and uniqueness
+  contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**
   `tests/e2e_ui/chat/test_sdk_effort_dial.py::test_claude_sdk_session_offers_the_effort_dial`
   covers selection, persistence and reload. The stale-catalog cases in
@@ -1287,7 +1305,10 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   server agent keeps the dialog open with the server's reason.
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
-- **`space-quotes`:** no browser test drives it.
+- **`space-quotes`:** `tests/e2e_ui/spaces/test_space_selection_actions.py` drives
+  keyboard selection to the actions, and touch only as a tap-focused, programmatic
+  selection; native long-press and selection-handle behavior is not verified. No
+  browser test drives the quote reaching the composer.
   `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
   composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`

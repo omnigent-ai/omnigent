@@ -741,6 +741,7 @@ function renderShell(
           </>
         }
       />
+      <Route path="inbox" element={<PathDisplay />} />
       <Route path="extensions/:extensionId/*" element={<div>extension page</div>} />
     </>,
     <AppShellWithRerenderProbe enabled={options.rerenderable === true} />,
@@ -1259,6 +1260,9 @@ describe("AppShell header", () => {
         const main = document.querySelector("main[data-session-id]")!;
         expect(main).toHaveAttribute("data-chat-pane-strip", "");
         expect(main.firstElementChild).toBe(strip());
+        // Over the chat it floats with no band, so the transcript scrolls up under it.
+        expect(main).toHaveAttribute("data-chat-pane-strip-over-chat", "");
+        expect(strip()).toHaveAttribute("data-over-chat", "");
       },
     );
 
@@ -1272,6 +1276,11 @@ describe("AppShell header", () => {
         expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "terminal");
         expect(await screen.findByRole("group", { name: "Chat pane" })).toContainElement(
           viewSwitch(),
+        );
+        // The terminal starts below the row rather than under it.
+        expect(strip()).not.toHaveAttribute("data-over-chat");
+        expect(document.querySelector("main[data-session-id]")).not.toHaveAttribute(
+          "data-chat-pane-strip-over-chat",
         );
       },
     );
@@ -3178,6 +3187,20 @@ describe("Sidebar across the md breakpoint", () => {
 
     resize(1280);
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+  });
+
+  it("closes the phone drawer when the command palette leaves Settings for Inbox", async () => {
+    mockViewportWidth(390);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    renderShell("/c/conv_abc");
+    fireEvent.keyDown(document, { code: "BracketLeft", ctrlKey: true, altKey: true });
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "true");
+    fireEvent.click(screen.getByTestId("nav-settings"));
+
+    fireEvent.keyDown(document, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.click(await screen.findByRole("option", { name: "Go to Inbox" }));
+    expect(screen.getByTestId("url-pathname")).toHaveTextContent("/inbox");
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
   });
 
   it("keeps the settings menu open when the window narrows on /settings", () => {

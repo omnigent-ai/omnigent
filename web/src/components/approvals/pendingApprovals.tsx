@@ -2,7 +2,7 @@
 // a space's pending-input popover share these, so an answer from either updates both at once.
 
 import { useEffect, useRef, useState } from "react";
-import { useQueries, useQueryClient, type Query } from "@tanstack/react-query";
+import { type QueryClient, useQueries, useQueryClient, type Query } from "@tanstack/react-query";
 
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import type { Conversation } from "@/hooks/useConversations";
@@ -17,6 +17,17 @@ import {
 import { approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
+/**
+ * Refetch a session's prompt snapshot now, cancelling a read already in flight so it cannot
+ * overwrite the newer answer with a stale one.
+ */
+function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): void {
+  const queryKey = ["inbox-elicitations", sessionId];
+  void queryClient
+    .cancelQueries({ queryKey })
+    .then(() => queryClient.invalidateQueries({ queryKey }));
+}
+
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
 export interface ApprovalVerdict {
   action: "accept" | "decline" | "cancel";
@@ -29,14 +40,22 @@ type RespondedMap = Record<string, ApprovalVerdict>;
 
 /**
  * The pending prompts of `rows`, newest first: one snapshot fetch per row that reports pending
- * prompts. The count rides in the query key, so the updates stream's count patch (a new prompt,
- * or one answered elsewhere) refetches exactly that session; a row dropping to zero falls out.
+ * prompts. The count and the pending revision ride in the query key. The revision changes on every
+ * park and resolve, so a prompt answered and re-asked inside one stream tick (the count reads the
+ * same both times) still refetches the snapshot. A server without the revision falls back to the
+ * count and `updated_at`. A row dropping to zero falls out.
  */
 export function usePendingApprovalItems(rows: Conversation[], { enabled = true } = {}) {
   const pendingRows = enabled ? rows.filter((c) => (c.pending_elicitations_count ?? 0) > 0) : [];
   const snapshotQueries = useQueries({
     queries: pendingRows.map((row) => ({
-      queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
+      queryKey: [
+        "inbox-elicitations",
+        row.id,
+        row.pending_elicitations_count,
+        row.pending_elicitations_revision ?? null,
+        row.updated_at,
+      ],
       queryFn: () => getSession(row.id),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
@@ -139,12 +158,9 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           acknowledgeLocalElicitationResolution(elicitationId, holdToken);
           clearAskUserQuestionDraft(elicitationId);
           void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-          if (item.elicitation.nativeDelivery) {
-            const queryKey = ["inbox-elicitations", item.row.id];
-            void queryClient
-              .cancelQueries({ queryKey })
-              .then(() => queryClient.invalidateQueries({ queryKey }));
-          }
+          // Read the session's prompts again: the answer may have been followed by a
+          // re-ask that the list row has not caught up with yet.
+          refetchPendingSnapshot(queryClient, item.row.id);
         },
         () => {
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;

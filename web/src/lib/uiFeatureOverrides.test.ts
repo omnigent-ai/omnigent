@@ -114,26 +114,109 @@ describe("UI feature overrides", () => {
   it("ignores overrides for removed sidebar flags", () => {
     localStorage.setItem(
       key,
-      JSON.stringify({
-        sidebar_saved_views: true,
-        sidebar_windowed_rows: false,
-        workspace_sidebar_v2: true,
-      }),
+      JSON.stringify({ sidebar_saved_views: true, sidebar_windowed_rows: false }),
     );
     expect(readUiFeatureOverrides()).toEqual({});
     const reported = info({
       quick_pick_palette: true,
       sidebar_saved_views: false,
       sidebar_windowed_rows: true,
-      workspace_sidebar_v2: false,
     });
-    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(false);
     expect(isFeatureEnabled(reported, "sidebar_saved_views")).toBe(false);
     expect(isFeatureEnabled(reported, "sidebar_windowed_rows")).toBe(true);
     expect(activeUiFeatureOverrides(reported)).toEqual([]);
-    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(false);
     expect(writeUiFeatureOverride("sidebar_saved_views", true)).toBe(false);
     expect(writeUiFeatureOverride("sidebar_windowed_rows", false)).toBe(false);
+  });
+
+  it("overrides Workspace sidebar v2 and Pull Requests v2", () => {
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      pull_requests_v2: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_requests_v2")).toBe(true);
+    expect(
+      activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+    ).toEqual([
+      ["workspace_sidebar_v2", true],
+      ["pull_requests_v2", true],
+    ]);
+  });
+
+  it("gives floating panes no override of its own", () => {
+    localStorage.setItem(key, JSON.stringify({ floating_panes: true }));
+    expect(readUiFeatureOverrides()).toEqual({});
+    expect(writeUiFeatureOverride("floating_panes", true)).toBe(false);
+    const reported = info({ quick_pick_palette: true, floating_panes: false });
+    expect(isFeatureEnabled(reported, "floating_panes")).toBe(false);
+  });
+
+  it.each([
+    { sidebar: false, override: true, floating: true },
+    { sidebar: true, override: false, floating: false },
+  ])(
+    "floating panes follows the sidebar's override where the server's follows it: %o",
+    ({ sidebar, override, floating }) => {
+      // Equal resolved values: the server's floating_panes is on Automatic, following the sidebar.
+      const reported = info({
+        quick_pick_palette: true,
+        workspace_sidebar_v2: sidebar,
+        floating_panes: sidebar,
+      });
+      expect(writeUiFeatureOverride("workspace_sidebar_v2", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "floating_panes")).toBe(floating);
+      // Automatic again: the server's values.
+      expect(writeUiFeatureOverride("workspace_sidebar_v2", null)).toBe(true);
+      expect(isFeatureEnabled(reported, "floating_panes")).toBe(sidebar);
+    },
+  );
+
+  it.each([
+    { sidebar: true, floating: false, override: false },
+    { sidebar: false, floating: true, override: true },
+    { sidebar: false, floating: true, override: false },
+  ])(
+    "floating panes keeps the server's value where the server set it explicitly: %o",
+    ({ sidebar, floating, override }) => {
+      // Values that differ prove the server set floating_panes itself.
+      const reported = info({
+        quick_pick_palette: true,
+        workspace_sidebar_v2: sidebar,
+        floating_panes: floating,
+      });
+      expect(writeUiFeatureOverride("workspace_sidebar_v2", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(override);
+      expect(isFeatureEnabled(reported, "floating_panes")).toBe(floating);
+    },
+  );
+
+  it("can't tell an explicit floating panes equal to the sidebar, so the override drives it", () => {
+    // `-workspace_sidebar_v2,-floating_panes` reaches the page just as following does.
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      floating_panes: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "floating_panes")).toBe(true);
+  });
+
+  it("follows the sidebar's override only with the palette on and both flags reported", () => {
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    const both = { workspace_sidebar_v2: false, floating_panes: false };
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: false }), "floating_panes")).toBe(
+      false,
+    );
+    expect(
+      isFeatureEnabled(info({ quick_pick_palette: true, floating_panes: false }), "floating_panes"),
+    ).toBe(false);
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: true }), "floating_panes")).toBe(
+      true,
+    );
   });
 
   it("does not read or write without a server identity", () => {

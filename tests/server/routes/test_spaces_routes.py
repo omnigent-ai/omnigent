@@ -304,6 +304,18 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
     assert [item["id"] for item in linked.json()["items"]] == [space["id"]]
     shown = await client.get(f"/v1/spaces/sessions/{other}", headers=_as(ALICE))
     assert [item["id"] for item in shown.json()["items"]] == [space["id"]]
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], True)
+    ]
+    hidden = await client.put(
+        f"{base}/sessions/{other}", json={"linked": False}, headers=_as(ALICE)
+    )
+    assert hidden.json()["items"] == []
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], False)
+    ]
     # Showing it beside a session also made that the space session.
     assert (await client.get(f"{base}/session", headers=_as(ALICE))).json()["session_id"] == other
 
@@ -1199,3 +1211,32 @@ async def test_read_only_sharing_takes_template_and_view_grants_only(
             f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
         )
         assert granted.status_code == 200, granted.text
+
+
+async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it_is_built(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Reading list", "description": "A reading list for my team"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space = created.json()
+    assert space["draft"] == {"description": "A reading list for my team"}
+    listed = (await client.get("/v1/spaces", headers=_as(ALICE))).json()["items"]
+    assert [item["draft"] for item in listed] == [space["draft"]]
+    # Not a draft for anyone it is shared with.
+    await client.put(
+        f"/v1/spaces/{space['id']}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers=_as(ALICE),
+    )
+    shared = await client.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+    assert shared.status_code == 200 and shared.json()["draft"] is None
+
+    too_long = await client.post(
+        "/v1/spaces", json={"name": "Long", "description": "x" * 17000}, headers=_as(ALICE)
+    )
+    assert too_long.status_code == 400
+    assert (await client.get("/v1/info")).json()["space_drafts"] is True

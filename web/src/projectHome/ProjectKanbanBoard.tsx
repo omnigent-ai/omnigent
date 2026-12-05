@@ -6,7 +6,6 @@ import {
   Fragment,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -48,7 +47,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   useMoveToProject,
@@ -102,13 +100,11 @@ import {
   takeArrivals,
   type KanbanCard,
 } from "./projectKanban";
+import { LaneTabs } from "./LaneTabs";
 
 // A drag that ends over its own card still fires a click; ignore it this long.
 const DRAG_CLICK_SUPPRESS_MS = 250;
 const RESPONSE_PREVIEW_SENTENCES = 2;
-// Room left between a lane tab scrolled into view and the strip's edge, matching its padding.
-const LANE_TAB_EDGE_PX = 16;
-
 // Lane title tags, tinted after the sidebar's status markers.
 const COLUMN_TAG_CLASS: Record<StatusBucket, string> = {
   Draft: "bg-muted text-muted-foreground",
@@ -346,59 +342,19 @@ export function KanbanLaneTabs({
   const [lane, setLane] = useState<StatusBucket>(
     () => KANBAN_COLUMNS.find((column) => (cardCounts.get(column) ?? 0) > 0) ?? KANBAN_COLUMNS[0],
   );
-  const stripRef = useRef<HTMLDivElement>(null);
-  // Scroll the selected tab into view, on load included, clear of the strip's edge.
-  useLayoutEffect(() => {
-    const strip = stripRef.current;
-    const tab = strip?.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
-    if (!strip || !tab) return;
-    const stripBox = strip.getBoundingClientRect();
-    const tabBox = tab.getBoundingClientRect();
-    if (tabBox.left < stripBox.left) {
-      strip.scrollLeft -= stripBox.left - tabBox.left + LANE_TAB_EDGE_PX;
-    } else if (tabBox.right > stripBox.right) {
-      strip.scrollLeft += tabBox.right - stripBox.right + LANE_TAB_EDGE_PX;
-    }
-  }, [lane]);
   return (
-    <Tabs
+    <LaneTabs
+      lanes={KANBAN_COLUMNS.map((column) => ({
+        id: column,
+        label: column,
+        count: cardCounts.get(column),
+      }))}
       value={lane}
       onValueChange={(value) => setLane(value as StatusBucket)}
+      renderLane={(column) => renderLane(column as StatusBucket)}
       componentId="project_kanban.lane_tabs"
-      className="min-h-0 flex-1 flex-col gap-0"
-    >
-      <div
-        ref={stripRef}
-        className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden border-b border-border"
-      >
-        <TabsList
-          variant="line"
-          aria-label="Lanes"
-          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-0"
-        >
-          {KANBAN_COLUMNS.map((column) => (
-            // The scrolling strip would spill the shared underline (drawn below the tab) and
-            // clip a focus ring, so the active or focused tab draws its own bottom border.
-            <TabsTrigger
-              key={column}
-              value={column}
-              data-testid={`kanban-lane-tab-${column}`}
-              className="h-full flex-none rounded-none border-0 border-b-2 border-transparent px-0 after:hidden focus-visible:border-foreground focus-visible:ring-0 focus-visible:outline-none data-[state=active]:border-foreground data-[state=active]:text-foreground dark:data-[state=active]:text-foreground"
-            >
-              {column}
-              <Badge className="border-transparent bg-muted text-muted-foreground tabular-nums">
-                {cardCounts.get(column)}
-              </Badge>
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </div>
-      {KANBAN_COLUMNS.map((column) => (
-        <TabsContent key={column} value={column} className="flex min-h-0 flex-col">
-          {renderLane(column)}
-        </TabsContent>
-      ))}
-    </Tabs>
+      testIdPrefix="kanban-lane-tab-"
+    />
   );
 }
 

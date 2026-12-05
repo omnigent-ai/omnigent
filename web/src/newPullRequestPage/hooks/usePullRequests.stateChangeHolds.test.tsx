@@ -1,6 +1,6 @@
 // A pull request's state changes through the session's host go one at a time: while a merge is
 // being sent, a close of the same PR is refused as busy and sends nothing, until the merge settles.
-// A close GitHub may have made holds a merge until Check Again's fresh read says where it stands.
+// A change whose answer was lost holds the next until a fresh read, Check Again's or the page's.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
@@ -17,14 +17,30 @@ const rpc = vi.hoisted(() => ({
     reject: (error: Error) => void;
   }[],
   infoReads: [] as { resolve: (info: unknown) => void; reject: (error: Error) => void }[],
+  pageReads: [] as { resolve: (info: unknown) => void; reject: (error: Error) => void }[],
 }));
-vi.mock("@/lib/pullRequestRpc", async (importOriginal) => ({
-  ...(await importOriginal<typeof PullRequestRpcModule>()),
-  writePullRequestRpc: (_conversationId: string, request: { method: string }) =>
-    new Promise((resolve, reject) => {
-      rpc.sent.push({ method: request.method, resolve, reject });
-    }),
-}));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof PullRequestRpcModule>();
+  return {
+    ...actual,
+    writePullRequestRpc: (_conversationId: string, request: { method: string }) =>
+      new Promise((resolve, reject) => {
+        rpc.sent.push({ method: request.method, resolve, reject });
+      }),
+    // The page's own read of the PR, which the info hook sends through the session's host.
+    readPullRequestRpc: ((conversationId, method, read, signal) =>
+      method === "getPullRequest"
+        ? new Promise<unknown>((resolve, reject) => {
+            rpc.pageReads.push({ resolve, reject });
+          })
+        : actual.readPullRequestRpc(
+            conversationId,
+            method,
+            read,
+            signal,
+          )) as typeof actual.readPullRequestRpc,
+  };
+});
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PageRouteModule>()),
   hostChangeRoute: (conversationId: string) => ({ conversationId, key: "route-1" }),
@@ -39,7 +55,10 @@ vi.mock("./usePullRequests", async (importOriginal) => ({
 }));
 
 import { PullRequestMaybeSentError } from "@/lib/workspaceApi";
-import { resetPullRequestStateHoldsForTests } from "@/lib/pullRequestStateHolds";
+import {
+  resetPullRequestStateHoldsForTests,
+  unconfirmedStateChangeHolds,
+} from "@/lib/pullRequestStateHolds";
 import { readFreshPullRequest } from "@/pullRequestPage/freshPullRequestRead";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
 import {
@@ -54,7 +73,11 @@ import {
   useStateChangeSend,
 } from "@/pullRequestPage/usePullRequestStateAction";
 
-import { useMergePullRequest, usePullRequestLifecycleChange } from "./usePullRequests";
+import {
+  useMergePullRequest,
+  usePullRequestInfo,
+  usePullRequestLifecycleChange,
+} from "./usePullRequests";
 
 const PR = "https://github.com/acme/app/pull/42";
 const ENTERPRISE_PR = "https://ghe.example.com/acme/app/pull/42";
@@ -81,6 +104,7 @@ function renderHooks() {
 afterEach(() => {
   rpc.sent.length = 0;
   rpc.infoReads.length = 0;
+  rpc.pageReads.length = 0;
   resetPullRequestStateHoldsForTests();
   resetStateChainsForTests();
 });
@@ -179,6 +203,50 @@ describe("state changes to one pull request", () => {
     await vi.waitFor(() =>
       expect(rpc.sent.map((sent) => sent.method)).toEqual(["mergePullRequest", "mergePullRequest"]),
     );
+  });
+
+  it("lets the page's own read of the PR settle a lost merge, but not a read that fails", async () => {
+    const { result, client } = renderHooks();
+    act(() =>
+      result.current.merge.mutate({ prUrl: PR, mergeMethod: "squash", expectedHead: "abc" }),
+    );
+    await vi.waitFor(() => expect(rpc.sent).toHaveLength(1));
+    await act(async () => rpc.sent[0]!.reject(new PullRequestMaybeSentError(new Error("dropped"))));
+    await vi.waitFor(() =>
+      expect(unconfirmedStateChangeHolds(PR, "pull_request_close")).toBe(true),
+    );
+
+    // The page opens the PR after the merge's answer was lost. Reading status in render tracks it.
+    const page = renderHook(
+      () => {
+        const info = usePullRequestInfo(SESSION, { prUrl: PR });
+        return { status: info.status, refetch: info.refetch };
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await vi.waitFor(() => expect(rpc.pageReads).toHaveLength(1));
+    await act(async () => rpc.pageReads[0]!.reject(new Error("offline")));
+    await vi.waitFor(() => expect(page.result.current.status).toBe("error"));
+    expect(unconfirmedStateChangeHolds(PR, "pull_request_close")).toBe(true);
+
+    act(() => void page.result.current.refetch());
+    await vi.waitFor(() => expect(rpc.pageReads).toHaveLength(2));
+    await act(async () =>
+      rpc.pageReads[1]!.resolve({
+        object: "session.github.info",
+        available: true,
+        provider: "github",
+        selected_pr_url: PR,
+        pr: { url: PR, state: "OPEN" },
+      }),
+    );
+    await vi.waitFor(() => expect(page.result.current.status).toBe("success"));
+    expect(unconfirmedStateChangeHolds(PR, "pull_request_close")).toBe(false);
+    expect(rpc.sent).toHaveLength(1);
   });
 
   it("holds a merge after a close GitHub may have made, until Check Again confirms it", async () => {

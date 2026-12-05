@@ -7258,9 +7258,16 @@ async def test_codex_tui_resume_gates_hook_trust_on_wrapper_version(
             id="unknown-wrapper-keeps-existing-fallback",
         ),
         pytest.param(
-            "command: user-codex-wrapper\n    args: [codex, --]",
+            "command: user-codex-wrapper\n    args: [--, codex, --sandbox, wrapper-only]",
+            True,
+            ("user-codex-wrapper", ("--", "codex", "--sandbox", "wrapper-only"), (), (0, 173, 0)),
+            (0, 173, 0),
+            id="wrapper-without-codex-separator",
+        ),
+        pytest.param(
+            "command: user-codex-wrapper\n    args: [codex, --, --sandbox, read-only]",
             False,
-            ("user-codex-wrapper", ("codex", "--"), (), (0, 153, 4)),
+            ("user-codex-wrapper", ("codex", "--", "--sandbox", "read-only"), (), (0, 153, 4)),
             None,
             id="wrapper-fresh",
         ),
@@ -7302,7 +7309,9 @@ async def test_resolve_codex_terminal_cli_probes_wrapper_only_on_resume(
         terminal_cli.codex_cli_version,
     ) == expected
     assert probes == (
-        [("user-codex-wrapper", "codex", "--")] if terminal_cli.command and resume else []
+        [(terminal_cli.command, *terminal_cli.wrapper_args, *terminal_cli.codex_args)]
+        if terminal_cli.command and resume
+        else []
     )
 
 

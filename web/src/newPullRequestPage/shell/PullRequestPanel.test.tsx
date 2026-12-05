@@ -37,6 +37,7 @@ import {
 } from "@/components/diff-review/DiffReviewBaseMenu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
+import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { observeSandboxResumes, resetHostReturns } from "@/store/hostReturns";
 import type * as UsePullRequestCommitsModule from "@/hooks/usePullRequestCommits";
@@ -167,6 +168,10 @@ vi.mock("@/hooks/usePullRequestCommits", async (importOriginal) => {
     },
   };
 });
+// Reading a stack ahead has its own suite; here it reads nothing, so each test counts its own reads.
+vi.mock("@/pullRequestPage/usePullRequestStackWarmup", () => ({
+  usePullRequestStackWarmup: vi.fn(() => () => null),
+}));
 vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => {
   const original = await importOriginal<typeof UsePullRequestsModule>();
   return {
@@ -3210,6 +3215,60 @@ describe("on the new pull request page", () => {
     } as never;
     renderPanel();
     expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+  });
+
+  it("reads ahead only the stack's PRs this session links, which show in place", () => {
+    const read = state.info!;
+    const linked = read.data!.pr!.url;
+    const association = {
+      url: linked,
+      host: "github.com",
+      repository: "acme/app",
+      number: 6000,
+      relationship: "attached",
+    };
+    state.info = { ...read, data: { ...read.data, prs: [association] } } as never;
+    renderPanel();
+    const options = vi.mocked(usePullRequestStackWarmup).mock.lastCall?.[0];
+    expect(options?.readable(linked)).toBe(true);
+    expect(options?.readable("https://github.com/acme/app/pull/999")).toBe(false);
+  });
+
+  it("reads ahead a stack member linked after the stack showed, and stops for one unlinked", () => {
+    const read = state.info!;
+    const shownUrl = read.data!.pr!.url;
+    const member = "https://github.com/acme/app/pull/6001";
+    const association = (url: string, number: number) => ({
+      url,
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      relationship: "attached",
+    });
+    const withLinks = (...links: ReturnType<typeof association>[]) => {
+      state.info = { ...read, data: { ...read.data, prs: links } } as never;
+    };
+    const readable = () => vi.mocked(usePullRequestStackWarmup).mock.lastCall![0].readable;
+    withLinks(association(shownUrl, 6000));
+    const { rerender } = renderPanel();
+    const before = readable();
+    expect(before(member)).toBe(false);
+    // A re-render with the same links keeps the rule, so the members aren't worked out again.
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).toBe(before);
+
+    // The session links the member: the read ahead gets a new rule, and its members change.
+    withLinks(association(shownUrl, 6000), association(member, 6001));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    const linked = readable();
+    expect(linked).not.toBe(before);
+    expect(linked(member)).toBe(true);
+
+    // And unlinks it again.
+    withLinks(association(shownUrl, 6000));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).not.toBe(linked);
+    expect(readable()(member)).toBe(false);
   });
 
   it("dates the PR's stack by when its details were read, not by a change patched in since", () => {

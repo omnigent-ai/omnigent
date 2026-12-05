@@ -138,6 +138,16 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
             )
+            # A receipt can settle this input after the list read and clear its
+            # cache entry before record recreates it. Recheck after recording.
+            saved = await asyncio.to_thread(store.get_item, session_id, item.id)
+            if (
+                saved is None
+                or saved.response_id != PENDING_INPUT_RESPONSE_ID
+                or saved.status != "incomplete"
+            ):
+                pending_inputs.resolve(session_id, pending_id)
+                continue
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
@@ -232,9 +242,12 @@ async def deliver_turn(
             conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
         )
     except OmnigentError as exc:
-        # The id names a turn saved by an earlier try, before its text changed.
         if exc.code != ErrorCode.CONFLICT:
             raise
+        # A conflict can also mean the queue refused this input before saving it.
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is None:
+            return None
     return True if await inputs.deliver_pending(app, conv.id) else None
 
 
@@ -1065,13 +1078,17 @@ class ManagedStartupInputs:
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True
     ) -> None:
-        """Record a startup failure in the transcript and, by default, the session's status."""
-        from omnigent.server.routes.sessions import _publish_sandbox_status, _publish_status
+        """Record and broadcast a startup failure, and by default fail the session."""
+        from omnigent.server.routes.sessions import (
+            _publish_external_conversation_item,
+            _publish_sandbox_status,
+            _publish_status,
+        )
 
         if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
             return
 
-        await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             self.conversations.append,
             session_id,
             [
@@ -1087,6 +1104,9 @@ class ManagedStartupInputs:
                 )
             ],
         )
+        for item in persisted:
+            if not item.deduplicated:
+                _publish_external_conversation_item(session_id, item)
         if publish_status:
             _publish_sandbox_status(session_id, "failed", message)
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")

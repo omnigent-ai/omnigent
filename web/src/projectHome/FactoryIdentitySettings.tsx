@@ -2,6 +2,8 @@
 // Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
+import type { ReactNode } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -254,7 +256,7 @@ function SettingSelect({
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; icon?: ReactNode }[];
 }) {
   return (
     <label className="flex flex-col gap-1">
@@ -270,6 +272,7 @@ function SettingSelect({
         <SelectContent>
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
+              {option.icon}
               {option.label}
             </SelectItem>
           ))}
@@ -349,15 +352,25 @@ function OwnerSettings({
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
     resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+  const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
-    { value: INHERIT, label: "Project default" },
+    {
+      value: INHERIT,
+      label: "Project default",
+      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
+    },
     ...selectableSessionAgents(agents).map((agent) => ({
       value: agent.id,
       label: agent.display_name || agent.name,
+      icon: <ComposerAgentIcon agent={agent} />,
     })),
   ];
   if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
-    agentOptions.push({ value: ownAgent, label: ownAgent });
+    agentOptions.push({
+      value: ownAgent,
+      label: ownAgent,
+      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
+    });
   }
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
     (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,

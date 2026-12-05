@@ -13,15 +13,21 @@ import {
 } from "@/store/featureFlagsPicker";
 import { FeatureFlagsPicker } from "./FeatureFlagsPicker";
 
+const touch = vi.hoisted(() => ({ client: false }));
+vi.mock("@/hooks/useTouchClient", () => ({ useTouchClient: () => touch.client }));
+
 const origin = window.location.origin;
 const key = `omnigent:ui-feature-overrides:v1:${JSON.stringify(origin)}`;
 
-function renderPicker(quickPick = true) {
+function renderPicker(
+  quickPick = true,
+  features: Record<string, boolean> = { canvas: false, session_overview: true },
+) {
   render(
     <CapabilitiesProvider
       info={{
         ...SERVER_INFO_OFFLINE_FALLBACK,
-        features: { quick_pick_palette: quickPick, canvas: false, session_overview: true },
+        features: { quick_pick_palette: quickPick, ...features },
       }}
     >
       <TooltipProvider>
@@ -43,6 +49,7 @@ function openCanvas() {
 const reload = vi.fn();
 
 beforeEach(() => {
+  touch.client = false;
   reload.mockReset();
   vi.stubGlobal("location", { origin, reload });
   localStorage.clear();
@@ -72,6 +79,76 @@ describe("FeatureFlagsPicker", () => {
     expect(screen.queryByRole("option", { name: /Sidebar grouping/ })).toBeNull();
     expect(screen.queryByRole("option", { name: "Clear all flag overrides" })).toBeNull();
   });
+
+  it("lists Workspace sidebar v2 and Pull Requests v2, and no floating panes of its own", () => {
+    renderPicker(true, {
+      workspace_sidebar_v2: false,
+      floating_panes: false,
+      pull_requests_v2: false,
+      workspace_api_server_access: true,
+    });
+    expect(screen.getByRole("option", { name: /^Workspace sidebar v2/ })).toHaveTextContent(
+      "Automatic (Off)",
+    );
+    expect(screen.getByRole("option", { name: /Pull Requests v2/ })).toBeVisible();
+    expect(screen.queryByRole("option", { name: /floating_panes/ })).toBeNull();
+    const input = screen.getByRole("combobox", { name: "UI feature flags" });
+    fireEvent.change(input, { target: { value: "Workspace sidebar v2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("option", { name: /Automatic \(Off\)/ })).toHaveTextContent(
+      "Pane corners turns the floating off.",
+    );
+  });
+
+  it.each<{ features: Record<string, boolean>; note: string }>([
+    {
+      features: { workspace_sidebar_v2: false, workspace_api_server_access: true },
+      note: "The new page won't show without Workspace sidebar v2.",
+    },
+    {
+      features: { workspace_sidebar_v2: true, workspace_api_server_access: false },
+      note: "The new page won't show: this server has the workspace API off.",
+    },
+    {
+      features: { workspace_sidebar_v2: true, spaces: true, workspace_api_server_access: true },
+      note: "The new page won't show while this server has Spaces on.",
+    },
+  ])("says why Pull Requests v2 won't show: $note", ({ features, note }) => {
+    const input = renderPicker(true, { pull_requests_v2: false, ...features });
+    expect(screen.getByRole("option", { name: /Pull Requests v2/ })).toHaveTextContent(
+      `Automatic (Off) · ${note}`,
+    );
+    fireEvent.change(input, { target: { value: "Pull Requests v2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText(`Pull Requests v2 · ${note}`)).toBeVisible();
+  });
+
+  it.each([false, true])(
+    "says nothing more where the pages can show, and names touch devices where they can't (touch: %s)",
+    (touchClient) => {
+      touch.client = touchClient;
+      const input = renderPicker(true, {
+        pull_requests_v2: false,
+        workspace_sidebar_v2: true,
+        workspace_api_server_access: true,
+      });
+      const sidebarNote = "The tabbed sidebar won't show on touch devices.";
+      const pageNote = "The new page won't show on touch devices.";
+      const sidebar = screen.getByRole("option", { name: /^Workspace sidebar v2/ });
+      const pullRequests = screen.getByRole("option", { name: /^Pull Requests v2/ });
+      if (touchClient) {
+        expect(sidebar).toHaveTextContent(`Automatic (On) · ${sidebarNote}`);
+        expect(pullRequests).toHaveTextContent(`Automatic (Off) · ${pageNote}`);
+      } else {
+        expect(sidebar).not.toHaveTextContent("won't show");
+        expect(pullRequests).not.toHaveTextContent("won't show");
+      }
+      fireEvent.change(input, { target: { value: "Pull Requests v2" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      const heading = touchClient ? `Pull Requests v2 · ${pageNote}` : "Pull Requests v2";
+      expect(screen.getByText(heading, { exact: true })).toBeVisible();
+    },
+  );
 
   it("hides clear all when stored choices are not in effect", () => {
     localStorage.setItem(key, '{"project_kanban":true,"unknown":true}');

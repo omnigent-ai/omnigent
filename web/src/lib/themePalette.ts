@@ -581,6 +581,9 @@ export const PALETTES: readonly PaletteMeta[] = [
         ring: "#268bd2",
         brandAccent: "#6c71c4",
         sidebar: "#eee8d5",
+        // base02 rather than the body text's base00, so muted session titles in
+        // base01 read dimmer than the rest.
+        sidebarForeground: "#073642",
         shellBackground: "#fdf6e3",
       }),
       dark: paletteTokens({
@@ -608,6 +611,8 @@ export const PALETTES: readonly PaletteMeta[] = [
         ring: "#268bd2",
         brandAccent: "#6c71c4",
         sidebar: "#073642",
+        // base2 rather than base0, for the same reason as light mode.
+        sidebarForeground: "#eee8d5",
         sidebarPrimaryForeground: "#fdf6e3",
         shellBackground: "var(--background)",
       }),
@@ -663,7 +668,9 @@ export const PALETTES: readonly PaletteMeta[] = [
         primaryForeground: "#2e3440",
         secondary: "#3b4252",
         muted: "#434c5e",
-        mutedForeground: "#d8dee9",
+        // Between nord4 and nord3: nord4 is too close to the body text to read
+        // as muted, and nord3 is unreadable here.
+        mutedForeground: "#b8c0ce",
         codeBackground: "#3b4252",
         accent: "#434c5e",
         accentForeground: "#88c0d0",

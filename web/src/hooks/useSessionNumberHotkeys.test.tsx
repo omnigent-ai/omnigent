@@ -16,6 +16,13 @@ vi.mock("@/lib/routing", () => ({
   useRebasePath: () => rebasePath,
 }));
 
+// Records the order of the warm switch and the navigation it precedes.
+const steps: string[] = [];
+vi.mock("@/lib/warmSessionSwitch", () => ({
+  switchSessionBeforeNavigate: (id: string, rebase: (path: string) => string) =>
+    steps.push(`switch ${id} ${rebase("/c/x")}`),
+}));
+
 // The chord is platform-aware: plain Cmd+digit in the Electron shell, but
 // Cmd+Alt+digit in the browser (where plain Cmd+digit is the native tab-switch).
 // Default the mock to "native" and flip it per-test for the browser case.
@@ -47,6 +54,8 @@ function render(ids: readonly string[], path = "/", isMac = true) {
 
 beforeEach(() => {
   navigate.mockClear();
+  steps.length = 0;
+  navigate.mockImplementation((path: string) => steps.push(`navigate ${path}`));
   isNativeShell.mockReturnValue(true);
   document.body.innerHTML = "";
 });
@@ -68,6 +77,12 @@ describe("useSessionNumberHotkeys", () => {
     render(ids);
     press("1");
     expect(navigate).toHaveBeenCalledWith("/c/a");
+  });
+
+  it("switches the session as a sidebar click does, then navigates", () => {
+    render(ids);
+    press("2");
+    expect(steps).toEqual(["switch b /c/x", "navigate /c/b"]);
   });
 
   it("Cmd+3 opens the third pinned session", () => {
@@ -140,6 +155,7 @@ describe("useSessionNumberHotkeys", () => {
     render(ids, "/c/a");
     const e = press("1");
     expect(navigate).not.toHaveBeenCalled();
+    expect(steps).toEqual([]);
     expect(e.defaultPrevented).toBe(true); // but still suppresses native tab-switch
   });
 

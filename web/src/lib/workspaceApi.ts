@@ -29,9 +29,10 @@ import { getCachedServerInfo, isFeatureEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { splitGlobList } from "@/lib/globList";
 import { workspaceSocketBridge, type WorkspaceSocketRequest } from "@/lib/nativeBridge";
+import { type Route, workspaceRoutesFor } from "@/lib/workspaceRoutes";
 
 export type WorkspaceClient = Client<typeof WorkspaceService>;
-export type Route = "direct" | "server";
+export type { Route };
 export type Method = keyof typeof WorkspaceService.method;
 /** What a Git comparison compares; see `Comparison` in workspace.proto. */
 export type ComparisonInit = MessageInitShape<typeof ComparisonSchema>;
@@ -991,13 +992,7 @@ const PULL_REQUEST_ANSWER_CODES: ReadonlySet<Code> = new Set([
 ]);
 /** The routes this app's flags and shell turn on, most direct first, whatever has failed. */
 export function enabledWorkspaceRoutes(): Route[] {
-  const info = getCachedServerInfo() ?? "loading";
-  const routes: Route[] = [];
-  if (workspaceSocketBridge() && isFeatureEnabled(info, "workspace_direct_access")) {
-    routes.push("direct");
-  }
-  if (isFeatureEnabled(info, "workspace_api_server_access")) routes.push("server");
-  return routes;
+  return workspaceRoutesFor(getCachedServerInfo() ?? "loading");
 }
 /** The machine-readable reason a refused pull request call carries, e.g. "pull_request_changed". */
 export function pullRequestFailureReason(error: unknown): string | null {

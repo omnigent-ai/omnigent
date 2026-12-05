@@ -93,9 +93,12 @@ stores into ``create_app``):
            cpu: 4                 # optional; default: 2
            memory: 8              # optional; GiB, default: 4
            disk: 20               # optional; GiB, default: Daytona's
+           auto_stop_minutes: 60  # optional; idle minutes before Daytona
+                                  # stops a sandbox (default: never)
            auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
                                      # lingers before Daytona deletes it
                                      # (default: never)
+           secrets: {ENV_VAR_NAME: daytona-secret-name}  # optional; pre-created Daytona secret
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -2009,12 +2012,31 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         )
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
+        from omnigent.onboarding.sandboxes.daytona import minimum_auto_stop_minutes
+
         section = _parse_provider_section(raw, "daytona")
         if section is not None:
             _reject_unknown_keys(
                 section,
-                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                {
+                    "image",
+                    "env",
+                    "cpu",
+                    "memory",
+                    "disk",
+                    "auto_stop_minutes",
+                    "auto_delete_interval",
+                    "secrets",
+                },
                 "sandbox.daytona",
+            )
+        auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
+        min_auto_stop_minutes = minimum_auto_stop_minutes()
+        if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
+            raise ValueError(
+                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "
+                f"least {min_auto_stop_minutes} (twice the keepalive interval), "
+                f"got {auto_stop_minutes}"
             )
         launcher_factory = _daytona_launcher_factory(
             image=_parse_provider_image(raw, "daytona"),
@@ -2022,9 +2044,11 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             cpu=_parse_provider_positive_int(raw, "daytona", "cpu"),
             memory=_parse_provider_positive_int(raw, "daytona", "memory"),
             disk=_parse_provider_positive_int(raw, "daytona", "disk"),
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=_parse_provider_nonnegative_int(
                 raw, "daytona", "auto_delete_interval"
             ),
+            secrets=_parse_provider_str_mapping(raw, "daytona", "secrets"),
         )
         token_ttl_s = DAYTONA_MANAGED_TOKEN_TTL_S
     elif provider == "blaxel":
@@ -2446,7 +2470,9 @@ def _daytona_launcher_factory(
     cpu: int | None,
     memory: int | None,
     disk: int | None,
+    auto_stop_minutes: int | None,
     auto_delete_interval: int | None,
+    secrets: dict[str, str] | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: daytona`` path.
@@ -2465,9 +2491,13 @@ def _daytona_launcher_factory(
         launcher default.
     :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
         default.
+    :param auto_stop_minutes: Idle minutes before Daytona stops a
+        sandbox, or ``None`` / ``0`` to keep idle auto-stop disabled.
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
         before Daytona deletes it server-side, or ``None`` to leave
         auto-delete disabled.
+    :param secrets: Sandbox environment variable names mapped to pre-created
+        Daytona secret names, or ``None`` to attach no secrets.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2481,7 +2511,9 @@ def _daytona_launcher_factory(
             cpu=cpu,
             memory=memory,
             disk=disk,
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=auto_delete_interval,
+            secrets=secrets,
         )
 
     return _build
@@ -3470,7 +3502,7 @@ def _parse_provider_str_mapping(
         raise ValueError(
             f"server config 'sandbox.{provider}.{key}' must be a mapping of "
             "non-empty string keys to non-empty string values, e.g. "
-            "{'disktype': 'ssd'}"
+            "{'name': 'value'}"
         )
     return {k.strip(): v.strip() for k, v in value.items()}
 

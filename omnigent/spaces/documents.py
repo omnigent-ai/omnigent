@@ -104,6 +104,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import math
 import posixpath
 import re
@@ -113,6 +114,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from omnigent.spaces.changes import ChangeLog
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -141,6 +143,8 @@ __all__ = [
     "generate_document_id",
 ]
 
+_log = logging.getLogger(__name__)
+
 FORMAT_VERSION: Final = 1
 
 _CREATE: Final = "create"
@@ -150,6 +154,8 @@ _DELETE: Final = "delete"
 _PURGE: Final = "purge"
 _KINDS: Final = frozenset({_CREATE, _REPLACE, _DELETE, _PURGE})
 _GONE: Final = frozenset({_DELETE, _PURGE})
+# The revision kinds that change what list and get return.
+_CHANGING: Final = frozenset({_CREATE, _REPLACE, _DELETE})
 
 _IDENTIFIER_RE: Final = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _OPERATION_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -475,11 +481,14 @@ class ImmutableDocumentStore:
         *,
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
+        track_changes: bool = False,
     ) -> None:
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
+        # Set for the roots a space's data is read and written through (see changes.py).
+        self._changes = ChangeLog(files, self._root) if track_changes else None
 
     @property
     def limits(self) -> StoreLimits:
@@ -745,7 +754,6 @@ class ImmutableDocumentStore:
         clean = self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
         digest = _request_digest(
             method=_REPLACE,
             collection=collection,
@@ -765,7 +773,6 @@ class ImmutableDocumentStore:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        self._validate_version(if_version, ref)
         digest = _request_digest(
             method=_DELETE,
             collection=collection,
@@ -805,8 +812,6 @@ class ImmutableDocumentStore:
         clean = None if kind == _DELETE else self._validate_value(value)
         _validate_operation_id(operation_id)
         _validate_actor(actor)
-        if kind != _CREATE:
-            self._validate_version(if_version, ref)
         digest = _request_digest(
             method=kind,
             collection=collection,
@@ -817,6 +822,8 @@ class ImmutableDocumentStore:
             has_value=kind != _DELETE,
         )
         head = self._load_head(ref)
+        if kind != _CREATE:
+            self._check_version_token(if_version, ref, head)
         if kind == _CREATE:
             if head is None:
                 return None
@@ -895,9 +902,7 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
     ) -> Document | DeleteResult:
-        head = self._load_head(ref)
-        if head is None:
-            raise NotFound("document does not exist")
+        head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
@@ -1031,6 +1036,16 @@ class ImmutableDocumentStore:
             ) from None
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
+        if self._changes is not None and kind in _CHANGING:
+            # Noted once the revision is committed, so a reader never passes a note whose
+            # write is still pending. A crash in between is covered by the periodic re-read.
+            try:
+                self._changes.note(ref.collection)
+            except (StoreError, OSError):
+                # The write is committed; its change is left to the periodic re-read.
+                _log.warning(
+                    "could not note a committed change in %s", ref.collection, exc_info=True
+                )
         return self._result(ref, self._parse_revision(ref, body, number))
 
     @contextlib.contextmanager
@@ -1557,10 +1572,8 @@ class ImmutableDocumentStore:
                 owner = self._read_claim(path, collection)
                 if owner is not None and owner["id"] == doc_id:
                     return path
-        raise CapacityExceeded(
-            f"collection is full: it holds at most {self._limits.max_records_per_collection} "
-            "records"
-        )
+        # No number here: a create can be refused before the collection reaches its record limit.
+        raise CapacityExceeded("collection has no free slot for this record")
 
     def _release_abandoned_claims(self, collection: str, doc_id: str) -> bool:
         """Free the slots in *doc_id*'s probe run whose record was never written.
@@ -1851,23 +1864,49 @@ class ImmutableDocumentStore:
         body = f"{scope}.{revision.generation}.{revision.revision}.{revision.digest[:32]}"
         return _VERSION_PREFIX + _b64encode(body)
 
+    def _check_version_token(self, token: Any, ref: _Ref, head: _Head | None) -> _Head:
+        """Check a write's token against the record's loaded *head*; return the head.
+
+        A token that is malformed or names another record is NOT_FOUND when the record is
+        missing or deleted. A valid token is left to the write, so a retry of an earlier
+        delete still gets its original answer.
+        """
+        gone = head is None or head.latest.kind in _GONE
+        try:
+            self._validate_version(token, ref)
+        except InvalidInput:
+            if gone:
+                raise NotFound(
+                    "document does not exist" if head is None else "document was deleted"
+                ) from None
+            raise
+        if head is None:
+            raise NotFound("document does not exist")
+        return head
+
     def _validate_version(self, token: Any, ref: _Ref) -> int:
         """Reject malformed tokens and tokens issued for another record or store."""
+        malformed = (
+            "if_version is not a valid version token: pass the version field the record was "
+            "read with"
+        )
         if (
             not isinstance(token, str)
             or len(token) > _MAX_TOKEN_LENGTH
             or not token.startswith(_VERSION_PREFIX)
         ):
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         try:
             body = _b64decode(token[len(_VERSION_PREFIX) :])
         except ValueError:
-            raise InvalidInput("if_version is not a valid version token") from None
+            raise InvalidInput(malformed) from None
         match = _VERSION_BODY_RE.fullmatch(body)
         if match is None or _VERSION_PREFIX + _b64encode(body) != token:
-            raise InvalidInput("if_version is not a valid version token")
+            raise InvalidInput(malformed)
         if match.group(1) != self._scope(ref.collection, ref.doc_id):
-            raise InvalidInput("if_version belongs to a different document")
+            raise InvalidInput(
+                "if_version is the version of another record: pass this record's own version field"
+            )
         return int(match.group(3))
 
     def _encode_cursor(self, collection: str, last: int) -> str:

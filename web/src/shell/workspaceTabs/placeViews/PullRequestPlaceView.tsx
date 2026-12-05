@@ -133,7 +133,7 @@ export function PullRequestPlaceView({
     if (!listHidden) requestFocus("details");
     pullRequestListChosen(conversationId, listHidden);
   }, [listed, listHidden, requestFocus, conversationId]);
-  // Each pull request has its own tab, and all of them one more, unless the list shows them here.
+  // All pull requests is a step in this tab, whether or not it showed the list, so Back returns.
   const tabsMode = useMemo<PullRequestTabsMode | undefined>(() => {
     if (!showPullRequests) return undefined;
     if (place.kind === "pulls") {
@@ -144,12 +144,10 @@ export function PullRequestPlaceView({
     }
     return {
       kind: "pull",
-      onShowAllPullRequests: listed
-        ? () => {
-            requestFocus("list");
-            latestRun.current(pullRequestListShown());
-          }
-        : () => showPullRequests({ kind: "overview" }, { classic: "stay" }),
+      onShowAllPullRequests: () => {
+        requestFocus("list");
+        latestRun.current(pullRequestListShown());
+      },
       listToggle:
         place.kind === "pull" && listFits ? { shown: listShown, onToggle: toggleList } : undefined,
       onOpenInNewTab: (target, { background }) => {
@@ -170,7 +168,6 @@ export function PullRequestPlaceView({
     pullUrl,
     showPullRequests,
     requestFocus,
-    listed,
     listFits,
     listShown,
     openFromList,
