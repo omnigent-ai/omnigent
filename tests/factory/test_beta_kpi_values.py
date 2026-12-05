@@ -203,6 +203,12 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
     # One ticket shipped on two days still counts once over the whole window.
     assert sum(row["value"] for row in rows["tickets_shipped"]["by_day"]) == 2
     assert len(reads) == 3
+    cache = kpi_values._ticket_history_cache
+    entries = cache.all_values()
+    assert all(weight == kpi_values._history_size(events) for weight, events in entries)
+    assert cache._backing.currsize == sum(
+        kpi_values._history_size(events) for _, events in entries
+    )
     assert values(runtime, project, now=NOW) == result
     assert len(reads) == 3
     runtime.tickets.append_event(
@@ -217,13 +223,26 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
         patch.setattr(kpi_values, "EVENT_MAX", 1)
         with pytest.raises(kpi_values.KpiHistoryLimitError):
             values(runtime, project, now=NOW)
+    weights = sorted(weight for weight, _ in cache.all_values())
     clock.now += kpi_values.HISTORY_CACHE_SECONDS + 1
     with monkeypatch.context() as patch:
-        patch.setattr(kpi_values, "HISTORY_CACHE_BYTES", 1)
-        patch.setattr(kpi_values, "_ticket_history_cache", kpi_values._new_history_cache())
+        sentinel = (kpi_values._history_size([]), [])
+        limit = weights[-1] - 1
+        assert sum(weights[:-1]) + sentinel[0] <= limit
+        patch.setattr(kpi_values, "HISTORY_CACHE_BYTES", limit)
+        bounded_cache = kpi_values._new_history_cache()
+        patch.setattr(kpi_values, "_ticket_history_cache", bounded_cache)
+        sentinel_key = (runtime.tickets, project, "retained", 0)
+        with workspace_scope(7):
+            bounded_cache[sentinel_key] = sentinel
         assert values(runtime, project, now=NOW) == result
+        with workspace_scope(7):
+            assert bounded_cache[sentinel_key] == sentinel
+        assert bounded_cache._backing.currsize > sentinel[0]
         assert values(runtime, project, now=NOW) == result
-    assert len(reads) == 13
+        with workspace_scope(7):
+            assert bounded_cache[sentinel_key] == sentinel
+    assert len(reads) == 11 and reads[-1] == identifier
 
 
 def test_ticket_history_cache_scopes_entries_and_bounds_weight(
