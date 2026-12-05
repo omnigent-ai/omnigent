@@ -21,6 +21,7 @@ from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, helpers, orchestration
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -109,7 +110,7 @@ async def status_driver(
             yield driver
         finally:
             orchestration._relinquish_session_live_state(session_id)
-            assert session_id not in common._session_status_revisions
+            assert session_id not in common._session_last_applied_intake
             session_stream.close(session_id)
 
 
@@ -157,9 +158,9 @@ async def test_status_waiting_for_labels_cannot_replace_newer_status(
 async def test_new_running_edge_after_idle_is_published(status_driver: _StatusDriver) -> None:
     driver = status_driver
     helpers._publish_status(driver.session_id, "idle", turn_completed=True)
-    assert common._session_status_revisions[driver.session_id] == 1
+    first_intake = common._session_last_applied_intake[driver.session_id]
     await driver.publish("running")
-    assert common._session_status_revisions[driver.session_id] == 2
+    assert common._session_last_applied_intake[driver.session_id] > first_intake
     assert common._session_status_cache[driver.session_id] == "running"
     assert driver.statuses() == ["idle", "running"]
 
@@ -178,14 +179,12 @@ async def test_duplicate_status_does_not_supersede_pending_transition(
     monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
     try:
         helpers._publish_status(session_id, previous_status)
-        revision = common._session_status_revisions[session_id]
+        intake = common._next_status_intake()
         completed.reset_mock()
         notified.reset_mock()
         # Another status path repeats the current edge while this transition waits.
         helpers._publish_status(session_id, previous_status)
-        helpers._publish_status(
-            session_id, status, expected_revision=revision, turn_completed=True
-        )
+        helpers._publish_status(session_id, status, status_intake=intake, turn_completed=True)
         assert common._session_status_cache[session_id] == status
         assert [call.args[1]["status"] for call in published.call_args_list] == [
             previous_status,
@@ -300,15 +299,16 @@ async def test_duplicate_status_does_not_discard_pending_change(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal_status", ["idle", "failed"])
 @pytest.mark.parametrize(
-    ("identified", "already_ended", "other_turn"),
+    ("terminal_status", "identified", "already_ended", "other_turn"),
     [
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
-        (True, True, True),
+        ("idle", False, False, False),
+        ("idle", False, True, False),
+        ("idle", True, False, False),
+        ("idle", True, True, False),
+        ("idle", True, True, True),
+        ("failed", False, False, False),
+        ("failed", False, True, False),
     ],
 )
 async def test_superseded_terminal_edge_keeps_completion_once(
@@ -345,6 +345,7 @@ async def test_superseded_terminal_edge_keeps_completion_once(
         conversation_id=driver.session_id,
         fired_at=1001,
     )
+    driver.store.set_labels(driver.session_id, {SCHEDULED_TASK_RUN_LABEL_KEY: run_id})
     updated = Mock(wraps=scheduled.update_run)
     notified, titled = Mock(), Mock()
     monkeypatch.setattr(scheduled, "update_run", updated)
@@ -381,7 +382,7 @@ async def test_superseded_terminal_edge_keeps_completion_once(
 
 
 @pytest.mark.asyncio
-async def test_recovered_duplicate_idle_keeps_revision(
+async def test_recovered_duplicate_idle_keeps_applied_intake(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.server.schemas import ErrorDetail
@@ -409,10 +410,10 @@ async def test_recovered_duplicate_idle_keeps_revision(
     try:
         assert await asyncio.to_thread(reached.wait, 5)
         helpers._publish_status(session_id, "idle", turn_completed=True)
-        revision = common._session_status_revisions[session_id]
+        applied_intake = common._session_last_applied_intake[session_id]
         release.set()
         await asyncio.wait_for(task, 5)
-        assert common._session_status_revisions[session_id] == revision
+        assert common._session_last_applied_intake[session_id] == applied_intake
     finally:
         release.set()
         if not task.done():
@@ -422,26 +423,125 @@ async def test_recovered_duplicate_idle_keeps_revision(
         session_stream.close(session_id)
 
 
-@pytest.mark.asyncio
-async def test_turn_end_history_is_bounded_and_latest_turn_stays_deduplicated(
-    status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch
+def test_turn_end_history_is_bounded_and_latest_turn_stays_deduplicated(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    driver = status_driver
+    session_id = "bounded_turn_end_history"
     notified, titled = Mock(), Mock()
     monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
     monkeypatch.setattr(helpers.background_session_titles, "notify_turn_end", titled)
     limit = common._SESSION_TURN_END_HISTORY_LIMIT
     turn_count = 5 * limit + 1
-    for turn in range(turn_count):
-        driver.response_id = f"completed-turn-{turn}"
-        helpers._publish_status(driver.session_id, "running")
-        await driver.publish("idle")
-    _, remembered = common._session_turn_end_notifications[driver.session_id]
-    assert len(remembered) == limit
-    assert "completed-turn-0" not in remembered
-    assert driver.response_id in remembered
+    try:
+        for turn in range(turn_count):
+            helpers._notify_status_turn_end(session_id, response_id=f"completed-turn-{turn}")
+        _, remembered = common._session_turn_end_notifications[session_id]
+        assert len(remembered) == limit
+        assert "completed-turn-0" not in remembered
+        latest = f"completed-turn-{turn_count - 1}"
+        assert latest in remembered
+        helpers._notify_status_turn_end(session_id, response_id=latest)
+        assert notified.call_count == turn_count
+        assert titled.call_count == turn_count
+        assert len(common._session_turn_end_notifications[session_id][1]) == limit
+    finally:
+        orchestration._relinquish_session_live_state(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_driver", ["external"], indirect=True)
+async def test_newer_relay_status_survives_older_external_publication(
+    status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = status_driver
+    idle_reached, running_reached = asyncio.Event(), asyncio.Event()
+    release_idle, release_running = asyncio.Event(), asyncio.Event()
+    original_enrich = routes_events._enrich_terminal_status_with_subagent_output
+    original_persist = orchestration._persist_session_status_error_labels
+
+    async def paused_enrich(*args: Any, **kwargs: Any) -> Any:
+        idle_reached.set()
+        await release_idle.wait()
+        return await original_enrich(*args, **kwargs)
+
+    async def paused_persist(*args: Any, **kwargs: Any) -> None:
+        running_reached.set()
+        await release_running.wait()
+        await original_persist(*args, **kwargs)
+
+    monkeypatch.setattr(
+        routes_events, "_enrich_terminal_status_with_subagent_output", paused_enrich
+    )
+    monkeypatch.setattr(orchestration, "_persist_session_status_error_labels", paused_persist)
     helpers._publish_status(driver.session_id, "running")
-    await driver.publish("idle")
-    assert notified.call_count == turn_count
-    assert titled.call_count == turn_count
-    assert len(common._session_turn_end_notifications[driver.session_id][1]) == limit
+    driver.published.reset_mock()
+    tasks = [asyncio.create_task(driver.publish("idle"))]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                content=b'data: {"type":"session.status","status":"running"}\n\ndata: [DONE]\n\n',
+            )
+        ),
+        base_url="http://runner",
+    ) as runner:
+        try:
+            await asyncio.wait_for(idle_reached.wait(), 5)
+            tasks.append(
+                asyncio.create_task(
+                    orchestration._relay_runner_stream_once(
+                        driver.session_id, runner, driver.store
+                    )
+                )
+            )
+            await asyncio.wait_for(running_reached.wait(), 5)
+            release_idle.set()
+            await asyncio.wait_for(tasks[0], 5)
+            assert driver.statuses() == ["idle"]
+            assert common._session_status_cache[driver.session_id] == "idle"
+            release_running.set()
+            await asyncio.wait_for(tasks[1], 5)
+            assert driver.statuses() == ["idle", "running"]
+            assert common._session_status_cache[driver.session_id] == "running"
+        finally:
+            release_idle.set()
+            release_running.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_relinquished_status_intakes_are_never_reused() -> None:
+    session_id = "relinquished_status_intake"
+    helpers._publish_status(session_id, "running")
+    pending_intake = common._next_status_intake()
+    orchestration._relinquish_session_live_state(session_id)
+    try:
+        helpers._publish_status(session_id, "idle", turn_completed=True)
+        assert common._session_last_applied_intake[session_id] > pending_intake
+        helpers._publish_status(session_id, "running", status_intake=pending_intake)
+        assert common._session_status_cache[session_id] == "idle"
+    finally:
+        orchestration._relinquish_session_live_state(session_id)
+        session_stream.close(session_id)
+
+
+def test_notice_fallback_orders_the_ended_turns_by_intake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = "turn_notice_intake_order"
+    notified, titled = Mock(), Mock()
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", notified)
+    monkeypatch.setattr(helpers.background_session_titles, "notify_turn_end", titled)
+    older, newer = common._next_status_intake(), common._next_status_intake()
+    helpers._publish_status(session_id, "running")
+    try:
+        helpers._notify_status_turn_end(session_id, status_intake=older)
+        helpers._notify_status_turn_end(session_id, status_intake=newer)
+        helpers._notify_status_turn_end(session_id, status_intake=older)
+        assert notified.call_count == 2
+        assert titled.call_count == 2
+    finally:
+        orchestration._relinquish_session_live_state(session_id)
+        session_stream.close(session_id)

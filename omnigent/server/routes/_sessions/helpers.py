@@ -265,6 +265,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_inflight,
     _model_options_stale,
     _native_ask_gate_locks,
+    _next_status_intake,
     _pending_policy_ask_writes,
     _pushed_model_options_cache,
     _read_explicit_unread,
@@ -274,10 +275,10 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_last_applied_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
-    _session_status_revisions,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
@@ -5426,18 +5427,20 @@ def _notify_status_turn_end(
     session_id: str,
     *,
     response_id: str | None = None,
-    expected_revision: int | None = None,
+    status_intake: int | None = None,
 ) -> None:
     """Notify once for a recent completed turn, even when its status is stale."""
-    last_revision, notified_responses = _session_turn_end_notifications.get(
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    last_intake, notified_responses = _session_turn_end_notifications.get(
         session_id, (-1, deque(maxlen=_SESSION_TURN_END_HISTORY_LIMIT))
     )
     if response_id is not None and response_id in notified_responses:
         return
     if (
-        expected_revision is not None
+        status_intake is not None
         and (response_id is None or not notified_responses)
-        and last_revision > expected_revision
+        and last_intake > status_intake
     ):
         return
     session_pull_requests.notify_turn_end(session_id)
@@ -5445,7 +5448,7 @@ def _notify_status_turn_end(
     if response_id is not None:
         notified_responses.append(response_id)
     _session_turn_end_notifications[session_id] = (
-        _session_status_revisions.get(session_id, 0),
+        max(last_intake, status_intake),
         notified_responses,
     )
 
@@ -5466,7 +5469,7 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
-    expected_revision: int | None = None,
+    status_intake: int | None = None,
     status_at_intake: str | None = None,
 ) -> None:
     """
@@ -5485,8 +5488,8 @@ def _publish_status(
     claude-native forwarder — leave the sidebar stuck on "idle"
     while the chat itself shows "Working…".
 
-    :param expected_revision: Revision captured before awaiting status preparation.
-        A newer status change supersedes this edge, without undoing label writes.
+    :param status_intake: Sequence taken when the caller read this status edge.
+        A later-applied intake supersedes this edge, without undoing label writes.
         A superseded terminal edge still completes its scheduled run and notifies
         turn-end listeners without replacing the newer status.
     :param status_at_intake: Cached status before the caller awaited preparation.
@@ -5517,18 +5520,17 @@ def _publish_status(
         left running, on its ``"waiting"`` edge. Kept for snapshots until the
         next non-``waiting`` edge; ignored on every other status.
     """
-    if (
-        expected_revision is not None
-        and _session_status_revisions.get(session_id, 0) != expected_revision
-    ):
+    if status_intake is None:
+        status_intake = _next_status_intake()
+    if _session_last_applied_intake.get(session_id, 0) > status_intake:
         _logger.debug(
             "Dropping stale session status for session=%s: incoming=%s current=%s "
-            "expected_revision=%s current_revision=%s",
+            "intake=%s last_applied_intake=%s",
             session_id,
             status,
             _session_status_cache.get(session_id),
-            expected_revision,
-            _session_status_revisions.get(session_id, 0),
+            status_intake,
+            _session_last_applied_intake.get(session_id, 0),
         )
         # Completion belongs to the ended turn, even when a newer turn is running.
         # The store transitions a scheduled run only while that run is still running.
@@ -5540,7 +5542,7 @@ def _publish_status(
                 _notify_status_turn_end(
                     session_id,
                     response_id=response_id if turn_completed else None,
-                    expected_revision=expected_revision,
+                    status_intake=status_intake,
                 )
         elif status == "failed" or scheduled_run_outcome == "failed":
             session_live_state.persist_scheduled_run_completion(
@@ -5589,7 +5591,9 @@ def _publish_status(
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
     if previous_status != status:
-        _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
+        _session_last_applied_intake[session_id] = max(
+            _session_last_applied_intake.get(session_id, 0), status_intake
+        )
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)
@@ -5608,7 +5612,11 @@ def _publish_status(
         # A turn can open or merge a PR while nobody watches, and the first turn's
         # reply can name a session better than its first message did. Stops and
         # archives publish idle without persisting it, and skip both.
-        _notify_status_turn_end(session_id, response_id=response_id if turn_completed else None)
+        _notify_status_turn_end(
+            session_id,
+            response_id=response_id if turn_completed else None,
+            status_intake=status_intake,
+        )
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.
