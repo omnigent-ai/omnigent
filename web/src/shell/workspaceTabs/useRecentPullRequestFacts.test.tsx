@@ -100,7 +100,9 @@ describe("useRecentPullRequestFacts", () => {
   });
 
   it("starts from nothing on a cold cache and follows details another view reads", async () => {
-    const { client, result } = setup({ conversationId: "conv", urls: [URL_338, URL_321] });
+    // Asked for as the link spelled it; the host answers with the owner and repo lowercased.
+    const asked = "https://github.com/Example-Org/Widgets/pull/338";
+    const { client, result } = setup({ conversationId: "conv", urls: [asked, URL_321] });
     expect(result.current.details.size).toBe(0);
     act(() => {
       client.setQueryData(
@@ -120,6 +122,18 @@ describe("useRecentPullRequestFacts", () => {
     await waitFor(() =>
       expect(result.current.details.get(URL_321)?.title).toBe("Retry flaky uploads"),
     );
+    const readAt = Date.UTC(2026, 0, 1, 10, 0);
+    act(() => {
+      client.setQueryData(
+        ["github-info", "conv", asked],
+        detailInfo({ url: URL_338, number: 338, title: "Show authors", author: "jane-doe" }),
+        { updatedAt: readAt },
+      );
+    });
+    await waitFor(() =>
+      expect(result.current.details.get(asked)).toMatchObject({ author: "jane-doe" }),
+    );
+    expect(result.current.detailsUpdatedAt?.get(asked)).toBe(readAt);
     // Every recent PR is looked up, but only in the cache.
     expect(prRequests()).toEqual([]);
   });
@@ -197,6 +211,9 @@ describe("useRecentPullRequestFacts", () => {
         ["pr-page-github-info", "other", URL_338],
         detailInfo({ url: URL_338, number: 338, title: "Another session's read" }),
       );
+    });
+    expect(result.current.details.has(URL_338)).toBe(false);
+    act(() => {
       client.setQueryData(
         ["pr-page-github-info", "conv", URL_321],
         detailInfo({ url: URL_321, number: 321, title: "Retry uploads" }),
