@@ -858,6 +858,38 @@ def _patch_httpx(transport: Any) -> Any:
 
 
 @pytest.mark.asyncio
+async def test_savings_endpoint_rates_preserve_workspace_and_auth() -> None:
+    import httpx
+
+    from omnigent.server.smart_routing import ExternalRoutingClient
+    from omnigent.smart_routing_savings import price_authority
+
+    headers = {"Authorization": "Bearer example", "X-Databricks-Workspace-Id": "123"}
+    payload = {"model_service_rates": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/ai-gateway/v2/endpoint-rates:batchGet"
+        assert request.url.params.get_list("databricks_hosted_model_services") == [
+            "system.ai.model-main",
+            "system.ai.model-small",
+        ]
+        assert request.headers["Authorization"] == headers["Authorization"]
+        assert request.headers["X-Databricks-Workspace-Id"] == "123"
+        return httpx.Response(200, json=payload)
+
+    base = "https://gateway.example.test/ai-gateway/routing/v1"
+    client = ExternalRoutingClient(
+        base_url=base, router_name="example", auth_provider=lambda: headers
+    )
+    with _patch_httpx(httpx.MockTransport(handler)):
+        authority, result = await client.savings_endpoint_rates(["model-main", "model-small"])
+
+    assert authority == price_authority(base, headers)
+    assert result == payload
+
+
+@pytest.mark.asyncio
 async def test_external_routing_client_sends_snake_case_and_parses() -> None:
     """available_models -> snake_case route_options; response -> RoutingResult."""
     import httpx

@@ -1854,6 +1854,8 @@ class ExternalRoutingClient:
 
     async def savings_endpoint_rates(self, models: Sequence[str]) -> tuple[str | None, object]:
         """Fetch endpoint USD rates using the router's existing workspace credentials."""
+        import httpx
+
         auth, headers = await asyncio.to_thread(self._resolve_credentials)
         from omnigent.smart_routing_savings import price_authority
 
