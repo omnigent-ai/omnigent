@@ -2034,6 +2034,39 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("acquire_worker_lease", write)
 
+    def checkpoint_lease(
+        self, name: str, holder: str, seconds: int, *, state: dict[str, Any]
+    ) -> None:
+        """Save state only while the existing, unexpired lease still belongs to holder."""
+        if not isinstance(state, dict):
+            raise BetaStoreError("worker lease state must be a dict")
+        workspace = current_workspace_id()
+
+        def write(session: Session) -> None:
+            self._assert_lease(session, WorkerLease(name, holder, workspace))
+            [sealed] = seal_envelopes(
+                workspace,
+                [{"v": 1, "holder": holder, "state": state}],
+                max_stored_bytes=BETA_FACTORY_QUEUE_PAYLOAD_MAX_STORED_BYTES,
+                domain=DEFAULT_ENVELOPE_DOMAIN,
+            )
+            now = int(self._clock())
+            result = session.execute(
+                update(SqlBetaFactoryQueue)
+                .where(*_lease_pk(name), SqlBetaFactoryQueue.lease_until > now)
+                .values(
+                    payload=type_coerce(sealed, LargeBinary),
+                    lease_until=now + seconds,
+                    due_at=now + seconds,
+                )
+            )
+            if int(getattr(result, "rowcount", 0)) != 1:
+                raise BetaRateLimitError(
+                    "The worker lease is no longer held", retry_after_seconds=5
+                )
+
+        self._write("checkpoint_worker_lease", write)
+
     def release_lease(self, name: str, holder: str, *, completed: bool = False) -> None:
         """Release an owned lease; delete completed work, otherwise keep its resume state."""
         pk = _lease_pk(name)

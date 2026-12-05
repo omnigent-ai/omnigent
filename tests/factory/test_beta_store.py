@@ -1539,6 +1539,7 @@ def test_worker_leases_do_not_use_factory_cipher(
     project: str,
     monkeypatch: pytest.MonkeyPatch,
     encrypted_default: bool,
+    clock: FakeClock,
 ) -> None:
     default_cipher = _BatchCipher()
     if encrypted_default:
@@ -1553,10 +1554,19 @@ def test_worker_leases_do_not_use_factory_cipher(
         for method in ("encrypt", "decrypt", "encrypt_many", "decrypt_many"):
             patch.setattr(cipher, method, refuse)
         assert store.acquire_lease("batch-test", "holder", 60) == {}
-        assert store.acquire_lease("batch-test", "holder", 60, state={"cursor": 1}) == {
-            "cursor": 1
-        }
+        store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 1})
+        with workspace_scope(7), pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "other", 60, state={"cursor": 2})
+        clock.now += 60
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         store.release_lease("batch-test", "holder")
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "holder", 60, state={"cursor": 2})
         assert store.acquire_lease("batch-test", "next", 60) == {"cursor": 1}
         store.release_lease("batch-test", "next", completed=True)
+        with pytest.raises(BetaRateLimitError, match="lease"):
+            store.checkpoint_lease("batch-test", "next", 60, state={"cursor": 2})
     assert default_cipher.calls == ([("encrypt", 0, 1)] * 3 if encrypted_default else [])

@@ -196,28 +196,79 @@ def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
     """Bound fetched rows from LIMITs and exact-key batches, including auxiliary SQL."""
     budget = {"reads": 0, "writes": 0, "deletes": 0}
 
-    def record(
-        _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: bool
-    ) -> None:
+    def key_bound(statement: Any, table: Any, context: Any) -> int:
+        primary_key = list(table.primary_key)
+        assert primary_key, "A budgeted read needs an indexed bound"
+        bounds = {}
+        for criterion in statement._where_criteria:
+            # Only conjunctions narrow a primary-key lookup. An OR cannot
+            # contribute one branch's bound to the whole query.
+            pending = [criterion]
+            while pending:
+                term = pending.pop()
+                if isinstance(term, sa.sql.elements.BooleanClauseList):
+                    if term.operator is sa.sql.operators.and_:
+                        pending.extend(term.clauses)
+                    continue
+                if not isinstance(term, sa.sql.elements.BinaryExpression):
+                    continue
+                column, value = term.left, term.right
+                matched = next((key for key in primary_key if column.shares_lineage(key)), None)
+                if matched is None or not isinstance(value, sa.sql.elements.BindParameter):
+                    continue
+                if term.operator is sa.sql.operators.eq:
+                    bounds[matched] = 1
+                elif term.operator is sa.sql.operators.in_op and value.expanding:
+                    name = context.compiled.bind_names[value]
+                    expanded = getattr(context, "_expanded_parameters", {}).get(name)
+                    if expanded is not None:
+                        bounds[matched] = len(expanded)
+                    else:
+                        batch = context.compiled_parameters[0].get(name, value.value)
+                        assert isinstance(batch, (list, tuple)), "Unknown IN parameter shape"
+                        bounds[matched] = len(batch)
+        assert all(key in bounds for key in primary_key), (
+            "A budgeted read needs a LIMIT or complete primary-key constraints",
+            statement,
+        )
+        bound = 1
+        for key in primary_key:
+            bound *= bounds[key]
+        return bound
+
+    def read_bound(statement: Any, context: Any) -> int:
+        limit = getattr(getattr(statement, "_limit_clause", None), "value", None)
+        if type(limit) is int:
+            return limit
+        tables = statement.get_final_froms()
+        if not tables:
+            return 1
+        assert len(tables) == 1, "A budgeted join needs an explicit LIMIT"
+        return key_bound(statement, tables[0], context)
+
+    def record(_conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, many: bool) -> None:
         command = sql.lstrip().split(" ", 1)[0].upper()
         if command == "SELECT":
-            compiled = context.compiled
-            limit = getattr(compiled.statement, "_limit_clause", None) if compiled else None
-            bound = getattr(limit, "value", None)
-            if type(bound) is not int:
-                batches = [
-                    len(value)
-                    for params in context.compiled_parameters or []
-                    for value in params.values()
-                    if isinstance(value, (list, tuple))
-                ]
-                bound = sum(batches) or 1
-            budget["reads"] += bound
-        elif "beta_factory_docs" in sql:
+            assert context.compiled is not None, "Raw SQL has no verified row bound"
+            budget["reads"] += read_bound(context.compiled.statement, context)
+        elif any(table in sql for table in ("beta_factory_docs", "beta_factory_queue")):
+            assert context.compiled is not None, "Raw SQL has no verified mutation bound"
+            statement = context.compiled.statement
+            count = len(context.compiled_parameters) if many else 1
+            if command == "INSERT":
+                assert isinstance(statement, sa.sql.dml.Insert) and statement.select is None, (
+                    "A budgeted insert needs explicit values"
+                )
+                if statement._multi_values:
+                    count = sum(len(values) for values in statement._multi_values)
+            elif command in {"UPDATE", "DELETE"}:
+                count *= key_bound(statement, statement.table, context)
+            else:
+                raise AssertionError("Unknown budgeted mutation shape")
             if command == "DELETE":
-                budget["deletes"] += 1
+                budget["deletes"] += count
             elif command in {"INSERT", "UPDATE"}:
-                budget["writes"] += 1
+                budget["writes"] += count
 
     unique = list(dict.fromkeys(engines))
     for engine in unique:
