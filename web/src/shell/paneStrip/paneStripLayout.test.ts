@@ -21,6 +21,8 @@ const ROWS: readonly [string, PaneStripParts][] = [
   ["lone splittable pane", { actions: 2, restore: false }],
   ["identity-only pane", { actions: 0, restore: false }],
   ["lone shell", { actions: 0, restore: false, fixed: [72, STRIP_BUTTON_WIDTH] }],
+  // Its Chat/Terminal switch and its task preview at their least.
+  ["chat pane showing tasks", { actions: 3, restore: false, fixed: [74, 68] }],
 ];
 
 describe("paneStripLayout", () => {

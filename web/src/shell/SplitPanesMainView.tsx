@@ -50,6 +50,7 @@ import {
   setSplitBesideChat,
   setSplitOnScreen,
   useChatPaneTasksHostRef,
+  useChatPaneTasksShown,
   useChatPaneViewToggleHostRef,
 } from "./chatPaneToolbarHost";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -237,6 +238,7 @@ function MainSplitPanes({
   );
   const setViewToggleHost = useChatPaneViewToggleHostRef(conversationId);
   const setTasksHost = useChatPaneTasksHostRef(conversationId);
+  const tasksShown = useChatPaneTasksShown(conversationId);
 
   const focusPane = (key: string) => focusSplitPane(target, key);
   const requestFocus = (key: string | null) =>
@@ -443,6 +445,7 @@ function MainSplitPanes({
         viewToggleHostRef: holdsSwitch ? setViewToggleHost : undefined,
         // Showing the chat, the pane's row holds its task preview too, as the lone card's does.
         tasksHostRef: holdsSwitch && chatInPane ? setTasksHost : undefined,
+        tasksShown,
       };
     }
     const row = sessionPaneStrip(terminalDisplayLabel(terminal), paneMenuFor(paneKey), { focus });

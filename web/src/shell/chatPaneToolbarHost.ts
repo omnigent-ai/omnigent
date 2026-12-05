@@ -145,6 +145,19 @@ export const useChatPaneTasksHostRef = (conversationId: string) =>
 export const useChatPaneTasksHost = (conversationId: string | null | undefined) =>
   useHost("tasks", conversationId);
 
+const tasksShownInStrip = new Set<string>();
+
+/** Whether `conversationId`'s task preview shows in a strip now, so the strip keeps room for it. */
+export function setChatPaneTasksShown(conversationId: string, shown: boolean): void {
+  if (tasksShownInStrip.has(conversationId) === shown) return;
+  if (shown) tasksShownInStrip.add(conversationId);
+  else tasksShownInStrip.delete(conversationId);
+  for (const listener of listeners) listener();
+}
+
+export const useChatPaneTasksShown = (conversationId: string | null | undefined) =>
+  useSyncExternalStore(subscribe, () => !!conversationId && tasksShownInStrip.has(conversationId));
+
 const besideSplit = new Set<string>();
 
 /**

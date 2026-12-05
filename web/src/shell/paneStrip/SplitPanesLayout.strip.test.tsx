@@ -19,6 +19,7 @@ import { PANE_ZOOM_LABELS } from "@/shell/paneCommandTable";
 import { SplitPanesLayout, WINDOW_TOP_ROW_HEIGHT } from "@/shell/SplitPanesLayout";
 
 import { PANE_ROW_PX } from "./paneGeometry";
+import { PANE_STRIP_MIN_WIDTH } from "./paneStripLayout";
 import { HOVER_GRACE_MS } from "./paneHover";
 import { focusPaneToolbar } from "./paneToolbarFocus";
 import type { PaneStripCommands } from "./PaneTitleStrip";
@@ -641,6 +642,33 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(row("a").querySelector("[data-testid=pane-strip-name]")?.className).not.toContain(
       "sr-only",
     );
+  });
+
+  it("keeps room for a chat pane's task preview, folding actions first, down to the floor", () => {
+    const chatPane = (tasksShown: boolean) => (key: string) => ({
+      name: key === "a" ? "Chat" : `shell ${key}`,
+      commands: { splitRight: vi.fn(), splitDown: vi.fn(), toggleZoom: vi.fn() },
+      ...(key === "a" ? { viewToggleHostRef: () => {}, tasksHostRef: () => {}, tasksShown } : {}),
+    });
+    const tasksSlot = () => row("a").querySelector<HTMLElement>("[data-pane-strip-tasks-host]")!;
+    // Two 260 px panes: without tasks all three actions fit beside the name and the switch.
+    viewWidth(520);
+    setup({ paneOf: chatPane(false) });
+    expect(buttonsOf("a")).toHaveLength(3);
+    expect(tasksSlot().style.minWidth).toBe("");
+    cleanup();
+    // With tasks, the preview's icon and count keep their room, and two actions give way.
+    viewWidth(520);
+    setup({ paneOf: chatPane(true) });
+    expect(buttonsOf("a")).toEqual(["pane-strip-split-right"]);
+    expect(tasksSlot().style.minWidth).toBe("64px");
+    cleanup();
+    // A pane at a split's floor drops its name for screen readers; the preview keeps its room.
+    viewWidth(2 * PANE_STRIP_MIN_WIDTH);
+    setup({ paneOf: chatPane(true) });
+    expect(row("a").hasAttribute("data-pane-strip-compact")).toBe(true);
+    expect(buttonsOf("a")).toEqual([]);
+    expect(tasksSlot().style.minWidth).toBe("64px");
   });
 
   it("lays out a split's panes as square tiles side by side, each row at its tile's width", () => {

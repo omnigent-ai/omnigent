@@ -93,6 +93,8 @@ export interface PaneStripPane {
   viewToggleHostRef?: (element: HTMLElement | null) => void;
   /** Where the chat pane's task preview shows, after its name. */
   tasksHostRef?: (element: HTMLElement | null) => void;
+  /** The task preview shows in that spot now, so the row keeps room for its compact form. */
+  tasksShown?: boolean;
 }
 
 /** The row's labels, as the shared pane command table and its zoom labels name them. */
@@ -113,6 +115,9 @@ export const STRIP_STATUS_WIDTH = 72;
 
 /** The width the chat pane's Chat/Terminal switch takes in the row. */
 export const STRIP_VIEW_TOGGLE_WIDTH = 74;
+
+/** The least the chat pane's task preview takes in the row: its icon and a "12/34" count. */
+export const STRIP_TASKS_WIDTH = 68;
 
 type ActionId = "splitRight" | "splitDown" | "maximize" | "moveToSidebar" | "close";
 
@@ -141,6 +146,7 @@ export function paneStripParts(
     restore: zoomed && pane.commands?.toggleZoom !== undefined,
     fixed: [
       ...(pane.viewToggleHostRef ? [STRIP_VIEW_TOGGLE_WIDTH] : []),
+      ...(pane.tasksHostRef && pane.tasksShown ? [STRIP_TASKS_WIDTH] : []),
       ...(pane.status ? [STRIP_STATUS_WIDTH] : []),
       ...(pane.showChat ? [STRIP_BUTTON_WIDTH] : []),
     ],
@@ -386,6 +392,8 @@ export function PaneTitleStrip({
               ref={pane.tasksHostRef}
               data-pane-strip-tasks-host=""
               className="ml-1 flex min-w-0 flex-1 items-center"
+              // The width the layout kept for it, less its margin, so the count never clips.
+              style={pane.tasksShown ? { minWidth: STRIP_TASKS_WIDTH - 4 } : undefined}
             />
           ) : !layout.title || layout.compact ? (
             <span className="flex-1" />

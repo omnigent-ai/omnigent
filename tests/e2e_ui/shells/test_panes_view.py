@@ -674,6 +674,42 @@ def test_a_chat_pane_in_a_split_shows_its_tasks_in_its_row(
     _capture_both_schemes(page, f"tasks-in-wide-split-chat-pane-{layout}")
     page.set_viewport_size(_DESKTOP)
 
+    # At the least width the divider leaves the chat pane, the count still shows whole.
+    divider = panes.get_by_test_id("terminal-split-divider")
+    chat_pane = panes.locator(_AGENT_PANE)
+
+    def drag_divider_to_the_left_edge() -> float:
+        box = divider.bounding_box()
+        assert box is not None
+        middle_y = box["y"] + box["height"] / 2
+        page.mouse.move(box["x"] + box["width"] / 2, middle_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] - 40, middle_y, steps=4)
+        page.mouse.move(0, middle_y, steps=16)
+        page.mouse.up()
+        page.evaluate(_TWO_FRAMES)
+        pane_box = chat_pane.bounding_box()
+        assert pane_box is not None
+        return pane_box["width"]
+
+    # Drag until the pane stops narrowing: it's at its stop.
+    widths = [drag_divider_to_the_left_edge()]
+    while len(widths) < 8:
+        widths.append(drag_divider_to_the_left_edge())
+        if abs(widths[-1] - widths[-2]) <= 1:
+            break
+    assert abs(widths[-1] - widths[-2]) <= 1, widths
+    count = preview.get_by_text("1/3")
+    expect(count).to_be_visible()
+    count_box, preview_box = count.bounding_box(), preview.bounding_box()
+    assert count_box is not None and preview_box is not None
+    assert count_box["x"] + count_box["width"] <= preview_box["x"] + preview_box["width"], (
+        count_box,
+        preview_box,
+    )
+    _expect_tasks_before_the_switch(chat_row)
+    _capture_both_schemes(page, f"tasks-in-narrowest-split-chat-pane-{layout}")
+
     _select_view(page, "terminal")
     expect(panes.locator("[data-pane-strip-tasks-host]")).to_have_count(0)
     _select_view(page, "chat")
