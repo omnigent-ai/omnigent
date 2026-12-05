@@ -158,8 +158,9 @@ export interface ViewedProgress {
 }
 
 /**
- * The review's viewed count, over all its files whatever the filters show. A file whose
- * changes can never be compared can't be marked, so it isn't counted.
+ * The review's viewed count, over all its files whatever the filters show. A file that can
+ * never be marked isn't counted: one whose changes can't be compared, or a binary file whose
+ * source loads no content for it.
  */
 export function viewedProgress(
   files: readonly DiffReviewFile[],
@@ -174,6 +175,7 @@ export function viewedProgress(
       continue;
     }
     const content = contents.get(file.path);
+    if (content === undefined && file.isBinary) continue;
     if (content?.status === "unavailable" && !content.revision) continue;
     progress.total += 1;
   }

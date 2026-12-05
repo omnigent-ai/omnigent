@@ -211,6 +211,39 @@ describe("viewedProgress", () => {
     });
   });
 
+  it("leaves out a binary file with no content to mark, but counts the binaries that can be", () => {
+    const binary = (path: string) => ({ ...reviewFile(path, "modified", counts), isBinary: true });
+    const withBinaries = [
+      reviewFile("a.ts", "modified", counts),
+      reviewFile("pending.ts", "modified", counts),
+      binary("logo.png"),
+      binary("named.png"),
+      binary("viewed.png"),
+    ];
+    const binaryContents = new Map<string, DiffReviewContent>([
+      ["named.png", { status: "unavailable", message: "binary", revision: "r1" }],
+    ]);
+    // logo.png and viewed.png have no content and never will: they can't be marked, so they
+    // aren't counted. A text file with no content yet is only pending, and counts.
+    expect(viewedProgress(withBinaries, new Set(), binaryContents)).toEqual({
+      viewed: 0,
+      total: 3,
+    });
+    // One viewed already counts, as every viewed file does.
+    expect(viewedProgress(withBinaries, new Set(["viewed.png"]), binaryContents)).toEqual({
+      viewed: 1,
+      total: 4,
+    });
+    // With both text files and the markable binary viewed, the review reads as all viewed.
+    expect(
+      viewedProgress(
+        withBinaries.filter((file) => file.path !== "viewed.png"),
+        new Set(["a.ts", "pending.ts", "named.png"]),
+        binaryContents,
+      ),
+    ).toEqual({ viewed: 3, total: 3 });
+  });
+
   it("has nothing to count in an empty review", () => {
     expect(viewedProgress([], new Set(), new Map())).toEqual({ viewed: 0, total: 0 });
   });
