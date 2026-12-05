@@ -5,8 +5,14 @@
 // module holds the comparison views, the user-facing texts, and the decision of
 // which base a session shows.
 
+import { comparisonPatchDiffsEnabled } from "@/lib/capabilities";
+import { Code, ConnectError } from "@connectrpc/connect";
+
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
+import type { ComparisonPatchPage } from "@/lib/workspaceApi";
 import { type RevisionField, type RevisionSpec, sameRevisions } from "@/lib/customComparison";
+import { workspacePathInRepository } from "@/lib/repositoryFolder";
 import type { WorkingCopyBaseIntent } from "@/lib/workingCopyBasePreference";
 import {
   ChangedFileProblem,
@@ -53,6 +59,16 @@ export interface BranchPointComparison {
   entries: ComparisonEntry[];
   /** Files left out because their names can't be shown. */
   unrepresentableNames: number;
+  /**
+   * Changed files the working-copy snapshot left out: too large, unreadable, or refused by
+   * Git. Zero unless the head is a snapshot.
+   */
+  snapshotSkippedFiles?: number;
+  /**
+   * The host keeps snapshots of the working copy but has none of this HEAD yet, so the
+   * listing holds only committed changes until its capture finishes.
+   */
+  snapshotPending?: boolean;
   /** When the page received this listing (`Date.now()`). */
   listedAt: number;
   /** For a typed base and head, what was asked for and how the host names them; null for the branch point. */
@@ -86,6 +102,22 @@ export type BranchPointListing =
   | { kind: "comparison"; comparison: BranchPointComparison }
   | { kind: "unavailable"; problem: ComparisonProblem };
 
+/** The session's host predates comparing a repository folder inside the workspace. */
+export const FOLDER_NOT_SERVED = "folder_not_served";
+/** The host refused the folder, as one outside the workspace or in a Git directory. */
+export const FOLDER_REFUSED = "folder_refused";
+
+/** Why a repository folder's listing failed, where the folder itself is the reason. */
+function folderProblemFrom(error: unknown): ComparisonProblem | null {
+  if (error instanceof WorkspaceMethodUnavailableError) {
+    return { reason: FOLDER_NOT_SERVED, transient: false };
+  }
+  if (error instanceof ConnectError && error.code === Code.InvalidArgument) {
+    return { reason: FOLDER_REFUSED, transient: false };
+  }
+  return null;
+}
+
 /** Reasons a whole comparison can't be made that won't pass on their own. */
 const DEFINITIVE_REASONS = new Set([
   "not_a_repository",
@@ -95,6 +127,8 @@ const DEFINITIVE_REASONS = new Set([
   "multiple_repositories",
   "partial_clone_needs_newer_git",
   "not_served",
+  FOLDER_NOT_SERVED,
+  FOLDER_REFUSED,
   // A typed base or head: only a different revision helps.
   "invalid_revision",
   "base_not_found",
@@ -199,6 +233,12 @@ interface ListedComparison {
   baseOid: string;
   headOid: string;
   files: Map<string, ComparedFile>;
+  /** The folder relative to the workspace the files were listed in; empty for the workspace. */
+  repository: string;
+  /** The host and root the session's views showed when it was listed; empty when unknown. */
+  workspace: string;
+  /** Both sides are commits, so the host can answer the patch between them. */
+  patchable: boolean;
 }
 
 /** The latest listings by session and comparison, newest last; old ones go past the limit. */
@@ -221,11 +261,19 @@ function remember(sessionId: string, id: string, listed: ListedComparison): void
   }
 }
 
-/** Forget a session's listings, as when its workspace moves; its reads then list again. */
+/**
+ * Forget a session's listings and the patches read for them, as when its workspace moves;
+ * its reads then list again. Another workspace can hold the same commits and folder.
+ */
 export function forgetListedComparisons(sessionId: string): void {
   const prefix = JSON.stringify([sessionId]).slice(0, -1) + ",";
   for (const key of [...listedComparisons.keys()]) {
     if (key.startsWith(prefix)) listedComparisons.delete(key);
+  }
+  for (const [key, patch] of [...comparisonPatches]) {
+    if (!key.startsWith(prefix)) continue;
+    patch.controller.abort();
+    comparisonPatches.delete(key);
   }
 }
 
@@ -291,6 +339,8 @@ export function branchPointListingFrom(
   response: ListWorkingCopyChangesResponse,
   listedAt: number,
   spec: RevisionSpec | null = null,
+  repository = "",
+  workspace = "",
 ): BranchPointListing | null {
   const base = response.base;
   if (!base) return null;
@@ -300,13 +350,25 @@ export function branchPointListingFrom(
   const expected = spec ? ComparisonKind.REVISIONS : ComparisonKind.BRANCH_POINT;
   if (base.kind !== expected || !base.base) return null;
   const headIsWorkingCopy = spec ? base.headIsWorkingCopy : true;
+  // A host that keeps snapshots says so on every working-copy listing, with or without one.
+  const snapshot = headIsWorkingCopy ? (base.snapshot ?? null) : null;
+  // Listed from a snapshot of the working copy: each file's head side is the snapshot's blob.
+  const snapshotCommit = snapshot?.commit || null;
   // The same commits name the same comparison; a newer listing of them replaces its files.
-  const id = JSON.stringify([base.kind, base.base, headIsWorkingCopy ? "" : base.head]);
+  // A worktree shares its commits with the workspace, so its folder is part of the name.
+  const id = JSON.stringify([
+    base.kind,
+    base.base,
+    headIsWorkingCopy ? (snapshotCommit ?? "") : base.head,
+    ...(repository ? [repository] : []),
+  ]);
   const files = new Map<string, ComparedFile>();
   for (const file of response.files) {
     files.set(file.path, {
       baseObject: file.baseObject,
-      committedObject: headIsWorkingCopy ? null : (file.committed?.object ?? null),
+      // A live listing's head side is the working file. A snapshot host's listing names a
+      // blob either way: the snapshot's, or before the first capture, HEAD's.
+      committedObject: headIsWorkingCopy && !snapshot ? null : (file.committed?.object ?? null),
       deleted: file.status === ChangeStatus.DELETED,
       binary: file.binary,
       baseKind: ENTRY_KINDS[file.baseKind] ?? null,
@@ -319,7 +381,15 @@ export function branchPointListingFrom(
             : null,
     });
   }
-  remember(sessionId, id, { baseOid: base.base, headOid: base.head, files });
+  remember(sessionId, id, {
+    baseOid: base.base,
+    headOid: snapshotCommit ?? base.head,
+    files,
+    repository,
+    workspace,
+    // A live working-copy listing's head side is the working tree, not a commit.
+    patchable: !(headIsWorkingCopy && !snapshot),
+  });
   return {
     kind: "comparison",
     comparison: {
@@ -330,6 +400,9 @@ export function branchPointListingFrom(
       refOid: base.referenceCommit,
       entries: response.files.map(comparisonEntry),
       unrepresentableNames: response.unrepresentableNames,
+      // A capture that left out every change has no commit, yet its count still holds.
+      snapshotSkippedFiles: snapshot?.skippedFiles ?? 0,
+      snapshotPending: snapshot !== null && snapshot.capturedAtUnix === 0n,
       listedAt,
       revisions: spec
         ? {
@@ -352,14 +425,43 @@ export async function fetchBranchPointListing(
   {
     signal,
     spec = null,
-  }: { refresh?: boolean; signal?: AbortSignal; spec?: RevisionSpec | null } = {},
+    repository = "",
+    workspace = "",
+    nestedRepositories,
+  }: {
+    refresh?: boolean;
+    signal?: AbortSignal;
+    spec?: RevisionSpec | null;
+    /** A folder relative to the workspace, such as a worktree; empty lists the workspace. */
+    repository?: string;
+    /** The session's host and root as its views report them, which names the listing's patch. */
+    workspace?: string;
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling;
+  } = {},
 ): Promise<BranchPointListing> {
-  const response = await workspaceSidebarSource().listWorkingCopyChanges(
+  let response: ListWorkingCopyChangesResponse;
+  try {
+    response = await workspaceSidebarSource().listWorkingCopyChanges(
+      sessionId,
+      comparisonRequest(spec),
+      signal,
+      repository,
+      nestedRepositories,
+    );
+  } catch (error) {
+    const problem = repository && !signal?.aborted ? folderProblemFrom(error) : null;
+    if (problem) return { kind: "unavailable", problem };
+    throw error;
+  }
+  const listing = branchPointListingFrom(
     sessionId,
-    comparisonRequest(spec),
-    signal,
+    response,
+    Date.now(),
+    spec,
+    repository,
+    workspace,
   );
-  const listing = branchPointListingFrom(sessionId, response, Date.now(), spec);
   if (!listing) return { kind: "unavailable", problem: { reason: "git_failed", transient: true } };
   return listing;
 }
@@ -377,8 +479,9 @@ export interface RepositoryRefs {
 export async function fetchRepositoryRefs(
   sessionId: string,
   signal?: AbortSignal,
+  repository = "",
 ): Promise<RepositoryRefs> {
-  const response = await workspaceSidebarSource().listRepositoryRefs(sessionId, signal);
+  const response = await workspaceSidebarSource().listRepositoryRefs(sessionId, signal, repository);
   return {
     refs: response.refs,
     truncated: response.truncated,
@@ -455,12 +558,14 @@ async function blobText(
   path: string,
   object: string,
   signal: AbortSignal | undefined,
+  repository: string,
 ): Promise<string | null> {
   if (!object) return null;
   const file = await workspaceSidebarSource().readBaseFile(
     sessionId,
     { commit, path, object },
     signal,
+    repository,
   );
   if (file.truncated) throw new ComparisonFileError("too_large_text");
   const text = fileContentText(file);
@@ -484,18 +589,35 @@ export async function fetchComparisonFileText(
   if (!listed) throw new ComparisonFileError("comparison_expired");
   const file = listed.files.get(path);
   if (!file) throw new ComparisonFileError("not_in_comparison");
-  if (file.problem) throw new ComparisonFileError(file.problem);
-  if (file.baseKind === "submodule" || file.workingKind === "submodule") {
-    throw new ComparisonFileError("submodule");
-  }
-  if (file.binary) throw new ComparisonFileError("binary");
+  const textless = textlessReason(file);
+  if (textless) throw new ComparisonFileError(textless);
   try {
-    const before = await blobText(sessionId, listed.baseOid, path, file.baseObject, signal);
+    const { repository } = listed;
+    const before = await blobText(
+      sessionId,
+      listed.baseOid,
+      path,
+      file.baseObject,
+      signal,
+      repository,
+    );
     let after: string | null = null;
     if (file.committedObject !== null) {
-      after = await blobText(sessionId, listed.headOid, path, file.committedObject, signal);
+      after = await blobText(
+        sessionId,
+        listed.headOid,
+        path,
+        file.committedObject,
+        signal,
+        repository,
+      );
     } else if (!file.deleted) {
-      const working = await workspaceSidebarSource().readFile(sessionId, path, signal);
+      // Working files are read by their workspace path, inside the repository's folder.
+      const working = await workspaceSidebarSource().readFile(
+        sessionId,
+        workspacePathInRepository(path, repository),
+        signal,
+      );
       if (working.truncated) throw new ComparisonFileError("too_large_text");
       after = fileContentText(working);
       if (after === null) throw new ComparisonFileError("binary");
@@ -504,6 +626,170 @@ export async function fetchComparisonFileText(
   } catch (error) {
     throw fileReadError(error);
   }
+}
+
+/** Why a listed file has no text to diff, as a submodule or binary file; null when it has. */
+function textlessReason(file: ComparedFile): string | null {
+  if (file.problem) return file.problem;
+  if (file.baseKind === "submodule" || file.workingKind === "submodule") return "submodule";
+  return file.binary ? "binary" : null;
+}
+
+// ── A listed comparison's patch ─────────────────────────────────────────────
+
+/** Files of one comparison's patch, read page by page once and shared by every file's load. */
+class ComparisonPatch {
+  private readonly patches = new Map<string, string | null>();
+  private readonly waiting = new Map<string, Set<(patch: string | null) => void>>();
+  private done = false;
+  readonly controller = new AbortController();
+  private readonly read: (
+    startAfter: string,
+    signal: AbortSignal,
+  ) => Promise<ComparisonPatchPage | null>;
+
+  private readonly onFlagOff: () => void;
+
+  constructor(
+    read: (startAfter: string, signal: AbortSignal) => Promise<ComparisonPatchPage | null>,
+    onFlagOff: () => void,
+  ) {
+    this.read = read;
+    this.onFlagOff = onFlagOff;
+    void this.readAll();
+  }
+
+  /** The file's patch; null when it has none to give, and the file is read whole instead. */
+  patchFor(path: string, signal?: AbortSignal): Promise<string | null> {
+    if (this.patches.has(path)) return Promise.resolve(this.patches.get(path)!);
+    if (this.done) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const waiters = this.waiting.get(path) ?? new Set();
+      this.waiting.set(path, waiters);
+      const onAbort = () => {
+        waiters.delete(resolve);
+        reject(signal!.reason);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      waiters.add((patch) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(patch);
+      });
+    });
+  }
+
+  private settle(path: string, patch: string | null): void {
+    this.patches.set(path, patch);
+    for (const resolve of this.waiting.get(path) ?? []) resolve(patch);
+    this.waiting.delete(path);
+  }
+
+  private async readAll(): Promise<void> {
+    let startAfter = "";
+    const asked = new Set([startAfter]);
+    try {
+      // Each page starts after the last file of the one before.
+      /* oxlint-disable no-await-in-loop */
+      do {
+        const page = await this.read(startAfter, this.controller.signal);
+        if (page === null || page.files.length === 0) break;
+        for (const file of page.files) this.settle(file.path, file.patch);
+        startAfter = page.nextStartAfter;
+        // A cursor asked before would read the same pages again, without end.
+        if (asked.has(startAfter)) break;
+        asked.add(startAfter);
+        // Read at each page: turned off, the rest is read whole, and a later load reads afresh.
+        if (startAfter && !comparisonPatchDiffsEnabled()) {
+          this.onFlagOff();
+          break;
+        }
+      } while (startAfter);
+      /* oxlint-enable no-await-in-loop */
+    } catch {
+      // The files not read yet are read whole, as on a host without the patch.
+    } finally {
+      this.done = true;
+      for (const path of [...this.waiting.keys()]) this.settle(path, null);
+    }
+  }
+}
+
+/**
+ * Recent comparisons' patches, newest last, by session, the listing's two commits, its
+ * workspace and folder, and the whitespace setting. A comparison's id can outlive its head
+ * commit, as a clean working copy's does when HEAD moves, so the commits name the patch; two
+ * workspaces can hold the same commits and folder, so the workspace does too.
+ */
+const comparisonPatches = new Map<string, ComparisonPatch>();
+const COMPARISON_PATCH_LIMIT = 4;
+
+/**
+ * One file's patch in a listed comparison, from the host's patch between its two commits.
+ * The first file asked for starts reading the whole patch, page by page, for all of them.
+ *
+ * :returns: Null when the file is read whole instead: the listing's head is the working
+ *     tree, the host doesn't serve the patch or refused it, the file's patch is over its
+ *     limit or isn't UTF-8, or Git shows no change for it.
+ */
+export async function fetchComparisonFilePatch(
+  sessionId: string,
+  comparisonId: string,
+  path: string,
+  ignoreWhitespace: boolean,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const listed = listedComparisons.get(listingKey(sessionId, comparisonId));
+  const source = workspaceSidebarSource();
+  const file = listed?.files.get(path);
+  // A file with no text keeps its message, as a submodule's patch would parse as text.
+  if (!listed?.patchable || !file || textlessReason(file) || !source.readComparisonPatch) {
+    return null;
+  }
+  const { baseOid, headOid, repository, workspace } = listed;
+  const key = JSON.stringify([
+    sessionId,
+    baseOid,
+    headOid,
+    workspace,
+    repository,
+    ignoreWhitespace,
+  ]);
+  let patch = comparisonPatches.get(key);
+  if (!patch) {
+    const read = source.readComparisonPatch;
+    const created: ComparisonPatch = new ComparisonPatch(
+      (startAfter, patchSignal) =>
+        read(
+          sessionId,
+          { base: baseOid, head: headOid, startAfter, ignoreWhitespace },
+          patchSignal,
+          repository,
+        ),
+      () => {
+        if (comparisonPatches.get(key) === created) comparisonPatches.delete(key);
+      },
+    );
+    patch = created;
+    comparisonPatches.set(key, patch);
+    while (comparisonPatches.size > COMPARISON_PATCH_LIMIT) {
+      const [oldestKey, oldest] = comparisonPatches.entries().next().value!;
+      oldest.controller.abort();
+      comparisonPatches.delete(oldestKey);
+    }
+  }
+  const text = await patch.patchFor(path, signal);
+  // An empty patch, e.g. a whitespace change with whitespace ignored, has nothing to parse.
+  return text ? text : null;
+}
+
+/** Forget every comparison's patch, for tests. */
+export function resetComparisonPatchesForTests(): void {
+  for (const patch of comparisonPatches.values()) patch.controller.abort();
+  comparisonPatches.clear();
 }
 
 // ── What the user reads ────────────────────────────────────────────────────
@@ -561,6 +847,10 @@ export function comparisonProblemMessage(problem: ComparisonProblem): string {
       return "Git isn't available on this session's machine.";
     case "not_served":
       return BRANCH_POINT_NOT_SERVED;
+    case FOLDER_NOT_SERVED:
+      return "Update Omnigent on this session's machine to see Diffs for this folder.";
+    case FOLDER_REFUSED:
+      return "Diffs can't show this folder. Choose a folder inside the workspace.";
     default:
       return problem.detail
         ? `Couldn't compare with the branch point: ${problem.detail}`
@@ -598,6 +888,8 @@ export function revisionProblemMessage(problem: ComparisonProblem, spec: Revisio
       return "This partial clone needs Git 2.44 or later to compare revisions.";
     case "not_a_repository":
     case "no_commits":
+    case FOLDER_NOT_SERVED:
+    case FOLDER_REFUSED:
     case "timeout":
     case "too_many_files":
     case "listing_too_large":
@@ -624,7 +916,8 @@ export const SHOWING_UNCOMMITTED = "Showing uncommitted changes";
 /** Whether the session's host serves Git comparisons: still asking, yes, or not yet. */
 export type WorkspaceGitRoute =
   | { state: "checking" }
-  | { state: "served" }
+  /** `snapshots`: the host lists the working copy from snapshot commits. */
+  | { state: "served"; snapshots?: boolean }
   | { state: "unserved" }
   /** Asking failed; asking again may help. */
   | { state: "unreachable"; message: string };
@@ -670,6 +963,8 @@ export function revisionSupport({
 export type EffectiveComparison =
   | {
       base: "head";
+      /** The host's listing of the last commit's changes, in a repository folder. */
+      listing?: BranchPointComparison;
       /** Why Automatic, or the person, chose the last commit here; null for an explicit choice. */
       note: string | null;
       /** The person chose to see uncommitted changes for this session only. */
@@ -720,6 +1015,11 @@ export interface EffectiveComparisonInput {
   custom?: RevisionSpec | null;
   /** Whether typed comparisons work for this session. */
   revisionSupport?: BranchPointSupport;
+  /**
+   * The review is of a repository folder, whose last commit only the host lists, as
+   * `lastCommitSpec`: the last commit shows that listing, and nothing falls back to the runner.
+   */
+  lastCommitSpec?: RevisionSpec | null;
 }
 
 /**
@@ -782,6 +1082,42 @@ function typedComparison(
  * showing uncommitted changes, until the person chooses to.
  */
 export function effectiveComparison(input: EffectiveComparisonInput): EffectiveComparison {
+  const effective = workspaceComparison(input);
+  const spec = input.lastCommitSpec;
+  return spec && effective.base === "head" ? hostLastCommit(input, spec, effective) : effective;
+}
+
+/**
+ * The last commit in a repository folder, which only the host lists: its listing once
+ * made, and otherwise why not, never the workspace's changes from the runner.
+ */
+function hostLastCommit(
+  input: EffectiveComparisonInput,
+  spec: RevisionSpec,
+  shown: Extract<EffectiveComparison, { base: "head" }>,
+): EffectiveComparison {
+  const support = input.revisionSupport ?? { kind: "checking" };
+  const { problem } = input;
+  if (support.kind === "unsupported") {
+    return { base: "unavailable", message: support.message, retry: false };
+  }
+  if (problem && !problem.transient) {
+    return { base: "unavailable", message: comparisonProblemMessage(problem), retry: false };
+  }
+  const listing =
+    input.established?.revisions && sameRevisions(input.established.revisions.spec, spec)
+      ? input.established
+      : null;
+  if (listing) return { ...shown, listing };
+  const reconnecting = problem !== null && isReconnectingReason(problem.reason);
+  let transient: string | null = null;
+  if (support.kind === "unreachable") transient = support.message;
+  else if (problem) transient = comparisonProblemMessage(problem);
+  if (transient && !reconnecting) return { base: "unavailable", message: transient, retry: true };
+  return { base: "pending", message: COMPARING };
+}
+
+function workspaceComparison(input: EffectiveComparisonInput): EffectiveComparison {
   const { intent, support, problem } = input;
   if (input.custom) return typedComparison(input, input.custom);
   // A typed comparison's listing never shows under the branch point.
@@ -790,7 +1126,9 @@ export function effectiveComparison(input: EffectiveComparisonInput): EffectiveC
   if (input.headOverride) {
     return { base: "head", note: `${SHOWING_UNCOMMITTED}.`, override: true, retry: false };
   }
-  const automatic = intent === "automatic";
+  // Automatic shows uncommitted changes in place of the branch point, except in a repository
+  // folder, whose uncommitted changes the runner can't list.
+  const fallsBack = intent === "automatic" && !input.lastCommitSpec;
   const definitive =
     support.kind === "unsupported"
       ? support.message
@@ -800,7 +1138,7 @@ export function effectiveComparison(input: EffectiveComparisonInput): EffectiveC
           ? comparisonProblemMessage(problem)
           : null;
   if (definitive) {
-    return automatic
+    return fallsBack
       ? { base: "head", note: definitive, override: false, retry: false }
       : { base: "unavailable", message: definitive, retry: false };
   }
@@ -825,7 +1163,7 @@ export function effectiveComparison(input: EffectiveComparisonInput): EffectiveC
     };
   }
   if (transient && !(problem && isReconnectingReason(problem.reason))) {
-    return automatic
+    return fallsBack
       ? {
           base: "head",
           note: `${SHOWING_UNCOMMITTED}: ${transient}`,
@@ -834,7 +1172,7 @@ export function effectiveComparison(input: EffectiveComparisonInput): EffectiveC
         }
       : { base: "unavailable", message: transient, retry: true };
   }
-  if (automatic && input.connectTimedOut) {
+  if (fallsBack && input.connectTimedOut) {
     return {
       base: "head",
       note: `${SHOWING_UNCOMMITTED}: ${COULD_NOT_REACH}`,
@@ -843,6 +1181,16 @@ export function effectiveComparison(input: EffectiveComparisonInput): EffectiveC
     };
   }
   return { base: "pending", message: COMPARING };
+}
+
+/**
+ * The host's listing a comparison shows, whose files are read through it: the branch point
+ * or a typed comparison, or the last commit in a repository folder. Null when the runner
+ * lists the changes, or nothing is listed yet.
+ */
+export function hostListing(comparison: EffectiveComparison): BranchPointComparison | null {
+  if (comparison.base === "branch-point") return comparison.comparison;
+  return comparison.base === "head" ? (comparison.listing ?? null) : null;
 }
 
 /** The toolbar's short name for a comparison, and its tooltip. */

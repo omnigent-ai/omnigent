@@ -5,6 +5,7 @@
 
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
+import { findTextRanges } from "./previewSearch";
 
 /** Prefix that marks anchor_content as a PDF geometry payload, not raw text. */
 export const PDF_ANCHOR_PREFIX = "__pdf__";
@@ -27,20 +28,45 @@ export function isPdfAnchor(anchorContent: string | null | undefined): boolean {
   return !!anchorContent?.startsWith(PDF_ANCHOR_PREFIX);
 }
 
-export function decodePdfAnchor(anchorContent: string | null | undefined): PdfAnchorData | null {
+function parsePdfAnchorPayload(anchorContent: string | null | undefined): unknown {
   if (!isPdfAnchor(anchorContent)) return null;
   try {
-    return JSON.parse(anchorContent!.slice(PDF_ANCHOR_PREFIX.length)) as PdfAnchorData;
+    return JSON.parse(anchorContent!.slice(PDF_ANCHOR_PREFIX.length));
   } catch {
     return null;
   }
 }
 
+export function decodePdfAnchor(anchorContent: string | null | undefined): PdfAnchorData | null {
+  const anchor = parsePdfAnchorPayload(anchorContent) as Partial<PdfAnchorData> | null;
+  if (
+    !anchor ||
+    !Number.isInteger(anchor.page) ||
+    anchor.page! < 1 ||
+    typeof anchor.text !== "string" ||
+    !Array.isArray(anchor.rects)
+  )
+    return null;
+  if (
+    !anchor.rects.every(
+      (rect) =>
+        rect &&
+        [rect.x, rect.y, rect.w, rect.h].every(
+          (value) => typeof value === "number" && Number.isFinite(value),
+        ),
+    )
+  )
+    return null;
+  return anchor as PdfAnchorData;
+}
+
 /** Human-readable anchor text for the comments panel and agent messages. */
 export function displayAnchorContent(anchorContent: string | null | undefined): string {
-  const decoded = decodePdfAnchor(anchorContent);
-  if (decoded) return decoded.text;
-  return anchorContent?.trim() ?? "";
+  if (!isPdfAnchor(anchorContent)) return anchorContent?.trim() ?? "";
+  const anchor = parsePdfAnchorPayload(anchorContent);
+  return anchor && typeof anchor === "object" && "text" in anchor && typeof anchor.text === "string"
+    ? anchor.text
+    : "";
 }
 
 function computePdfStartIndex(page: number, rects: PdfNormalizedRect[]): number {
@@ -84,6 +110,32 @@ export function getSelectionNormalizedRects(
     });
   }
   return rects;
+}
+
+/** Revalidate saved geometry against the current PDF's rendered text. */
+export function pdfAnchorMatchesPage(anchor: PdfAnchorData, page: HTMLElement): boolean {
+  const layer = page.querySelector(".react-pdf__Page__textContent");
+  if (!layer || !anchor.rects.length) return false;
+  const bounds = (rects: PdfNormalizedRect[]) => ({
+    left: Math.min(...rects.map((rect) => rect.x)),
+    top: Math.min(...rects.map((rect) => rect.y)),
+    right: Math.max(...rects.map((rect) => rect.x + rect.w)),
+    bottom: Math.max(...rects.map((rect) => rect.y + rect.h)),
+  });
+  const saved = bounds(anchor.rects);
+  const quote = anchor.text.replace(/\r?\n/g, "");
+  return findTextRanges(layer, quote, true).some((range) => {
+    if (range.toString() !== quote) return false;
+    const rects = getSelectionNormalizedRects(range, page);
+    if (!rects.length) return false;
+    const current = bounds(rects);
+    return (
+      current.left < saved.right &&
+      current.right > saved.left &&
+      current.top < saved.bottom &&
+      current.bottom > saved.top
+    );
+  });
 }
 
 /** Walk up from a selection node to the react-pdf page root (`[data-page-number]`). */

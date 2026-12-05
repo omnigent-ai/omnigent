@@ -33,7 +33,6 @@ search, and file content work identically in both modes.
 from __future__ import annotations
 
 import base64
-import bisect
 import mimetypes
 import os
 import re
@@ -47,6 +46,7 @@ from typing import NotRequired, TypeAlias, TypedDict, cast
 
 from omnigent.entities.environment_filesystem import FilesystemEntry, InvalidPath
 from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
 from omnigent.runner.environment_filesystem import (
     _SEARCH_SCAN_BUDGET,
@@ -392,10 +392,8 @@ class WorkspaceReader:
         :raises WorkspaceReaderError: 404 when ``path`` is not a readable directory.
         """
         resolved = self._resolve(path)
-        entries = self._list_entries(path, resolved)
-        # Ids sort like names (one shared parent), so the cursor needn't still exist.
-        start = bisect.bisect_right([e["id"] for e in entries], after) if after else 0
-        page = entries[start : start + limit]
+        entries = self._list_entries(path, resolved, after=after, limit=limit + 1)
+        page = entries[:limit]
         if collapse_single_child_directories:
             for entry in page:
                 child = resolved / entry["name"]
@@ -408,7 +406,7 @@ class WorkspaceReader:
             data=page,
             first_id=page[0]["id"] if page else None,
             last_id=page[-1]["id"] if page else None,
-            has_more=start + limit < len(entries),
+            has_more=len(entries) > limit,
         )
 
     def read_file_bytes(self, path: str) -> FileBytes:
@@ -514,12 +512,22 @@ class WorkspaceReader:
             "has_more": page.has_more,
         }
 
-    def _list_entries(self, rel: str, resolved: Path) -> list[ListedEntry]:
+    def _list_entries(
+        self,
+        rel: str,
+        resolved: Path,
+        *,
+        after: str | None = None,
+        limit: int | None = None,
+    ) -> list[ListedEntry]:
         """List a resolved directory's entries in name order.
 
         Classifies entries by target type (follows symlinks) and skips
         per-entry ``OSError`` (e.g. a broken symlink) so one bad entry
         does not fail the listing — matching the runner's ``list_dir``.
+
+        :param after: Skip entry ids through this cursor before reading metadata.
+        :param limit: Stop after this many readable entries, when given.
         """
         validated = _validate_path(rel) if rel else ""
         entries: list[ListedEntry] = []
@@ -535,9 +543,13 @@ class WorkspaceReader:
                 # answer can carry it, so skip it rather than fail the listing.
                 continue
             child_rel = os.path.join(validated, name) if validated else name
+            if after and child_rel <= after:
+                continue
             entry = _describe_entry(resolved / name, name, child_rel)
             if entry is not None:
                 entries.append(entry)
+                if limit is not None and len(entries) >= limit:
+                    break
         return entries
 
     def _read_file(
@@ -761,17 +773,20 @@ class WorkspaceReader:
     # the git provider's CLI or API (``gh`` for GitHub).
 
     def github_info(
-        self, session_id: str | None = None, pr_url: str | None = None
+        self,
+        session_id: str | None = None,
+        pr_url: str | None = None,
+        *,
+        account_rights: bool = False,
     ) -> _WorkspacePayload:
-        """PR context for an explicit session PR or the workspace branch."""
-        return cast(
-            "_WorkspacePayload",
-            pr_resource.pr_info(
-                str(self._root),
-                session_id=session_id,
-                pr_url=pr_url,
-            ),
-        )
+        """PR context for an explicit session PR or the workspace branch.
+
+        :param account_rights: Whether the server asked for the host account's comment rights.
+        """
+        info = pr_resource.pr_info(str(self._root), session_id=session_id, pr_url=pr_url)
+        if not account_rights:
+            info = review_fields.info_without_account_rights(info)
+        return cast("_WorkspacePayload", info)
 
     def github_review_threads(
         self,
@@ -944,15 +959,16 @@ class WorkspaceReader:
         )
 
     def github_labels(
-        self, session_id: str | None = None, pr_url: str | None = None
+        self, session_id: str | None = None, pr_url: str | None = None, text: str = ""
     ) -> _WorkspacePayload:
-        """The labels the selected PR's repository offers."""
+        """The labels the selected PR's repository offers, or those matching ``text``."""
         return cast(
             "_WorkspacePayload",
             pr_resource.pr_labels(
                 str(self._root),
                 session_id=session_id,
                 pr_url=pr_url,
+                text=text,
             ),
         )
 

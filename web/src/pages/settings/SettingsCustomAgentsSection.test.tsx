@@ -9,6 +9,8 @@ import type { AgentConfig } from "@/lib/agentsApi";
 import type { ManagedAgent } from "@/hooks/useCustomAgents";
 import { useAppCommands } from "@/shell/appCommands";
 import { clearSettingsSearchFocus } from "@/shell/settingsSearch/settingsSearchFocus";
+import { pendingWorkItems } from "@/lib/pendingWork";
+import { unloadBlocked } from "@/test/unloadBlocked";
 
 const flags = vi.hoisted(() => ({
   install: true,
@@ -632,6 +634,16 @@ describe("editing custom agents", () => {
     clearSettingsSearchFocus();
     expect(screen.getByLabelText("Description")).toHaveValue("Unsaved");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+  it("asks before the page unloads while the agent has unsaved edits, naming the agent", async () => {
+    configResponses();
+    await openEditor();
+    expect(unloadBlocked()).toBe(false);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Unsaved" } });
+    expect(unloadBlocked()).toBe(true);
+    expect(pendingWorkItems()).toEqual([{ kind: "agent", name: "research" }]);
+    fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Original" } });
+    expect(unloadBlocked()).toBe(false);
   });
   it("confirms a dirty draft before returning to the list", async () => {
     configResponses();

@@ -11,6 +11,9 @@
 // only assert it opened. useParams/useNavigate come from `@/lib/routing`.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { factoryKeys } from "@/lib/factoryApi";
+import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -66,14 +69,23 @@ vi.mock("@/hooks/useScheduledTasks", () => ({
   useScheduledTaskRuns: vi.fn(),
   useScheduledTaskRunSteps: vi.fn(() => new Map()),
   useScheduledTaskRunPullRequests: vi.fn(() => new Map()),
+  useScheduledTaskRunStats: vi.fn(() => ({
+    data: undefined,
+    isError: false,
+    isPlaceholderData: false,
+  })),
   useUpdateScheduledTask: vi.fn(),
   useDeleteScheduledTask: vi.fn(),
   useRunScheduledTaskNow: vi.fn(),
 }));
-vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
-  ...(await importOriginal<typeof SidebarDataModule>()),
-  useOptionalLoadedConversations: vi.fn(),
-}));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => {
+  const loadedPages = vi.fn();
+  return {
+    ...(await importOriginal<typeof SidebarDataModule>()),
+    useOptionalLoadedConversations: loadedPages,
+    ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => loadedPages()),
+  };
+});
 // The graph has its own tests (React Flow runs out of memory in jsdom); here the
 // full-screen view lists where each task stands.
 vi.mock("@/components/workflows/WorkflowStepsGraph", () => ({
@@ -98,7 +110,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,
@@ -321,11 +335,20 @@ function LocationProbe() {
   );
 }
 
-function pageTree(initialEntries?: string[]) {
+function pageTree(initialEntries?: string[], factory = false) {
   // QueryClient required by other hooks in the tree (useScheduledTask, etc.).
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
+  if (factory) {
+    queryClient.setQueryDefaults([...factoryKeys.slackLinks("1".repeat(32)), "watchers"], {
+      staleTime: Infinity,
+    });
+    queryClient.setQueryData(
+      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
+      [{ id: "2".repeat(32), manager_task_id: "st_1", desired_state: "active" }],
+    );
+  }
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
@@ -470,6 +493,9 @@ describe("header, prompt, configuration", () => {
     expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent("Host home directory");
     expect(screen.getByTestId("task-detail-timezone")).toHaveTextContent("UTC");
     expect(screen.getByTestId("task-detail-cost-limit")).toHaveTextContent("No limit");
+    // Retries are listed only when they are on.
+    expect(screen.queryByTestId("task-detail-retries")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-detail-overlap")).not.toBeInTheDocument();
   });
 
   it("shows saved launch settings and the continued session configuration", () => {
@@ -487,6 +513,8 @@ describe("header, prompt, configuration", () => {
         projectId: "proj_1",
         timezone: "America/Los_Angeles",
         maxCostUsd: 2.5,
+        maxRetries: 2,
+        overlapMode: "skip",
       }),
     );
     renderPage();
@@ -501,6 +529,8 @@ describe("header, prompt, configuration", () => {
     expect(screen.getByTestId("task-detail-project")).toHaveTextContent("Inbox");
     expect(screen.getByTestId("task-detail-timezone")).toHaveTextContent("America/Los_Angeles");
     expect(screen.getByTestId("task-detail-cost-limit")).toHaveTextContent("$2.50");
+    expect(screen.getByTestId("task-detail-retries")).toHaveTextContent("2 retries");
+    expect(screen.getByTestId("task-detail-overlap")).toHaveTextContent("Skip it");
     expect(screen.getByText(/saved launch settings/)).toBeInTheDocument();
   });
 
@@ -902,14 +932,46 @@ describe("header actions", () => {
     renderPage();
     // Clicking the Switch fires onCheckedChange → handlePauseToggle.
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("toggling the Switch on resumes a paused task (update to active)", () => {
     setTask(task({ state: "paused" }));
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "active" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "active" } },
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    [
+      "pause",
+      "active",
+      "update",
+      "Couldn't pause the automation: rate limited. Try again shortly.",
+    ],
+    [
+      "delete",
+      "active",
+      "delete",
+      "Couldn't delete the automation: rate limited. Try again shortly.",
+    ],
+  ])("a %s the server refuses says so", (_action, state, mutation, message) => {
+    setTask(task({ state: state as "active" }));
+    const mutate = mutation === "update" ? updateMutate : deleteMutate;
+    mutate.mockImplementation((_vars: unknown, opts?: { onError?: (err: unknown) => void }) =>
+      opts?.onError?.(new ScheduledTaskApiError("Too many requests", 429, "rate_limited")),
+    );
+    renderPage();
+    fireEvent.click(
+      screen.getByTestId(mutation === "update" ? "task-detail-pause-toggle" : "task-detail-delete"),
+    );
+    expect(showToast).toHaveBeenCalledWith(message, expect.anything());
   });
 
   // An automation that starts from a session deletes right away, like any other.
@@ -943,7 +1005,10 @@ describe("header actions", () => {
         .flatMap((group) => group.commands)
         .find((candidate) => candidate.label === label)!;
     act(() => command("Pause automation").run());
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     act(() => command("Edit automation…").run());
     expect(screen.getByTestId("edit-dialog-open")).toHaveAttribute("data-editing-id", "st_1");
     usePaletteCommandsStore.setState({ groups: {} });
@@ -1333,6 +1398,18 @@ describe("run history", () => {
     setRuns([]);
     renderPage();
     expect(screen.getByTestId("task-detail-runs-empty")).toHaveTextContent("No runs yet.");
+  });
+
+  it("labels an automatic retry with its attempt", () => {
+    setTask(task());
+    setRuns([
+      run({ id: "run_2", retryAttempt: 2, scheduledAt: 1_700_000_600 }),
+      run({ id: "run_1", status: "failed", errorCode: "host_offline" }),
+    ]);
+    renderPage();
+    const [retry, firstTry] = screen.getAllByTestId("task-detail-run");
+    expect(within(retry).getByTestId("run-retry-attempt")).toHaveTextContent("Retry 2");
+    expect(within(firstTry).queryByTestId("run-retry-attempt")).toBeNull();
   });
 
   it("renders a READ succeeded run with a grey dot ('Completed' tooltip) and a clickable row", async () => {
@@ -2419,4 +2496,260 @@ describe("run pull requests", () => {
     );
     expect(screen.queryByTestId("run-pull-requests")).toBeNull();
   });
+});
+
+describe("run history chart", () => {
+  const renderWithChart = (enabled = true) =>
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...SERVER_INFO_OFFLINE_FALLBACK,
+          features: { automation_run_history_chart: enabled },
+        }}
+      >
+        {pageTree()}
+      </CapabilitiesProvider>,
+    );
+
+  beforeEach(() => {
+    vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+      data: {
+        timezone: "UTC",
+        days: [
+          { date: "2026-11-03", succeeded: 2, failed: 0, skipped: 1, inProgress: 0 },
+          { date: "2026-11-04", succeeded: 1, failed: 1, skipped: 0, inProgress: 0 },
+        ],
+        truncated: false,
+      },
+      isError: false,
+      isPlaceholderData: false,
+    } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+  });
+
+  it("charts the runs above the run list, for the range the viewer picks", () => {
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-summary")).toHaveTextContent(
+      "5 runs · 75% success rate",
+    );
+    const chart = screen.getByTestId("run-history-chart");
+    expect(
+      chart.compareDocumentPosition(screen.getByTestId("task-detail-runs")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      28,
+      [expect.objectContaining({ id: "run_1" })],
+      true,
+    );
+
+    fireEvent.click(screen.getByTestId("run-history-range"));
+    fireEvent.click(screen.getByRole("option", { name: "Last 7 days" }));
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      7,
+      expect.anything(),
+      true,
+    );
+  });
+
+  it("shows the chart to someone the automation is shared with", () => {
+    setTask(task({ viewerRole: "viewer", ownerDisplayName: "Alice" }));
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-chart")).toBeInTheDocument();
+  });
+
+  it("leaves the chart out where the server doesn't enable it", () => {
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart(false);
+
+    expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      28,
+      expect.anything(),
+      false,
+    );
+  });
+
+  it.each([404, 501])(
+    "shows the run list alone when the server answers the counts with %i",
+    (status) => {
+      // The previous counts are still held when a later request finds no route.
+      vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+        data: { timezone: "UTC", days: [], truncated: false },
+        isError: true,
+        error: new ScheduledTaskApiError("unsupported", status, null),
+        isPlaceholderData: false,
+      } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+      setTask(task());
+      setRuns([run()]);
+      renderWithChart();
+
+      expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("task-detail-runs")).getAllByTestId("task-detail-run"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("says the counts couldn't load when the server fails", () => {
+    vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+      data: undefined,
+      isError: true,
+      error: new ScheduledTaskApiError("boom", 500, null),
+      isPlaceholderData: false,
+    } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-summary")).toHaveTextContent(
+      "Couldn’t load the run chart.",
+    );
+    expect(screen.getAllByTestId("task-detail-run")).toHaveLength(1);
+  });
+
+  it("leaves the chart out for an automation that has never run", () => {
+    setTask(task());
+    setRuns([]);
+    renderWithChart();
+
+    expect(screen.getByTestId("task-detail-runs-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith("st_1", 28, [], false);
+  });
+});
+
+describe("Factory watcher detail controls", () => {
+  it.each([
+    ["task-detail-edit", 2],
+    ["task-detail-delete", 3],
+    ["task-detail-pause-toggle", 4],
+  ] as const)(
+    "hands focus to %s when the binding resolves as unbound",
+    async (control, tabSteps) => {
+      const user = userEvent.setup();
+      let resolveBinding!: (response: Response) => void;
+      const bindingResponse = new Promise<Response>((resolve) => {
+        resolveBinding = resolve;
+      });
+      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
+      onTestFinished(() => fetchBinding.mockRestore());
+      setTask(task({ prompt: factorySlackManager.prompt }));
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { factory: true, automations_v2: true },
+          }}
+        >
+          {pageTree()}
+        </CapabilitiesProvider>,
+      );
+      const restricted = screen.getByTestId(control);
+      expect(restricted).toBeDisabled();
+      await user.keyboard("{Tab}".repeat(tabSteps));
+      expect(restricted.parentElement).toHaveFocus();
+      await act(async () => {
+        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
+      });
+      await waitFor(() => expect(screen.getByTestId(control)).toBeEnabled());
+      expect(screen.getByTestId(control)).toHaveFocus();
+      await user.keyboard("{Enter}");
+      if (control === "task-detail-edit")
+        expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
+      else if (control === "task-detail-delete")
+        expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
+      else
+        expect(updateMutate).toHaveBeenCalledWith(
+          { id: "st_1", input: { state: "paused" } },
+          expect.anything(),
+        );
+    },
+  );
+
+  it.each(
+    (
+      [
+        ["active", "task-detail-edit", 2, ["hover", "focus", "click"]],
+        ["active", "task-detail-delete", 3, ["focus"]],
+        ["active", "task-detail-pause-toggle", 5, ["focus"]],
+        ["paused", "task-detail-pause-toggle", 5, ["hover", "focus", "click"]],
+      ] as const
+    ).flatMap(([state, control, tabSteps, interactions]) =>
+      interactions.map((interaction) => ({
+        state,
+        control,
+        interaction,
+        tabSteps,
+      })),
+    ),
+  )(
+    "explains $control by $interaction when $state without mutating",
+    async ({ state, control, interaction, tabSteps }) => {
+      const user = userEvent.setup({ skipHover: true });
+      setTask(task({ prompt: factorySlackManager.prompt, state }));
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { factory: true, automations_v2: true },
+          }}
+        >
+          {pageTree(undefined, true)}
+        </CapabilitiesProvider>,
+      );
+      const item = screen.getByTestId(control);
+      if (state === "paused") expect(item).toHaveAccessibleName("Resume automation");
+      const wrapper = item.parentElement!;
+      if (interaction === "hover") await user.hover(wrapper);
+      else if (interaction === "click") await user.click(wrapper);
+      else {
+        await user.keyboard("{Tab}".repeat(tabSteps));
+        expect(wrapper).toHaveFocus();
+        expect(screen.getByRole("tooltip")).toBeVisible();
+        await user.keyboard("{Enter} ");
+      }
+      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+      );
+      expect(item).toBeDisabled();
+      fireEvent.click(item);
+      expect(updateMutate).not.toHaveBeenCalled();
+      expect(deleteMutate).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("edit-dialog-open")).toBeNull();
+      if (interaction === "focus") {
+        cleanup();
+        setTask(task({ state }));
+        render(
+          <CapabilitiesProvider
+            info={{
+              ...SERVER_INFO_OFFLINE_FALLBACK,
+              features: { factory: true, automations_v2: true },
+            }}
+          >
+            {pageTree()}
+          </CapabilitiesProvider>,
+        );
+        const enabled = screen.getByTestId(control);
+        await user.keyboard("{Tab}".repeat(tabSteps));
+        expect(enabled).toHaveFocus();
+        expect(enabled).toBeEnabled();
+        await user.hover(enabled);
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        fireEvent.click(enabled);
+        if (control === "task-detail-edit")
+          expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
+        else
+          expect(control === "task-detail-delete" ? deleteMutate : updateMutate).toHaveBeenCalled();
+      }
+    },
+  );
 });

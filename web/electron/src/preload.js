@@ -86,25 +86,25 @@ const designTools =
       };
 
 /**
- * The floating panel's launch-offer subscriptions in a main window. The shell hears the first
+ * The floating panel's launch-note subscriptions in a main window. The shell hears the first
  * subscriber come and the last one go; each subscription's unsubscribe runs once.
  */
-function launchOfferSubscriber() {
+function launchNoteSubscriber() {
   const subscriptions = new Set();
   return (callback) => {
     if (typeof callback !== "function") return () => {};
     const subscription = {};
-    const listener = (_event, offer) => callback(offer);
-    ipcRenderer.on("omnigent:floating-composer:launch-offer", listener);
+    const listener = (_event, noteEvent) => callback(noteEvent);
+    ipcRenderer.on("omnigent:floating-composer:launch-note", listener);
     subscriptions.add(subscription);
     if (subscriptions.size === 1) {
-      ipcRenderer.send("omnigent:floating-composer:launch-takers", true);
+      ipcRenderer.send("omnigent:floating-composer:launch-notes", true);
     }
     return () => {
       if (!subscriptions.delete(subscription)) return;
-      ipcRenderer.removeListener("omnigent:floating-composer:launch-offer", listener);
+      ipcRenderer.removeListener("omnigent:floating-composer:launch-note", listener);
       if (subscriptions.size === 0) {
-        ipcRenderer.send("omnigent:floating-composer:launch-takers", false);
+        ipcRenderer.send("omnigent:floating-composer:launch-notes", false);
       }
     };
   };
@@ -126,6 +126,18 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       body: params?.body,
       navigatePath: params?.navigatePath,
     }),
+  getNotificationMode: () => ipcRenderer.invoke("omnigent:get-notification-mode"),
+  getNotificationSettings: () => ipcRenderer.invoke("omnigent:get-notification-settings"),
+  setNotificationSettings: (settings) =>
+    ipcRenderer.invoke("omnigent:set-notification-settings", settings),
+  previewNotificationSound: (name) =>
+    ipcRenderer.invoke("omnigent:preview-notification-sound", name),
+  openNotificationSettings: () => ipcRenderer.invoke("omnigent:open-notification-settings"),
+  onNotificationModeChanged: (callback) => {
+    const listener = (_event, mode) => callback(mode === "always" ? "always" : "when-away");
+    ipcRenderer.on("omnigent:notification-mode-changed", listener);
+    return () => ipcRenderer.removeListener("omnigent:notification-mode-changed", listener);
+  },
   /**
    * Subscribe to OS-notification clicks. The main process sends the in-app
    * path the clicked notification carried, which we forward to the SPA so it
@@ -197,13 +209,14 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
    * Report which menu commands this page can act on right now, plus the open
    * session's pin/archive state, so the native menu can enable and label them.
    * Fire-and-forget.
-   * @param {{commands: string[], sessionPinned: boolean, sessionArchived: boolean}} state
+   * @param {{commands: string[], sessionPinned: boolean, sessionArchived: boolean, pickListFocused?: boolean}} state
    */
   setDesktopCommandState: (state) => {
     ipcRenderer.send("omnigent:set-desktop-command-state", {
       commands: Array.isArray(state?.commands) ? state.commands.map(String) : [],
       sessionPinned: state?.sessionPinned === true,
       sessionArchived: state?.sessionArchived === true,
+      pickListFocused: state?.pickListFocused === true,
     });
   },
   /**
@@ -217,6 +230,26 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       typeof conversationId === "string" ? conversationId : null,
     );
   },
+  /**
+   * The menu commands this shell routes to the page, so it can leave their chords to the menu.
+   * Kept equal to DESKTOP_COMMANDS in desktopCommands.js, which a sandboxed preload can't load.
+   */
+  desktopCommands: Object.freeze([
+    "close",
+    "new-terminal",
+    "new-browser-tab",
+    "archive-session",
+    "toggle-pin-session",
+    "fork-session",
+    "go-back",
+    "go-forward",
+    "reload",
+    "focus-address-bar",
+    "reopen-closed-tab",
+    "previous-tab",
+    "next-tab",
+    "quit",
+  ]),
   /** Close this window once the page has confirmed. Resolves whether it closed. */
   closeWindow: () => ipcRenderer.invoke("omnigent:close-window"),
   /** Open a session in its own window on this server. Resolves whether it opened. */
@@ -302,6 +335,25 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   getPathForFile: (file) =>
     ipcRenderer.invoke("omnigent:dropped-file-path", webUtils.getPathForFile(file)),
   /**
+   * The own paths of Files dropped on a terminal whose session runs on this machine, in drop
+   * order, or a refusal code. Only real Files are passed; main checks the host and the items.
+   */
+  terminalLocalPaths: ({ requestId, sessionHostId, files } = {}) => {
+    const items = Array.isArray(files) ? files : [];
+    if (items.length === 0 || !items.every((item) => item instanceof File)) {
+      return Promise.resolve({ ok: false, refused: "invalid_request" });
+    }
+    return ipcRenderer.invoke("omnigent:terminal-local-paths", {
+      requestId,
+      sessionHostId,
+      paths: items.map((item) => webUtils.getPathForFile(item)),
+    });
+  },
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths: (requestId) => {
+    ipcRenderer.send("omnigent:terminal-local-paths-cancel", requestId);
+  },
+  /**
    * This machine's identity — `{ cliInstalled, hostId }` — read from local
    * config with no subprocess, so it's instant. Lets the SPA recognize "this
    * machine" in the server's host list.
@@ -351,32 +403,29 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       return () => ipcRenderer.removeListener("omnigent:floating-composer:shown", listener);
     },
     /**
-     * From the panel: whether a launch's first message can go to a main window that sends it.
-     * Read the attachments only after this says yes.
-     */
-    canHandOffLaunch: () => ipcRenderer.invoke("omnigent:floating-composer:can-hand-off"),
-    /**
-     * From the panel: open `/c/<id>` or a page it links to in a main window of its server,
-     * then hide. A launch passes its first message as `message`, or null. Resolves
-     * `{ ok: true, delivery: "page" }` when that window sent the message, `{ ok: true }`, or
+     * From the panel: open `/c/<id>` or a page it links to in a main window of its server, then
+     * hide. The second argument is retired and always null; a launch's `note` is shown in the
+     * window while the panel posts the message. Resolves `{ ok: true }`, or
      * `{ ok: false, error: "not-composer" | "bad-path" | "window-loading" }`.
      */
-    openInMainWindow: (path, message) =>
-      ipcRenderer.invoke("omnigent:floating-composer:open-in-main-window", path, message ?? null),
+    openInMainWindow: (path, _message, note) =>
+      ipcRenderer.invoke(
+        "omnigent:floating-composer:open-in-main-window",
+        path,
+        null,
+        note ?? null,
+      ),
     /**
-     * From a main window: this document takes launches' first messages, so main offers them
-     * here. Returns an unsubscribe function, which tells main it no longer takes them.
+     * From a main window: subscribes to the launch notes main sends it, each before the route it
+     * opens, and to their withdrawals. Returns an unsubscribe function.
      */
-    onLaunchOffer: launchOfferSubscriber(),
-    /** From a main window: take the message of a launch offered to this document, once. */
-    takeLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-take", offerId),
-    /** From a main window: confirms the rebuilt offer; resolves whether it's still ours. */
-    confirmLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-confirm", offerId),
-    /** From a main window: won't send the offered message, so the panel delivers it at once. */
-    declineLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-decline", offerId),
+    onLaunchNote: launchNoteSubscriber(),
+    /** From the panel: its message was posted, so the server's copy takes the note's place. */
+    settleLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-settle", { sessionId, stableId }),
+    /** From the panel: the launch gave up on its message, so its note leaves the window. */
+    withdrawLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-withdraw", { sessionId, stableId }),
     /** From the panel: its native file picker opened or closed. */
     filePicker: (state) =>
       ipcRenderer.send(

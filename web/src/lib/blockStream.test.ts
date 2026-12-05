@@ -533,6 +533,12 @@ describe("BlockStream — reasoning", () => {
     const types = blockTypes(blocks);
     expect(types).toContain("reasoning_chunk");
     expect(types).not.toContain("reasoning_block");
+    // The store tags this section's opener with the persisted item, matching on its
+    // response, so the opener must name that response and carry no item id yet.
+    expect(blocks.find((b) => b.type === "reasoning_start")?.ctx).toMatchObject({
+      responseId: "resp_1",
+      itemId: null,
+    });
   });
 
   it("reasoning_done while a streamed section is open closes it without re-rendering", () => {
@@ -559,6 +565,12 @@ describe("BlockStream — reasoning", () => {
     expect(types).not.toContain("reasoning_block");
     const chunks = blocks.filter((b): b is ReasoningChunk => b.type === "reasoning_chunk");
     expect(chunks.map((c) => c.text).join("")).toContain("thinking hard");
+    // The store tags this section's opener with the persisted item, matching on its
+    // response, so the opener must name that response and carry no item id yet.
+    expect(blocks.find((b) => b.type === "reasoning_start")?.ctx).toMatchObject({
+      responseId: "resp_1",
+      itemId: null,
+    });
   });
 
   it("interleaved text→reasoning→text closes each text section (no orphan, no concatenation)", () => {
@@ -1594,7 +1606,7 @@ describe("BlockStream — status events", () => {
     }
   });
 
-  it("retry event → RetryBlock with attempt/max/delay fields", () => {
+  it("retry event → RetryBlock with attempt/max/delay, tool and error fields", () => {
     const blocks = reduce([
       { type: "response_created", response: makeResponse() },
       {
@@ -1616,7 +1628,32 @@ describe("BlockStream — status events", () => {
       expect(retry.attempt).toBe(2);
       expect(retry.maxAttempts).toBe(5);
       expect(retry.delaySeconds).toBe(1.5);
+      expect(retry.toolName).toBe("web_search");
+      expect(retry.errorCode).toBe("transient");
+      expect(retry.errorMessage).toBe("rate limited");
     }
+  });
+
+  it("retry event without a tool or error leaves those RetryBlock fields absent", () => {
+    const blocks = reduce([
+      { type: "response_created", response: makeResponse() },
+      {
+        type: "retry",
+        source: "llm",
+        toolName: null,
+        attempt: 2,
+        maxAttempts: 3,
+        delaySeconds: 1,
+        error: { code: "", message: "" },
+      },
+      { type: "response_completed", response: makeResponse() },
+    ]);
+
+    const retry = blocks.find((b) => b.type === "retry");
+    expect(retry).toBeDefined();
+    expect(retry).not.toHaveProperty("toolName");
+    expect(retry).not.toHaveProperty("errorCode");
+    expect(retry).not.toHaveProperty("errorMessage");
   });
 
   it("compaction_in_progress event → CompactionInProgressBlock (spinner)", () => {

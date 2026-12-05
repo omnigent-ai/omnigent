@@ -217,6 +217,7 @@ def test_selected_databricks_profile_owns_host_and_identity(
     cfg.write_text(
         f"[selected]\nhost = {host}\nauth_type = {auth_type}\n{credentials}"
         f"discovery_url = {host}/oidc/.well-known/oauth-authorization-server\n"
+        "workspace_id = 1234567890123456\n"
     )
     monkeypatch.setenv("DATABRICKS_HOST", "http://127.0.0.1:1")
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "wrong-profile")
@@ -230,6 +231,7 @@ def test_selected_databricks_profile_owns_host_and_identity(
     now = [0.0]
     source._clock = lambda: now[0]
     assert source.workspace_url == host
+    assert source.workspace_id == "1234567890123456"
     assert source.resolve() == (
         "selected-token" if auth_type == "pat" else "profile-oauth-token-0"
     )
@@ -276,7 +278,10 @@ def test_selected_cli_oauth_profile_reaches_cli_with_isolated_environment(
     monkeypatch.setenv("DATABRICKS_AUTH_TYPE", "pat")
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "wrong-profile")
     before = dict(os.environ)
-    assert databricks_token_source("selected").resolve() == "cli-profile-token"
+    source = databricks_token_source("selected")
+    assert source.resolve() == "cli-profile-token"
+    # A single-workspace profile carries no selector.
+    assert source.workspace_id is None
     assert dict(os.environ) == before
 
 
@@ -311,9 +316,18 @@ def test_selected_databricks_profile_never_falls_back(
 async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_path) -> None:
     import omnigent.harnesses.antigravity_native.gateway as gateway_module
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=lambda: "token")
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example",
+        workspace_id="1234567890123456",
+        resolve=lambda: "token",
+    )
+    discovery_kwargs: dict = {}
     monkeypatch.setattr(gateway_module, "databricks_token_source", lambda _: source)
-    monkeypatch.setattr(gateway_module, "discover_databricks_gemini_models", lambda *a: ("model",))
+    monkeypatch.setattr(
+        gateway_module,
+        "discover_databricks_gemini_models",
+        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("model",),
+    )
     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
     monkeypatch.setenv("OMNIGENT_DATABRICKS_TOKEN", "private-ambient-omni-token")
@@ -336,19 +350,27 @@ else:
 sys.exit(7)
 """
     assert await run("test", [sys.executable, "-c", child_code, str(endpoint_file)]) == 7
+    assert discovery_kwargs == {"workspace_id": "1234567890123456"}
     async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
         with pytest.raises(httpx.ConnectError):
             await client.get(endpoint_file.read_text())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("upstream_status", [200, 401, 429])
-async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_status) -> None:
+@pytest.mark.parametrize(
+    ("upstream_status", "workspace_id"),
+    [(200, None), (200, "1234567890123456"), (401, None), (429, None)],
+)
+async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
+    upstream_status, workspace_id
+) -> None:
     now = [0.0]
     tokens = iter(["first-token", "refreshed-token"])
     source = DatabricksProfileTokenProvider(
         "test",
-        config_factory=lambda _: SimpleNamespace(host="https://workspace.example"),
+        config_factory=lambda _: SimpleNamespace(
+            host="https://workspace.example", workspace_id=workspace_id
+        ),
         authenticate=lambda _: next(tokens),
         clock=lambda: now[0],
         refresh_interval=10,
@@ -431,6 +453,11 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_
             "system.ai.gemini-3-1-pro:streamGenerateContent?alt=sse"
         )
         assert "x-goog-api-key" not in request.headers
+        # The selector routes to the profile's workspace only when it has one.
+        if workspace_id is None:
+            assert "x-databricks-org-id" not in request.headers
+        else:
+            assert request.headers["x-databricks-org-id"] == workspace_id
         assert request.content == payload
 
 
@@ -484,10 +511,15 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
             raise ValueError("private-auth-marker")
         return "fake-token"
 
+    transport_calls: list[httpx.Request] = []
+
     def upstream_request(request):
+        transport_calls.append(request)
         raise httpx.ConnectError("private-transport-marker", request=request)
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=token)
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example", workspace_id=None, resolve=token
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream_request)) as upstream:
         gateway = GeminiDatabricksGateway(source, ("system.ai.gemini-3-1-pro",), upstream)
         async with httpx.AsyncClient(
@@ -503,6 +535,7 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
     assert "databricks auth login" in caplog.text
     assert "private-" not in caplog.text + response.text
     assert not any(record.exc_info for record in caplog.records)
+    assert len(transport_calls) == (0 if failure == "token" else 1)
 
 
 @pytest.mark.parametrize("expected_error", [False, True])
@@ -528,14 +561,59 @@ def test_gateway_startup_failure_is_sanitized(monkeypatch, capsys, expected_erro
         assert "Run omni setup" in stderr
 
 
+@pytest.mark.parametrize(
+    ("status", "location", "hint", "wrap"),
+    [
+        (303, "/login?next_url=%2F", True, False),
+        (302, "/login", True, False),
+        (503, "", False, False),
+        (303, "https://[", False, False),
+        (303, "/login", True, True),
+    ],
+    ids=["login-redirect", "bare-login-redirect", "outage", "malformed-location", "wrapped-cause"],
+)
+def test_gateway_startup_failure_names_http_cause(
+    monkeypatch, capsys, status, location, hint, wrap
+):
+    from omnigent.harnesses.antigravity_native import gateway
+
+    def fail(*args, **kwargs):
+        request = httpx.Request(
+            "GET",
+            "https://unified.example.com/api/2.1/unity-catalog/model-services"
+            "?parent=private-query-marker",
+        )
+        response = httpx.Response(status, headers={"location": location}, request=request)
+        error = httpx.HTTPStatusError("private-status-marker", request=request, response=response)
+        if wrap:
+            raise RuntimeError("private-wrap-marker") from error
+        raise error
+
+    monkeypatch.setattr(gateway, "run", fail)
+    monkeypatch.setattr(sys, "argv", ["gateway", "--profile", "test", "--", "agy"])
+    with pytest.raises(SystemExit) as exit_info:
+        gateway.main()
+    assert exit_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "Cannot start the Databricks Gemini gateway" in stderr
+    assert f"HTTP {status} for /api/2.1/unity-catalog/model-services" in stderr
+    # The host name, query, and exception messages stay out of the report.
+    assert "unified.example.com" not in stderr
+    assert "private-" not in stderr
+    assert ("workspace_id" in stderr) is hint
+    assert "Traceback" not in stderr
+
+
 def test_gateway_startup_without_models_does_not_launch_child(monkeypatch, capsys):
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.antigravity_native import gateway
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=lambda: "token")
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example", workspace_id=None, resolve=lambda: "token"
+    )
     monkeypatch.setattr(gateway, "databricks_token_source", lambda _: source)
-    monkeypatch.setattr(gateway, "discover_databricks_gemini_models", lambda *args: ())
+    monkeypatch.setattr(gateway, "discover_databricks_gemini_models", lambda *args, **kwargs: ())
     child = AsyncMock()
     monkeypatch.setattr(
         gateway,

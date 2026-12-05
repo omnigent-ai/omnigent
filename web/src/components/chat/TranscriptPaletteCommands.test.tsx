@@ -1,25 +1,37 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { StickToBottom } from "use-stick-to-bottom";
 import type * as StickToBottomModule from "use-stick-to-bottom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type { Bubble } from "@/lib/renderItems";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
-import { type PaletteCommand, usePaletteCommandsStore } from "@/store/paletteCommands";
+import {
+  type PaletteCommand,
+  unavailableBecause,
+  usePaletteCommandsStore,
+} from "@/store/paletteCommands";
 
 import type { UserMessageBlock } from "@/lib/blocks";
+import type * as HotkeysModule from "@/lib/hotkeys";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { useChatStore } from "@/store/chatStore";
 
 import { useStopResponsePaletteCommand } from "./stopResponse";
 import { Transcript } from "./Transcript";
+import { NO_PROMPT_YET } from "./latestMessageCommands";
 import { AT_NEWEST_MESSAGE, TranscriptPaletteCommands } from "./TranscriptPaletteCommands";
 
+const platform = vi.hoisted(() => ({ mac: false }));
+vi.mock("@/lib/hotkeys", async (importOriginal) => ({
+  ...(await importOriginal<typeof HotkeysModule>()),
+  isMacPlatform: () => platform.mac,
+}));
 const clipboard = vi.hoisted(() => ({
   text: vi.fn(async (_text: string) => {}),
   markdown: vi.fn(async (_text: string) => {}),
@@ -75,9 +87,10 @@ const command = (label: string) => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   scroll.state = null;
   vi.clearAllMocks();
-  useChatStore.setState({ blocks: [], conversationId: null });
+  useChatStore.setState({ blocks: [], loadedItemIds: [], failedInputs: [], conversationId: null });
   writePeerSessionMessageDisplay("collapse");
   usePaletteCommandsStore.setState({ groups: {} });
 });
@@ -174,6 +187,31 @@ describe("TranscriptPaletteCommands", () => {
     act(() => command("Fork from latest response…").run());
     expect(openForkDialog).toHaveBeenCalledWith({ upToResponseId: "r1" });
   });
+
+  it("steps through the prompts as ⌘⌥↑ and ⌘⌥↓ do, once there is one", () => {
+    const messageNav = { goPrev: vi.fn(), goNext: vi.fn() };
+    const { rerender } = render(
+      <TranscriptPaletteCommands conversationId="c1" bubbles={BUBBLES} messageNav={messageNav} />,
+      { wrapper: withFlag(true) },
+    );
+    const previous = command("Go to previous message");
+    expect([previous.shortcut, command("Go to next message").shortcut]).toEqual([
+      "message.previous",
+      "message.next",
+    ]);
+    act(() => previous.run());
+    act(() => command("Go to next message").run());
+    expect([messageNav.goPrev.mock.calls.length, messageNav.goNext.mock.calls.length]).toEqual([
+      1, 1,
+    ]);
+
+    rerender(
+      <TranscriptPaletteCommands conversationId="c1" bubbles={[]} messageNav={messageNav} />,
+    );
+    for (const label of ["Go to previous message", "Go to next message"]) {
+      expect(command(label).availability).toEqual(unavailableBecause(NO_PROMPT_YET));
+    }
+  });
 });
 
 function userBlock(itemId: string, content: UserMessageBlock["content"]): UserMessageBlock {
@@ -185,6 +223,67 @@ function userBlock(itemId: string, content: UserMessageBlock["content"]): UserMe
 }
 
 describe("TranscriptPaletteCommands in the transcript", () => {
+  it("renders a failed send between visible messages around hydrated hidden neighbors", () => {
+    const item = (id: string, text: string, isMeta = false) => ({
+      id,
+      response_id: `response_${id}`,
+      type: "message" as const,
+      role: "user" as const,
+      status: "completed" as const,
+      content: [{ type: "input_text" as const, text }],
+      ...(isMeta ? { is_meta: true } : {}),
+    });
+    const items = [
+      item("before", "Before history"),
+      item("hidden_before", "Hidden before", true),
+      item("hidden_after", "Hidden after", true),
+      item("after", "After history"),
+    ];
+    useChatStore.setState({
+      conversationId: "c1",
+      blocks: itemsToBlocks(items),
+      loadedItemIds: items.map((entry) => entry.id),
+      failedInputs: [
+        {
+          pendingId: "pending_first",
+          content: [{ type: "input_text", text: "Lost send" }],
+          precedingItemIds: ["hidden_before"],
+          followingItemIds: ["hidden_after"],
+        },
+      ],
+    });
+    const FlagOn = withFlag(true);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/c/c1"]}>
+          <FlagOn>
+            <Transcript
+              setConversationEl={vi.fn()}
+              containerEl={null}
+              scroller={null}
+              setScroller={vi.fn()}
+              sendScrollNonce={0}
+              hasMoreHistory={false}
+              loadingMoreHistory={false}
+              isMobileViewport={false}
+              showsWorking={false}
+              agentsError={null}
+              sandboxLaunching={false}
+              spacerMeasureRef={{ current: null }}
+            />
+          </FlagOn>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const before = screen.getByText("Before history");
+    const copy = screen.getByTestId("message-undelivered");
+    const after = screen.getByText("After history");
+    expect(before.compareDocumentPosition(copy) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(copy.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(screen.queryByText("Hidden before")).toBeNull();
+    expect(screen.queryByText("Hidden after")).toBeNull();
+  });
+
   it("copies the latest prompt the transcript shows, not a hidden message from another session", async () => {
     writePeerSessionMessageDisplay("hide");
     useChatStore.setState({
@@ -257,5 +356,89 @@ describe("useStopResponsePaletteCommand", () => {
     expect(command("Stop response").availability?.available).toBe(false);
     rerender({ working: false, readOnly: false });
     expect(command("Stop response").availability?.available).toBe(false);
+  });
+});
+
+/** The real transcript of conversation c1, holding whatever `useChatStore` holds. */
+function renderTranscript(quickPick: boolean) {
+  const Flag = withFlag(quickPick);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/c/c1"]}>
+        <Flag>
+          <Transcript
+            setConversationEl={vi.fn()}
+            containerEl={null}
+            scroller={null}
+            setScroller={vi.fn()}
+            sendScrollNonce={0}
+            hasMoreHistory={false}
+            loadingMoreHistory={false}
+            isMobileViewport={false}
+            showsWorking={false}
+            agentsError={null}
+            sandboxLaunching={false}
+            spacerMeasureRef={{ current: null }}
+          />
+        </Flag>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+/** Dispatches a keydown on the window and says whether something handled it. */
+function press(init: KeyboardEventInit): boolean {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+describe("Transcript message steps", () => {
+  // Pinned off macOS, where the steps' chords use Ctrl.
+  beforeEach(() => {
+    platform.mac = false;
+  });
+
+  it.each([
+    [false, true],
+    [true, false],
+  ])(
+    "steps messages on Ctrl+Alt+Shift+↑ off macOS only with quick_pick_palette off (on: %s)",
+    (quickPick, shiftSteps) => {
+      useChatStore.setState({
+        conversationId: "c1",
+        blocks: [userBlock("u1", [{ type: "input_text", text: "Fix the parser" }])],
+      });
+      renderTranscript(quickPick);
+      // Ctrl+Alt+↑ steps either way; with the flag, Shift added is Previous session's.
+      expect(press({ key: "ArrowUp", ctrlKey: true, altKey: true })).toBe(true);
+      expect(press({ key: "ArrowUp", ctrlKey: true, altKey: true, shiftKey: true })).toBe(
+        shiftSteps,
+      );
+    },
+  );
+
+  it("steps from ⌘K and the keyboard before the deferred rail is ready", () => {
+    vi.useFakeTimers();
+    useChatStore.setState({
+      conversationId: "c1",
+      blocks: [
+        userBlock("u1", [{ type: "input_text", text: "Fix the parser" }]),
+        userBlock("u2", [{ type: "input_text", text: "Now the lexer" }]),
+      ],
+    });
+    const landedOn: (string | undefined)[] = [];
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      landedOn.push(this.closest<HTMLElement>("[data-user-message-id]")?.dataset.userMessageId);
+    });
+    renderTranscript(true);
+    expect(screen.queryByLabelText("Jump to: Fix the parser")).not.toBeInTheDocument();
+
+    act(() => command("Go to previous message").run());
+    act(() => {
+      press({ key: "ArrowUp", ctrlKey: true, altKey: true });
+    });
+    act(() => command("Go to next message").run());
+    expect(landedOn).toEqual(["u2", "u1", "u2"]);
   });
 });

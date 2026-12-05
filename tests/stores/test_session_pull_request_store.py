@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
 from omnigent.db import compression
 from omnigent.stores import session_pull_request_store
@@ -167,6 +172,79 @@ def test_repeated_reports_and_fetches_do_not_write(
     assert store.read(MISSING) is None
 
 
+def test_the_run_label_is_read_only_for_a_pr_a_report_first_stores(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    from omnigent.db.utils import get_or_create_engine
+
+    store.apply_report(SESSION, [_report(A)])
+    statements: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        statements.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        store.apply_report(SESSION, [_report(A, last_seen_at=300.0)])
+        assert not any("conversation_labels" in statement for statement in statements)
+        statements.clear()
+        store.apply_report(SESSION, [_report(B)])
+        assert sum("conversation_labels" in statement for statement in statements) == 1
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert _urls(store) == [A, B]
+
+
+def test_a_run_label_read_for_a_pr_the_locked_document_adds_is_outside_the_write(
+    store: SessionPullRequestStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The locked re-read lists a PR the outside read did not show as new."""
+    store.apply_report(SESSION, [_report(A), _report(B)])
+    writing = False
+    open_write = store._session_immediate
+
+    class TrackedWrites:
+        """The write session maker, flagging the calls made while a write is open."""
+
+        engine = open_write.engine
+        query_name_prefix = open_write.query_name_prefix
+
+        @contextmanager
+        def __call__(self, operation: str) -> Iterator[Session]:
+            nonlocal writing
+            writing = True
+            try:
+                with open_write(operation) as session:
+                    yield session
+            finally:
+                writing = False
+
+    reads_during_write: list[bool] = []
+    read_run = store._current_run_id
+
+    def tracked_run_read(conversation_id: str) -> str | None:
+        reads_during_write.append(writing)
+        return read_run(conversation_id)
+
+    load = store._load
+
+    def locked_load(session: Session, conversation_id: str, *, lock: bool) -> Any:
+        document = load(session, conversation_id, lock=lock)
+        if not lock or document is None:
+            return document
+        # The locked document no longer lists B, as if an unlink was forgotten meanwhile.
+        return replace(document, prs=tuple(pr for pr in document.prs if pr.url != B))
+
+    monkeypatch.setattr(store, "_session_immediate", TrackedWrites())
+    monkeypatch.setattr(store, "_current_run_id", tracked_run_read)
+    monkeypatch.setattr(store, "_load", locked_load)
+    store.apply_report(SESSION, [_report(A, last_seen_at=300.0), _report(B)])
+
+    assert reads_during_write == [False]
+    assert _urls(store) == [A, B]
+
+
 def test_titles_are_trimmed_capped_and_kept_when_a_lookup_fails(
     store: SessionPullRequestStore,
 ) -> None:
@@ -314,6 +392,10 @@ def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db
     stored = store.read(SESSION)
     assert stored is not None and (stored.entries, stored.synced) == ([], False)
     assert not store.summaries([SESSION])[SESSION].synced
+    fallback = store.read_many([SESSION])[SESSION]
+    assert (fallback.entries, fallback.synced) == ([], False)
+    with pytest.raises(UnreadablePullRequestsError):
+        store.read_many([SESSION], strict=True)
     with pytest.raises(UnreadablePullRequestsError):
         store.apply_report(SESSION, [_report(B)])
     with pytest.raises(UnreadablePullRequestsError):
@@ -368,8 +450,9 @@ def test_one_report_stores_every_fetched_state_each_ordered_on_its_own(
     assert stored.get(B).title == "Abandoned"  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("strict", [False, True])
 def test_read_many_reads_each_session_in_one_query(
-    store: SessionPullRequestStore, db_uri: str
+    store: SessionPullRequestStore, db_uri: str, strict: bool
 ) -> None:
     from omnigent.db.utils import get_or_create_engine
 
@@ -383,7 +466,8 @@ def test_read_many_reads_each_session_in_one_query(
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        read = store.read_many([SESSION, OTHER, MISSING, SESSION])
+        read = store.read_many([SESSION, OTHER, MISSING, SESSION], strict=strict)
+        assert store.read_many([], strict=strict) == {}
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
     assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
@@ -391,7 +475,6 @@ def test_read_many_reads_each_session_in_one_query(
     assert [entry.url for entry in read[SESSION].entries] == [A]
     assert read[SESSION].entries[0].state == "OPEN"
     assert (read[OTHER].synced, read[SESSION].synced) == (True, False)
-    assert store.read_many([]) == {}
 
 
 @conversation_databases

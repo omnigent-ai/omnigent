@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session, defer
 from omnigent.db.db_models import SqlMemory, current_workspace_id
 from omnigent.db.enum_codecs import decode_memory_actor_type, encode_memory_actor_type
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.stores.memory_store import (
     DEFAULT_PAGE_SIZE,
@@ -52,12 +54,12 @@ class SqlAlchemyMemoryStore(MemoryStore):
     actor's rows, and the bodies are stored compressed, opaque to the database.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///chat.db"``.
         """
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.memory_store"
         )

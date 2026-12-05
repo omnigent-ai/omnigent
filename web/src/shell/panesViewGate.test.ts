@@ -2,13 +2,20 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setChatPaneBodyHost, setSplitBesideChat } from "./chatPaneToolbarHost";
-import { useChatInPanes, usePanesSplitsAllowed, usePanesView } from "./panesViewGate";
+import {
+  useChatInPanes,
+  useMarkPanesViewFallback,
+  usePanesSplitsAllowed,
+  usePanesView,
+  usePanesViewShown,
+} from "./panesViewGate";
 
 const gate = vi.hoisted(() => ({ tabsSidebar: true, mobile: false }));
 vi.mock("./useTabsSidebar", () => ({ useTabsSidebar: () => gate.tabsSidebar }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => gate.mobile }));
 
 const SESSION = "conv_panes_gate";
+const OTHER_SESSION = "conv_panes_gate_other";
 
 afterEach(() => {
   gate.tabsSidebar = true;
@@ -20,6 +27,42 @@ afterEach(() => {
 const panes = () => renderHook(() => usePanesView()).result.current;
 const splits = (readOnly: boolean) =>
   renderHook(() => usePanesSplitsAllowed(readOnly)).result.current;
+
+describe("the panes view a session shows", () => {
+  const shown = () =>
+    renderHook(() => ({
+      session: usePanesViewShown(SESSION),
+      other: usePanesViewShown(OTHER_SESSION),
+    }));
+
+  it("shows the classic Terminal view only for the session whose panes view fell back", () => {
+    const reading = shown();
+    expect(reading.result.current).toEqual({ session: true, other: true });
+    const marker = renderHook(() => useMarkPanesViewFallback(SESSION));
+    expect(reading.result.current).toEqual({ session: false, other: true });
+    // The fallback goes, as a session switch or the panes view rendering again unmounts it.
+    act(() => marker.unmount());
+    expect(reading.result.current).toEqual({ session: true, other: true });
+  });
+
+  it("moves the mark to the session a fallback switches to", () => {
+    const reading = shown();
+    const marker = renderHook(({ id }) => useMarkPanesViewFallback(id), {
+      initialProps: { id: SESSION },
+    });
+    expect(reading.result.current).toEqual({ session: false, other: true });
+    act(() => marker.rerender({ id: OTHER_SESSION }));
+    expect(reading.result.current).toEqual({ session: true, other: false });
+    act(() => marker.unmount());
+    expect(reading.result.current).toEqual({ session: true, other: true });
+  });
+
+  it("shows no panes view where none is eligible, fallback or not", () => {
+    gate.tabsSidebar = false;
+    expect(shown().result.current).toEqual({ session: false, other: false });
+    expect(renderHook(() => usePanesViewShown(null)).result.current).toBe(false);
+  });
+});
 
 describe("panes view gate", () => {
   it("shows the panes view with the tabs sidebar on a desktop window, and lets owners split", () => {
