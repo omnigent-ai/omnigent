@@ -118,6 +118,7 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
     redacted_terminal_output,
 )
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
@@ -11549,78 +11550,83 @@ async def _launch_native_terminal(
     if provider is None:
         return None
 
-    lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
-    async with lock:
-        registry = ctx.resource_registry.terminal_registry
-        has_terminal = (
-            registry is not None
-            and registry.get(ctx.session_id, agent.terminal_name, "main") is not None
-        )
-        decision = await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
-        if has_terminal and decision.force_recreate:
-            if registry is not None:
-                await registry.cleanup_conversation(ctx.session_id)
-            has_terminal = False
-        if has_terminal:
-            return True
-        if decision.skip or not decision.needs_terminal:
-            return False
+    # The launch, and the forwarders and supervisors it leaves running, are the
+    # session's work whoever started it (a turn, a reconnect, a restart).
+    with acting_for_session(ctx.session_id):
+        lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
+        async with lock:
+            registry = ctx.resource_registry.terminal_registry
+            has_terminal = (
+                registry is not None
+                and registry.get(ctx.session_id, agent.terminal_name, "main") is not None
+            )
+            decision = (
+                await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
+            )
+            if has_terminal and decision.force_recreate:
+                if registry is not None:
+                    await registry.cleanup_conversation(ctx.session_id)
+                has_terminal = False
+            if has_terminal:
+                return True
+            if decision.skip or not decision.needs_terminal:
+                return False
 
-        adapter = resolve_hook(provider, "auto_create_terminal")
-        if adapter is None:
-            return None
-        _publish_terminal_pending(ctx.publish_event, ctx.session_id, True)
-        try:
-            if build_context is not None:
-                ctx = await build_context(ctx)
-            elif resolve_agent_spec is not None:
-                ctx = dataclasses.replace(ctx, agent_spec=await resolve_agent_spec())
-            _logger.info(
-                "Native input startup",
-                extra=debug_event(
-                    "native_input_starting",
-                    session_id=ctx.session_id,
-                    harness=harness_name,
-                    stage="native_input",
-                ),
-            )
-            await adapter(ctx)
-            _logger.info(
-                "Native terminal started",
-                extra=debug_event(
-                    "terminal_started",
-                    session_id=ctx.session_id,
-                    harness=harness_name,
-                    stage="terminal_start",
-                ),
-            )
-            return True
-        except Exception as exc:
-            if _native_terminal_configuration_message(exc) is None:
-                _logger.exception(
-                    "Failed to auto-create %s terminal for %s",
-                    agent.terminal_name,
-                    ctx.session_id,
+            adapter = resolve_hook(provider, "auto_create_terminal")
+            if adapter is None:
+                return None
+            _publish_terminal_pending(ctx.publish_event, ctx.session_id, True)
+            try:
+                if build_context is not None:
+                    ctx = await build_context(ctx)
+                elif resolve_agent_spec is not None:
+                    ctx = dataclasses.replace(ctx, agent_spec=await resolve_agent_spec())
+                _logger.info(
+                    "Native input startup",
                     extra=debug_event(
-                        "terminal_start_failed",
+                        "native_input_starting",
+                        session_id=ctx.session_id,
+                        harness=harness_name,
+                        stage="native_input",
+                    ),
+                )
+                await adapter(ctx)
+                _logger.info(
+                    "Native terminal started",
+                    extra=debug_event(
+                        "terminal_started",
                         session_id=ctx.session_id,
                         harness=harness_name,
                         stage="terminal_start",
-                        error_impact=ErrorImpact.BLOCKING.value,
-                        error_phase=ErrorPhase.HARNESS_STARTUP.value,
                     ),
                 )
-            if reraise:
-                raise
-            _publish_native_terminal_start_error(
-                ctx.publish_event,
-                ctx.session_id,
-                agent.display_name,
-                exc,
-            )
-            return False
-        finally:
-            _publish_terminal_pending(ctx.publish_event, ctx.session_id, False)
+                return True
+            except Exception as exc:
+                if _native_terminal_configuration_message(exc) is None:
+                    _logger.exception(
+                        "Failed to auto-create %s terminal for %s",
+                        agent.terminal_name,
+                        ctx.session_id,
+                        extra=debug_event(
+                            "terminal_start_failed",
+                            session_id=ctx.session_id,
+                            harness=harness_name,
+                            stage="terminal_start",
+                            error_impact=ErrorImpact.BLOCKING.value,
+                            error_phase=ErrorPhase.HARNESS_STARTUP.value,
+                        ),
+                    )
+                if reraise:
+                    raise
+                _publish_native_terminal_start_error(
+                    ctx.publish_event,
+                    ctx.session_id,
+                    agent.display_name,
+                    exc,
+                )
+                return False
+            finally:
+                _publish_terminal_pending(ctx.publish_event, ctx.session_id, False)
 
 
 def _ensure_native_terminal_default_response(view: SessionResourceView) -> JSONResponse:

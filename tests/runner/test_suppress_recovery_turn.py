@@ -355,9 +355,19 @@ async def test_a_stopped_turn_starts_no_recovery_turn(caplog: pytest.LogCaptureF
 async def test_catch_up_turn_hides_browser_tools_without_renderer_evidence() -> None:
     """Reconnect catch-up fails closed when no renderer hint accompanies the item."""
     from omnigent.runner.app import _session_histories_ref
+    from omnigent.runner.session_credentials import acting_session
 
     server_client = _CatchUpServerClient()
     app, _pm, harness = _build_sdk_app(server_client)
+    # The session acting when the turn reaches its harness: whose credential its calls carry.
+    turn_actors: list[str | None] = []
+    stream = harness.stream
+
+    def recording_stream(*args: Any, **kwargs: Any) -> Any:
+        turn_actors.append(acting_session())
+        return stream(*args, **kwargs)
+
+    harness.stream = recording_stream  # type: ignore[method-assign]
 
     async with _runner_client(app) as client:
         init_resp = await client.post(
@@ -369,6 +379,7 @@ async def test_catch_up_turn_hides_browser_tools_without_renderer_evidence() -> 
         _session_histories_ref[SESSION_ID] = []
         server_client.expose_item = True
         try:
+            # A reconnect's catch-up isn't any session's request.
             await app.state.catch_up_scan()
             for _ in range(100):
                 if harness.posted_bodies:
@@ -379,6 +390,7 @@ async def test_catch_up_turn_hides_browser_tools_without_renderer_evidence() -> 
 
     assert len(harness.posted_bodies) == 1, "catch-up scan did not start one harness turn"
     _assert_browser_tools_hidden(harness.posted_bodies[0])
+    assert turn_actors == [SESSION_ID], "a catch-up turn must act for its session"
 
 
 @pytest.mark.asyncio

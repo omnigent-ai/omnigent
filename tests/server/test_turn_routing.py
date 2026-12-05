@@ -14,6 +14,7 @@ import pytest
 
 from omnigent.inner.hook_scripts.subagent_router import read_router_endpoint
 from omnigent.runner import turn_routing
+from omnigent.runner.session_credentials import acting_session
 from omnigent.runner.turn_routing import (
     ADVERTISEMENT_FILE,
     MARKER_FILE,
@@ -579,10 +580,13 @@ class _FakeServerClient:
     fail: bool = False
     items: list[dict[str, Any]] | None = None
     items_fail: bool = False
+    # The session acting for each post: whose credential the runner's client sends.
+    actors: list[str | None] = field(default_factory=list)
 
     async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> _FakeResponse:
         del timeout
         self.posts.append((url, json))
+        self.actors.append(acting_session())
         if self.fail:
             raise RuntimeError("server unreachable")
         return _FakeResponse(self.verdict)
@@ -675,6 +679,8 @@ async def test_replay_delivers_the_prompt_through_the_events_path(
             },
         )
     ]
+    # Scheduled from the router's thread, the replay still acts for its session.
+    assert client.actors == ["conv_1"]
 
 
 async def test_a_routed_replay_carries_the_model_in_band(
@@ -880,6 +886,8 @@ async def test_recovery_replays_a_prompt_a_dead_launch_never_delivered(
             },
         )
     ]
+    # Started at launch, outside any session's work, the recovery acts for its session.
+    assert client.actors == ["conv_1"]
     assert read_pending_replay(tmp_path) is None
 
 

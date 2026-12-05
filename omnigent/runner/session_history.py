@@ -18,6 +18,7 @@ from omnigent.runner.app_support import (
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -438,10 +439,11 @@ def build_session_history(
         _session_histories.setdefault(conv_id, []).extend(synthetic_items)
 
         loop = asyncio.get_running_loop()
-        _task = loop.create_task(
-            _persist_cancellation_items(conv_id, items_to_persist),
-            name=f"persist-cancel-{conv_id}",
-        )
+        with acting_for_session(conv_id):
+            _task = loop.create_task(
+                _persist_cancellation_items(conv_id, items_to_persist),
+                name=f"persist-cancel-{conv_id}",
+            )
         _task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_task)
 

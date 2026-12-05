@@ -10,6 +10,7 @@ import pytest
 
 from omnigent.runner import background_work_reports
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.session_credentials import acting_session
 from tests._helpers.polling import poll_until_async
 
 _URL = "/v1/sessions/conv_1/events"
@@ -26,11 +27,14 @@ class _Server:
         self.responses = list(responses)
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.reported_at: list[int] = []
+        # The session acting for each post: whose credential the runner's client sends.
+        self.actors: list[str | None] = []
         self.release = asyncio.Event()
         self.release.set()
 
     async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
         self.reported_at.append(json["data"]["reported_at"])
+        self.actors.append(acting_session())
         self.posts.append((url, {**json, "data": {"running": json["data"]["running"]}}))
         await self.release.wait()
         response = self.responses.pop(0) if self.responses else _response(202)
@@ -64,6 +68,7 @@ async def test_a_value_reported_during_a_post_is_sent_after_it() -> None:
     await _settle()
 
     assert server.posts == [(_URL, _event(True)), (_URL, _event(False))]
+    assert server.actors == ["conv_1", "conv_1"]
 
 
 @pytest.mark.asyncio

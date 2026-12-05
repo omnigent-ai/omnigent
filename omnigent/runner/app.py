@@ -1629,7 +1629,9 @@ def create_runner_app(
                 _session_claude_launch_configs[session_id] = config
                 return config
 
-            task = asyncio.create_task(_load())
+            # Shared by every caller, so it acts for the session rather than the first.
+            with acting_for_session(session_id):
+                task = asyncio.create_task(_load())
             _session_claude_launch_config_tasks[session_id] = task
 
             def _forget_completed(
@@ -5709,9 +5711,12 @@ def create_runner_app(
         *,
         is_rewake: bool = False,
     ) -> None:
-        delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by
-        )
+        # The runner wakes the parent it hosts: its own work for the parent, which the
+        # child's scope (or none, after a reconnect) would otherwise misattribute.
+        with acting_for_session(parent_id):
+            delivered = await _deliver_subagent_wake_post(
+                server_client, parent_id, notice, created_by=created_by
+            )
         if delivered:
             _stranded_wake_parents.discard(parent_id)
             if is_rewake:
@@ -6142,13 +6147,15 @@ def create_runner_app(
             name: str,
             arguments: _JsonObject,
         ) -> _JsonObject:
-            result_str = await ProxyMcpManager(
-                _captured_session_id,
-                server_client,
-                publish_event=_publish_event,
-                execution_registry=mcp_execution_registry,
-                reattach_client_factory=mcp_reattach_client_factory,
-            ).call_tool(relay_spec, name, arguments)
+            # Relay calls come from the relay's own threads, which carry no session.
+            with acting_for_session(_captured_session_id):
+                result_str = await ProxyMcpManager(
+                    _captured_session_id,
+                    server_client,
+                    publish_event=_publish_event,
+                    execution_registry=mcp_execution_registry,
+                    reattach_client_factory=mcp_reattach_client_factory,
+                ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
             except _json.JSONDecodeError:
@@ -6355,7 +6362,10 @@ def create_runner_app(
         handed_off = [False]
         # Locate any uncoded exception logged below in the turn phase (this task's
         # context carries it for its lifetime). Coded errors keep their own phase.
+        # A turn is its session's work whatever started it (a dispatch, a drain, a
+        # reconnect's catch-up), so its requests and tasks act for the session.
         with (
+            acting_for_session(conv),
             scheduled_run_scope(_turn_occurrences.get(conv), session_id=conv),
             phase_scope(ErrorPhase.TURN),
         ):
@@ -9836,69 +9846,72 @@ def create_runner_app(
         for session_id in list(_session_histories):
             if _is_native_harness(session_id):
                 continue
-            try:
-                after_id = _last_server_item_id.get(session_id)
-                all_new: list[_JsonObject] = []
-                while True:
-                    params: dict[str, str] = {
-                        "limit": "100",
-                        "order": "asc",
-                    }
-                    if after_id:
-                        params["after"] = after_id
-                    resp = await server_client.get(
-                        f"/v1/sessions/{session_id}/items",
-                        params=params,
-                        timeout=10.0,
+            # A reconnect isn't any session's request, so each session's catch-up
+            # (and the turn it starts) acts for that session here.
+            with acting_for_session(session_id):
+                try:
+                    after_id = _last_server_item_id.get(session_id)
+                    all_new: list[_JsonObject] = []
+                    while True:
+                        params: dict[str, str] = {
+                            "limit": "100",
+                            "order": "asc",
+                        }
+                        if after_id:
+                            params["after"] = after_id
+                        resp = await server_client.get(
+                            f"/v1/sessions/{session_id}/items",
+                            params=params,
+                            timeout=10.0,
+                        )
+                        if resp.status_code != 200:
+                            break
+                        page = resp.json()
+                        page_items = page.get("data", [])
+                        if not page_items:
+                            break
+                        all_new.extend(page_items)
+                        last_id = page_items[-1].get("id")
+                        if last_id:
+                            after_id = last_id
+                            _last_server_item_id[session_id] = last_id
+                        if not page.get("has_more", False):
+                            break
+                    if not all_new:
+                        continue
+                    new_items = _convert_raw_items_to_input(all_new)
+                    _session_histories.setdefault(session_id, []).extend(
+                        new_items,
                     )
-                    if resp.status_code != 200:
-                        break
-                    page = resp.json()
-                    page_items = page.get("data", [])
-                    if not page_items:
-                        break
-                    all_new.extend(page_items)
-                    last_id = page_items[-1].get("id")
-                    if last_id:
-                        after_id = last_id
-                        _last_server_item_id[session_id] = last_id
-                    if not page.get("has_more", False):
-                        break
-                if not all_new:
-                    continue
-                new_items = _convert_raw_items_to_input(all_new)
-                _session_histories.setdefault(session_id, []).extend(
-                    new_items,
-                )
-                if (
-                    session_id not in _active_turns
-                    and new_items
-                    and new_items[-1].get("role") == "user"
-                ):
-                    _begin_turn_slot(session_id)
-                    _publish_turn_status(session_id, "running")
-                    agent_id = _session_agent_ids.get(session_id)
-                    msg_body: _JsonObject = {
-                        "agent_id": agent_id,
-                        "model": agent_id or "",
-                        # Catch-up has no live server dispatch carrying renderer state.
-                        "browser_renderer_available": False,
-                    }
-                    _turn_task = asyncio.create_task(
-                        _run_turn_bg(msg_body, session_id),
-                        name=f"turn-catchup-{session_id}",
+                    if (
+                        session_id not in _active_turns
+                        and new_items
+                        and new_items[-1].get("role") == "user"
+                    ):
+                        _begin_turn_slot(session_id)
+                        _publish_turn_status(session_id, "running")
+                        agent_id = _session_agent_ids.get(session_id)
+                        msg_body: _JsonObject = {
+                            "agent_id": agent_id,
+                            "model": agent_id or "",
+                            # Catch-up has no live server dispatch carrying renderer state.
+                            "browser_renderer_available": False,
+                        }
+                        _turn_task = asyncio.create_task(
+                            _run_turn_bg(msg_body, session_id),
+                            name=f"turn-catchup-{session_id}",
+                        )
+                        _active_turns[session_id] = _turn_task
+                        _turn_task.add_done_callback(
+                            _background_tasks.discard,
+                        )
+                        _background_tasks.add(_turn_task)
+                except (httpx.HTTPError, RuntimeError):
+                    _logger.warning(
+                        "Catch-up scan failed for %s",
+                        session_id,
+                        exc_info=True,
                     )
-                    _active_turns[session_id] = _turn_task
-                    _turn_task.add_done_callback(
-                        _background_tasks.discard,
-                    )
-                    _background_tasks.add(_turn_task)
-            except (httpx.HTTPError, RuntimeError):
-                _logger.warning(
-                    "Catch-up scan failed for %s",
-                    session_id,
-                    exc_info=True,
-                )
 
     app.state.catch_up_scan = _catch_up_scan
 

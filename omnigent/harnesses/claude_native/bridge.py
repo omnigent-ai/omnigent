@@ -138,6 +138,7 @@ _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
+_Result = TypeVar("_Result")
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
@@ -9164,7 +9165,10 @@ def _tool_relay_handler_factory(
                         # its own error handling, so a timeout only means the
                         # recording finishes in the background.
                         future = asyncio.run_coroutine_threadsafe(
-                            _await_tool_result(file_change_observer(payload)), loop
+                            _as_session(
+                                session_id, _await_tool_result(file_change_observer(payload))
+                            ),
+                            loop,
                         )
                         with contextlib.suppress(Exception):
                             future.result(timeout=_FILE_CHANGE_OBSERVER_TIMEOUT_S)
@@ -9347,7 +9351,7 @@ def _tool_relay_handler_factory(
                 retry_delay = 0.4
                 attempt_started = time.monotonic()
                 future = asyncio.run_coroutine_threadsafe(
-                    policy_client.post(url, json=request_body), loop
+                    _as_session(session_id, policy_client.post(url, json=request_body)), loop
                 )
                 try:
                     resp = future.result(timeout=86400.0)
@@ -9433,7 +9437,9 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                _as_session(session_id, policy_client.post(url, json=payload)), loop
+            )
             try:
                 if watch_disconnect:
                     deadline = time.monotonic() + 86400.0
@@ -9677,6 +9683,18 @@ def _run_relay_tool(
     return _mcp_response_from_tool_result(result)
 
 
+async def _as_session(session_id: str | None, request: Awaitable[_Result]) -> _Result:
+    """Await *request* on the loop as *session_id*'s work.
+
+    The relay's request threads start with an empty context, so a request sent from one
+    would carry no session credential; this sets the session again on the loop side.
+    """
+    from omnigent.runner.session_credentials import acting_for_session
+
+    with acting_for_session(session_id):
+        return await request
+
+
 def _report_detached_tool_call(
     loop: asyncio.AbstractEventLoop,
     server_client: httpx.AsyncClient,
@@ -9711,7 +9729,9 @@ def _report_detached_tool_call(
             f"Your earlier {name} request, which was waiting for a person's approval, has "
             f"been answered. Outcome:\n{text or '(no output)'}"
         )
-        if not await _deliver_subagent_wake_post(server_client, session_id, notice):
+        if not await _as_session(
+            session_id, _deliver_subagent_wake_post(server_client, session_id, notice)
+        ):
             _logger.warning(
                 "could not report the outcome of a detached %s call",
                 name,

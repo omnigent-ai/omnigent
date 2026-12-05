@@ -8,6 +8,10 @@ nothing else changes on them.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -345,3 +349,117 @@ async def test_a_markerless_hook_keeps_working_across_a_restart_and_a_rebind(
     )
     assert stale.status_code == 403
     assert current.status_code == 200, current.text
+
+
+class _RunnerServerTransport(httpx.AsyncBaseTransport):
+    """The runner's view of the server: Otto's checked routes are real, the rest stubbed.
+
+    The relay's tool call and hook evaluation reach the server that checks Otto's
+    credential; the launch's other reads get the stub answers the comment-relay tests use.
+    """
+
+    def __init__(self, app: FastAPI, checked: set[str]) -> None:
+        self._server = httpx.ASGITransport(app=app)
+        self._checked = checked
+        self.statuses: list[tuple[str, int]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path in self._checked:
+            response = await self._server.handle_async_request(request)
+            self.statuses.append((request.url.path.rsplit("/", 1)[-1], response.status_code))
+            return response
+        if request.method == "GET":
+            return httpx.Response(200, json={"labels": {}}, request=request)
+        text = '{"items": []}'
+        result = {"content": [{"type": "text", "text": text}], "isError": False}
+        return httpx.Response(200, json={"result": result}, request=request)
+
+
+async def test_a_claude_relay_call_from_its_own_thread_acts_for_its_session(
+    auth_app: FastAPI,
+    shared: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude Code reaches the runner's tool relay, which serves each call on its own thread.
+
+    That thread carries no session, so the relay sets Otto's again for the tool call and
+    the hook evaluation; the server, which requires Otto's credential, accepts both.
+    """
+    from omnigent.cli_auth import open_server_client
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import create_runner_app
+    from omnigent.runner.session_credentials import (
+        forget_session_credential,
+        remember_session_credential,
+    )
+    from tests.runner.test_comment_relay import _StubResourceRegistry
+
+    otto = shared.otto
+    transport = _RunnerServerTransport(
+        auth_app, {f"/v1/sessions/{otto}/mcp", f"/v1/sessions/{otto}/policies/evaluate"}
+    )
+    server_client = open_server_client(
+        "http://server.example.com",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN, "X-Forwarded-Email": "alice"},
+        transport=transport,
+    )
+    executors: list[Any] = []
+    start_relay = bridge.start_tool_relay
+
+    def capture_executor(**kwargs: Any) -> Any:
+        executors.append(kwargs["tool_executor"])
+        return start_relay(**kwargs)
+
+    monkeypatch.setattr(bridge, "start_tool_relay", capture_executor)
+    monkeypatch.setattr(bridge, "post_tools_changed", lambda *args, **kwargs: None)
+    bridge_dir = bridge.bridge_dir_for_bridge_id(otto)
+    bridge.prepare_bridge_dir(otto, workspace=tmp_path)
+    remember_session_credential(otto, shared.credentials["otto"])
+    hook_event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "claude-session",
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(tmp_path / "notes.txt")},
+    }
+    try:
+        runner_app = create_runner_app(
+            resource_registry=_StubResourceRegistry(tmp_path), server_client=server_client
+        )
+        runner = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner_app), base_url="http://runner"
+        )
+        async with runner, server_client:
+            launched = await runner.post(
+                f"/v1/sessions/{otto}/resources/terminals",
+                json={"terminal": "claude", "session_key": "main", "bridge_inject_dir": True},
+            )
+            assert launched.status_code == 200, launched.text
+            (executor,) = executors
+            loop = asyncio.get_running_loop()
+            tool_result: list[Any] = []
+            thread = threading.Thread(
+                target=lambda: tool_result.append(
+                    bridge._run_relay_tool(executor, loop, "list_comments", {})
+                )
+            )
+            thread.start()
+            while thread.is_alive():
+                await asyncio.sleep(0.02)
+            relay = json.loads((bridge_dir / "tool_relay.json").read_text())
+            hook = await asyncio.to_thread(
+                httpx.post,
+                f"{relay['url']}/hook/claude/evaluate-policy",
+                headers={"Authorization": f"Bearer {relay['token']}"},
+                json=hook_event,
+                timeout=30.0,
+            )
+    finally:
+        forget_session_credential(otto)
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+    assert ("mcp", 200) in transport.statuses, transport.statuses
+    assert ("evaluate", 200) in transport.statuses, transport.statuses
+    assert not any(status == 403 for _, status in transport.statuses), transport.statuses
+    assert "credential" not in json.dumps(tool_result), tool_result
+    assert hook.status_code == 200, hook.text

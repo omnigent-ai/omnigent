@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from omnigent.runner import pr_reports
+from omnigent.runner.session_credentials import acting_session
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 
 A = "https://github.com/example/one/pull/42"
@@ -21,9 +22,12 @@ class _Server:
     def __init__(self, *responses: tuple[int, str]) -> None:
         self.responses = list(responses)
         self.events: list[tuple[str, dict[str, Any]]] = []
+        # The session acting for each post: whose credential the runner's client sends.
+        self.actors: list[str | None] = []
 
     async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
         self.events.append((url, json))
+        self.actors.append(acting_session())
         status, text = self.responses.pop(0) if self.responses else (202, "")
         return httpx.Response(status, text=text, request=httpx.Request("POST", url))
 
@@ -50,6 +54,8 @@ async def test_reports_until_the_server_acknowledges(registry: SessionPrRegistry
     await _drain(reporter)
 
     assert [url for url, _ in server.events] == ["/v1/sessions/session/events"] * 2
+    # Notified from outside any session's work, the report still acts for its session.
+    assert server.actors == ["session", "session"]
     event = server.events[-1][1]
     assert event["type"] == "external_pull_requests"
     [entry] = event["data"]["prs"]

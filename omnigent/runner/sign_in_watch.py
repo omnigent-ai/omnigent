@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.scheduled_context import scheduled_run_scope
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -204,17 +205,19 @@ def build_sign_in_watch(
 
     async def _post_sign_in_item(conv_id: str, item: Mapping[str, Any]) -> None:
         """Append one neutral sign-in notice item to the session transcript."""
-        resp = await server_client.post(
-            f"/v1/sessions/{conv_id}/events",
-            json={
-                "type": "external_conversation_item",
-                "data": {
-                    "item_type": "error",
-                    "item_data": {"source": "harness", **item, "level": "info"},
+        # Posted from background tasks, so it acts for the session here.
+        with acting_for_session(conv_id):
+            resp = await server_client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "error",
+                        "item_data": {"source": "harness", **item, "level": "info"},
+                    },
                 },
-            },
-            timeout=10.0,
-        )
+                timeout=10.0,
+            )
         resp.raise_for_status()
 
     return SignInWatch(

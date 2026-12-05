@@ -1116,19 +1116,21 @@ def schedule_replay(
         taking the blocked turn id. ``None`` picks one by *harness*.
     :returns: The scheduled task (tests await it; callers ignore it).
     """
-    return asyncio.get_running_loop().create_task(
-        _replay(
-            session_id,
-            prompt=prompt,
-            bridge_dir=bridge_dir,
-            blocked_turn_id=blocked_turn_id,
-            server_client=server_client,
-            harness=harness,
-            model=model,
-            idle=idle,
-        ),
-        name=f"turn-routing-replay-{session_id}",
-    )
+    # The task copies this context: the replay is the session's work wherever it started.
+    with acting_for_session(session_id):
+        return asyncio.get_running_loop().create_task(
+            _replay(
+                session_id,
+                prompt=prompt,
+                bridge_dir=bridge_dir,
+                blocked_turn_id=blocked_turn_id,
+                server_client=server_client,
+                harness=harness,
+                model=model,
+                idle=idle,
+            ),
+            name=f"turn-routing-replay-{session_id}",
+        )
 
 
 async def _replay(
@@ -1264,16 +1266,17 @@ def schedule_pending_replay_recovery(
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    return loop.create_task(
-        _recover_pending_replay(
-            session_id,
-            pending=pending,
-            bridge_dir=bridge_dir,
-            server_client=server_client,
-            ready=ready,
-        ),
-        name=f"turn-routing-replay-recovery-{session_id}",
-    )
+    with acting_for_session(session_id):
+        return loop.create_task(
+            _recover_pending_replay(
+                session_id,
+                pending=pending,
+                bridge_dir=bridge_dir,
+                server_client=server_client,
+                ready=ready,
+            ),
+            name=f"turn-routing-replay-recovery-{session_id}",
+        )
 
 
 async def _recover_pending_replay(

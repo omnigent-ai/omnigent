@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -86,6 +87,78 @@ def test_the_runner_keeps_the_last_credential_until_the_session_goes() -> None:
     assert session_credential("own") == "c" * 64
     forget_session_credential("own")
     assert session_credential("own") is None
+
+
+def test_a_runner_request_outside_any_sessions_work_is_reported_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Work that lost its session, across a thread or in a task started outside one, shows.
+
+    Only the runner's own requests about one session count; the person's requests and
+    runner-wide routes don't, and each route shape is reported once.
+    """
+    from omnigent.runner import session_credentials
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    monkeypatch.setattr(session_credentials, "_unscoped_routes", set())
+
+    def send(path: str, *, runner: bool = True) -> None:
+        headers = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"} if runner else {}
+        request = httpx.Request("POST", f"http://server.example.com{path}", headers=headers)
+        asyncio.run(attach_session_credential(request))
+
+    with caplog.at_level(logging.WARNING, logger=session_credentials.__name__):
+        send("/v1/sessions/own/events")
+        send("/v1/sessions/other/events")
+        send("/v1/sessions/own/mcp", runner=False)
+        with acting_for_session("own"):
+            send("/v1/sessions/own/policies/evaluate")
+        send("/v1/runners/runner-1/status")
+
+    reported = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "session_credential_unscoped"
+    ]
+    assert [(record.getMessage(), record.attributes) for record in reported] == [
+        (
+            "Runner request to POST /v1/sessions/{id}/events sent outside any session's work "
+            "carries no session credential",
+            {"route": "/v1/sessions/{id}/events"},
+        )
+    ]
+
+
+async def test_a_native_launch_and_the_work_it_leaves_running_act_for_its_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch started outside any session's work (a reconnect, a relaunch) still is the
+    session's, and so are the forwarders and supervisors it leaves running."""
+    from types import SimpleNamespace
+
+    actors: list[str | None] = []
+    supervisors: list[asyncio.Task[None]] = []
+
+    async def supervise() -> None:
+        actors.append(acting_session())
+
+    async def adapter(ctx: Any) -> None:
+        actors.append(acting_session())
+        supervisors.append(asyncio.create_task(supervise()))
+
+    agent = SimpleNamespace(key="fake", terminal_name="fake", display_name="Fake")
+    monkeypatch.setattr(orchestration, "native_coding_agent_for_harness", lambda _name: agent)
+    monkeypatch.setattr(orchestration, "native_provider_for_key", lambda _key: object())
+    monkeypatch.setattr(orchestration, "resolve_hook", lambda _provider, _hook: adapter)
+    ctx = orchestration.NativeLaunchContext(
+        "own", SimpleNamespace(terminal_registry=None), lambda _session, _event: None
+    )
+
+    assert await orchestration._launch_native_terminal("fake-native", ctx, ensure_locks={})
+    await asyncio.gather(*supervisors)
+
+    assert acting_session() is None
+    assert actors == ["own", "own"]
 
 
 def test_the_envelope_never_shows_its_credential() -> None:
@@ -232,6 +305,8 @@ async def test_session_init_from_the_server_acts_for_its_session() -> None:
 
     The server names the session in the body of ``POST /v1/sessions``, not its path, so the
     init itself, including a native launch's memory read or bridge-id write, must act for it.
+    A local caller can't make init's own calls act for a session; the work the runner then
+    does for the session (its recovery turn, its sub-agent recovery) is the session's own.
     """
     from tests.runner.test_suppress_recovery_turn import (
         SESSION_ID,
@@ -240,13 +315,14 @@ async def test_session_init_from_the_server_acts_for_its_session() -> None:
         _session_init_payload,
     )
 
-    async def init_from(client: tuple[str, int]) -> list[str | None]:
-        seen: list[str | None] = []
+    async def init_from(client: tuple[str, int]) -> list[tuple[str, str | None]]:
+        seen: list[tuple[str, str | None]] = []
 
         class _Recording(_HistoryServerClient):
             async def get(self, url: str, **kwargs: Any) -> Any:
                 acting = acting_session()
-                seen.append(session_credential(acting) if acting else None)
+                route = url.rsplit("/", 1)[-1]
+                seen.append((route, session_credential(acting) if acting else None))
                 return await super().get(url, **kwargs)
 
         app, _manager, _harness = _build_sdk_app(_Recording())
@@ -261,6 +337,8 @@ async def test_session_init_from_the_server_acts_for_its_session() -> None:
     over_tunnel = await init_from(("tunnel", 0))
     local = await init_from(("127.0.0.1", 50000))
 
-    assert over_tunnel and set(over_tunnel) == {"9" * 64}
-    # A local caller of the runner's API can't make init act for a session.
-    assert local and set(local) == {None}
+    assert over_tunnel and {credential for _, credential in over_tunnel} == {"9" * 64}
+    # A local caller of the runner's API can't make init's own history read act for it.
+    assert [credential for route, credential in local if route == "items"] == [None]
+    follow_on = {credential for route, credential in local if route != "items"}
+    assert follow_on == {"9" * 64}

@@ -9268,6 +9268,90 @@ async def test_start_tool_relay_accepts_codex_native_bridge_root(
 
 
 @pytest.mark.asyncio
+async def test_relay_requests_from_its_threads_carry_the_sessions_credential(
+    tmp_path: Path,
+) -> None:
+    """The relay serves each caller on its own thread, which carries no session.
+
+    Its hook evaluation, its parked-request proxy and a detached call's report each act
+    for the relay's session again, so the runner's client sends that session's credential.
+    """
+    from concurrent.futures import Future
+
+    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+    from omnigent.runner.session_credentials import (
+        attach_session_credential,
+        forget_session_credential,
+        remember_session_credential,
+    )
+
+    session_id = f"conv_{os.urandom(6).hex()}"
+    sent: list[tuple[str, str | None]] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.path, request.headers.get(SESSION_CREDENTIAL_HEADER)))
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(server),
+        base_url="http://server.example.test",
+        event_hooks={"request": [attach_session_credential]},
+    )
+
+    async def _executor(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        del name, arguments
+        return {}
+
+    loop = asyncio.get_running_loop()
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id(session_id)
+    claude_native_bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
+    remember_session_credential(session_id, "credential-of-this-session")
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[],
+        tool_executor=_executor,
+        loop=loop,
+        policy_client=client,
+        session_id=session_id,
+    )
+    try:
+        info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        hook_event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}}
+        for path, body in (
+            ("/hook/claude/evaluate-policy", hook_event),
+            ("/hook/pi/extension-ui", {"method": "notify", "message": "hi"}),
+        ):
+            response = await asyncio.to_thread(
+                httpx.post, info["url"] + path, headers=auth, json=body, timeout=30.0
+            )
+            assert response.status_code == 200, (path, response.text)
+        finished: Future[object] = Future()
+        finished.set_result({"content": [{"type": "text", "text": "done"}]})
+        reporter = threading.Thread(
+            target=claude_native_bridge._report_detached_tool_call,
+            args=(loop, client, session_id, "sys_os_shell", finished, None),
+        )
+        reporter.start()
+        reporter.join(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while len(sent) < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+    finally:
+        relay.close()
+        forget_session_credential(session_id)
+        await client.aclose()
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+    base = f"/v1/sessions/{session_id}"
+    assert sorted(sent) == [
+        (f"{base}/events", "credential-of-this-session"),
+        (f"{base}/hooks/pi-extension-ui", "credential-of-this-session"),
+        (f"{base}/policies/evaluate", "credential-of-this-session"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_observe_tool_relay_refuses_bodies_over_one_mib(tmp_path: Path) -> None:
     """The relay is the only size limit on the curl observer hook."""
     observed: list[object] = []

@@ -19,6 +19,8 @@ from urllib.parse import quote
 
 import httpx
 
+from omnigent.runner.session_credentials import acting_for_session
+
 _logger = logging.getLogger(__name__)
 
 EVENT_TYPE = "external_background_work"
@@ -101,16 +103,18 @@ class BackgroundWorkReporter:
         """Send one event; ``"acknowledged"``, ``"retry"`` or ``"rejected"``."""
         generation = self._generation
         try:
-            response = await asyncio.wait_for(
-                self._post(
-                    f"/v1/sessions/{quote(session_id, safe='')}/events",
-                    json={
-                        "type": EVENT_TYPE,
-                        "data": {"running": running, "reported_at": reported_at},
-                    },
-                ),
-                timeout=_REQUEST_TIMEOUT_S,
-            )
+            # Reported from a background task, so it acts for the session here.
+            with acting_for_session(session_id):
+                response = await asyncio.wait_for(
+                    self._post(
+                        f"/v1/sessions/{quote(session_id, safe='')}/events",
+                        json={
+                            "type": EVENT_TYPE,
+                            "data": {"running": running, "reported_at": reported_at},
+                        },
+                    ),
+                    timeout=_REQUEST_TIMEOUT_S,
+                )
         except (httpx.HTTPError, OSError):  # OSError includes the deadline's TimeoutError.
             return "retry"
         if response.is_success:

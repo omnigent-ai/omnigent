@@ -26,6 +26,7 @@ import pytest
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work
+from omnigent.runner.session_credentials import acting_for_session, acting_session
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.conftest import (
     _FakeProcessManager,
@@ -333,6 +334,8 @@ async def test_parent_wake_follows_child_ownership(
         def __init__(self) -> None:
             super().__init__(child_body)
             self.wakes: list[dict[str, Any]] = []
+            # The session acting when each wake was sent: whose credential it carries.
+            self.wake_actors: list[str | None] = []
 
         async def get(self, url: str, **kwargs: Any) -> Any:
             if url.endswith("/child_sessions"):
@@ -345,6 +348,7 @@ async def test_parent_wake_follows_child_ownership(
         async def post(self, url: str, **kwargs: Any) -> Any:
             if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
                 self.wakes.append(kwargs["json"])
+                self.wake_actors.append(acting_session())
             return await super().post(url, **kwargs)
 
     async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -409,15 +413,17 @@ async def test_parent_wake_follows_child_ownership(
                 title="review",
                 wrapper_label=wrapper,
             )
-        # The duplicate idle must not deliver or wake a second time.
+        # The duplicate idle must not deliver or wake a second time. The child's status
+        # arrives as the child's work, as the server's tunnel request makes it.
         for _ in range(2):
-            response = await client.post(
-                f"/v1/sessions/{CHILD_SESSION_ID}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {"status": "idle", "output": "review complete: LGTM"},
-                },
-            )
+            with acting_for_session(CHILD_SESSION_ID):
+                response = await client.post(
+                    f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                    json={
+                        "type": "external_session_status",
+                        "data": {"status": "idle", "output": "review complete: LGTM"},
+                    },
+                )
             assert response.status_code == 204, response.text
         # Yield to the scheduled wake POST, which completes against the in-memory client.
         await asyncio.sleep(0)
@@ -433,6 +439,8 @@ async def test_parent_wake_follows_child_ownership(
     else:
         assert len(server.wakes) == 1
         assert "sys_read_inbox" in server.wakes[0]["data"]["content"][0]["text"]
+        # The runner wakes the parent as the parent, so the wake carries its credential.
+        assert server.wake_actors == [PARENT_SESSION_ID]
 
 
 @pytest.mark.asyncio

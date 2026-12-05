@@ -19,6 +19,7 @@ from urllib.parse import quote
 import httpx
 from filelock import Timeout as FileLockTimeout
 
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.runner.session_prs import SessionPrRegistry, SessionPullRequest
 
 _logger = logging.getLogger(__name__)
@@ -119,9 +120,11 @@ class PullRequestReporter:
             "data": {"prs": [report_payload(entry) for entry in entries[:_MAX_PER_EVENT]]},
         }
         try:
-            response = await self._post(
-                f"/v1/sessions/{quote(session_id, safe='')}/events", json=event
-            )
+            # Reported from a background task, so it acts for the session here.
+            with acting_for_session(session_id):
+                response = await self._post(
+                    f"/v1/sessions/{quote(session_id, safe='')}/events", json=event
+                )
         except (httpx.HTTPError, OSError):
             return "retry"
         if response.is_success:

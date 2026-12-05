@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 import httpx
 from fastapi import FastAPI
 
+from omnigent.runner.session_credentials import acting_for_session
 from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
     _deliver_subagent_completion,
@@ -191,10 +192,12 @@ def build_subagent_recovery(
         if task is not None and not task.done():
             return task
         _subagent_recovery_tasks.pop(parent_id, None)
-        task = asyncio.create_task(
-            _run_subagent_recovery(parent_id),
-            name=f"subagent-recovery:{parent_id}",
-        )
+        # Single-flight per parent: the recovery is the parent's work, whoever started it.
+        with acting_for_session(parent_id):
+            task = asyncio.create_task(
+                _run_subagent_recovery(parent_id),
+                name=f"subagent-recovery:{parent_id}",
+            )
         _subagent_recovery_tasks[parent_id] = task
         _background_tasks.add(task)
 

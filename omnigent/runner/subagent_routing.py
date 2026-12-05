@@ -1232,12 +1232,16 @@ def make_server_relay_resolver(
             "parent_model": req.parent_model,
             "requested_model": req.requested_model,
         }
+        from omnigent.runner.session_credentials import acting_for_session
+
         try:
-            resp = await server_client.post(
-                SERVER_ROUTE_PATH.format(session_id=session_id),
-                json=body,
-                timeout=timeout_s,
-            )
+            # The router serves this one session from its own threads, which carry none.
+            with acting_for_session(session_id):
+                resp = await server_client.post(
+                    SERVER_ROUTE_PATH.format(session_id=session_id),
+                    json=body,
+                    timeout=timeout_s,
+                )
             resp.raise_for_status()
             payload = resp.json()
         except Exception:  # server hop failures are expected

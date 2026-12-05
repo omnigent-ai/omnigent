@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,7 +22,8 @@ from typing import Any, ParamSpec, TypeVar
 import httpx
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+from omnigent.debug_logging import debug_event
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, SESSION_CREDENTIAL_HEADER
 
 _Params = ParamSpec("_Params")
 _Result = TypeVar("_Result")
@@ -32,6 +34,10 @@ _acting_session: ContextVar[str | None] = ContextVar("omnigent_acting_session", 
 _watchers: dict[str, dict[str, Callable[[str], object]]] = {}
 
 _logger = logging.getLogger(__name__)
+# Route shapes a runner reached with no session acting, so each is reported once.
+_unscoped_routes: set[str] = set()
+_SESSION_ROUTE = re.compile(r"^/v1/sessions/(?P<session>[^/]+)(?P<rest>/.*)?$")
+_MCP_ROUTE = re.compile(r"^/v1/mcp/[^/]+$")
 
 
 def remember_session_credential(session_id: str, credential: str | None) -> None:
@@ -135,10 +141,41 @@ def acts_for_conversation(
     return acting
 
 
+def _report_unscoped_request(request: httpx.Request) -> None:
+    """Report a runner request about one session that no session's work sent.
+
+    It carries no credential, so the server refuses it wherever the session needs one.
+    Work that crosses into a thread, or starts outside any session, loses the session
+    this way; each route shape is reported once.
+    """
+    if RUNNER_TUNNEL_TOKEN_HEADER not in request.headers:
+        return
+    path = request.url.path
+    session = _SESSION_ROUTE.match(path)
+    if session is not None:
+        shape, session_id = "/v1/sessions/{id}" + (session["rest"] or ""), session["session"]
+    elif _MCP_ROUTE.match(path):
+        shape, session_id = path, request.headers.get("X-Omnigent-Session-Id")
+    else:
+        return
+    if shape in _unscoped_routes:
+        return
+    _unscoped_routes.add(shape)
+    _logger.warning(
+        "Runner request to %s %s sent outside any session's work carries no session credential",
+        request.method,
+        shape,
+        extra=debug_event("session_credential_unscoped", session_id=session_id, route=shape),
+    )
+
+
 async def attach_session_credential(request: httpx.Request) -> None:
     """Request hook: add the acting session's credential, when the runner holds one."""
     session_id = _acting_session.get()
-    if session_id is None or SESSION_CREDENTIAL_HEADER in request.headers:
+    if session_id is None:
+        _report_unscoped_request(request)
+        return
+    if SESSION_CREDENTIAL_HEADER in request.headers:
         return
     credential = _latest.get(session_id)
     if credential:

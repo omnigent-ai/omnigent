@@ -15,6 +15,7 @@ import pytest
 
 from omnigent.entities.conversation import RoutingDecisionData
 from omnigent.inner.hook_scripts.subagent_router import read_router_endpoint
+from omnigent.runner.session_credentials import acting_session
 from omnigent.runner.subagent_routing import (
     ADVERTISEMENT_FILE,
     AUTO_HARNESS_LABEL_KEY,
@@ -1002,10 +1003,13 @@ async def test_server_relay_resolver_forwards_and_parses() -> None:
                 "decision_id": "dec_9",
             }
 
+    actors: list[str | None] = []
+
     class _Client:
         async def post(self, path: str, *, json: dict[str, Any], timeout: float) -> _Resp:
             del timeout
             posted.append((path, json))
+            actors.append(acting_session())
             return _Resp()
 
     resolver = make_server_relay_resolver(_Client())
@@ -1014,6 +1018,8 @@ async def test_server_relay_resolver_forwards_and_parses() -> None:
         _request(requested_model=GLM_SERVABLE, task_description="Review auth.py"),
     )
     assert posted[0][0] == "/v1/sessions/conv_1/hooks/route-subagent"
+    # The router serves one session from its own threads; the relay acts for it.
+    assert actors == ["conv_1"]
     assert posted[0][1]["harness"] == "claude-native"
     # Every routing input survives the hop — dropping one here silently
     # changes the server's verdict (requested_model was once lost this way).
