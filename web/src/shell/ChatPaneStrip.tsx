@@ -39,7 +39,7 @@ export function ChatPaneStrip({
   // The task preview joins this row only while the row shows, else it stays atop the thread.
   useLayoutEffect(() => {
     if (!tasksHost || !holdsSwitch) return;
-    claimChatPaneTasksHost(conversationId, tasksHost);
+    claimChatPaneTasksHost(conversationId, tasksHost, { fallback: true });
     return () => releaseChatPaneTasksHost(conversationId, tasksHost);
   }, [conversationId, tasksHost, holdsSwitch]);
   return (
@@ -59,12 +59,12 @@ export function ChatPaneStrip({
     >
       {/* With one pane there's nothing to tell it from, so only assistive tech hears its name. */}
       <span className="sr-only">Chat</span>
+      {/* The row's free space; over the chat, clicks pass through it to all but the preview. */}
       <span
         ref={setTasksHost}
         data-chat-pane-tasks-host=""
-        className="pointer-events-auto flex min-w-0 items-center empty:hidden"
+        className="flex min-w-0 flex-1 items-center"
       />
-      <span className="flex-1" />
       <span
         ref={viewToggleHostRef}
         data-chat-pane-view-toggle-host=""

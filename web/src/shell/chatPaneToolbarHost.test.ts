@@ -89,4 +89,16 @@ describe("the chat card's task preview host", () => {
     expect(tasksHostOf("session-v")).toBeNull();
     releaseChatPaneTasksHost("session-u", row);
   });
+
+  it("gives a pane row's claim the spot over the card row's fallback, whichever came last", () => {
+    const paneRow = document.createElement("span");
+    const cardRow = document.createElement("span");
+    claimChatPaneTasksHost("session-w", paneRow);
+    claimChatPaneTasksHost("session-w", cardRow, { fallback: true });
+    expect(tasksHostOf("session-w")).toBe(paneRow);
+    releaseChatPaneTasksHost("session-w", paneRow);
+    expect(tasksHostOf("session-w")).toBe(cardRow);
+    releaseChatPaneTasksHost("session-w", cardRow);
+    expect(tasksHostOf("session-w")).toBeNull();
+  });
 });

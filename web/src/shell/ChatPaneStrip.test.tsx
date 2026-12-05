@@ -88,7 +88,8 @@ describe("ChatPaneStrip", () => {
     // It comes before the switch, so the tasks sit at the row's start.
     const switchHost = chatRow().querySelector("[data-chat-pane-view-toggle-host]")!;
     expect(tasksHost.compareDocumentPosition(switchHost)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(tasksHost).toHaveClass("pointer-events-auto");
+    // It spans the row's free space, so over the chat it lets clicks through to the thread.
+    expect(tasksHost).not.toHaveClass("pointer-events-auto");
 
     const paneRow = document.createElement("span");
     act(() => claimChatPaneViewToggleHost("session-1", paneRow));

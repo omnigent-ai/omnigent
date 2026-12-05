@@ -116,6 +116,8 @@ describe("ChatTasksPreview", () => {
     );
     const preview = screen.getByTestId("tasks-preview");
     expect(preview).toHaveAttribute("data-in-toolbar", "");
+    // A row floating over the chat passes clicks through everywhere but the preview.
+    expect(preview).toHaveClass("pointer-events-auto");
     expect(preview.textContent).toBe("Tasks1/3·Documenting it");
     // The safe-area hook positions the banner below the header; the toolbar sits in its row.
     expect(container.firstElementChild).not.toHaveClass("chat-tasks-preview");

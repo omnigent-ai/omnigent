@@ -21,7 +21,7 @@ import {
 } from "./appPanes";
 import { ChatPaneBody } from "./ChatPaneBody";
 import { ChatPaneStrip } from "./ChatPaneStrip";
-import { useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
+import { useChatPaneTasksHost, useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
 import { isPaneShellEnded, resetEndedPaneShellsForTests } from "./paneShellExit";
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "./paneSplitStore";
 import { SidebarTerminalPanes } from "./SidebarTerminalPanes";
@@ -352,6 +352,42 @@ describe("SplitPanesMainView", () => {
     expect(toggleHosts()).toHaveLength(1);
     rerender(<View conversationId={conversationId} cards chatShown visible={false} />);
     expect(toggleHosts()).toHaveLength(0);
+  });
+
+  it("gives the chat pane's row the task preview's spot while the chat shows in a split", async () => {
+    const conversationId = nextConversation();
+    function TasksSpot() {
+      const host = useChatPaneTasksHost(conversationId);
+      const row = host?.closest("[data-pane-strip]");
+      return <output data-testid="tasks-spot">{row ? "chat pane row" : "thread"}</output>;
+    }
+    updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
+    const { rerender } = render(
+      <>
+        <View conversationId={conversationId} chatShown />
+        <TasksSpot />
+      </>,
+    );
+    expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId("tasks-spot")).toHaveTextContent("chat pane row");
+    const tasksSlot = document.querySelector("[data-pane-strip-tasks-host]")!;
+    // After the pane's name, and before its switch at the row's end.
+    expect(tasksSlot.previousElementSibling).toHaveAttribute("data-testid", "pane-strip-name");
+    expect(
+      tasksSlot.compareDocumentPosition(
+        document.querySelector("[data-pane-strip-view-toggle-host]")!,
+      ),
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+    // In Terminal the agent's pane shows its terminal, so the preview goes back to the thread.
+    rerender(
+      <>
+        <View conversationId={conversationId} />
+        <TasksSpot />
+      </>,
+    );
+    expect(screen.getByTestId("tasks-spot")).toHaveTextContent("thread");
+    expect(document.querySelectorAll("[data-pane-strip-tasks-host]")).toHaveLength(0);
   });
 
   it("keeps a saved split up while the list briefly lacks the agent's terminal", async () => {

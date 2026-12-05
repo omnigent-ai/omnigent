@@ -54,21 +54,29 @@ export function ChatTasksPreview({
       className={cn(
         "group flex cursor-pointer items-center overflow-hidden text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         inToolbar
-          ? "h-6 max-w-full min-w-0 gap-1.5 rounded-md px-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+          ? "pointer-events-auto h-6 max-w-full min-w-0 gap-1.5 rounded-md px-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground"
           : "mx-auto mb-1 w-full max-w-3xl gap-2 rounded-xl border border-accent-foreground/20 bg-accent px-3 py-2 text-ui text-accent-foreground shadow-sm hover:border-accent-foreground/35",
       )}
     >
       <ListTodoIcon aria-hidden className={cn("shrink-0", inToolbar ? "size-3.5" : "size-4")} />
-      <span className="shrink-0 font-medium">Tasks</span>
+      {/* In a tight toolbar it keeps the icon and count; its label still says it all. */}
+      <span className={cn("shrink-0 font-medium", inToolbar && "@max-[6rem]/tasks:hidden")}>
+        Tasks
+      </span>
       <span className="shrink-0 tabular-nums opacity-70">
         {finished}/{progress.length}
       </span>
       {text && (
         <>
-          <span aria-hidden className="shrink-0 opacity-40">
+          <span
+            aria-hidden
+            className={cn("shrink-0 opacity-40", inToolbar && "@max-[11rem]/tasks:hidden")}
+          >
             ·
           </span>
-          <span className="min-w-0 truncate opacity-90">
+          <span
+            className={cn("min-w-0 truncate opacity-90", inToolbar && "@max-[11rem]/tasks:hidden")}
+          >
             {waiting ? (
               <>
                 <span className="font-medium text-brand-accent">{WAITING_FOR_YOU}</span>
@@ -84,7 +92,7 @@ export function ChatTasksPreview({
         aria-hidden
         className={cn(
           "shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:opacity-90 motion-reduce:transition-none",
-          inToolbar ? "size-3.5" : "ml-auto size-4",
+          inToolbar ? "size-3.5 @max-[8rem]/tasks:hidden" : "ml-auto size-4",
         )}
       />
     </button>
@@ -94,7 +102,10 @@ export function ChatTasksPreview({
     // shells' safe-area header shift into this row's top margin.
     <div
       className={cn(
-        inToolbar ? "flex min-w-0" : "chat-tasks-preview shrink-0 px-3 md:px-4",
+        // Its own width decides how much of the preview a toolbar has room for.
+        inToolbar
+          ? "@container/tasks flex min-w-0 flex-1"
+          : "chat-tasks-preview shrink-0 px-3 md:px-4",
         className,
       )}
     >

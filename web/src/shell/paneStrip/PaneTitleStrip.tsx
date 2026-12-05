@@ -91,6 +91,8 @@ export interface PaneStripPane {
   primary?: boolean;
   /** Where the chat pane's Chat/Terminal switch shows, at the row's end. */
   viewToggleHostRef?: (element: HTMLElement | null) => void;
+  /** Where the chat pane's task preview shows, after its name. */
+  tasksHostRef?: (element: HTMLElement | null) => void;
 }
 
 /** The row's labels, as the shared pane command table and its zoom labels name them. */
@@ -367,7 +369,9 @@ export function PaneTitleStrip({
           </span>
           <span
             className={cn(
-              "min-w-0 flex-1 truncate text-foreground",
+              "min-w-0 truncate text-foreground",
+              // With a task preview after it, the preview's slot takes the row's free space.
+              pane.tasksHostRef ? "shrink-0" : "flex-1",
               pane.primary && "font-medium",
               (!layout.title || layout.compact) && "sr-only",
             )}
@@ -377,7 +381,15 @@ export function PaneTitleStrip({
             {pane.name}
             {pane.detail ? <span className="text-muted-foreground"> · {pane.detail}</span> : null}
           </span>
-          {!layout.title || layout.compact ? <span className="flex-1" /> : null}
+          {pane.tasksHostRef ? (
+            <span
+              ref={pane.tasksHostRef}
+              data-pane-strip-tasks-host=""
+              className="ml-1 flex min-w-0 flex-1 items-center"
+            />
+          ) : !layout.title || layout.compact ? (
+            <span className="flex-1" />
+          ) : null}
           {pane.status ? <span className="flex shrink-0 items-center">{pane.status}</span> : null}
           {pane.showChat ? (
             <StripButton
