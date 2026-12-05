@@ -69,15 +69,20 @@ describe("browser view attachment", () => {
   });
 
   it("follows the sidebar's detach of every page and its restore after", async () => {
+    await attachBrowserView("other");
     await attachBrowserView("pane");
     await attachBrowserView("sidebar");
     await detachBrowserViews();
     // Nothing shows, so a pane leaving the screen meanwhile asks for nothing.
     await detachBrowserView("pane");
-    expect(calls()).toEqual(["pane", "sidebar", null]);
+    expect(calls()).toEqual(["other", "pane", "sidebar", null]);
 
+    // The sidebar restores its page. The other page stayed on screen throughout, so it still
+    // wants the window, and takes it back once the restored page leaves.
     await attachBrowserView("sidebar");
     await detachBrowserView("sidebar");
+    expect(calls().slice(4)).toEqual(["sidebar", "other"]);
+    await detachBrowserView("other");
     expect(calls().at(-1)).toBeNull();
   });
 

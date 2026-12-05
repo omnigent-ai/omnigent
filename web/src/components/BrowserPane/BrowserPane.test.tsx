@@ -327,22 +327,13 @@ describe("BrowserPane cold-start (no view yet)", () => {
       expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
     });
 
-    it("hands the window back to the sidebar's page when its own was shown last, whatever the desktop app reports late", async () => {
-      let report: ((payload: { conversationId: string | null }) => void) | undefined;
-      const bridge = installBridge({
-        onBrowserHostActiveChanged: vi.fn((callback) => {
-          report = callback;
-          return () => {};
-        }),
-        browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
-      });
+    it("hands the window back to the sidebar's page when its own was shown last, without the desktop app's reports", async () => {
+      const bridge = withPages();
       // The sidebar's page shows first, then the pane's.
       const { rerender } = render(pages(false, true));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
       rerender(pages(true, true));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_pane"));
-      // The report of the sidebar's earlier attach arrives only now.
-      act(() => report?.({ conversationId: "conv_sidebar" }));
       bridge.browserSetActive.mockClear();
 
       // The pane goes behind a maximized pane: its page goes, and the sidebar's, still on
@@ -350,6 +341,8 @@ describe("BrowserPane cold-start (no view yet)", () => {
       rerender(pages(false, true));
       await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_sidebar"));
       expect(bridge.browserSetActive).not.toHaveBeenCalledWith(null);
+      // What shows follows this window's own requests only, so a late report can't change it.
+      expect(bridge.onBrowserHostActiveChanged).not.toHaveBeenCalled();
     });
 
     it("leaves no page on screen when every page leaves at once, as when switching sessions", async () => {
