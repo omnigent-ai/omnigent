@@ -25,7 +25,7 @@ from omnigent.db.beta_factory_models import (
 )
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, SqlConversationMetadata, workspace_scope
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory import tickets
+from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.beta import kinds, pr_metrics, pr_metrics_build
 from omnigent.factory.beta.pr_metrics import (
@@ -44,7 +44,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_outputs import pull_request_url
-from omnigent.factory.ticket_store import EventActor, Page
+from omnigent.factory.ticket_store import EventActor
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_pull_requests import parse_reports
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -241,7 +241,6 @@ def test_invalid_pr_urls_are_rejected(invalid_url: str) -> None:
 def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert pr_metrics_build.NORMALIZATION_VERSION == 2
     assert len(pr_key(URL)) == 32
     assert pr_key(URL + "/files") == pr_key(URL)
     assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
@@ -699,6 +698,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         "damaged_state",
         "legacy_partial",
         "legacy_normalization",
+        "normalization_version",
         "provider_apply",
         "provider_count",
     ],
@@ -774,6 +774,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         "damaged_state": "put_doc",
         "legacy_partial": "put_doc",
         "legacy_normalization": "put_doc",
+        "normalization_version": "put_doc",
         "provider_apply": "checkpoint_lease",
         "provider_count": "checkpoint_lease",
     }[gate_phase]
@@ -812,7 +813,14 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 )
             return original(*args, **kwargs)
         if (
-            gate_phase in {"after_row", "damaged_state", "legacy_partial", "legacy_normalization"}
+            gate_phase
+            in {
+                "after_row",
+                "damaged_state",
+                "legacy_partial",
+                "legacy_normalization",
+                "normalization_version",
+            }
             and args[1] == "merged_prs"
         ):
             head = store.get_doc(project, "merged_prs_refresh", "refresh")
@@ -822,7 +830,13 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         kind = (
             "merged_prs"
             if gate_phase
-            in {"after_row", "damaged_state", "legacy_partial", "legacy_normalization"}
+            in {
+                "after_row",
+                "damaged_state",
+                "legacy_partial",
+                "legacy_normalization",
+                "normalization_version",
+            }
             else "merged_prs_staging"
         )
         if (
@@ -832,7 +846,12 @@ def test_refresh_refuses_gate_interruptions_and_retries(
             and (gate_phase != "after_staging" or args[3]["url"] == canonical_pr_url(retained_url))
         ):
             interrupted.append(True)
-            if gate_phase in {"damaged_state", "legacy_partial", "legacy_normalization"}:
+            if gate_phase in {
+                "damaged_state",
+                "legacy_partial",
+                "legacy_normalization",
+                "normalization_version",
+            }:
                 lease = kwargs["lease"]
                 saved = store.acquire_lease(lease.name, lease.holder, 60)
                 assert saved is not None
@@ -843,6 +862,11 @@ def test_refresh_refuses_gate_interruptions_and_retries(
                 elif gate_phase == "legacy_normalization":
                     state = dict(saved)
                     state.pop("normalization", None)
+                elif gate_phase == "normalization_version":
+                    state = dict(saved)
+                    with monkeypatch.context() as old_rules:
+                        old_rules.setattr(pr_metrics_build, "NORMALIZATION_VERSION", 1)
+                        state["normalization"] = pr_metrics_build._normalization_fingerprint()
                 assert store.acquire_lease(lease.name, lease.holder, 60, state=state) == state
             raise BetaRateLimitError(
                 "Interrupted step after committed mutation", retry_after_seconds=1
@@ -868,7 +892,8 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     completed = refresh(runtime, entity)
     assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
     if (
-        gate_phase in {"damaged_state", "legacy_partial", "legacy_normalization"}
+        gate_phase
+        in {"damaged_state", "legacy_partial", "legacy_normalization", "normalization_version"}
         or provider_change
     ):
         abandoned = marker.payload["building_generation"]
@@ -1244,75 +1269,45 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
     session = _session(runtime, project)
-    template = runtime.tickets.create_ticket(
-        project, title="Shared change", description="", stage_id="done", actor=EventActor()
-    )
-    event = runtime.tickets.list_events(project, template.id).items[0]
-    rng = random.Random(5)
     # Exceed the attribution sample, retaining equal timestamps and its ordering boundary.
     ticket_total = 2 * pr_metrics.TICKET_SAMPLE_MAX + 1
-    ticket_ids = sorted(uuid.UUID(int=rng.getrandbits(128)).hex for _ in range(ticket_total))
-    moved = {ticket: (len(ticket_ids) - index) // 2 for index, ticket in enumerate(ticket_ids)}
-    sources = sorted(
-        [replace(template, id=ticket) for ticket in ticket_ids],
-        key=lambda ticket: (ticket.created_at, ticket.id),
-        reverse=True,
-    )
-    pages: list[int] = []
+    moved: dict[str, int] = {}
+    for index in range(ticket_total):
+        timestamp = (ticket_total - index) // 2
+        with monkeypatch.context() as ticket_clock:
+            ticket_clock.setattr(ticket_store, "now_epoch", lambda timestamp=timestamp: timestamp)
+            ticket = runtime.tickets.create_ticket(
+                project,
+                title="Shared change",
+                description="",
+                stage_id="done",
+                actor=EventActor(),
+                events=[
+                    ("output", {"type": "pull_request", "url": URL}),
+                    ("updated", {"changes": {"stage_id": "done"}}),
+                ],
+            )
+        moved[ticket.id] = timestamp
+    ticket_ids = sorted(moved)
+    pages: list[str] = []
     source_work = 0
     work_per_step: list[int] = []
+    real_tickets = runtime.tickets.list_tickets
+    real_events = runtime.tickets.list_events
 
-    def list_tickets(_project: str, *, after: str | None = None, limit: int) -> Any:
-        from omnigent.factory.ticket_store import ticket_cursor
-
+    def list_tickets(*args: Any, **kwargs: Any) -> Any:
         nonlocal source_work
         source_work += 1
-        first = (
-            next(
-                (
-                    index + 1
-                    for index, source in enumerate(sources)
-                    if ticket_cursor(source) == after
-                ),
-                0,
-            )
-            if after
-            else 0
-        )
-        pages.append(first)
         clock.now += 1
-        selected = sources[first : first + limit]
-        return Page(
-            selected, ticket_cursor(selected[-1]) if first + limit < len(sources) else None
-        )
+        page = real_tickets(*args, **kwargs)
+        pages.extend(ticket.id for ticket in page.items)
+        return page
 
-    def list_events(_project: str, ticket: str, *, after: str | None = None, limit: int) -> Any:
+    def list_events(*args: Any, **kwargs: Any) -> Any:
         nonlocal source_work
-        first = int(after.split(":")[0]) if after else 0
-        events = [
-            replace(event, ticket_id=ticket, position=1),
-            replace(
-                event,
-                ticket_id=ticket,
-                position=2,
-                kind="output",
-                payload={"type": "pull_request", "url": URL},
-            ),
-            replace(
-                event,
-                ticket_id=ticket,
-                position=3,
-                kind="updated",
-                created_at=moved[ticket],
-                payload={"changes": {"stage_id": "done"}},
-            ),
-        ]
-        selected = events[first : first + limit]
-        source_work += max(1, len(selected))
-        return Page(
-            selected,
-            f"{selected[-1].position}:{selected[-1].id}" if first + limit < len(events) else None,
-        )
+        page = real_events(*args, **kwargs)
+        source_work += max(1, len(page.items))
+        return page
 
     list_docs = runtime.beta.list_docs
 
@@ -1357,7 +1352,7 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         payload["ticket_ids"]
         == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket))[:20]
     )
-    assert pages == list(range(ticket_total))
+    assert pages == sorted(ticket_ids, key=lambda ticket: (moved[ticket], ticket), reverse=True)
     assert calls < ticket_total  # Multiple short ticket phases share a bounded request.
     assert max(work_per_step) == pr_metrics_build.BATCH
 
