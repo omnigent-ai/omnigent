@@ -84,7 +84,10 @@ def _shell_receives(
     page.keyboard.press("Enter")
     page.keyboard.press("Control+D")
     poll_until(lambda: "END" in capture.read_text(), timeout_s=10, interval_s=0.05)
-    return claimed, capture.read_text()
+    # A paste can land before the shell turns bracketed paste off for ``cat``; the markers are
+    # xterm's own framing, not part of what was pasted.
+    received = capture.read_text().replace("^[[200~", "").replace("^[[201~", "")
+    return claimed, received
 
 
 def _evidence_dir() -> Path | None:
