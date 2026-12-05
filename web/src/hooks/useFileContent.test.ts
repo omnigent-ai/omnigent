@@ -33,8 +33,9 @@ vi.mock("@/lib/nativeBridge", () => ({
   isAndroidShell: () => isAndroidShell(),
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
-  browseLocationBase: () => "",
-  browseLocationSegment: (p: string) => p,
+  browseLocationBase: (path: string) => (path.startsWith("/") ? "host" : ""),
+  browseLocationSegment: (path: string) =>
+    path.replace(/^\//, "").split("/").map(encodeURIComponent).join("/"),
   useWorkspaceServeable: () => ({}),
 }));
 vi.mock("@/store/chatStore", () => ({ useChatStore: () => undefined }));
@@ -45,6 +46,8 @@ import {
   fetchFileContent,
   fetchFileContentViaRest,
   fileContentQuery,
+  usesDirectFileDownload,
+  workspaceFileDownloadUrl,
   workspaceFileMediaUrl,
 } from "./useFileContent";
 
@@ -207,5 +210,19 @@ describe("workspaceFileMediaUrl", () => {
     setSessionHost("sess_abc", "host_1");
     markHostKeyless("host_1");
     expect(workspaceFileMediaUrl("sess_abc", "demo.mp4")).toBe(`https://ws.example${MEDIA_URL}`);
+  });
+});
+
+describe("direct file download helpers", () => {
+  it("encodes the session and absolute path with base=host", () => {
+    expect(workspaceFileDownloadUrl("session space", "/tmp/my clip.mp4")).toBe(
+      "/v1/sessions/session%20space/resources/environments/default/filesystem/tmp/my%20clip.mp4?download=true&base=host",
+    );
+  });
+  it.each(["browser", "managed", "ios", "android"])("selects transport for %s", (surface) => {
+    isDatabricksWorkspace.mockReturnValue(surface === "managed");
+    isIOSShell.mockReturnValue(surface === "ios");
+    isAndroidShell.mockReturnValue(surface === "android");
+    expect(usesDirectFileDownload()).toBe(surface === "browser");
   });
 });
