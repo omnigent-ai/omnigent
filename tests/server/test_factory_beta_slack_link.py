@@ -1678,11 +1678,22 @@ async def test_manager_discovery_counts_only_eligible_hosts(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
-    ["not-started", "offline", "remote", "sandbox", "no-sandbox", "two-hosts", "foreign"],
+    [
+        "not-started",
+        "offline",
+        "remote",
+        "sandbox",
+        "sandbox-repair",
+        "sandbox-pinned-repair",
+        "sandbox-pinned-reset",
+        "two-hosts",
+        "foreign",
+    ],
 )
 async def test_manager_placement_follows_the_lead(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    """Record-only sandbox setup looked active; refusals must preserve every resource."""
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.server.routes import _host_launch
     from tests.server.integration.test_scheduled_tasks_routes import _sandbox_deployment
@@ -1692,6 +1703,24 @@ async def test_manager_placement_follows_the_lead(
     )
     source = app.state.factory.identities.get_identity(project, LEAD_IDENTITY_UUID)
     host_id = next(iter(app.state.host_registry.online))
+    conversations = app.state.factory.conversation_store
+    before_tasks = []
+    saved_binding = None
+    if outcome == "sandbox-repair":
+        conversations.update_conversation(source.active_session_id, archived=True)
+        deferred = await _link(client, project)
+        assert (
+            deferred.status_code == 200 and deferred.json()["manager_state"] == "lead_not_started"
+        )
+        saved_binding = deferred.json()
+        conversations.update_conversation(source.active_session_id, archived=False)
+    elif outcome in ("sandbox-pinned-repair", "sandbox-pinned-reset"):
+        linked = await _link(client, project)
+        assert linked.status_code == 200, linked.text
+        saved_binding = linked.json()
+        _mount_automations(app)
+        before_tasks = app.state.scheduled_task_store.list(owner_user_id=ALICE)
+
     if outcome == "two-hosts":
         other_host = uuid.uuid4().hex
         app.state.host_store.upsert_on_connect(other_host, "another-host", ALICE)
@@ -1715,8 +1744,7 @@ async def test_manager_placement_follows_the_lead(
             sandbox_id=uuid.uuid4().hex,
             token_expires_at=now_epoch() + 3600,
         )
-        # The Lead's live sandbox is attached to another replica. Preparation
-        # creates a fresh continuation, so its tunnel is never needed here.
+        # A real remote sandbox must not lead to an active record-only manager.
         monkeypatch.setattr(_host_launch, "_host_sharded", True)
         with get_or_create_engine(db_uri).begin() as conn:
             conn.execute(
@@ -1725,9 +1753,18 @@ async def test_manager_placement_follows_the_lead(
                 .values(status=encode_host_status("online"), updated_at=now_epoch())
             )
         app.state.factory.conversation_store.set_host_id(source.active_session_id, sandbox_host)
-        app.state.sandbox_config = _sandbox_deployment() if outcome == "sandbox" else None
+        app.state.sandbox_config = _sandbox_deployment()
+    before_links = (await client.get(_links(project))).json()["data"]
     with _statements([get_or_create_engine(db_uri)]) as statements:
-        response = await _link(client, project)
+        if outcome in ("sandbox-repair", "sandbox-pinned-repair"):
+            response = await client.post(f"{_links(project)}/{saved_binding['id']}/repair")
+        elif outcome == "sandbox-pinned-reset":
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{saved_binding['manager_task_id']}",
+                json={"session_id": None},
+            )
+        else:
+            response = await _link(client, project)
     if outcome == "not-started":
         assert response.status_code == 200, response.text
         assert response.json()["manager_state"] == "lead_not_started"
@@ -1752,24 +1789,25 @@ async def test_manager_placement_follows_the_lead(
         assert response.status_code == 200, response.text
         task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
         assert task.host_id == host_id
-    elif outcome == "sandbox":
-        assert response.status_code == 200, response.text
-        task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
-        assert task.execution_target == "managed_sandbox" and task.host_id is None
-        assert task.state == "active" and task.session_id is not None
-        from omnigent.server.auth import LEVEL_OWNER
+    elif outcome.startswith("sandbox"):
+        assert response.status_code == 409, response.text
+        assert (
+            response.json()["error"]["message"]
+            == "The Slack manager can't run yet when the Lead runs in a managed sandbox"
+        )
+        assert not [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == before_tasks
+        links = (await client.get(_links(project))).json()["data"]
+        if saved_binding is None:
+            assert links == []
+            assert (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"] == []
+        else:
+            assert len(links) == 1 and links == before_links
 
-        grants, cursor = app.state.permission_store.list_direct_for_session(task.session_id)
-        assert cursor is None
-        assert [(grant.user_id, grant.level) for grant in grants] == [(ALICE, LEVEL_OWNER)]
-        _mount_automations(app)
-        for method, path in (
-            ("GET", f"/v1/scheduled-tasks/{task.id}"),
-            ("POST", f"/v1/scheduled-tasks/{task.id}/run"),
-            ("GET", f"/v1/sessions/{task.session_id}"),
-        ):
-            denied = await client.request(method, path, headers=BOB_HEADERS)
-            assert denied.status_code in (403, 404), denied.text
     else:
         assert response.status_code == (400 if outcome == "remote" else 409), response.text
         if outcome == "remote":

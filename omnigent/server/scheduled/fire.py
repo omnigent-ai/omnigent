@@ -2277,34 +2277,41 @@ async def check_private_manager_host(
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.stores.host_store import host_is_live
 
-    def managed() -> ManagerPlacement:
-        if deps.sandbox_config is None or not deps.sandbox_config.managed_launch_supported:
-            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
-        return ManagerPlacement(execution_target="managed_sandbox")
-
+    factory = getattr(deps.app_state, "factory", None)
+    if factory is None or project_id is None:
+        raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+    project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
+    if project is None or project.user_id != owner:
+        raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
+    lead = await asyncio.to_thread(factory.live_router_session, project)
+    lead_host = (
+        await asyncio.to_thread(deps.host_store.get_host, lead.host_id)
+        if lead is not None and lead.host_id is not None and deps.host_store is not None
+        else None
+    )
+    # Check the Lead even when keeping a valid pin: preparation cannot safely
+    # attach a sandbox continuation, and must not disturb the working manager.
+    if lead_host is not None and lead_host.sandbox_provider is not None:
+        raise OmnigentError(
+            "The Slack manager can't run yet when the Lead runs in a managed sandbox",
+            code=ErrorCode.CONFLICT,
+        )
     if execution_target == "managed_sandbox":
-        return managed()
+        raise OmnigentError(
+            "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
+        )
     from_lead = host_id is None
     if from_lead:
-        factory = getattr(deps.app_state, "factory", None)
-        if factory is None or project_id is None:
-            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
-        project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
-        if project is None or project.user_id != owner:
-            raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
-        lead = await asyncio.to_thread(factory.live_router_session, project)
         if lead is None or lead.host_id is None:
             return None
         host_id = lead.host_id
     assert host_id is not None
     try:
-        host = await _authorize_pinned_host(
-            deps,
-            owner,
-            account_generation(owner) if owner is not None else None,
-            host_id,
-            allow_sandbox=from_lead,
-        )
+        generation = account_generation(owner) if owner is not None else None
+        if lead is not None and host_id == lead.host_id:
+            host = _require_pinned_host(lead_host, owner, generation, host_id)
+        else:
+            host = await _authorize_pinned_host(deps, owner, generation, host_id)
     except _CannotLaunchScheduledFire as error:
         if not from_lead and error.error_code in {
             "host_not_found",
@@ -2320,8 +2327,6 @@ async def check_private_manager_host(
                 "The Lead runs on a host you don't own", code=ErrorCode.CONFLICT
             ) from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
-    if host.sandbox_provider is not None:
-        return managed()
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
         return ManagerPlacement(host_id=host_id)
     if _deployment_is_sharded() and host_is_live(host):
@@ -2921,6 +2926,18 @@ async def _authorize_pinned_host(
             error_code="host_registry_unavailable",
         )
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    return _require_pinned_host(host, owner, generation, host_id, allow_sandbox=allow_sandbox)
+
+
+def _require_pinned_host(
+    host: Host | None,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
+    """Apply the same authorization to a host already read by its primary key."""
     if host is None:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} was not found",
