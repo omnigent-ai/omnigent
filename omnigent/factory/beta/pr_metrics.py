@@ -35,6 +35,7 @@ from omnigent.factory.beta.store import (
     Doc,
     WorkerLease,
 )
+from omnigent.factory.ticket_outputs import PULL_REQUEST_PATH_ALIASES
 from omnigent.git_providers import EnvInstances, provider, resolve_pr_url
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -62,7 +63,7 @@ TICKET_SAMPLE_MAX = 20
 #: Reserve room for envelope framing and cipher metadata.
 MERGED_PR_PAYLOAD_MAX_BYTES = 8_192
 _PR_PATH = re.compile(
-    r"^/[^/]+/[^/]+(?:/[^/]+)*/(?:pull|pulls|pullrequest|merge_requests|-/merge_requests)/"
+    rf"^/[^/]+/[^/]+(?:/[^/]+)*/(?:{'|'.join(PULL_REQUEST_PATH_ALIASES)}|pulls|pullrequest)/"
     r"([0-9][^/]*)(?=/|$)"
 )
 
@@ -389,8 +390,9 @@ def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
     kinds keep their own limits. There is no automatic retry loop.
 
     Tickets and events use the build's start time; session PR records reflect the
-    build's duration. A provider-config change can hide mixed-case cached rows
-    until an Editor refresh rebuilds their canonical identities.
+    build's duration. Changes to provider configuration or URL normalization rules
+    can hide cached rows whose canonical identities changed until an Editor refresh
+    finishes rebuilding them. The previous served head remains during that rebuild.
     """
     from omnigent.factory.beta.pr_metrics_build import step
 

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 BATCH = 16
 URL_MAX = 2_000
 # Bump when canonical URL normalization changes, even with identical provider settings.
-NORMALIZATION_VERSION = 1
+NORMALIZATION_VERSION = 2
 
 
 _Phase = Literal[
@@ -53,6 +53,25 @@ _Phase = Literal[
     "count",
     "switch",
 ]
+
+
+class TicketProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    created_at: int
+    stage: str | None
+    next: str | None = Field(pattern=r"^-?[0-9]{1,19}:[0-9a-f]{32}$")
+    moved_at: int | None
+    events: int = Field(ge=0)
+    skips: int = Field(ge=0)
+
+
+class CleanupGeneration(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    generation: str = Field(pattern=r"^[0-9a-f]{32}$")
+    rows: bool
 
 
 class BuildState(BaseModel):
@@ -98,35 +117,9 @@ class BuildState(BaseModel):
             if cursor is not None and re.fullmatch(r"(?:[0-9a-f]{2}){1,128}", cursor) is None:
                 raise ValueError("Invalid saved document position")
         for item in self.cleanup:
-            if (
-                set(item) != {"generation", "rows"}
-                or type(item["rows"]) is not bool
-                or not isinstance(item["generation"], str)
-                or re.fullmatch(r"[0-9a-f]{32}", item["generation"]) is None
-            ):
-                raise ValueError("Invalid saved cleanup generation")
+            CleanupGeneration.model_validate(item)
         if self.ticket is not None:
-            ticket = self.ticket
-            if (
-                set(ticket) != {"id", "created_at", "stage", "next", "moved_at", "events", "skips"}
-                or not isinstance(ticket["id"], str)
-                or re.fullmatch(r"[0-9a-f]{32}", ticket["id"]) is None
-                or type(ticket["created_at"]) is not int
-                or type(ticket["events"]) is not int
-                or ticket["events"] < 0
-                or type(ticket["skips"]) is not int
-                or ticket["skips"] < 0
-                or (ticket["stage"] is not None and not isinstance(ticket["stage"], str))
-                or (ticket["moved_at"] is not None and type(ticket["moved_at"]) is not int)
-                or (
-                    ticket["next"] is not None
-                    and (
-                        not isinstance(ticket["next"], str)
-                        or re.fullmatch(r"-?[0-9]{1,19}:[0-9a-f]{32}", ticket["next"]) is None
-                    )
-                )
-            ):
-                raise ValueError("Invalid saved ticket progress")
+            TicketProgress.model_validate(self.ticket)
         return self
 
 
@@ -178,6 +171,7 @@ class Builder:
         self.lease, self.state, self.head = lease, state, head
         self.deadline = time.monotonic() + 10
         self.row_cache: dict[str, dict[str, Any]] = {}
+        self.remaining = BATCH
 
     def check(self) -> None:
         if time.monotonic() >= self.deadline:
@@ -400,6 +394,7 @@ class Builder:
             page = self.runtime.tickets.list_tickets(
                 self.project.id, after=self.state.ticket_after, limit=1
             )
+            self.remaining -= 1
             if not page.items:
                 self.state.phase = "count"
                 return
@@ -419,14 +414,19 @@ class Builder:
             if ticket.created_at > self.state.started_at:
                 self.next_ticket()
                 return
+            if self.remaining == 0:
+                return
         ticket = self.state.ticket
         page = self.runtime.tickets.list_events(
-            self.project.id, ticket["id"], after=self.state.event_after, limit=BATCH
+            self.project.id, ticket["id"], after=self.state.event_after, limit=self.remaining
         )
+        if not page.items:
+            self.remaining -= 1
         for event in page.items:
             # Reserve time for the fenced checkpoint instead of replaying a slow page.
             if time.monotonic() >= self.deadline - 2:
                 return
+            self.remaining -= 1
             self.state.event_after = f"{event.position}:{event.id}"
             self.state.events_scanned += 1
             if event.created_at > self.state.started_at:
@@ -481,9 +481,10 @@ class Builder:
             "merged_prs_staging",
             prefix=prefix,
             after=self.state.apply_after,
-            limit=BATCH,
+            limit=self.remaining,
             require_enabled=True,
         )
+        self.remaining -= max(1, len(page.raw_keys))
         if page.unreadable:
             raise BetaStoreError("The staged PR sources cannot be read")
         position = [ticket["created_at"], ticket["id"]]
@@ -519,9 +520,10 @@ class Builder:
             self.project.id,
             "merged_prs_staging",
             prefix=f"{self.state.generation}:{ticket['id']}:",
-            limit=BATCH,
+            limit=self.remaining,
             require_enabled=True,
         )
+        self.remaining -= max(1, len(page.raw_keys))
         for key in page.raw_keys:
             self.check()
             self.store.delete_doc_by_raw_key(
@@ -605,7 +607,7 @@ class Builder:
 
 
 def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
-    """Advance one phase in a small batch; leave the served generation untouched until switch."""
+    """Advance bounded work; checkpoint between ticket phases before removing inputs."""
     if not runtime.beta_open(project.id):
         raise BetaStoreError("Factory is off for this project")
     store, name, holder = runtime.beta, metrics._writer_name(project.id), uuid.uuid4().hex
@@ -712,7 +714,21 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
             if state.phase == "switch":
                 result, completed = builder.switch(), True
                 return result
-            getattr(builder, state.phase)()
+            ticket_phases = {"tickets", "apply", "ticket_cleanup"}
+            phase = state.phase
+            getattr(builder, phase)()
+            while (
+                phase in ticket_phases
+                and state.phase in ticket_phases
+                and builder.remaining > 0
+                and time.monotonic() < builder.deadline - 2
+            ):
+                # Persist applied counts before cleanup removes their replay inputs.
+                builder.check()
+                with workspace_scope(DEFAULT_WORKSPACE_ID):
+                    store.checkpoint_lease(name, holder, 60, state=state.model_dump())
+                phase = state.phase
+                getattr(builder, phase)()
             result = builder.response()
         builder.check()
         with workspace_scope(DEFAULT_WORKSPACE_ID):
