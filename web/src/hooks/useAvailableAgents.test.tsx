@@ -144,8 +144,12 @@ describe("useAvailableAgents", () => {
     await waitFor(() => expect(result.current.landing.error).not.toBeNull());
 
     // An open session's composer reads the disabled list; Mine's outage must not lock it.
-    expect(result.current.session.error).toBeNull();
-    expect(result.current.session.isError).toBe(false);
+    expect(result.current.session).toEqual({
+      data: undefined,
+      error: null,
+      isError: false,
+      refetch: expect.any(Function),
+    });
   });
 
   it("limits discovery to 30 Mine sessions and updates when that cache refreshes", async () => {

@@ -296,10 +296,10 @@ export function useSessionAgents(enabled = true) {
   );
   // A disabled reader ignores the shared Mine list, including its failures.
   return {
-    ...mine,
     data,
     error: enabled ? mine.error : null,
     isError: enabled && mine.isError,
+    refetch: mine.refetch,
   };
 }
 
