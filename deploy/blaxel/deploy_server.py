@@ -65,6 +65,11 @@ def main() -> None:
             pypi_proxy=launcher.wheel_build_index_url,
         )
         ship_wheels(launcher, sandbox_id, wheels_tgz=wheels_tgz)
+        # The overlay skips dependencies; add any the checkout needs beyond the image's.
+        launcher.run(
+            sandbox_id,
+            "pip install --quiet --no-warn-script-location /tmp/oa-wheels/omnigent-*.whl",
+        )
         env = {}
         if os.environ.get("OMNIGENT_ADMIN_PASSWORD"):
             env["OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"] = os.environ["OMNIGENT_ADMIN_PASSWORD"]
