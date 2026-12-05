@@ -20,10 +20,11 @@ import shutil
 import threading
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -105,6 +106,35 @@ async def test_shutdown_closes_executor_built_after_shutdown_begins() -> None:
         await asyncio.gather(startup, return_exceptions=True)
         if shutdown is not None:
             await asyncio.gather(shutdown, return_exceptions=True)
+
+
+async def test_rejected_factory_submission_cannot_start_an_unowned_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(pool)
+    built: list[Executor] = []
+
+    def build_executor() -> Executor:
+        executor = AsyncMock(spec=Executor)
+        built.append(executor)
+        return executor
+
+    adapter = ExecutorAdapter(executor_factory=build_executor, executor_factory_on_thread=True)
+    failure = RuntimeError("can't start new thread")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_adjust_thread_count", Mock(side_effect=failure))
+            with pytest.raises(RuntimeError) as caught:
+                await adapter._ensure_executor_for_turn()
+            assert caught.value is failure
+        recovered = await adapter._ensure_executor_for_turn()
+        assert built == [recovered]
+    finally:
+        await adapter.on_shutdown()
+        pool.shutdown(wait=True)
 
 
 async def test_threaded_executor_factory_is_shared_by_overlapping_first_turns() -> None:

@@ -57,3 +57,23 @@ async def test_runs_while_the_default_executor_is_full() -> None:
         release.set()
         await default_job
         executor._get_executor().shutdown(wait=True)
+
+
+async def test_rejected_call_does_not_run_after_the_pool_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = DedicatedExecutor(max_workers=1, thread_name_prefix="rejected-call-test")
+    pool = executor._get_executor()
+    calls: list[str] = []
+    failure = RuntimeError("can't start new thread")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_adjust_thread_count", Mock(side_effect=failure))
+            with pytest.raises(RuntimeError) as caught:
+                await executor.run(calls.append, "rejected")
+            assert caught.value is failure
+        # Starting the first worker also drains the earlier queued work.
+        await executor.run(calls.append, "accepted")
+        assert calls == ["accepted"]
+    finally:
+        pool.shutdown(wait=True)
