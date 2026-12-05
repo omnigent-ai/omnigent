@@ -4349,8 +4349,14 @@ def _stop_failure_context(
         "native_hook_cursor": record.event_cursor,
         "native_hook_offset": record.byte_offset,
         "native_hook_recorded_at": record.recorded_at,
+        "native_provenance_schema": 1,
+        **({"native_hook_prompt_id": record.prompt_id} if record.prompt_id is not None else {}),
+        "native_hook_prompt_id_state": record.prompt_id_state,
+        "native_hook_response_ownership": "unattested",
         "runner_version": VERSION,
     }
+    if explicit_api_error is not None:
+        context["transcript_candidate_hook_ownership"] = "unattested"
     if reason and len(parent_claude_session_ids) == 1:
         context["native_parent_session_id"] = next(iter(parent_claude_session_ids))
     if diagnostic_health is not None:
@@ -5122,6 +5128,14 @@ async def _forward_available_status_events(
                         "native_hook_cursor": record.event_cursor,
                         "native_hook_offset": record.byte_offset,
                         "native_hook_recorded_at": record.recorded_at,
+                        "native_provenance_schema": 1,
+                        **(
+                            {"native_hook_prompt_id": record.prompt_id}
+                            if record.prompt_id is not None
+                            else {}
+                        ),
+                        "native_hook_prompt_id_state": record.prompt_id_state,
+                        "native_hook_response_ownership": "unattested",
                         "runner_version": VERSION,
                         "failure_context_error_type": type(exc).__name__,
                         "failure_context_error_phase": failure_context_phase,

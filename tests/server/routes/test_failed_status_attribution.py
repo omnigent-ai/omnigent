@@ -9,14 +9,17 @@ path produced the edge, and hold the publish sites to passing one.
 from __future__ import annotations
 
 import ast
+import json
 import logging
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 import omnigent.server.routes._sessions.helpers as helpers
-from omnigent.debug_logging import _attributes
+from omnigent.debug_logging import _attributes, record_to_row
+from omnigent.native._native_post_delivery import post_external_session_status
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.failed_status_diagnostics import (
@@ -211,6 +214,83 @@ def test_short_failure_detail_is_preserved_verbatim(
         origin="native_terminal_boot_failed",
     )
     assert record.getMessage().endswith(": Native Codex terminal failed to start")
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_provenance_survives_status_transport_and_server_log_projection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    legacy = {
+        "native_harness": "claude-native",
+        "native_error_category": "server_error",
+        "detail_source": "hook_error_category",
+    }
+    provenance = {
+        "native_provenance_schema": 1,
+        "native_hook_prompt_id": "11111111-1111-4111-8111-111111111111",
+        "native_hook_prompt_id_state": "supplied_valid",
+        "native_hook_response_ownership": "unattested",
+        "transcript_candidate_record_id": "native-error",
+        "transcript_candidate_framework_response_id": "resp_candidate",
+        "transcript_candidate_origin_at": 1767323045.678,
+        "transcript_candidate_origin_source": "native_record_timestamp",
+        "transcript_candidate_hook_ownership": "unattested",
+    }
+    rows = []
+    wires = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        data = json.loads(request.content)["data"]
+        wires.append(data)
+        helpers._publish_status(
+            "conv_provenance",
+            "failed",
+            ErrorDetail(code="native_turn_error", message=data["failure_detail"]),
+            response_id=data["response_id"],
+            failure_origin="external_session_status",
+            failure_context=data["failure_context"],
+        )
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        for context in (legacy, {**legacy, **provenance}):
+            caplog.clear()
+            helpers._session_status_cache["conv_provenance"] = "running"
+            helpers._session_active_response_cache["conv_provenance"] = "resp_status"
+            with caplog.at_level(logging.ERROR, logger="omnigent.server.routes.sessions"):
+                await post_external_session_status(
+                    client,
+                    session_id="conv_provenance",
+                    status="failed",
+                    response_id="resp_status",
+                    failure_detail="Synthetic service error",
+                    failure_context=context,
+                )
+            (record,) = [
+                record
+                for record in caplog.records
+                if getattr(record, "event_name", None) == "session_turn_failed"
+            ]
+            rows.append(record_to_row(record, "server"))
+            assert helpers._session_status_cache["conv_provenance"] == "failed"
+            assert "conv_provenance" not in helpers._session_active_response_cache
+    attributes = rows[1]["attributes"]
+    assert attributes["native_hook_prompt_id"] == provenance["native_hook_prompt_id"]
+    assert (
+        float(attributes["transcript_candidate_origin_at"])
+        == provenance["transcript_candidate_origin_at"]
+    )
+    assert attributes["transcript_candidate_framework_response_id"] == "resp_candidate"
+    assert attributes["response_id"] == "resp_status"
+    assert {key: value for key, value in attributes.items() if key not in provenance} == rows[0][
+        "attributes"
+    ]
+    assert {key: value for key, value in wires[1].items() if key != "failure_context"} == {
+        key: value for key, value in wires[0].items() if key != "failure_context"
+    }
+    assert rows[0]["message"] == rows[1]["message"]
 
 
 def test_every_failure_publish_site_names_itself() -> None:
