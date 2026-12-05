@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode, Ref } from "react";
 
+import { withActivityAge } from "./activity.ts";
 import { getBasePath, withBasePath } from "./basePath.ts";
 import { updatesRoutingKey } from "./sessionHost.ts";
 import { clientRoutingKey, SLICE_KEY_HEADER, SLICE_KEY_PARAM } from "./routingKey.ts";
@@ -445,10 +446,13 @@ export function hostFetch(
     // An embedding's fetcher reports no upload progress, so callers show it as indeterminate.
     return hostConfig.fetcher(path, routedInit);
   }
+  // Standalone requests ride the session cookie, which renews only up to the
+  // last user interaction; the embed host owns its own auth.
+  const activeInit = withActivityAge(routedInit);
   if (options?.onUploadProgress) {
-    return fetchReportingUpload(withBasePath(path), routedInit, options.onUploadProgress);
+    return fetchReportingUpload(withBasePath(path), activeInit, options.onUploadProgress);
   }
-  return fetch(withBasePath(path), routedInit);
+  return fetch(withBasePath(path), activeInit);
 }
 
 /**
