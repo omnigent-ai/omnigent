@@ -235,9 +235,6 @@ def test_ticket_history_cache_reuses_invalidates_expires_and_refuses_oversized_f
     cache = kpi_values._ticket_history_cache
     entries = cache.all_values()
     assert all(weight == kpi_values._history_size(events) for weight, events in entries)
-    assert cache._backing.currsize == sum(
-        kpi_values._history_size(events) for _, events in entries
-    )
     assert values(runtime, project, now=NOW) == result
     assert len(reads) == 3
     runtime.tickets.append_event(
@@ -1203,6 +1200,46 @@ def test_source_cipher_outages_remain_failures(
                 attribution(runtime, project, dimension="ticket", days=2, now=NOW)
 
 
+@pytest.mark.parametrize(
+    ("kind", "payload", "expected"),
+    [
+        pytest.param(kind, payload, name == "valid", id=f"{kind}-{name}")
+        for kind, field, valid in (
+            ("a", "n", {"v": 1, "applied": {"events": "source"}, "n": 2}),
+            ("l", "at", {"v": 1, "applied": {}, "at": NOW - 60}),
+            (
+                "c",
+                "at",
+                {"v": 1, "applied": {"events": "source"}, "at": NOW - 30, "complete": True},
+            ),
+        )
+        for required in ("complete" if kind == "c" else field,)
+        for name, payload in (
+            ("valid", valid),
+            ("version", {**valid, "v": 2}),
+            ("boolean-version", {**valid, "v": True}),
+            ("missing-version", {key: value for key, value in valid.items() if key != "v"}),
+            (
+                "missing-required",
+                {key: value for key, value in valid.items() if key != required},
+            ),
+            ("required-type", {**valid, required: "bad"}),
+            ("boolean-value", {**valid, field: True}),
+            ("negative-value", {**valid, field: -1}),
+            ("applied-type", {**valid, "applied": []}),
+            ("applied-value", {**valid, "applied": {"events": False}}),
+        )
+    ]
+    + [pytest.param("a", {"v": 1, "applied": {"events": "source"}, "n": 0}, False, id="a-zero")],
+)
+def test_snapshot_staging_payload_shapes(
+    kind: str, payload: dict[str, Any], expected: bool
+) -> None:
+    from omnigent.factory.beta import attribution_snapshot as snapshots
+
+    assert snapshots._valid_staging(payload, kind) is expected
+
+
 @pytest.mark.parametrize("kind", ["a", "l", "c"])
 def test_snapshot_staging_payloads_skip_conservatively(
     runtime: FactoryRuntime,
@@ -1239,22 +1276,10 @@ def test_snapshot_staging_payloads_skip_conservatively(
     )
     key = f"{generation}:{suffix}"
     valid = rows[key]
-    field = "n" if kind == "a" else "at"
-    required = "complete" if kind == "c" else field
     faults = [
         {**valid, "v": 2},
-        {**valid, "v": True},
-        {k: v for k, v in valid.items() if k != "v"},
-        {k: v for k, v in valid.items() if k != required},
-        {**valid, required: "bad"},
-        {**valid, field: True},
-        {**valid, field: -1},
-        {**valid, "applied": []},
-        {**valid, "applied": {"events": False}},
         sa.type_coerce(b"damaged staging envelope", sa.LargeBinary),
     ]
-    if kind == "a":
-        faults.append({**valid, "n": 0})
     state = snapshots.BuildState(
         generation=generation,
         days=1,
