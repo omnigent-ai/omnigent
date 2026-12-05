@@ -1030,7 +1030,7 @@ async def test_a_viewer_copies_a_shared_space_with_its_data(client: httpx.AsyncC
 
 
 async def test_a_template_grantee_creates_their_own_space_without_opening_it(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, events: list[object]
 ) -> None:
     space = await _published(client)
     base = f"/v1/spaces/{space['id']}"
@@ -1066,6 +1066,9 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     made = await client.post(use, json={}, headers=_as(BOB))
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
+    # The owner's blank space from the setup, then the template use.
+    created_events = [event for event in events if type(event).__name__ == "SpaceCreatedEvent"]
+    assert [event.source for event in created_events] == ["blank", "template"]
     assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
 
 
@@ -1660,6 +1663,35 @@ async def test_space_events_are_anonymous_and_use_enum_values(
     assert first_publish.anon_user_id == expected_user
     assert republish.kind == "republish"
     assert copied.source == "copy"
+
+
+async def test_a_blank_space_is_told_apart_from_a_drafted_one(
+    client: httpx.AsyncClient, events: list[object]
+) -> None:
+    for body in (
+        {"name": "Blank"},
+        {"name": "Empty", "description": ""},
+        {
+            "name": "Drafted",
+            "description": "A board",
+        },
+    ):
+        created = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
+        assert created.status_code == 201, created.text
+
+    assert [event.source for event in events] == ["blank", "blank", "draft"]
+
+
+async def test_a_telemetry_failure_never_fails_the_request(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_emitter(event: object) -> None:
+        raise RuntimeError("telemetry is down")
+
+    monkeypatch.setattr(spaces_routes, "_tel_emit", broken_emitter)
+    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+
+    assert created.status_code == 201, created.text
 
 
 async def test_sharing_and_comment_routes_record_their_space(

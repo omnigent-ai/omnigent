@@ -452,8 +452,10 @@ def create_spaces_router(
             request,
             lambda service: service.create(body.get("name"), body.get("description")),
         )
-        note(space_id=result.get("id"), space_draft=result.get("draft") is not None)
-        source = "draft" if result.get("draft") is not None else "blank"
+        draft = result.get("draft")
+        note(space_id=result.get("id"), space_draft=draft is not None)
+        # Every unbuilt space is a draft; only one given a build description counts as drafted.
+        source = "draft" if draft and draft.get("description") else "blank"
         _emit_space_event(
             lambda installation_id, anon: _TelSpaceCreatedEvent(
                 installation_id=installation_id, anon_user_id=anon, source=source
