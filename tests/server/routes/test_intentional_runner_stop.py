@@ -12,14 +12,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.host.frames import HostHelloFrame, HostStopRunnerFrame, decode_host_frame
-from omnigent.runtime import session_stream
+from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server import session_live_state
 from omnigent.server.host_registry import HostRegistry, WebSocketLike
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, helpers, orchestration
-from omnigent.server.schemas import ErrorDetail
+from omnigent.server.schemas import ElicitationRequestParams, ErrorDetail
 from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 _RUNNER = "runner-stopped"
 
@@ -105,6 +106,119 @@ async def test_host_stop_ack_settles_late_native_activity(
     finally:
         await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
         session_live_state.configure(None)
+
+
+class _HookRequest:
+    """A hook long-poll whose client disconnect the test controls."""
+
+    def __init__(self) -> None:
+        self.disconnected = asyncio.Event()
+
+    async def receive(self) -> dict[str, str]:
+        await self.disconnected.wait()
+        return {"type": "http.disconnect"}
+
+
+async def _collect_resolved(session_id: str, resolved: list[dict]) -> None:
+    async for event in session_stream.subscribe(session_id):
+        if event["type"] == "response.elicitation_resolved":
+            resolved.append(event)
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+@pytest.mark.parametrize("hook", ["parked", "severed"])
+async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
+    family: tuple[SqlAlchemyConversationStore, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+    acknowledged: bool,
+) -> None:
+    store, ids = family
+    child_id, other_id = ids["active"], ids["elsewhere"]
+    prompt_ids = {child_id: "elicit_agy_stopped", other_id: "elicit_agy_other_runner"}
+    requests = {session_id: _HookRequest() for session_id in prompt_ids}
+    params = ElicitationRequestParams(
+        mode="form", message="Run command?", requestedSchema={"type": "object"}
+    )
+    existing_clears = set(sessions._deferred_elicitation_clear_tasks)
+    resolved: dict[str, list[dict]] = {child_id: [], ids["parent"]: []}
+    collectors = [
+        asyncio.create_task(_collect_resolved(session_id, events))
+        for session_id, events in resolved.items()
+    ]
+    waits = {
+        session_id: asyncio.create_task(
+            orchestration._publish_and_wait_for_harness_elicitation(
+                requests[session_id],
+                session_id=session_id,
+                params=params,
+                timeout_s=300,
+                conversation_store=store,
+                elicitation_id=elicitation_id,
+            )
+        )
+        for session_id, elicitation_id in prompt_ids.items()
+    }
+
+    def pending(session_id: str) -> set[str]:
+        return {event["elicitation_id"] for event in pending_elicitations.snapshot_for(session_id)}
+
+    async def teardown(*_args, **_kwargs):
+        return acknowledged
+
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+    try:
+        async with asyncio.timeout(budget(5.0)):
+            while pending(ids["parent"]) != set(prompt_ids.values()):
+                await asyncio.sleep(0.01)
+        if hook == "severed":
+            for request in requests.values():
+                request.disconnected.set()
+            assert await asyncio.wait_for(asyncio.gather(*waits.values()), budget(5.0)) == [
+                None,
+                None,
+            ]
+            # The card outlives a severed hook so its retry can re-park it.
+            assert pending(child_id) == {prompt_ids[child_id]}
+
+        assert (
+            await orchestration._stop_host_runner_intentionally(
+                ids["parent"], "host", _RUNNER, None, store
+            )
+            is acknowledged
+        )
+        if not acknowledged:
+            # Without the host ack the runner may still answer its prompts.
+            assert pending(child_id) == {prompt_ids[child_id]}
+            assert pending(ids["parent"]) == set(prompt_ids.values())
+            if hook == "parked":
+                parked = sessions._harness_parked_elicitations[prompt_ids[child_id]]
+                assert not parked.resolved_elsewhere.is_set()
+            return
+        if hook == "parked":
+            assert await asyncio.wait_for(waits[child_id], budget(5.0)) is None
+        assert pending(child_id) == set()
+        assert pending(ids["parent"]) == {prompt_ids[other_id]}
+        assert pending(other_id) == {prompt_ids[other_id]}
+        async with asyncio.timeout(budget(5.0)):
+            while not all(resolved.values()):
+                await asyncio.sleep(0.01)
+        for events in resolved.values():
+            assert events == [
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": prompt_ids[child_id],
+                    "reason": "unanswered",
+                }
+            ]
+    finally:
+        for task in (*waits.values(), *collectors):
+            task.cancel()
+        await asyncio.gather(*waits.values(), *collectors, return_exceptions=True)
+        clears = set(sessions._deferred_elicitation_clear_tasks) - existing_clears
+        for task in clears:
+            task.cancel()
+        await asyncio.gather(*clears, return_exceptions=True)
 
 
 @pytest.mark.parametrize("outcome", ["delivered", "offline", "error", "cancelled"])
