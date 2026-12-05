@@ -67,10 +67,13 @@ with their own terminal retain the switcher.
 - On desktop with `grid_sessions_display_ui` on (the default), use each grid cell's header switch.
   The shortcut targets the active cell; shells remain in the shared Workspace.
 - On desktop with `splittable_terminal_view_ui` enabled, use the header's "Split
-  right" / "Split down" buttons in Terminal view and pick a shell type. Drag a
-  divider (or focus it and use the arrow keys along its axis) to resize. "Close
-  pane" kills the focused shell at once when it's idle, and asks first otherwise; the agent pane
-  cannot be closed. Panes are saved per session in this browser and show only
+  right" / "Split down" buttons in the classic Terminal view and pick a shell type.
+  They and their chords don't show in the panes view below, which splits from its
+  panes; they do while the classic view stands in for a panes view that failed to
+  render. Drag a divider (or focus it and use the arrow keys along its axis) to
+  resize. "Close pane" kills the focused shell at once when it's idle, and asks
+  first otherwise; the agent pane cannot be closed. Panes are saved per session in
+  this browser and show only
   for desktop owners outside grid cells. ⌘/Ctrl+Alt+Shift+\ splits right and
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
