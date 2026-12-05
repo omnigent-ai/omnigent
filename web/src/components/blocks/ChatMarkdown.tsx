@@ -26,6 +26,9 @@ import {
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { MessageResponse } from "@/components/ai-elements/message";
 import {
@@ -954,6 +957,8 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
 //   layout becomes pathological regardless of total size (base64, long URLs).
+//   The `](url)` tail of an http(s) link is not counted: it only fills an
+//   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
 //   so a multi-MB payload can't blow up the DOM; the rest is elided.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
@@ -986,9 +991,54 @@ function longestUnbrokenRun(text: string): number {
  * there would risk locking the tab. See the constants above for the why.
  */
 function isPathologicalText(text: string): boolean {
-  return (
-    text.length > MAX_MARKDOWN_TEXT_LENGTH || longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH
-  );
+  if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
+  if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
+  // Parsing crafted markdown of this size can take seconds, so only parse when
+  // cutting every `](http…` tail, link or not, could bring the runs under the limit.
+  const linkTailsCut = text.replace(/\]\(https?:\/\/[^\s)]*\)?/gi, "");
+  if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
+  try {
+    return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
+  } catch {
+    return true;
+  }
+}
+
+const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
+
+interface PositionedNode {
+  type: string;
+  url?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: PositionedNode[];
+}
+
+/**
+ * `text` with each inline http(s) link's `](url "title")` tail cut out. Throws
+ * when a link lacks source offsets, so the caller fails closed.
+ */
+function withoutLinkDestinations(text: string): string {
+  const cuts: [number, number][] = [];
+  const visit = (node: PositionedNode) => {
+    const lastChild = node.children?.at(-1);
+    if (node.type === "link" && lastChild && /^https?:\/\//i.test(node.url ?? "")) {
+      const from = lastChild.position?.end.offset;
+      const to = node.position?.end.offset;
+      if (from === undefined || to === undefined) throw new Error("link without offsets");
+      // Autolinks end in their own URL text (or `>`), so nothing laid out is cut.
+      if (text.startsWith("](", from)) cuts.push([from, to]);
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(linkDestinationParser.parse(text) as PositionedNode);
+  let kept = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    kept += text.slice(at, from);
+    at = to;
+  }
+  return kept + text.slice(at);
 }
 
 /**

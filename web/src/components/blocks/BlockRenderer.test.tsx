@@ -2952,6 +2952,43 @@ describe("BlockRenderer dispatch", () => {
       expect(el!.textContent!.length).toBeLessThan(250_000);
     });
 
+    // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
+    const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
+
+    it("renders a link whose long URL only fills the href", async () => {
+      const { container } = render(
+        <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[
+              {
+                kind: "text",
+                itemId: "t1",
+                text: `Alerts:\n\n1. [SomeAlert (for 2m)](${longAlertUrl})\n`,
+                final: true,
+              },
+            ]}
+            sessionStatus="idle"
+          />
+        </TestProviders>,
+      );
+
+      expect(container.querySelector(".break-all")).toBeNull();
+      const link = await screen.findByRole("link", { name: "SomeAlert (for 2m)" });
+      expect(link).toHaveAttribute("href", longAlertUrl);
+    });
+
+    it.each([
+      ["a bare long URL, which lays out as its own text", longAlertUrl],
+      ["an angle-bracket autolink of a long URL", `<${longAlertUrl}>`],
+      ["a link to a long non-http(s) URL", `[x](file:///${"a".repeat(10_000)})`],
+      ["an image with a long data URL", `![x](data:image/png;base64,${"A".repeat(10_000)})`],
+      ["a link whose text is a long unbroken run", `[${"B".repeat(10_000)}](https://example.com)`],
+    ])("still falls back for %s", (_label, text) => {
+      const { container } = renderText(text);
+
+      expect(container.querySelector(".break-all")).not.toBeNull();
+    });
+
     it("leaves normal prose on the markdown path (no fallback)", async () => {
       // A short, whitespace-broken string is NOT pathological — it must still
       // flow through markdown. The `**bold**` proves it: Streamdown renders the
