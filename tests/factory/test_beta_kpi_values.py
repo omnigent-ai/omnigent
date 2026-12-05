@@ -85,11 +85,7 @@ def build_attribution(
 
 
 def attribution(runtime: FactoryRuntime, project: str, **options: Any) -> dict[str, Any]:
-    """Build a missing snapshot; continuations always read the served generation."""
-    days = options.get("days", 30)
-    head = runtime.beta.get_doc(project, "spend_attribution_head", str(days))
-    if options.get("after") is None and (head is None or "generation" not in head.payload):
-        build_attribution(runtime, project, days=days, now=options.get("now"))
+    """Read only; the explicit refresh fixes the generation's time window."""
     return kpi_values.attribution(
         runtime, project, **{key: value for key, value in options.items() if key != "now"}
     )
@@ -157,10 +153,11 @@ def ticket(
 
 
 def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
+    monkeypatch.setattr(kpi_values, "time", SimpleNamespace(time=time.time, monotonic=clock))
     start = (TODAY - 3) * DAY
-    ticket(
+    identifier = ticket(
         runtime,
         project,
         monkeypatch,
@@ -188,7 +185,16 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
         "time_to_merged_median_hours",
         "time_to_merged_p90_hours",
     )
-    rows = {row["metric"]: row for row in values(runtime, project, now=NOW)["kpis"]}
+    read = runtime.tickets.list_events
+    reads: list[str] = []
+
+    def read_history(project_id: str, ticket_id: str, **options: Any) -> Any:
+        reads.append(ticket_id)
+        return read(project_id, ticket_id, **options)
+
+    monkeypatch.setattr(runtime.tickets, "list_events", read_history)
+    result = values(runtime, project, now=NOW)
+    rows = {row["metric"]: row for row in result["kpis"]}
     assert rows["tickets_shipped"]["value"] == 1
     assert rows["rework_tickets"]["value"] == 1
     assert rows["time_to_merged_median_hours"]["value"] == 48
@@ -196,6 +202,27 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
     assert rows["time_to_merged_p90_hours"]["sample_size"] == 1
     # One ticket shipped on two days still counts once over the whole window.
     assert sum(row["value"] for row in rows["tickets_shipped"]["by_day"]) == 2
+    assert len(reads) == 3
+    assert values(runtime, project, now=NOW) == result
+    assert len(reads) == 3
+    runtime.tickets.append_event(
+        project, identifier, kind="comment", actor=EventActor(), payload={"text": "Activity"}
+    )
+    assert values(runtime, project, now=NOW) == result
+    assert reads[3:] == [identifier]
+    clock.now += kpi_values.HISTORY_CACHE_SECONDS + 1
+    assert values(runtime, project, now=NOW) == result
+    assert len(reads) == 7
+    with monkeypatch.context() as patch:
+        patch.setattr(kpi_values, "EVENT_MAX", 1)
+        with pytest.raises(kpi_values.KpiHistoryLimitError):
+            values(runtime, project, now=NOW)
+    clock.now += kpi_values.HISTORY_CACHE_SECONDS + 1
+    with monkeypatch.context() as patch:
+        patch.setattr(kpi_values, "HISTORY_CACHE_BYTES", 1)
+        assert values(runtime, project, now=NOW) == result
+        assert values(runtime, project, now=NOW) == result
+    assert len(reads) == 13
 
 
 def test_spend_ratio_windows_and_target_trends(
@@ -254,7 +281,7 @@ def test_spend_ratio_windows_and_target_trends(
                 values(runtime, project, days=1, now=NOW)
             if closed_source == "cost_day":
                 with pytest.raises(BetaStoreError, match="Factory is off"):
-                    attribution(runtime, project, dimension="ticket", days=2, now=NOW)
+                    build_attribution(runtime, project, days=2, now=NOW)
         assert closed_reads
         assert values(runtime, project, days=1, now=NOW) == result
     define(runtime, project, "spend_usd", target=8, direction="at_most")
@@ -630,6 +657,7 @@ def test_attribution_weights_activity_links_and_unknowns_exactly(
         },
         field="micros",
     )
+    build_attribution(runtime, project, days=1, now=NOW)
     result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
     assert result["total_micros"] == 26
     role_result = attribution(runtime, project, dimension="role", days=1, now=NOW)
@@ -726,7 +754,7 @@ def test_source_paging_caps_and_corrupt_rows(
     define(runtime, project, "tickets_shipped")
     assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 0
     with pytest.raises(BetaCapError, match="ticket links"):
-        attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
+        build_attribution(runtime, project, days=2, now=NOW)
     monkeypatch.setattr(runtime.tickets, "ticket_sessions", read_links)
 
     # The budget covers lifetime history, even when none falls in this window.
@@ -739,15 +767,17 @@ def test_source_paging_caps_and_corrupt_rows(
         project, "cost_day", {total_key(TODAY, "a" * 32): 1}, field="micros"
     )
     # Attribution traverses history in steps instead of using the values cap.
+    build_attribution(runtime, project, days=1, now=NOW)
     assert (
         attribution(runtime, project, dimension="ticket", limit=1, days=1, now=NOW)["total_micros"]
         >= 1
     )
 
 
-def test_cache_fallback_and_project_cleanup(
+def test_stage_move_cache_fallback(
     runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
+    monkeypatch.setattr(kpi_values, "time", SimpleNamespace(time=time.time, monotonic=clock))
     identifier = ticket(
         runtime, project, monkeypatch, [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
     )
@@ -763,16 +793,9 @@ def test_cache_fallback_and_project_cleanup(
         page = read(*args, **kwargs)
         return replace(page, items=[replace(event, payload={}) for event in page.items])
 
+    clock.now += kpi_values.HISTORY_CACHE_SECONDS + 1
     monkeypatch.setattr(runtime.tickets, "list_events", missing_snapshot)
     assert values(runtime, project, now=NOW)["kpis"][0]["value"] == 1
-    assert cleanup.delete_project(runtime.beta, project, max_batches=20)
-    assert values(runtime, project, now=clock.now)["kpis"] == []
-    from omnigent.factory.beta.attribution_snapshot import SnapshotUnavailable
-
-    with pytest.raises(SnapshotUnavailable, match="hasn't been calculated"):
-        kpi_values.attribution(runtime, project, dimension="ticket")
-    for kind in ("kpi_rev", "kpi_head", "stage_moves", "cost_day"):
-        assert runtime.beta.list_docs(project, kind).items == []
 
 
 def test_completed_links_and_future_links_do_not_take_daily_spend(
@@ -789,6 +812,7 @@ def test_completed_links_and_future_links_do_not_take_daily_spend(
     runtime.beta.add_to_totals(
         project, "cost_day", {total_key(TODAY, root.id): 11}, field="micros"
     )
+    build_attribution(runtime, project, days=1, now=NOW)
     result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
     assert result["items"] == []
     assert result["unattributed_ticket_micros"] == 11
@@ -818,6 +842,7 @@ def test_missing_or_foreign_sessions_stay_unattributed(
         return hydrate(ids, **kwargs)
 
     monkeypatch.setattr(runtime.conversation_store, "get_conversations", track_hydration)
+    build_attribution(runtime, project, days=1, now=NOW)
     result = attribution(runtime, project, dimension="ticket", days=1, now=NOW)
     assert result["items"] == []
     assert attribution(runtime, project, dimension="role", days=1, now=NOW)["items"] == []
@@ -955,6 +980,7 @@ def test_document_sources_skip_damage_and_new_versions(
     assert result["partial"] is True and result["skipped"] == expected_skips
     assert result["skipped_by_source"] == {kind: expected_skips}
     if kind == "cost_day":
+        build_attribution(runtime, project, days=2, now=NOW)
         spend = attribution(runtime, project, dimension="ticket", limit=1, days=2, now=NOW)
         assert spend["total_micros"] == spend["unattributed_ticket_micros"] == 2_000_000
         assert spend["partial"] is True and spend["skipped"] == 2
@@ -1539,6 +1565,11 @@ def test_snapshot_refresh_pages_and_cleanup(
             assert runtime.beta.acquire_lease(name, "after-delete", 60) == {}
             runtime.beta.release_lease(name, "after-delete", completed=True)
     assert snapshots.read_snapshot(runtime, project, dimension="role", days=4) == preserved
+    assert cleanup.delete_project(runtime.beta, project, max_batches=20)
+    assert runtime.beta.list_docs(project, snapshots.HEAD_KIND).raw_keys == ()
+    assert runtime.beta.list_docs(project, snapshots.ROWS_KIND).raw_keys == ()
+    with pytest.raises(snapshots.SnapshotUnavailable, match="hasn't been calculated"):
+        snapshots.read_snapshot(runtime, project, dimension="role", days=4)
 
 
 def test_snapshot_steps_bound_auxiliary_reads_and_writes(

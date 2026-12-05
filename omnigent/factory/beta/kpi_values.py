@@ -23,10 +23,12 @@ from collections.abc import Callable
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from cachetools import TTLCache
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.factory.assignees import assigned_identity
 from omnigent.factory.beta import attribution_snapshot, kpis, pr_metrics
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
@@ -60,6 +62,27 @@ TICKET_METRICS = {
     "time_to_merged_p90_hours",
     "spend_per_finished_ticket_usd",
 }
+HISTORY_CACHE_BYTES = 4 * 1024 * 1024
+HISTORY_CACHE_SECONDS = 5
+
+
+def _history_size(events: list[Any]) -> int:
+    return 256 + sum(
+        512 + 2 * len(json.dumps(event.payload, ensure_ascii=False).encode()) for event in events
+    )
+
+
+_ticket_history_cache: WorkspaceScopedCache[tuple[object, str, str, int], list[Any]] = (
+    WorkspaceScopedCache(
+        lambda: TTLCache(
+            maxsize=HISTORY_CACHE_BYTES,
+            ttl=HISTORY_CACHE_SECONDS,
+            timer=lambda: time.monotonic(),
+            getsizeof=_history_size,
+        ),
+        reset_on_error=True,
+    )
+)
 
 
 class KpiHistoryLimitError(BetaCapError):
@@ -164,17 +187,31 @@ def _tickets(
     remaining, remaining_links = EVENT_MAX, SOURCE_MAX
     for ticket in tickets:
         before = skipped["ticket_events"]
-        try:
-            events = _pages(
-                runtime.tickets.list_events,
-                remaining,
-                skipped=skipped,
-                source="ticket_events",
-                project_id=project,
-                ticket_id=ticket.id,
-            )
-        except BetaCapError as exc:
-            raise KpiHistoryLimitError() from exc
+        key = (runtime.tickets, project, ticket.id, ticket.next_event_position)
+        events = _ticket_history_cache.get(key) if not load_links else None
+        if events is None:
+            try:
+                events = _pages(
+                    runtime.tickets.list_events,
+                    remaining,
+                    skipped=skipped,
+                    source="ticket_events",
+                    project_id=project,
+                    ticket_id=ticket.id,
+                )
+            except BetaCapError as exc:
+                raise KpiHistoryLimitError() from exc
+            # Only complete histories are reusable. The current ticket inventory
+            # invalidates them as soon as another committed event is appended.
+            if (
+                not load_links
+                and len(events) == ticket.next_event_position
+                and skipped["ticket_events"] == before
+                and _history_size(events) <= HISTORY_CACHE_BYTES
+            ):
+                _ticket_history_cache[key] = events
+        elif len(events) > remaining:
+            raise KpiHistoryLimitError()
         remaining -= len(events) + skipped["ticket_events"] - before
         histories[ticket.id] = events
         if not load_links:
