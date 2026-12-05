@@ -2674,6 +2674,7 @@ def _discover_skills(
     skills_dir: Path,
     *,
     skipped: list[str] | None = None,
+    namespaces: bool = True,
     _depth: int = 0,
 ) -> list[SkillSpec]:
     """
@@ -2693,6 +2694,8 @@ def _discover_skills(
         Pass ``None`` (the default) to fail loud on the first
         error — used for bundled skills that the agent author
         controls.
+    :param namespaces: Whether to scan namespace folders. Pass ``False`` for
+        a tier whose loader reads only ``skills/<skill>/SKILL.md``.
     Namespace folders only group skills; they do not alter the skill name
     declared in ``SKILL.md``.
 
@@ -2719,7 +2722,7 @@ def _discover_skills(
         skill_md = skill_dir / "SKILL.md"
         if not skill_md.exists():
             # Namespace folder: group skills one level deeper.
-            if _depth < _SKILL_NAMESPACE_MAX_DEPTH:
+            if namespaces and _depth < _SKILL_NAMESPACE_MAX_DEPTH:
                 skills.extend(_discover_skills(skill_dir, skipped=skipped, _depth=_depth + 1))
             continue
         try:
