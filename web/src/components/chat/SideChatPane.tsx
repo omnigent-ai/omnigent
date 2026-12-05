@@ -294,6 +294,17 @@ const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
 // fork (hidden from the sidebar), so the copy doesn't promise it disappears.
 const EMPTY_STATE_BODY = "Ask a question here without affecting the main conversation.";
 
+/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
+function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
+  return (
+    <ConversationScopeContext.Provider value={childId}>
+      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
+        {children}
+      </ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  );
+}
+
 /**
  * A scoped chat surface for a side-chat, rendered as a Workspace-rail tab beside
  * the still-active main chat.
@@ -311,17 +322,6 @@ const EMPTY_STATE_BODY = "Ask a question here without affecting the main convers
  * @param childId The child conversation id, or a `pending:` placeholder.
  * @param onStart Create the fork from a pending tab's first message.
  */
-/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
-function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
-  return (
-    <ConversationScopeContext.Provider value={childId}>
-      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
-        {children}
-      </ChatPullRequestReferenceScope>
-    </ConversationScopeContext.Provider>
-  );
-}
-
 export function SideChatPane({
   childId,
   selectionParentId,

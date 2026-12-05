@@ -3,6 +3,7 @@
 // markdown and reference scope; the host's lookup and method check are stubbed.
 
 import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
+import type * as LinkBehaviorModule from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -12,6 +13,7 @@ import { useEffect } from "react";
 const host = vi.hoisted(() => ({
   pullRequestsV2: true,
   serves: true,
+  behaviorReads: 0,
   lookups: [] as { session: string; url: string; answer: (data: unknown) => void }[],
 }));
 
@@ -34,6 +36,16 @@ vi.mock("@/lib/hostPullRequestReads", () => ({
       host.lookups.push({ session, url, answer: resolve });
     }),
 }));
+vi.mock("@/shell/pullRequestLinks/chatPullRequestLinkBehavior", async (importOriginal) => {
+  const actual = await importOriginal<typeof LinkBehaviorModule>();
+  return {
+    ...actual,
+    useChatPullRequestLinkBehavior: (sessionId: string) => {
+      host.behaviorReads += 1;
+      return actual.useChatPullRequestLinkBehavior(sessionId);
+    },
+  };
+});
 vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionPullRequestsModule>()),
   useSessionPullRequests: () => ({ data: { prs: [], synced: true } }),
@@ -95,7 +107,7 @@ async function answer(data: unknown) {
 
 beforeEach(() => {
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  Object.assign(host, { pullRequestsV2: true, serves: true, lookups: [] });
+  Object.assign(host, { pullRequestsV2: true, serves: true, behaviorReads: 0, lookups: [] });
 });
 
 afterEach(async () => {
@@ -168,6 +180,21 @@ describe("a chat PR link's hover card", () => {
     // The new session's view reads its links through its own host, in the same mounted chat.
     await waitFor(() => expect(host.lookups.map(({ session }) => session)).toContain("conv_2"));
     expect(mounts).toHaveBeenCalledTimes(1);
+
+    // The new session's answer comes first; the old session's, arriving later, changes nothing.
+    const [old, current] = host.lookups;
+    await act(async () => current!.answer({ ...FOUND, title: "The new session's read" }));
+    await act(async () =>
+      old!.answer({ ...FOUND, state: "CLOSED", title: "The old session's read" }),
+    );
+    const link = await screen.findByRole("link", { name: /the fix, Open: The new session's read/ });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(link).toHaveAccessibleName("the fix, Open: The new session's read");
+    expect(host.lookups).toHaveLength(2);
   });
 
   it("follows the query cache only with Pull Requests v2, and keeps the chat mounted as it arrives", () => {
@@ -210,6 +237,32 @@ describe("a chat PR link's hover card", () => {
     expect(host.lookups).toEqual([]);
     expect(link).not.toHaveAttribute("data-pull-request-state");
     expect(link).toHaveAttribute("data-streamdown", "link");
+    // Nothing to show, so no card either, not even one with only an action.
+    await userEvent.setup().tab();
+    expect(link).toHaveFocus();
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
+    });
+    expect(screen.queryByTestId("pull-request-reference-card")).toBeNull();
+  });
+
+  it("asks nothing of a link that isn't a PR's", () => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <FileViewerContext.Provider value={viewer}>
+          <ChatPullRequestReferenceScope sessionId="conv_1">
+            <FilePathAwareMessageResponse>
+              {"See [the docs](https://example.com/docs)."}
+            </FilePathAwareMessageResponse>
+          </ChatPullRequestReferenceScope>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("link", { name: "the docs" })).toBeInTheDocument();
+    expect(host.behaviorReads).toBe(0);
+    expect(host.lookups).toEqual([]);
   });
 });
 

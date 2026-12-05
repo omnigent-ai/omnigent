@@ -88,6 +88,7 @@ import {
   PullRequestReferenceLink,
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
+import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
@@ -703,7 +704,6 @@ function WithChatPullRequestMenu({
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
   const referenceScope = usePullRequestReferenceScope();
-  const behavior = useChatPullRequestLinkBehavior(sessionId ?? "");
   // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
   const pullRequest = useMemo(() => {
     if (!pullRequestsV2) return null;
@@ -711,24 +711,57 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
-  if (reference && referenceScope && typeof href === "string") {
-    return (
-      <PullRequestReferenceLink
-        reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
-        href={href}
-        linkProps={reference.linkProps}
-        plain={reference.plain}
-        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-        cardAction={behavior.cardAction(pullRequest)}
-      >
-        {reference.written}
-      </PullRequestReferenceLink>
-    );
-  }
-  return (
+  const plainLink = (
     <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
       {children}
     </ChatPullRequestLinkMenu>
+  );
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
+  return (
+    <ChatPullRequestReferenceLink
+      sessionId={sessionId}
+      hostSession={referenceScope.hostSession}
+      pullRequest={pullRequest}
+      href={href}
+      reference={reference}
+      plainLink={plainLink}
+    />
+  );
+}
+
+/**
+ * A chat PR link as a reference, with its status and hover card, where the session's host looks
+ * PRs up; elsewhere `plainLink`, so a host that can't offers no card at all.
+ */
+function ChatPullRequestReferenceLink({
+  sessionId,
+  hostSession,
+  pullRequest,
+  href,
+  reference,
+  plainLink,
+}: {
+  sessionId: string;
+  hostSession: string;
+  pullRequest: CodeHostPullRequest;
+  href: string;
+  reference: ChatPullRequestReferenceLook;
+  plainLink: React.ReactElement;
+}) {
+  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  if (!looksUp) return plainLink;
+  return (
+    <PullRequestReferenceLink
+      reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+      href={href}
+      linkProps={reference.linkProps}
+      plain={reference.plain}
+      wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+      cardAction={behavior.cardAction(pullRequest)}
+    >
+      {reference.written}
+    </PullRequestReferenceLink>
   );
 }
 

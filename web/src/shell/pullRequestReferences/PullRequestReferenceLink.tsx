@@ -218,11 +218,16 @@ export function PullRequestReferenceLink({
       rel="noreferrer"
       target="_blank"
     >
-      <visual.Icon
-        aria-hidden
-        className="mr-0.5 inline size-[0.95em] -translate-y-px align-middle select-none"
-      />
-      {text}
+      <WithLeadingIcon
+        icon={
+          <visual.Icon
+            aria-hidden
+            className="mr-0.5 inline size-[0.95em] -translate-y-px align-middle select-none"
+          />
+        }
+      >
+        {text}
+      </WithLeadingIcon>
     </a>
   ) : (
     <a
@@ -246,6 +251,31 @@ export function PullRequestReferenceLink({
         <PullRequestReferenceCard reference={reference} lookup={lookup} action={cardAction} />
       ) : null}
     </ReferenceHoverCard>
+  );
+}
+
+/**
+ * `icon` before `children`, kept on one line with their first word, so a narrow column, such as a
+ * table's, can't leave the icon on a line of its own. Text that isn't plain keeps its own breaks.
+ */
+function WithLeadingIcon({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  const words = typeof children === "string" ? /^(\S+)([\s\S]*)$/.exec(children) : null;
+  if (!words) {
+    return (
+      <>
+        {icon}
+        {children}
+      </>
+    );
+  }
+  return (
+    <>
+      <span className="whitespace-nowrap">
+        {icon}
+        {words[1]}
+      </span>
+      {words[2]}
+    </>
   );
 }
 

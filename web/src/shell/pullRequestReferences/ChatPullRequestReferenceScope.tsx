@@ -3,7 +3,7 @@
 // shares one record and cap while it shows that session; a side chat has a scope of its own.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import {
@@ -23,11 +23,17 @@ export function ChatPullRequestReferenceScope({
   sessionId: string | null;
   children: ReactNode;
 }) {
-  // A new session starts a new record and cap, without remounting the chat it wraps.
-  const { lookups } = useMemo(
-    () => ({ sessionId, lookups: createSessionReferenceLookups() }),
-    [sessionId],
-  );
+  // A new session starts a new record and cap, without remounting the chat it wraps. Kept in
+  // state, which React never discards the way it may a memo.
+  const [session, setSession] = useState(() => ({
+    sessionId,
+    lookups: createSessionReferenceLookups(),
+  }));
+  if (session.sessionId !== sessionId) {
+    setSession({ sessionId, lookups: createSessionReferenceLookups() });
+  }
+  const lookups =
+    session.sessionId === sessionId ? session.lookups : createSessionReferenceLookups();
   // Without Pull Requests v2 nothing here reads PRs, so the view gets no scope and nothing
   // follows the cache. The provider stays, so the flag arriving never remounts the chat.
   const pullRequestsV2 = usePullRequestsV2();

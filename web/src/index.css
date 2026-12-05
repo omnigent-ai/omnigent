@@ -2482,9 +2482,10 @@ body {
  * a short link like "#3090" stacks one or two characters per line while the
  * prose columns hog the width. `break-word` still wraps overlong URLs, but
  * keeps min-content at the longest unbreakable run so the column can't be
- * squeezed below it. */
+ * squeezed below it. A PR link drawn with its status carries `data-pull-request-state` instead,
+ * since the link rule's color would hide its state's. */
 :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"])
-  [data-streamdown="link"] {
+  :is([data-streamdown="link"], [data-pull-request-state]) {
   overflow-wrap: break-word;
 }
 
