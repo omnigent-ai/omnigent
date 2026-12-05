@@ -50,6 +50,7 @@ function Harness({
         <textarea data-testid="engine-input" onPaste={onEnginePaste} />
       </div>
       <div data-testid="drag">{dragActive ? "active" : "idle"}</div>
+      <textarea data-testid="composer" aria-label="composer" />
     </div>
   );
 }
@@ -312,6 +313,65 @@ describe("useTerminalFileInput with this machine's paths", () => {
 
     expect(terminal.typed).toEqual([]);
     expect(toast.info).toHaveBeenCalledWith(title, expect.anything());
+  });
+
+  // The lookup can take a moment; by then the user may be typing elsewhere.
+  it("types nothing, and says so, when focus moved out of the terminal before the answer", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    screen.getByTestId("composer").focus();
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
+    expect(document.activeElement).toBe(screen.getByTestId("composer"));
+  });
+
+  it("still types when focus moved into the terminal itself", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+    screen.getByTestId("composer").focus();
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    screen.getByTestId("engine-input").focus();
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(terminal.typed).toEqual(["/Users/example/shot.png "]);
+  });
+
+  it("types nothing when the terminal's pane is hidden before the answer", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+    const pane = screen.getByTestId("pane");
+
+    fireEvent.drop(pane, { dataTransfer: fileDrag([screenshot()]) });
+    Object.defineProperty(pane, "checkVisibility", { value: () => false, configurable: true });
+    await answer({ kind: "type", input: "/Users/example/shot.png " });
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
+  });
+
+  it("types nothing when the page is hidden before the answer", async () => {
+    const terminal = boundTerminal();
+    const answer = deferredAnswer();
+    renderLocal(() => terminal.target);
+
+    fireEvent.drop(screen.getByTestId("pane"), { dataTransfer: fileDrag([screenshot()]) });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      await answer({ kind: "type", input: "/Users/example/shot.png " });
+    } finally {
+      visibility.mockRestore();
+    }
+
+    expect(terminal.typed).toEqual([]);
+    expect(toast.info).toHaveBeenCalledWith("The drop stopped", expect.anything());
   });
 
   it("says the drop failed when the terminal refuses the typed paths", async () => {

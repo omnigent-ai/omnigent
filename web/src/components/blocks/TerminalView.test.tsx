@@ -2220,6 +2220,62 @@ describe("items dropped on a terminal on this machine", () => {
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
   });
 
+  function deferredShell() {
+    let answer: (value: unknown) => void = () => {};
+    capableShell(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    return (value: unknown) => act(async () => answer(value));
+  }
+
+  const stoppedMessage =
+    "shot one.png wasn't added because the terminal changed while it was being added. Drop it again.";
+
+  // Typing then would put the path in front of whatever the user types next, in a shell.
+  it("types nothing when the user moved to another field before the answer", async () => {
+    const answer = deferredShell();
+    render(<input aria-label="Message" />);
+    await renderConnected();
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    screen.getByRole("textbox", { name: "Message" }).focus();
+    await answer({ ok: true, paths: ["/Users/example/shot one.png"] });
+
+    expect(await screen.findByText(stoppedMessage)).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+    expect(terminalSessionMock.instances[0].focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
+  });
+
+  it("types nothing when the terminal is hidden before the answer", async () => {
+    const answer = deferredShell();
+    const view = render(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
+      >
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    act(() => terminalSessionMock.instances[0].onState({ kind: "connected" }));
+    await act(async () => {});
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+    view.rerender(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
+      >
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" active={false} />
+      </CapabilitiesProvider>,
+    );
+    await answer({ ok: true, paths: ["/Users/example/shot one.png"] });
+
+    expect(await screen.findByText(stoppedMessage)).toBeInTheDocument();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
   // The session moved hosts while the shell looked: the answer was about another machine.
   it("types nothing when the session's host changes before the answer", async () => {
     let answer: (value: unknown) => void = () => {};

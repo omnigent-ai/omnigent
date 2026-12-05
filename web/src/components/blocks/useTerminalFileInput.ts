@@ -38,6 +38,23 @@ export interface TerminalFileInputOptions {
   dropTarget?: () => TerminalDropTarget | null;
 }
 
+/**
+ * Whether a drop's pane is still on screen and the keyboard is still where the drop left it, or
+ * already in the pane. Otherwise typing would land in a hidden terminal, and pulling focus back
+ * would send the user's next keystrokes after the path.
+ */
+function dropStillHere(pane: HTMLElement, focusAtDrop: Element | null): boolean {
+  if (document.visibilityState !== "visible" || !pane.isConnected) return false;
+  if (
+    typeof pane.checkVisibility === "function" &&
+    !pane.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+  ) {
+    return false;
+  }
+  const focused = document.activeElement;
+  return focused === focusAtDrop || (focused !== null && pane.contains(focused));
+}
+
 /** Take file pastes and drops on `pane`; returns whether a file drag is over it. */
 export function useTerminalFileInput({
   pane,
@@ -66,12 +83,14 @@ export function useTerminalFileInput({
   );
 
   const takeDroppedFiles = useCallback(
-    (files: readonly File[]) => {
+    (files: readonly File[], event: DragEvent) => {
       const options = optionsRef.current;
+      const droppedOn = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+      const focusAtDrop = document.activeElement;
       if (options.readOnly) return notify(files, "read-only");
       // Bound now: a late answer can only reach the terminal the drop landed on.
       const bound = options.localPathsAvailable ? (options.dropTarget?.() ?? null) : null;
-      if (bound === null) return notify(files, "unsupported");
+      if (bound === null || droppedOn === null) return notify(files, "unsupported");
       const controller = new AbortController();
       pendingRef.current.add(controller);
       void askTerminalLocalPaths(files, {
@@ -83,6 +102,7 @@ export function useTerminalFileInput({
           if (!bound.isCurrent()) return notify(files, "abandoned");
           switch (answer.kind) {
             case "type":
+              if (!dropStillHere(droppedOn, focusAtDrop)) return notify(files, "abandoned");
               bound.type(answer.input, (error) => {
                 if (error !== null) notify(files, "failed");
               });

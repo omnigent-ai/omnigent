@@ -757,11 +757,14 @@ export function TerminalView({
     const session = sessionRef.current;
     const sessionHostId = getSessionHost(sessionId);
     if (!session || !sessionHostId) return null;
-    if (stateRef.current.kind !== "connected" || readOnlyRef.current) return null;
+    if (!activeRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
+      return null;
+    }
     const generation = attachGenerationRef.current;
     return {
       sessionHostId,
       isCurrent: () =>
+        activeRef.current &&
         sessionRef.current === session &&
         attachGenerationRef.current === generation &&
         stateRef.current.kind === "connected" &&
