@@ -10,6 +10,7 @@ double-counted the shared baseline once the active model changed).
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from collections.abc import Iterator
@@ -809,6 +810,119 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
         (tree.root, 31.5),
     ]
     assert [e["usage_by_model"]["m1"]["input_tokens"] for e in usage_events] == [300, 320, 410]
+
+
+@pytest.mark.asyncio
+async def test_context_only_flush_publishes_context_without_a_tree_read(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A token/context report persists no usage, so it re-sums no subtree."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    row = store.get_conversation(tree.leaf)
+
+    with _captured_sql(db_uri) as statements:
+        await _persist_external_session_usage(
+            tree.leaf,
+            SessionEventInput(
+                type="external_session_usage",
+                data={"context_tokens": 1234, "input_tokens": 5, "context_window": 200_000},
+            ),
+            store,
+            row,
+        )
+
+    assert _conversation_tree_scans(statements) == []
+    # No cost fields: the client keeps every badge's cached cost.
+    assert usage_events == [
+        {
+            "type": "session.usage",
+            "conversation_id": tree.leaf,
+            "context_tokens": 1234,
+            "context_window": 200_000,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flushes that land inside a tree's roll-up interval share one tree read.
+
+    The first flush rolls up at once. The next two return before any roll-up,
+    publishing only their context; one later roll-up then publishes each
+    changed session and each ancestor once, with the settled totals.
+    """
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
+    from tests.budgets import budget
+
+    monkeypatch.setattr(
+        orchestration,
+        "_SUBTREE_USAGE_ROLLUPS",
+        TrailingBatchThrottle(min_interval_s=0.2, duration_multiple=10.0, max_interval_s=1.0),
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    spawned: list[str] = []
+
+    def create_background_task(coroutine):
+        # A request-scoped store keeps its scope valid for the later roll-up.
+        spawned.append("rollup")
+        return asyncio.get_running_loop().create_task(coroutine)
+
+    store.create_background_task = create_background_task  # type: ignore[attr-defined]
+
+    async def flush(session_id: str, data: dict) -> None:
+        await orchestration._persist_external_session_usage(
+            session_id,
+            SessionEventInput(type="external_session_usage", data=data),
+            store,
+            store.get_conversation(session_id),
+        )
+
+    await flush(tree.leaf, {"cumulative_cost_usd": 4.5})
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+        (tree.leaf, 20.5),
+        (tree.mid, 22.5),
+        (tree.root, 31.5),
+    ]
+    usage_events.clear()
+
+    with _captured_sql(db_uri) as statements:
+        await flush(tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 77})
+        await flush(tree.leaf, {"cumulative_cost_usd": 5.0})
+        assert usage_events == [
+            {"type": "session.usage", "conversation_id": tree.grandchild, "context_tokens": 77}
+        ]
+        assert _conversation_tree_scans(statements) == []
+
+        async def rolled_up() -> None:
+            while len(usage_events) < 5:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(rolled_up(), timeout=budget(5))
+
+    assert len(_conversation_tree_scans(statements)) == 1
+    assert spawned == ["rollup"]
+    # grandchild 20; leaf 5 + 20; mid adds 2; root adds 1 + sibling 8.
+    assert [(e["conversation_id"], e.get("total_cost_usd")) for e in usage_events[1:]] == [
+        (tree.grandchild, 20.0),
+        (tree.leaf, 25.0),
+        (tree.mid, 27.0),
+        (tree.root, 36.0),
+    ]
+    assert all("context_tokens" not in e for e in usage_events[1:])
 
 
 @pytest.mark.asyncio
