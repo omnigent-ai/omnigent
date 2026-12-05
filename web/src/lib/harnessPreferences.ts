@@ -7,8 +7,8 @@ import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 // Bundle agents (e.g. Polly, Debby) let the user pick a brain harness
 // (claude-sdk, openai-agents, …) that overrides the agent spec's default.
 // This store remembers the last pick per agent so returning users start on
-// the harness they used last. A stale value (harness removed server-side)
-// is sent as `harness_override` and rejected by the server at create time.
+// the harness they used last. The composer validates concrete SDK picks
+// before sending them as `harness_override`.
 const STORAGE_KEY = "omnigent:last-harness-by-agent";
 
 type HarnessMap = Record<string, string>;
