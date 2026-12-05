@@ -208,11 +208,18 @@ describe("FactoryTicketPullRequests", () => {
   it("refreshes each loaded page's statuses once, after its listing, even when links change", async () => {
     let newest = [OPEN];
     let merged = false;
+    let deferListing = false;
+    let finishListing!: (reply: Reply) => void;
     const listing = `${TICKET}/pull-requests`;
     const status = `${listing}/status`;
     const { requested, answered } = serve({
-      [listing]: (url) =>
-        url.searchParams.get("after") === "41" ? linked([MERGED]) : linked(newest, "41"),
+      [listing]: (url) => {
+        if (url.searchParams.get("after") !== "41") return linked(newest, "41");
+        if (!deferListing) return linked([MERGED]);
+        return new Promise<Reply>((resolve) => {
+          finishListing = resolve;
+        });
+      },
       [status]: (url) => [
         200,
         {
@@ -235,7 +242,20 @@ describe("FactoryTicketPullRequests", () => {
     answered.length = 0;
 
     const refresh = async () => {
-      await act(() => refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID));
+      deferListing = true;
+      let refreshed!: Promise<void>;
+      act(() => {
+        refreshed = refreshTicketPullRequests(client, PROJECT_ID, TICKET_ID);
+      });
+      await waitFor(() => expect(requested).toContain(`${listing}?after=41`));
+      await act(async () => {});
+      expect(answered).toContain(listing);
+      expect(answered).not.toContain(`${listing}?after=41`);
+      expect(requested.filter((path) => path.startsWith(status))).toEqual([]);
+      await act(async () => {
+        finishListing(linked([MERGED]));
+        await refreshed;
+      });
       await waitFor(() =>
         expect(answered.filter((path) => path.startsWith(status))).toHaveLength(2),
       );

@@ -633,7 +633,7 @@ describe("Factory activity paging", () => {
     expect(fetchEvents).toHaveBeenCalledTimes(2);
   });
 
-  it("starts on the newest page and prepends an earlier page in time order", async () => {
+  it("refreshes live output listings while prepending historical pages without redundant reads", async () => {
     const output: TicketEvent = {
       ...entry(3),
       kind: "output",
@@ -645,28 +645,72 @@ describe("Factory activity paging", () => {
     const { client } = open();
     const pullRequests = factoryKeys.ticketPullRequests("project", "ticket");
     client.setQueryData(pullRequests, { pages: [], pageParams: [] });
-    await screen.findByText("Comment 5");
-    expect(
-      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
-    ).toEqual(["4", "5"]);
-    expect(fetchEvents).toHaveBeenNthCalledWith(1, "project", "ticket", null, true);
-    await waitFor(() => expect(markTicketSeen).toHaveBeenLastCalledWith("project", "ticket", 5));
-    expect(observers.at(-1)?.root).toBe(screen.getByTestId("activity-scroller"));
-    expect(observers.at(-1)?.margin).toBe("200px");
-    intersect();
-    await screen.findByText("Comment 2");
-    expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
-      "href",
-      "https://github.com/example/repo/pull/7",
-    );
-    expect(screen.getByText(/linked a pull request/)).toBeInTheDocument();
-    expect(fetchEvents).toHaveBeenNthCalledWith(2, "project", "ticket", "4:cursor", true);
-    expect(
-      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
-    ).toEqual(["2", "3", "4", "5"]);
-    expect(screen.queryByText("Show newer activity")).not.toBeInTheDocument();
-    // The earlier page's output is already listed, so it doesn't read the pull requests again.
-    expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(false);
+    const attachments = factoryKeys.ticketAttachments("project", "ticket");
+    const readAttachments = vi.fn(async () => ({
+      data: [{ file_id: "new-file" }],
+      next_cursor: null,
+    }));
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: attachments,
+      queryFn: readAttachments,
+      initialPageParam: null as string | null,
+      getNextPageParam: (page) => page.next_cursor,
+      initialData: { pages: [{ data: [], next_cursor: null }], pageParams: [null] },
+      staleTime: Infinity,
+    });
+    const stop = observer.subscribe(() => {});
+    try {
+      await screen.findByText("Comment 5");
+      expect(
+        screen
+          .getAllByTestId("factory-ticket-event")
+          .map((item) => item.dataset.ticketEventPosition),
+      ).toEqual(["4", "5"]);
+      expect(fetchEvents).toHaveBeenNthCalledWith(1, "project", "ticket", null, true);
+      await waitFor(() => expect(markTicketSeen).toHaveBeenLastCalledWith("project", "ticket", 5));
+      expect(observers.at(-1)?.root).toBe(screen.getByTestId("activity-scroller"));
+      expect(observers.at(-1)?.margin).toBe("200px");
+      intersect();
+      await screen.findByText("Comment 2");
+      expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute(
+        "href",
+        "https://github.com/example/repo/pull/7",
+      );
+      expect(screen.getByText(/linked a pull request/)).toBeInTheDocument();
+      expect(fetchEvents).toHaveBeenNthCalledWith(2, "project", "ticket", "4:cursor", true);
+      expect(
+        screen
+          .getAllByTestId("factory-ticket-event")
+          .map((item) => item.dataset.ticketEventPosition),
+      ).toEqual(["2", "3", "4", "5"]);
+      expect(screen.queryByText("Show newer activity")).not.toBeInTheDocument();
+      // Historical outputs do not refetch either listing.
+      expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(false);
+      expect(readAttachments).not.toHaveBeenCalled();
+      const fileOutput: TicketEvent = {
+        ...entry(6),
+        kind: "output",
+        payload: { type: "file", file_id: "new-file" },
+      };
+      fetchEvents.mockImplementation(async (_project, _ticket, after) =>
+        after === null
+          ? { data: [fileOutput, entry(5), entry(4)], next_cursor: "4:cursor" }
+          : { data: [output, entry(2)], next_cursor: "2:cursor" },
+      );
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.ticket("project", "ticket"), "events"],
+        });
+      });
+      await waitFor(() => expect(readAttachments).toHaveBeenCalledOnce());
+      expect(client.getQueryData(attachments)).toEqual({
+        pages: [{ data: [{ file_id: "new-file" }], next_cursor: null }],
+        pageParams: [null],
+      });
+      expect(client.getQueryState(pullRequests)?.isInvalidated).toBe(true);
+    } finally {
+      stop();
+    }
   });
 
   it("requires another scroll between automatic pages and stops at the end", async () => {

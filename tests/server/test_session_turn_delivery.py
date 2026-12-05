@@ -394,6 +394,20 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
             app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32
         )
         await _settled(inputs, session.id)
+    finally:
+        await inputs.shutdown()
+    # The turn is the member's own, with the session access their project gives them.
+    levels = {session.id: LEVEL_EDIT} if projects else {}
+    assert seen == [("editor@example.com", levels)]
+
+
+@pytest.mark.asyncio
+async def test_a_full_queue_retries_new_inputs_and_accepts_saved_duplicates(db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    try:
         entered = asyncio.Event()
 
         async def hold(*_args):
@@ -465,6 +479,3 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
         assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
     finally:
         await inputs.shutdown()
-    # The turn is the member's own, with the session access their project gives them.
-    levels = {session.id: LEVEL_EDIT} if projects else {}
-    assert seen == [("editor@example.com", levels)]

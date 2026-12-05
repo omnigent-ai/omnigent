@@ -415,8 +415,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     """
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
-    and env-passthrough names, with the daytona token TTL (no platform
-    lifetime cap; 7-day policy bound).
+    and env-passthrough names, sizing, auto-delete and named secrets,
+    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -428,7 +428,9 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
                 "cpu": 4,
                 "memory": 8,
                 "disk": 20,
+                "auto_stop_minutes": 60,
                 "auto_delete_interval": 60,
+                "secrets": {"MY_API_KEY": "my-secret-name"},
             },
         }
     )
@@ -444,6 +446,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
     assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
     assert fake.auto_delete_interval == 60
+    assert fake.auto_stop_minutes == 60
+    assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
 def test_parse_daytona_without_section_defaults(
@@ -451,8 +455,8 @@ def test_parse_daytona_without_section_defaults(
 ) -> None:
     """
     `provider: daytona` + `server_url` is a complete config: image,
-    env and sizing are optional and reach the launcher as None (its own
-    env-var fallbacks / official-image and size defaults apply).
+    env, sizing and secrets are optional and reach the launcher as None
+    (its own env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -463,6 +467,29 @@ def test_parse_daytona_without_section_defaults(
     assert fake.image is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.auto_stop_minutes is None
+    assert fake.daytona_secrets is None
+
+
+@pytest.mark.parametrize(("minutes", "ok"), [(19, False), (20, True), (0, True)])
+def test_daytona_auto_stop_must_outlast_the_keepalive(
+    monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
+) -> None:
+    """
+    A positive idle auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    """
+    monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
+    raw = {
+        "provider": "daytona",
+        "server_url": "https://s.example.com",
+        "daytona": {"auto_stop_minutes": minutes},
+    }
+    if ok:
+        assert parse_sandbox_config(raw) is not None
+    else:
+        with pytest.raises(ValueError, match="twice the keepalive interval"):
+            parse_sandbox_config(raw)
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1907,6 +1934,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
                 "daytona": {"auto_delete_interval": -1},
             },
             "sandbox.daytona.auto_delete_interval",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"secrets": ["X"]}},
+            "sandbox.daytona.secrets",
         ),
         # A typo would otherwise be ignored and silently keep the default size.
         (
