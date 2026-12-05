@@ -61,6 +61,12 @@ from omnigent.spaces.actions import (
     validate_session_id,
     validate_update,
 )
+from omnigent.spaces.changes import (
+    ChangeBatch,
+    ChangeLog,
+    decode_cursor,
+    encode_cursor,
+)
 from omnigent.spaces.constraints import ConstraintGuard, validate_constraints, validate_guide
 from omnigent.spaces.documents import (
     CapacityExceeded,
@@ -131,6 +137,13 @@ OPENED_REFRESH_S = 3600
 MAX_COPIED_RECORDS = 2000
 MAX_COPY_PAGES = 64
 MAX_SESSION_SPACES = 20
+# Spaces the viewer hid from a session, newest first, kept so the session can show them again.
+MAX_HIDDEN_SESSION_SPACES = 50
+# Every space a session can show, shown and hidden: one page of them at most this long.
+MAX_SESSION_CHOICES = MAX_SESSION_SPACES + MAX_HIDDEN_SESSION_SPACES
+# The most a space's first description may take, as JSON (a document holds 32 KiB, and JSON
+# escapes control and non-ASCII characters, so the bound is on the encoded size).
+MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
 COMMENT_STATUSES = frozenset({"draft", "addressed"})
 MAX_COMMENT_CHARS = 4000
 _KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
@@ -314,6 +327,11 @@ def _revision_id(value: Any) -> str:
     return value
 
 
+def _ids(value: Any) -> list[str]:
+    """The space IDs in a shelf list, dropping anything that isn't one."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def _session_id(value: Any) -> str:
     checked = validate_session_id(value)
     if checked is None:
@@ -325,6 +343,17 @@ def _space_name(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > MAX_SPACE_NAME_CHARS:
         raise InvalidInput(f"Space name must contain 1–{MAX_SPACE_NAME_CHARS} characters")
     return value.strip()
+
+
+def _draft_description(value: Any) -> str:
+    if value is None:
+        return ""
+    encoded = isinstance(value, str) and json.dumps(value).encode("utf-8")
+    if not encoded or len(encoded) > MAX_DRAFT_DESCRIPTION_BYTES:
+        raise InvalidInput(
+            f"description must be text of at most {MAX_DRAFT_DESCRIPTION_BYTES} bytes as JSON"
+        )
+    return value
 
 
 def _validate_schema(schema: Any, depth: int = 0, counter: list[int] | None = None) -> None:
@@ -404,6 +433,17 @@ def _frontend_input(
 COLLECTION_SCOPES = ("shared", "viewer")
 # Where a viewer's records of ``viewer`` collections live, in their folder for the space.
 VIEWER_DATA_ROOT = "viewer-data"
+
+
+def _changes_answer(
+    space_id: str, shared: int, viewer: int, moved: set[str], *, resync: bool, more: bool
+) -> dict:
+    return {
+        "cursor": encode_cursor(space_id, shared, viewer),
+        "changed": sorted(moved),
+        "resync": resync,
+        "more": more,
+    }
 
 
 def _collection_scopes(value: Any, collections: dict, constraints: list[dict]) -> dict[str, str]:
@@ -936,17 +976,58 @@ class SpaceService:
             "permissions": permissions.to_dict(),
             "share_mode": self._reconciled_settings(space)["mode"],
             "template_id": self.store.template_id(space.id),
+            "draft": self._draft(space, publication),
         }
+
+    def _draft(self, space: Space, publication: dict | None) -> dict | None:
+        """The viewer's own space that nothing has built yet: never published, and no space
+        session of the viewer's took it. Its ``description`` is what the build was for, so
+        Resume can open the build again; ``None`` for every other space."""
+        if publication is not None or not owned_by(
+            space, self.viewer.user_id, self.viewer.registration
+        ):
+            return None
+        viewer = self._viewer_record(space)
+        if viewer is not None and isinstance(viewer.value.get("session_id"), str):
+            return None
+        found = self._own_draft(space).get("draft", "current")
+        description = found.value.get("description") if found is not None else None
+        return {"description": description if isinstance(description, str) else ""}
+
+    def _own_draft(self, space: Space) -> ImmutableDocumentStore:
+        return ImmutableDocumentStore(
+            self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        )
 
     # -- spaces ---------------------------------------------------------------
 
-    def create(self, name: Any) -> dict:
+    def create(self, name: Any, description: Any = None) -> dict:
+        """A new private space. With a *description*, it is the build the viewer means to
+        start: kept with the space while nothing builds it, so it can be resumed."""
+        text = _draft_description(description)
         space = self.store.create(
             self.viewer.user_id, _space_name(name), owner_registration=self.viewer.registration
         )
         self._after_owned_write()
         # The name, mode and owner a template reads from code/ alone.
         self._save_settings(space, mode="space", name=space.name)
+        if text:
+            try:
+                with self._writing_own_files():
+                    self._own_draft(space).create(
+                        "draft",
+                        "current",
+                        {"description": text},
+                        "draft-" + _digest([space.id, text]),
+                        self.viewer.user_id,
+                    )
+            except BaseException:
+                # Not left behind without the description the caller asked for, nor its folder.
+                with contextlib.suppress(Exception):
+                    self.store.delete(space.id)
+                with contextlib.suppress(Exception):
+                    self._forget_own(space.id)
+                raise
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
 
     def _after_owned_write(self) -> None:
@@ -1642,15 +1723,54 @@ class SpaceService:
             self._save_shelf("pins", "all", current, {"items": others})
         return self.shelf()
 
+    def _session_lists(self, session_id: str) -> tuple[Any, list[str], list[str]]:
+        """The session's shelf document, the spaces shown beside it, and those hidden from it.
+
+        A document written before hidden spaces were kept has no ``hidden`` list.
+        """
+        current = self._shelf.get("sessions", self._session_key(session_id))
+        value = current.value if current is not None else {}
+        shown = _ids(value.get("spaces"))
+        hidden = _ids(value.get("hidden"))
+        return current, shown, hidden
+
+    def session_space_choices(
+        self, session_id: str, limit: Any = MAX_SESSION_CHOICES, cursor: Any = None
+    ) -> dict:
+        """One page of every space the viewer can show beside a session: the shown ones, then
+        the hidden ones.
+
+        :returns: ``{"session_id", "items", "next_cursor"}``; each item is a space as
+            :meth:`session_spaces` gives it, with ``"shown"`` true while it is shown beside the
+            session. A space the viewer can no longer read is left out of its page, which can
+            then be short and still continue.
+        """
+        session_id = _session_id(session_id)
+        _, shown, hidden = self._session_lists(session_id)
+        everything = [*((value, True) for value in shown), *((value, False) for value in hidden)]
+        start = _position_cursor(cursor)
+        page = everything[start : start + _page_limit(limit, MAX_SESSION_CHOICES)]
+        items = []
+        for app_id, is_shown in page:
+            try:
+                space, permissions = self._resolve(app_id)
+            except (NotFound, CorruptData):
+                continue
+            items.append({**self._app(space, permissions), "shown": is_shown})
+        following = start + len(page)
+        return {
+            "session_id": session_id,
+            "items": items,
+            "next_cursor": _encode_position(following) if following < len(everything) else None,
+        }
+
     def session_spaces(
         self, session_id: str, limit: Any = MAX_SESSION_SPACES, cursor: Any = None
     ) -> dict:
         """One page of the spaces shown beside a session, skipping any the viewer can no
         longer read: ``{"session_id", "items", "next_cursor"}``."""
         session_id = _session_id(session_id)
-        current = self._shelf.get("sessions", self._session_key(session_id))
-        ids = current.value.get("spaces") if current is not None else None
-        shown = ids if isinstance(ids, list) else []
+        _, shown, _ = self._session_lists(session_id)
         start = _position_cursor(cursor)
         page = shown[start : start + _page_limit(limit, MAX_SESSION_SPACES)]
         items = []
@@ -1692,9 +1812,7 @@ class SpaceService:
         if not isinstance(handles_actions, bool):
             raise InvalidInput("handles_actions must be true or false")
         key = self._session_key(session_id)
-        current = self._shelf.get("sessions", key)
-        ids = current.value.get("spaces") if current is not None else None
-        shown = [value for value in ids if isinstance(value, str)] if isinstance(ids, list) else []
+        current, shown, hidden = self._session_lists(session_id)
         if linked:
             space, permissions = self._resolve(app_id)
             self._require_session(session_id)
@@ -1703,25 +1821,23 @@ class SpaceService:
                 shown.append(app_id)
             if len(shown) > MAX_SESSION_SPACES:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
+            hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
             # else's, or shared with edit access), it only shows the space there.
             if permissions.publish and handles_actions and self._takes_actions(session_id):
                 self._register_space_session(space, session_id)
-        else:
+        elif app_id in shown:
             shown = [value for value in shown if value != app_id]
-            if not shown and current is not None:
-                # Nothing left beside the session: removed rather than kept empty, so a
-                # live session document always means spaces shown there.
-                self._shelf.delete(
-                    "sessions",
-                    key,
-                    current.version,
-                    "sessions-" + _digest([current.version, "removed"]),
-                    self.viewer.user_id,
-                )
-                self._after_owned_write()
-                return self.session_spaces(session_id)
-        self._save_shelf("sessions", key, current, {"session_id": session_id, "spaces": shown})
+            hidden = [app_id, *(value for value in hidden if value != app_id)][
+                :MAX_HIDDEN_SESSION_SPACES
+            ]
+        value = {"session_id": session_id, "spaces": shown, "hidden": hidden}
+        # Kept after its last shown space is hidden: a hide and show cycle must not replay the
+        # create that first wrote the document, which the store answers without writing.
+        # Nothing is stored for a session that never showed a space.
+        if current is None and not shown and not hidden:
+            return self.session_spaces(session_id)
+        self._save_shelf("sessions", key, current, value)
         return self.session_spaces(session_id)
 
     # -- comments ---------------------------------------------------------------------
@@ -2627,6 +2743,47 @@ class SpaceService:
             result = self._rpc(space, permissions, revision, publication, method, params)
         return self._for_space_code(space, result)
 
+    def _changes(self, space: Space, revision: dict, params: dict) -> dict:
+        """Which collections of the published space moved since the cursor in ``since``.
+
+        Shared collections and the viewer's own collections have separate sequences, and
+        each answer names only the collections of its own scope, so a viewer's own writes
+        never reach another viewer and shared names stay in the shared scope. Without a
+        usable cursor, or one too far behind, the answer is ``resync``: re-read everything.
+        """
+        scopes = revision.get("collection_scopes", {})
+        viewer_names = set(scopes)
+        shared_names = set(revision["collections"]) - viewer_names
+        shared_log = ChangeLog(self._files(space), "data")
+        viewer_log = ChangeLog(self._own(space), VIEWER_DATA_ROOT) if viewer_names else None
+        positions = decode_cursor(params.get("since"), space.id)
+        if positions is None:
+            shared_last = ChangeLog.current_bucket()
+            viewer_last = ChangeLog.current_bucket() if viewer_log is not None else 0
+            return _changes_answer(
+                space.id, shared_last, viewer_last, set(), resync=True, more=False
+            )
+        shared_after, viewer_after = positions
+        shared = shared_log.read(shared_after)
+        viewer = (
+            viewer_log.read(viewer_after)
+            if viewer_log is not None
+            else ChangeBatch(frozenset(), viewer_after, more=False, resync=False)
+        )
+        if shared.resync or viewer.resync:
+            return _changes_answer(
+                space.id, shared.last, viewer.last, set(), resync=True, more=False
+            )
+        moved = (set(shared.collections) & shared_names) | (set(viewer.collections) & viewer_names)
+        return _changes_answer(
+            space.id,
+            shared.last,
+            viewer.last,
+            moved,
+            resync=False,
+            more=shared.more or viewer.more,
+        )
+
     def _rpc(
         self,
         space: Space,
@@ -2638,7 +2795,7 @@ class SpaceService:
     ) -> Any:
         if not isinstance(params, dict):
             raise InvalidInput("RPC params must be an object")
-        reads = {"data.v1.get", "data.v1.list"}
+        reads = {"data.v1.get", "data.v1.list", "data.v1.changes"}
         writes = {"data.v1.create", "data.v1.replace", "data.v1.delete"}
         if method not in reads | writes:
             raise SpaceError("UNSUPPORTED", "This space operation is not supported", 400)
@@ -2651,6 +2808,8 @@ class SpaceService:
                 "The published space is not approved for this capability",
                 403,
             )
+        if method == "data.v1.changes":
+            return self._changes(space, revision, params)
         collection = _identifier(params.get("collection"), "collection")
         schema = revision["collections"].get(collection)
         if schema is None:
@@ -2677,7 +2836,7 @@ class SpaceService:
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
         else:
             files, root = self._files(space), "data"
-        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS)
+        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.
         rules = [

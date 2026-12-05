@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,7 +18,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlPreference, SqlProjectShare, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlProject, SqlProjectShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -32,7 +34,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -63,9 +65,10 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=SqlAlchemyProjectStore(db_uri),
+        project_store=overrides.pop("project_store", None) or SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
-        project_access_provider=SqlProjectShareProvider(db_uri),
+        project_access_provider=overrides.pop("project_access_provider", None)
+        or SqlProjectShareProvider(db_uri),
         **overrides,
     )
 
@@ -74,8 +77,8 @@ def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAP
 async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    def make(features: str) -> tuple[FastAPI, httpx.AsyncClient]:
-        app = _app(db_uri, tmp_path, features)
+    def make(features: str, **overrides: Any) -> tuple[FastAPI, httpx.AsyncClient]:
+        app = _app(db_uri, tmp_path, features, **overrides)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
         return app, client
@@ -146,6 +149,125 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
     )
     assert response.status_code == 200, response.text
     return response.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
+    _app, client = client_for("")
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "project_delete_statements.json").read_text()
+    )
+    dialect = "postgresql" if engine.dialect.name == "cockroachdb" else engine.dialect.name
+    assert statements == expected[dialect]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "factory"], ids=["flag-off", "flag-on"])
+@pytest.mark.parametrize("initially_ready", [False, True])
+@pytest.mark.parametrize("initially_sql_ready", [False, True])
+async def test_project_delete_reads_table_readiness_once(
+    client_for: Any,
+    db_uri: str,
+    features: str,
+    initially_ready: bool,
+    initially_sql_ready: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[bool] = []
+    sql_reads: list[bool] = []
+
+    def ready() -> bool:
+        value = initially_ready if not reads else not initially_ready
+        reads.append(value)
+        return value
+
+    def sql_ready() -> bool:
+        value = initially_sql_ready if not sql_reads else not initially_sql_ready
+        sql_reads.append(value)
+        return value
+
+    projects = SqlAlchemyProjectStore(
+        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+    )
+    provider = DefaultProjectAccessProvider()
+    notified: list[str] = []
+    cleaned: list[str] = []
+
+    def cleanup(project: Project, *, session: sa.orm.Session) -> bool:
+        cleaned.append(project.id)
+        return True
+
+    def on_deleted(project: Project) -> None:
+        assert projects.get(project.id, user_id=None) is None
+        notified.append(project.id)
+
+    monkeypatch.setattr(provider, "on_project_deleted", on_deleted)
+    monkeypatch.setattr(provider, "cleanup_project_grants", cleanup)
+    app, client = client_for(features, project_store=projects, project_access_provider=provider)
+    project_id = await _create_project(client)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{}}')
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    assert notified == [project_id]
+    assert reads == [initially_ready]
+    assert sql_reads == [initially_sql_ready]
+    assert cleaned == ([project_id] if initially_ready else [])
+    assert statements
+    tables = {
+        table
+        for sql in statements
+        for table in re.findall(r"(?:FROM|JOIN|UPDATE|INTO) (\w+)", sql)
+    }
+    if initially_ready:
+        assert {"project_tickets", "project_identities"} <= tables
+        assert ("project_shares" in tables) is initially_sql_ready
+        if not initially_sql_ready:
+            assert not any("preferences.user_id IN" in sql for sql in statements)
+    else:
+        assert tables == {"projects"}
+        assert app.state.factory._stores == {}
+    assert projects.factory_tables_ready() is not initially_ready
+    assert projects.sql_grants_ready() is not initially_sql_ready
+
+
+@pytest.mark.parametrize("wrapped_provider", [False, True])
+def test_direct_project_cleanup_skips_unready_tables(
+    runtime_init: None, db_uri: str, tmp_path: Path, wrapped_provider: bool
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=lambda: False)
+    app = _app(db_uri, tmp_path, "factory", project_store=projects)
+    project = Project(
+        id=uuid.uuid4().hex, name="Cleanup", user_id=None, created_at=0, config={"factory": {}}
+    )
+    factory = app.state.factory
+    if not wrapped_provider:
+        factory._access_provider = factory._access_provider.inner
+    try:
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+            assert factory.project_cleanup_users(project) == [RESERVED_USER_LOCAL]
+            assert factory.prepare_project_deletion(project)
+            assert factory.delete_project_data(project)
+    finally:
+        factory.close()
+    assert statements == []
 
 
 @pytest.mark.asyncio
@@ -299,7 +421,14 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     external_provider: bool,
 ) -> None:
     monkeypatch.setattr(runtime_module, "PROJECT_DELETE_MAX_BATCHES", 1)
-    app, client = client_for("factory")
+    _app, client = client_for(
+        "factory",
+        **(
+            {"project_access_provider": DefaultProjectAccessProvider()}
+            if external_provider
+            else {}
+        ),
+    )
     project_id = await _create_project(client)
     _seed(db_uri, project_id, namespace="on")
     if residual_shares:
@@ -317,9 +446,26 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
                     for index in range(residual_shares - 1)
                 ],
             )
-    if external_provider:
-        # A supported provider change leaves grants from the former SQL provider.
-        monkeypatch.setattr(app.state.factory, "_access_provider", DefaultProjectAccessProvider())
+    # A registered external provider must also drain state left by the SQL provider.
+    with get_or_create_engine(db_uri).begin() as connection:
+        members = connection.scalars(
+            sa.select(SqlProjectShare.user_id).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+        ).all()
+        connection.execute(
+            sa.insert(SqlPreference),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": user,
+                    "key": seen_key(project_id),
+                    "value": "{}",
+                }
+                for user in members
+            ],
+        )
     tickets = SqlAlchemyProjectTicketStore(db_uri)
     for index in range(150):
         tickets.create_ticket(
@@ -341,6 +487,18 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
     if residual_shares >= 200:
         assert second.status_code == 409, second.text
         assert _factory_rows(db_uri, project_id)["project_shares"] == residual_shares - 200
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlPreference)
+                    .where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
+                == residual_shares - 200
+            )
         assert (await client.get(f"/v1/projects/{project_id}")).status_code == 200
         assert _factory_rows(db_uri, project_id)["project_identities"] == 0
         retried = await client.post(f"/v1/projects/{project_id}/tickets:delete-all")
@@ -355,6 +513,13 @@ async def test_a_large_board_is_removed_over_retries_before_its_project(
         for table, count in _factory_rows(db_uri, project_id).items()
         if table != "beta_factory_docs"
     )
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert not connection.scalars(
+            sa.select(SqlPreference.user_id).where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.key == seen_key(project_id),
+            )
+        ).all()
 
 
 class _PilotOnlyFlags(FeatureFlags):
@@ -675,8 +840,13 @@ async def test_ticket_cleanup_and_delete_work_without_decrypting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("race_stage", ["before_files", "after_files"])
 async def test_project_delete_rechecks_tickets_before_removing_other_data(
-    client_for: Any, db_uri: str, beta_doc_kind: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    race_stage: str,
 ) -> None:
     app, client = client_for("factory")
     project_id = await _create_project(client)
@@ -684,18 +854,41 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
     assert (await client.post(f"/v1/projects/{project_id}/tickets:delete-all")).status_code == 200
     before = _factory_rows(db_uri, project_id)
     count = app.state.factory.tickets.count_project_tickets
+    prepare = app.state.factory.prepare_project_deletion
+    inserted = False
+
+    def insert_ticket(target: str) -> None:
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            app.state.factory.tickets.create_ticket(
+                target,
+                title="Concurrent ticket",
+                description="",
+                stage_id="open",
+                actor=EventActor(),
+            )
 
     def insert_after_count(target: str, *, limit: int = 5_000) -> int:
         remaining = count(target, limit=limit)
-        app.state.factory.tickets.create_ticket(
-            target, title="Concurrent ticket", description="", stage_id="open", actor=EventActor()
-        )
+        insert_ticket(target)
         return remaining
 
+    def insert_after_prepare(project: Project) -> bool:
+        ready = prepare(project)
+        assert ready
+        insert_ticket(project.id)
+        return ready
+
     with monkeypatch.context() as patch:
-        patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        if race_stage == "before_files":
+            patch.setattr(app.state.factory.tickets, "count_project_tickets", insert_after_count)
+        else:
+            patch.setattr(app.state.factory, "prepare_project_deletion", insert_after_prepare)
         refused = await client.delete(f"/v1/projects/{project_id}")
     assert refused.status_code == 409
+    if race_stage == "after_files":
+        assert "tickets first" in refused.text
     after = _factory_rows(db_uri, project_id)
     assert after["project_tickets"] == 1
     assert after["project_identities"] == before["project_identities"]

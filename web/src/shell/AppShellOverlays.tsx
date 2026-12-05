@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
@@ -66,6 +66,8 @@ export interface AppShellOverlaysProps {
   setCommandPaletteOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   toggleRightPanel: () => void;
+  /** Hides a transient left sidebar after the palette jumps to Inbox or Automations. */
+  dismissTransientSidebar: () => void;
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
@@ -78,7 +80,7 @@ export interface AppShellOverlaysProps {
  * reference, host import prompts, the command palette, the recent-sessions
  * switcher and the toast stack.
  */
-export function AppShellOverlays({
+export const AppShellOverlays = memo(function AppShellOverlays({
   isEmbedded,
   serverInfo,
   sessionSearch,
@@ -86,6 +88,7 @@ export function AppShellOverlays({
   setCommandPaletteOpen,
   toggleLeftSidebar,
   toggleRightPanel,
+  dismissTransientSidebar,
   goToSession,
   gridRoute,
   serverConversationId,
@@ -122,6 +125,7 @@ export function AppShellOverlays({
           onToggleRightSidebar={toggleRightPanel}
           rightSidebarShortcutEnabled={!gridRoute}
           onGoToSession={goToSession}
+          onDismissTransientSidebar={dismissTransientSidebar}
         />
       </Suspense>
       {pullRequestsV2 && (
@@ -179,7 +183,7 @@ export function AppShellOverlays({
       />
     </>
   );
-}
+});
 
 /** Reads the rows itself, so a row update re-renders the Link a PR picker but not the overlays. */
 function LoadedPullRequestLinkOverlays({ sessionId }: { sessionId: string | undefined }) {

@@ -1,4 +1,5 @@
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   STARTING_GRACE_S,
@@ -224,6 +225,60 @@ describe("useSessionLiveness — derivation truth table", () => {
   });
 
   describe("startup grace (fresh session, runner not yet registered)", () => {
+    it("ends on its own when the window lapses, with no other update", () => {
+      vi.useFakeTimers();
+      try {
+        runnerMock.mockReturnValue(false);
+        hostMock.mockReturnValue(null);
+        const row = conv({ host_id: null, created_at: freshCreatedAt() });
+        const { result } = renderHook(() => useSessionLiveness(SID, row));
+        expect(result.current).toEqual({ kind: "starting" });
+        // Nothing changes but the clock: the hook has to re-render itself.
+        act(() => void vi.advanceTimersByTime((STARTING_GRACE_S + 1) * 1000));
+        expect(result.current).toEqual({ kind: "local_stranded" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("still ends when the window lapses between the render and its effect", () => {
+      vi.useFakeTimers();
+      try {
+        runnerMock.mockReturnValue(false);
+        hostMock.mockReturnValue(null);
+        const row = conv({ host_id: null, created_at: freshCreatedAt() });
+        const { result } = renderHook(() => {
+          const liveness = useSessionLiveness(SID, row);
+          // A layout effect runs after the render and before the hook's own effect.
+          useLayoutEffect(() => {
+            vi.setSystemTime(Date.now() + (STARTING_GRACE_S + 1) * 1000);
+          }, []);
+          return liveness;
+        });
+        expect(result.current).toEqual({ kind: "starting" });
+        act(() => void vi.runOnlyPendingTimers());
+        expect(result.current).toEqual({ kind: "local_stranded" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ends a host-switch launch grace on its own too", () => {
+      vi.useFakeTimers();
+      try {
+        runnerMock.mockReturnValue(false);
+        hostMock.mockReturnValue(true);
+        const row = conv({ host_id: "h2" });
+        const opts = { launchedAt: Date.now() };
+        const { result } = renderHook(() => useSessionLiveness(SID, row, opts));
+        expect(result.current).toEqual({ kind: "starting" });
+        act(() => void vi.advanceTimersByTime((STARTING_GRACE_S + 1) * 1000));
+        expect(result.current).toEqual({ kind: "runner_asleep" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("starting for a just-created session whose runner is offline", () => {
       // A brand-new session's runner hasn't registered its tunnel yet, so the
       // poll reads `false` — but within the grace window that's cold-boot, not

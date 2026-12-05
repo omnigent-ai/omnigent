@@ -1,6 +1,6 @@
 // Header split/close controls for the main terminal view (flag-gated, desktop owners).
 
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Columns2Icon, Rows2Icon, XIcon } from "lucide-react";
 import { SPLIT_TERMINAL_KEYS } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
@@ -41,7 +41,7 @@ import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanesStore";
 
-export function TerminalSplitControls({
+export const TerminalSplitControls = memo(function TerminalSplitControls({
   conversationId,
   permissionLevel = null,
 }: {
@@ -175,7 +175,7 @@ export function TerminalSplitControls({
       />
     </div>
   );
-}
+});
 
 /** A shell closed twice before its check answered is still one shell to ask about and kill. */
 function eachTerminalOnce(terminals: readonly TerminalInfo[]): TerminalInfo[] {

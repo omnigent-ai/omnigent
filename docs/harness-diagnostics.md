@@ -64,7 +64,7 @@ while its stderr contains only the listener banner. Omnigent selects warnings
 plus targeted HTTP, engine-client, MCP, and tool-timing diagnostics:
 
 ```text
-warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_mcp_client=info,codex_code_mode::timing=debug
+warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_mcp_client=info,codex_rmcp_client::stdio_server_launcher=info,codex_code_mode::timing=debug
 ```
 
 An explicit subprocess `RUST_LOG` takes precedence, then a runner/CLI environment
@@ -79,6 +79,10 @@ boundary: warnings and request context can still contain sensitive data, and
 redaction remains pattern-based. Module names and available detail depend on the
 installed Codex version. User-selected filters can increase volume or suppress
 otherwise useful diagnostics.
+
+The filter also forwards stderr from every stdio MCP server the session runs,
+including servers a user configures. Some servers print tokens or URLs there,
+so enable capture only where its logs are kept private, such as CI.
 
 The HTTP targets cover both older `codex_client::default_client` and newer
 `codex_http_client` implementations; they do not enable transport-level body
@@ -156,9 +160,10 @@ version cannot be identified, the runner retains the previous app-server-based
 decision. An unprobeable wrapper can still differ from that binary; this legacy
 ambiguity remains unresolved.
 
-A configured command keeps its arguments opaque. An alternate executable combined
-with permission arguments retains prior behavior and can still be rejected on a
-modern remote resume; only argument-only configuration is filtered automatically.
+On Codex 0.154+, a wrapper can forward permission settings after `codex --`.
+Omnigent applies those settings when it loads the saved thread and omits them
+from the terminal's remote resume command. Arguments through `codex --` and
+wrapper arguments without this marker pass through verbatim.
 
 The TUI's private tmux server keeps its pane after the process exits
 (`keep_alive_after_exit`), so once the terminal has started, its exit is
