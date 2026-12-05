@@ -705,6 +705,8 @@ def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_option
     set_rail_width(page, sidebar, 360)
     sections = sidebar.get_by_role("combobox", name=re.compile("section", re.IGNORECASE))
     changes_tab = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    # The header shows its tabs, or at this width folds them into a picker, once the PR loads.
+    expect(changes_tab.or_(sections)).to_be_visible(timeout=60_000)
     if changes_tab.is_visible():
         changes_tab.click()
     else:
@@ -726,8 +728,7 @@ def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_option
     skip_tests.click()
     # The menu stays open to show the choice, as the filter menu does on a wide review.
     expect(skip_tests).to_have_attribute("aria-checked", "true")
-    page.wait_for_timeout(500)
-    expect(skip_tests).to_be_visible()
+    expect(menu).to_be_visible()
     page.screenshot(path=str(tmp_path / "pull-request-diff-options.png"), animations="disabled")
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)

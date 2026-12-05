@@ -39,6 +39,7 @@ export function DiffReviewOptions({
   views = NO_VIEWS,
   filter,
   triggerRef,
+  gathered = false,
 }: {
   sort: DiffReviewCommand | undefined;
   wrap: DiffReviewCommand | undefined;
@@ -46,6 +47,8 @@ export function DiffReviewOptions({
   views?: readonly DiffReviewCommand[];
   filter?: DiffOptionsFilter;
   triggerRef?: Ref<HTMLButtonElement>;
+  /** Holds a narrow toolbar's filters and toggles, so it lights up while one of them is on. */
+  gathered?: boolean;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const sorting = sort?.setting;
@@ -103,7 +106,11 @@ export function DiffReviewOptions({
   }
   if (sections.length === 0) return null;
   // Lit while a choice gathered here hides files or changes how they show.
-  const active = filter?.command.pressed === true || views.some((command) => command.pressed);
+  const active =
+    gathered &&
+    (filter?.command.pressed === true ||
+      views.some((command) => command.pressed) ||
+      wrap?.pressed === true);
   return (
     <DropdownMenu
       open={menuOpen || filter?.open === true}

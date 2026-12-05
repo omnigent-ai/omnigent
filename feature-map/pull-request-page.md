@@ -60,6 +60,13 @@ answer, how a pending review is finished or discarded, and the commit history.
   while filters or a search list fewer. It reads to assistive tech as **3 of 6 files
   viewed**. The tabs sidebar's Diffs review (`workspace_sidebar_v2`) shows the same; a
   review without viewed marks, such as a stack's, keeps **6 files**.
+- `changes-narrow-toolbar`: With `pull_requests_v2` on, a Changes or Diffs review under
+  440 px wide keeps only its counts, **Diff options**, find, the conversation arrows
+  and the tree toggle in its toolbar. **Diff options** lists the filters (languages,
+  test files, generated and owned files, **Clear filters**), then the whitespace and
+  collapse toggles, sorting and **Wrap long lines**, and lights up while any of them
+  is on. ⌘K's **Filter changed files** opens it. With the flag off, the narrow toolbar
+  keeps its filter button and **More view options** menu.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies

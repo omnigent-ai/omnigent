@@ -220,6 +220,7 @@ export function DiffReviewToolbar({
             }
           }
           triggerRef={filterButton}
+          gathered
         />
       )}
       {!compact && (

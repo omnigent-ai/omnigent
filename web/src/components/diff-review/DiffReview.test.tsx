@@ -501,11 +501,16 @@ describe("DiffReview toolbar", () => {
     pullRequestsV2.on = true;
     const resize = installResizableWidth(300);
     const onWrapLinesChange = vi.fn();
-    render(
+    const narrowReview = (wrapLines: boolean) => (
       <DiffReview
-        {...props(ready, { onWrapLinesChange, onIgnoreWhitespaceChange: () => undefined })}
-      />,
+        {...props(ready, {
+          wrapLines,
+          onWrapLinesChange,
+          onIgnoreWhitespaceChange: () => undefined,
+        })}
+      />
     );
+    const view = render(narrowReview(false));
     const toolbar = screen.getByRole("toolbar", { name: "Diff review" });
     // The gathered controls leave the toolbar, and no other menu stands in for them.
     for (const name of ["Filter changed files", "Hide whitespace changes", "More view options"]) {
@@ -534,10 +539,16 @@ describe("DiffReview toolbar", () => {
     menu = screen.getByRole("menu", { name: "Diff options" });
     fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
     expect(onWrapLinesChange).toHaveBeenCalledWith(true);
+    // Wrapping alone lights Diff options, as the gathered filters and toggles do.
+    const options = () => within(toolbar).getByRole("button", { name: "Diff options" });
+    expect(options()).toHaveAttribute("data-state", "off");
+    view.rerender(narrowReview(true));
+    expect(options()).toHaveAttribute("data-state", "on");
 
+    // A wide toolbar's Diff options holds only sorting and wrapping, and stays unlit.
     resize(900);
     expect(within(toolbar).getByRole("button", { name: "Filter changed files" })).toBeVisible();
-    expect(within(toolbar).getByRole("button", { name: "Diff options" })).toBeInTheDocument();
+    expect(options()).toHaveAttribute("data-state", "off");
   });
 
   it("filters a narrow review from Diff options, which ⌘K's filter command opens", async () => {
@@ -2180,6 +2191,18 @@ describe("DiffReview owned files filter", () => {
     await user.keyboard(" ");
     expect(listed()).toEqual([OWNED]);
     expect(onHeaderClick).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to Diff options when the chip goes in a narrow review with Pull Requests v2", async () => {
+    pullRequestsV2.on = true;
+    installResizableWidth(300);
+    const user = userEvent.setup();
+    render(<DiffReview {...ownedReview()} />);
+    fireEvent.click(badge());
+    expect(listed()).toEqual([OWNED]);
+    await user.click(chipRemove()!);
+    expect(listed()).toEqual([OTHER, OWNED]);
+    expect(screen.getByRole("button", { name: "Diff options" })).toHaveFocus();
   });
 
   it("remembers the choice per review, applying it once ownership arrives", () => {
