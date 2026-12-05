@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import random
 import re
@@ -259,7 +258,6 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     second = _ticket(runtime, project, output_url + "?tab=checks")
     _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
-    entity = _project(runtime, project)
     items = refreshed_items(runtime, project)
     assert set(items) == {pr_key(canonical)}
     item = items[pr_key(canonical)]
@@ -273,23 +271,6 @@ def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
         for event in runtime.tickets.list_events(project, ticket).items
         if event.kind == "updated" and event.payload.get("changes", {}).get("stage_id") == "done"
     )
-    # A replaced generation remains until the next refresh drains its physical keys.
-    old_key = "f" * 32 + ":" + hashlib.sha256(output_url.encode()).hexdigest()[:32]
-    runtime.beta.put_doc(project, "merged_prs", old_key, {"v": 1, "url": output_url})
-    runtime.beta.put_doc(
-        project,
-        "merged_prs_refresh",
-        "refresh",
-        {"v": 1, "complete": True, "generation": "f" * 32, "refreshed_at": 0, "count": 1},
-    )
-    completed = refresh(runtime, entity)
-    assert completed["count"] == 1
-    assert [doc.key for doc in snapshot_page(runtime.beta, project).items] == [
-        f"{completed['generation']}:{pr_key(canonical)}"
-    ]
-    assert runtime.beta.get_doc(project, "merged_prs", old_key) is not None
-    pr_metrics.refresh(runtime, entity)
-    assert runtime.beta.get_doc(project, "merged_prs", old_key) is None
 
 
 def test_equal_rank_session_claims_use_time_then_id_in_either_order(
@@ -449,6 +430,7 @@ def test_refresh_replaces_stale_rows_and_keeps_a_marker(
             project, "merged_prs", snapshot_key(runtime.beta, project, pr_key(URL))
         )
         assert current.payload == retained.payload
+        # A replaced generation remains readable until the next build drains its keys.
         assert runtime.beta.get_doc(project, "merged_prs", retained.key) == retained
         # The next build drains replaced rows in small pages, including the later damaged row.
         for _ in range(10):
@@ -542,7 +524,9 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
             and all(pr.state == "MERGED" for pr in linked.entries)
         )
     orphan = "e" * 32
-    for index in range(2_000):
+    # Three reset pages suffice; the rebuilt inventory still reaches the full output cap.
+    orphan_count = 2 * pr_metrics_build.BATCH + 1
+    for index in range(orphan_count):
         clock.now += 1
         runtime.beta.put_doc(
             project, "merged_prs", f"{orphan}:{index:032x}", {"v": 1, "url": "unused"}
@@ -565,7 +549,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
             .where(
                 SqlBetaFactoryDoc.project_id == project,
                 SqlBetaFactoryDoc.kind == 103,
-                SqlBetaFactoryDoc.doc_key == f"{orphan}:{1_999:032x}".encode(),
+                SqlBetaFactoryDoc.doc_key == f"{orphan}:{orphan_count - 1:032x}".encode(),
             )
             .values(doc_key=b"\xff" * 17)
         )
