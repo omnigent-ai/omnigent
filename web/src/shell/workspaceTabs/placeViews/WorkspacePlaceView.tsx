@@ -20,6 +20,8 @@ import { isFilePositionPending } from "@/shell/filePositionState";
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
@@ -61,6 +63,9 @@ import {
   useFilesTreeToggleCommand,
 } from "./useFilesTreeToggleCommand";
 
+// Loaded only with Pull Requests v2 on, so the new page's code never reaches a client without it.
+const RoutedPullRequestPlaceView = lazy(() => import("./RoutedPullRequestPlaceView"));
+
 // Loaded only where the Diffs tab setting picks Changes review, with the review it shares.
 const ChangesReview = lazy(() =>
   import("@/shell/ChangesReview").then((module) => ({ default: module.ChangesReview })),
@@ -77,6 +82,8 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
@@ -147,6 +154,18 @@ function usePosition(line: LineRange | undefined): FilePosition | undefined {
 }
 
 export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
+  // With Pull Requests v2, each tab's reviews keep their filters as the tab moves away and back.
+  const filterMemoryScope = usePullRequestsV2()
+    ? `${props.conversationId}\u0000${props.tabId}`
+    : null;
+  return (
+    <ReviewFilterMemoryScope.Provider value={filterMemoryScope}>
+      <PlaceView {...props} />
+    </ReviewFilterMemoryScope.Provider>
+  );
+}
+
+function PlaceView(props: WorkspacePlaceViewProps) {
   switch (props.place.kind) {
     case "files":
       return <FilesPlaceView {...props} place={props.place} />;
@@ -155,6 +174,26 @@ export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
     default:
       return <PullRequestPlaceView {...props} place={props.place} />;
   }
+}
+
+/**
+ * The new PR page with Pull Requests v2 on, where the session's route serves the PR methods;
+ * else the classic one. Neither shows while the route is asked, so nothing flashes.
+ */
+function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
+  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pending = (
+    <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
+  );
+  return (
+    <Suspense fallback={pending}>
+      <RoutedPullRequestPlaceView
+        {...props}
+        classic={ClassicPullRequestPlaceView}
+        pending={pending}
+      />
+    </Suspense>
+  );
 }
 
 function FilesPlaceView({
@@ -237,7 +276,9 @@ function FilesPlaceView({
     >
       {place.path === undefined ? (
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div className={cn(WORKSPACE_TOOLBAR_CLASS, WORKSPACE_SIDEBAR_LAYOUT.toolbar)}>
+          <div
+            className={cn(WORKSPACE_TOOLBAR_CLASS, "justify-end", WORKSPACE_SIDEBAR_LAYOUT.toolbar)}
+          >
             {treeToggle}
           </div>
           <div
@@ -271,10 +312,13 @@ function FilesPlaceView({
           path={place.path}
           position={shownPosition}
           active={active}
-          toolbarLeading={treeToggle}
+          toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}
           commentId={place.comment}
+          onOpenComment={(comment) =>
+            onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
+          }
           onOpenFile={(path) => openPickedFile(path)}
           // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
           onClose={() =>
@@ -329,7 +373,8 @@ function ChangesPlaceView({
             place.comparison ??
             (range ? { kind: "typed", base: range.base, head: range.head ?? "" } : undefined)
           }
-          onComparisonShown={(shown, { step }) => run(changesComparisonShown(place, shown, step))}
+          comparisonRoot={place.comparisonRoot ?? null}
+          onComparisonShown={(shown, options) => run(changesComparisonShown(place, shown, options))}
           landing={landing}
           active={active}
           sort={files.sort}
@@ -344,7 +389,7 @@ function ChangesPlaceView({
   );
 }
 
-function PullRequestPlaceView({
+function ClassicPullRequestPlaceView({
   conversationId,
   place,
   active,

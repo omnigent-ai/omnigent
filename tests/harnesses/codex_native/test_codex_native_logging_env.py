@@ -21,6 +21,10 @@ def test_default_filter_supports_both_http_clients_without_legacy_payload_tracin
     directives = CODEX_DIAGNOSTIC_RUST_LOG.split(",")
     assert "codex_http_client=debug" in directives
     assert "codex_client::default_client=debug" in directives
+    assert "codex_rmcp_client::stdio_server_launcher=info" in directives
+    assert not any(
+        directive.startswith(("codex_mcp=", "codex_mcp_client=")) for directive in directives
+    )
     assert not any(
         directive.partition("=")[0] in {"codex_api", "codex_client", "codex_client::transport"}
         for directive in directives

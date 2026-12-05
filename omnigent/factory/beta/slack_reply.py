@@ -1,0 +1,128 @@
+"""Reservations for a deployment's Slack reply tool; this module posts nothing.
+
+A new reservation allows one posting attempt. Repeats return the stored outcome,
+including an unconfirmed outcome after a pending attempt times out, and never
+allow another attempt. Failed and unconfirmed attempts still consume their hourly
+slots. Records and hourly markers expire 30 days after reservation. Callers use
+an authorized project's runtime beta store, whose gate checks the owner's Factory
+flag and the project's opt-in. Callers without a project are outside this API.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from omnigent.factory.beta.kinds import SLACK_ID, SLACK_TS, key_format
+from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
+
+KIND = "slack_msg"
+PROJECT_HOURLY_LIMIT = 20
+THREAD_HOURLY_LIMIT = 10
+POST_TIMEOUT_SECONDS = 60
+
+ReplyStatus = Literal[
+    "reserved", "in_progress", "posted", "failed", "unconfirmed", "conflict", "rate_limited"
+]
+ReplyOutcome = Literal["posted", "failed", "unconfirmed"]
+_DIGEST = re.compile("[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class ReplyReservation:
+    """A reservation or recorded outcome; only ``reserved`` permits a posting attempt.
+
+    ``retry_after`` is seconds until the next UTC hour for an hourly refusal.
+    ``None`` from reserve_reply means the project's beta gate is closed.
+    """
+
+    status: ReplyStatus
+    slack_ts: str | None = None
+    retry_after: int | None = None
+
+
+def reserve_reply(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    reply_id: str,
+    digest: str,
+    channel_id: str,
+    thread_ts: str,
+) -> ReplyReservation | None:
+    """Reserve one reply atomically, or return its previous outcome or a refusal.
+
+    The digest is the lowercase SHA-256 hex digest of the reply content. Reusing
+    an id with a different digest or destination returns ``conflict``. No content
+    is stored, and no repeat permits another posting attempt.
+    """
+    if not _DIGEST.fullmatch(digest):
+        raise BetaStoreError("a reply digest is a lowercase SHA-256 hex digest")
+    if not key_format(SLACK_ID).matches(channel_id) or not key_format(SLACK_TS).matches(thread_ts):
+        raise BetaStoreError("a reply destination needs a Slack channel id and thread timestamp")
+    now = int(store.now())
+    hour = now // 3600
+    prefix = f"h{hour:07d}:"
+    fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": thread_ts}
+    reservation = store.reserve_doc(
+        project_id,
+        KIND,
+        f"r:{reply_id}",
+        {"v": 1, **fingerprint, "status": "pending", "reserved_at": now},
+        marker=f"{prefix}{channel_id}:{thread_ts}:{reply_id}",
+        limits=(
+            (prefix, PROJECT_HOURLY_LIMIT),
+            (f"{prefix}{channel_id}:{thread_ts}:", THREAD_HOURLY_LIMIT),
+        ),
+    )
+    if reservation is None:
+        return None
+    if reservation.created:
+        return ReplyReservation("reserved")
+    if reservation.full is not None:
+        return ReplyReservation("rate_limited", retry_after=(hour + 1) * 3600 - now)
+    payload = reservation.existing or {}
+    if any(payload.get(key) != value for key, value in fingerprint.items()):
+        return ReplyReservation("conflict")
+    if payload.get("v") != 1:
+        return ReplyReservation("unconfirmed")
+    status = payload.get("status")
+    if status == "pending":
+        reserved = payload.get("reserved_at")
+        if type(reserved) is not int or now - reserved >= POST_TIMEOUT_SECONDS:
+            return ReplyReservation("unconfirmed")
+        return ReplyReservation("in_progress")
+    if status == "posted":
+        return ReplyReservation("posted", slack_ts=payload.get("slack_ts"))
+    if status in ("failed", "unconfirmed"):
+        return ReplyReservation(status)
+    return ReplyReservation("unconfirmed")
+
+
+def record_reply_outcome(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    reply_id: str,
+    outcome: ReplyOutcome,
+    *,
+    slack_ts: str | None = None,
+) -> bool:
+    """Move a pending reply to its outcome once, without extending its retention.
+
+    A posted outcome needs Slack's message timestamp. Returns whether it changed
+    a pending record; terminal, missing, damaged and gated-off records stay as is.
+    """
+    if outcome not in ("posted", "failed", "unconfirmed"):
+        raise BetaStoreError("a reply outcome is posted, failed or unconfirmed")
+    if outcome == "posted":
+        if slack_ts is None or not key_format(SLACK_TS).matches(slack_ts):
+            raise BetaStoreError("a posted reply needs Slack's message timestamp")
+    elif slack_ts is not None:
+        raise BetaStoreError("only a posted reply has a Slack message timestamp")
+
+    def change(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if payload.get("v") != 1 or payload.get("status") != "pending":
+            return None
+        return {**payload, "status": outcome, "slack_ts": slack_ts}
+
+    return store.update_doc(project_id, KIND, f"r:{reply_id}", change)

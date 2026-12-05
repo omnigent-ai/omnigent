@@ -16,8 +16,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Button } from "@/components/ui/button";
+import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { toast } from "sonner";
 import {
   isTerminalClipboardWritePending,
@@ -37,7 +38,12 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { TERMINAL_FILE_DROP_LABEL } from "@/lib/terminalFileInput";
+import { useTerminalFileInput } from "./useTerminalFileInput";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
   isTerminalLaunching,
@@ -62,7 +68,6 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
-  terminalTheme,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -217,6 +222,15 @@ export function TerminalView({
   const pastedCommandRef = useRef<string | null>(null);
   const setDraft = commandDrafts?.setDraft;
   const [connectAttempt, setConnectAttempt] = useState(0);
+  // The pane around the engine: where file pastes and drops are taken and the drop cue shows.
+  const serverInfo = useServerInfo();
+  const [filePane, setFilePane] = useState<HTMLDivElement | null>(null);
+  const isFileDragActive = useTerminalFileInput({
+    pane: filePane,
+    enabled: isFeatureEnabled(serverInfo, "terminal_file_upload"),
+    readOnly,
+    noticeId: `terminal-files:${sessionId}:${terminalId}`,
+  });
   const [resumeError, setResumeError] = useState<string | null>(null);
   const clipboardServerIdentity = getOmnigentServerIdentity();
   const clipboardScope = JSON.stringify([clipboardServerIdentity, sessionId, terminalId, readOnly]);
@@ -300,14 +314,16 @@ export function TerminalView({
   // Lets the close handler tell "stable connection finally dropped"
   // (reset the budget) from "re-dial died straight away" (burn it).
   const connectedAtRef = useRef<number | null>(null);
-  // A Settings change re-themes a live terminal through the setTheme effect below.
-  const isDark = useTerminalIsDark();
-  const terminalBackground = terminalTheme(isDark).background;
+  // A Settings or theme change re-themes a live terminal through the setTheme effect below.
+  const { isDark, colors: terminalColors } = useTerminalSurfaceColors();
+  const terminalBackground = terminalColors.background;
   // Stable ref so the theme-update effect can reach the live session
   // without adding isDark to the attachSession deps (which would
   // reconnect the WebSocket on every theme change).
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const terminalColorsRef = useRef(terminalColors);
+  terminalColorsRef.current = terminalColors;
   const sessionRef = useRef<TerminalSession | null>(null);
   // Stable refs so callback prop changes never recreate the WS session.
   const onStateChangeRef = useRef(onStateChange);
@@ -335,6 +351,13 @@ export function TerminalView({
       else session.focus();
     });
   }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (readOnly || terminalId !== CLAUDE_TERMINAL_ID || state.kind !== "connected" || !session) {
+      return;
+    }
+    return registerClaudeDraftTerminal(sessionId, session);
+  }, [sessionId, terminalId, readOnly, state.kind]);
   // Track whether this terminal has already tried a keyless re-dial after a
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
@@ -667,6 +690,7 @@ export function TerminalView({
           focusOnConnectRef.current,
           terminalId === "terminal_codex_main",
           notifyFileLink,
+          terminalColorsRef.current,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -707,8 +731,8 @@ export function TerminalView({
 
   // Push theme changes into the live session without remounting.
   useEffect(() => {
-    sessionRef.current?.setTheme(isDark);
-  }, [isDark]);
+    sessionRef.current?.setTheme(isDark, terminalColors);
+  }, [isDark, terminalColors]);
 
   useEffect(() => {
     sessionRef.current?.setClipboardEnabled(!readOnly && active);
@@ -875,6 +899,7 @@ export function TerminalView({
         />
       )}
       <div
+        ref={setFilePane}
         className="relative min-h-0 flex-1 overflow-hidden p-3"
         style={{ backgroundColor: terminalBackground }}
       >
@@ -889,6 +914,9 @@ export function TerminalView({
             resumePending={resumePending}
             resumeError={resumeError}
           />
+        )}
+        {isFileDragActive && filePane !== null && (
+          <FileDropOverlay container={filePane} label={TERMINAL_FILE_DROP_LABEL} />
         )}
       </div>
     </div>

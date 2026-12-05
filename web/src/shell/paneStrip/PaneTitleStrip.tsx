@@ -1,6 +1,6 @@
 // A pane's strip row: its icon and title, and on the active or hovered pane the actions that fit,
 // with the rest in its menu and ⌘K. A click runs the pane's own command and leaves the keyboard in
-// its terminal; ⌘K's Show Pane Toolbar moves the keyboard into the row.
+// its terminal; ⌘K's Show pane toolbar moves the keyboard into the row.
 
 import {
   type MouseEvent as ReactMouseEvent,
@@ -61,16 +61,16 @@ export interface PaneStripCommands {
   close?: () => void;
   /** Put the pane back in the workspace sidebar: an app pane's tab, or a shell, still running. */
   moveToSidebar?: () => void;
-  /** Swap with Pane toward each direction that has a pane, as ⌘K lists them: menu only. */
+  /** Swap with pane toward each direction that has a pane, as ⌘K lists them: menu only. */
   swaps?: readonly PaneMenuChoice[];
-  /** Move Pane's spots, as ⌘K's Move Pane… lists them, read as the menu's submenu opens. */
+  /** Move pane's spots, as ⌘K's Move pane… lists them, read as the menu's submenu opens. */
   moveOptions?: () => readonly PaneMenuChoice[];
 }
 
 /** What a pane kind shows in its row. */
 export interface PaneStripPane {
   name: string;
-  /** What Close says it closes, such as an app pane's tab; Close Pane by default. */
+  /** What Close says it closes, such as an app pane's tab; Close pane by default. */
   closeLabel?: string;
   /** The row's icon, such as an app pane's tab icon; a terminal's by default. */
   icon?: ReactNode;
@@ -91,6 +91,10 @@ export interface PaneStripPane {
   primary?: boolean;
   /** Where the chat pane's Chat/Terminal switch shows, at the row's end. */
   viewToggleHostRef?: (element: HTMLElement | null) => void;
+  /** Where the chat pane's task preview shows, after its name. */
+  tasksHostRef?: (element: HTMLElement | null) => void;
+  /** The task preview shows in that spot now, so the row keeps room for its compact form. */
+  tasksShown?: boolean;
 }
 
 /** The row's labels, as the shared pane command table and its zoom labels name them. */
@@ -100,10 +104,10 @@ export const PANE_STRIP_LABELS = Object.freeze({
   maximize: PANE_ZOOM_LABELS.maximize,
   restore: PANE_ZOOM_LABELS.restore,
   close: paneCommandLabel("close"),
-  moveToSidebar: "Move to Sidebar",
+  moveToSidebar: "Move to sidebar",
   // A submenu, so no ellipsis: its spots show beside it.
   movePane: MOVE_PANE_LABEL.replace(/…$/, ""),
-  showChat: "Show Chat",
+  showChat: "Show chat",
 });
 
 /** The width a status takes in the row: its dot and a one-word label. */
@@ -111,6 +115,9 @@ export const STRIP_STATUS_WIDTH = 72;
 
 /** The width the chat pane's Chat/Terminal switch takes in the row. */
 export const STRIP_VIEW_TOGGLE_WIDTH = 74;
+
+/** The least the chat pane's task preview takes in the row: its icon and a "12/34" count. */
+export const STRIP_TASKS_WIDTH = 68;
 
 type ActionId = "splitRight" | "splitDown" | "maximize" | "moveToSidebar" | "close";
 
@@ -139,6 +146,7 @@ export function paneStripParts(
     restore: zoomed && pane.commands?.toggleZoom !== undefined,
     fixed: [
       ...(pane.viewToggleHostRef ? [STRIP_VIEW_TOGGLE_WIDTH] : []),
+      ...(pane.tasksHostRef && pane.tasksShown ? [STRIP_TASKS_WIDTH] : []),
       ...(pane.status ? [STRIP_STATUS_WIDTH] : []),
       ...(pane.showChat ? [STRIP_BUTTON_WIDTH] : []),
     ],
@@ -367,7 +375,9 @@ export function PaneTitleStrip({
           </span>
           <span
             className={cn(
-              "min-w-0 flex-1 truncate text-foreground",
+              "min-w-0 truncate text-foreground",
+              // With a task preview after it, the preview's slot takes the row's free space.
+              pane.tasksHostRef ? "shrink-0" : "flex-1",
               pane.primary && "font-medium",
               (!layout.title || layout.compact) && "sr-only",
             )}
@@ -377,7 +387,17 @@ export function PaneTitleStrip({
             {pane.name}
             {pane.detail ? <span className="text-muted-foreground"> · {pane.detail}</span> : null}
           </span>
-          {!layout.title || layout.compact ? <span className="flex-1" /> : null}
+          {pane.tasksHostRef ? (
+            <span
+              ref={pane.tasksHostRef}
+              data-pane-strip-tasks-host=""
+              className="ml-1 flex min-w-0 flex-1 items-center"
+              // The width the layout kept for it, less its margin, so the count never clips.
+              style={pane.tasksShown ? { minWidth: STRIP_TASKS_WIDTH - 4 } : undefined}
+            />
+          ) : !layout.title || layout.compact ? (
+            <span className="flex-1" />
+          ) : null}
           {pane.status ? <span className="flex shrink-0 items-center">{pane.status}</span> : null}
           {pane.showChat ? (
             <StripButton
@@ -459,7 +479,7 @@ function PaneStripMenu({
   const keyboardAfterClose = useRef<(() => void) | undefined>(undefined);
   // Opened from another pane's menu: where the keyboard was before is that menu's, now gone.
   const openedFromAMenu = useRef(false);
-  // Move Pane's spots render apart from the menu, so a choice there leaves the keyboard in it.
+  // Move pane's spots render apart from the menu, so a choice there leaves the keyboard in it.
   const moveSubmenu = useRef<HTMLDivElement>(null);
   const actions = availableActions(commands, zoomed);
   const restore = zoomed && commands?.toggleZoom;
@@ -586,7 +606,7 @@ function PaneStripMenu({
   );
 }
 
-/** Move Pane's spots, read as its submenu opens; greyed with why when no spot has room. */
+/** Move pane's spots, read as its submenu opens; greyed with why when no spot has room. */
 function PaneMoveMenuItems({
   options,
   choose,
@@ -606,7 +626,7 @@ function PaneMoveMenuItems({
 
 /**
  * A pane's action buttons: Restore while maximized, then on the active or hovered pane its Split
- * Right, Split Down, Maximize and Close as the row has room.
+ * Right, Split down, Maximize and Close as the row has room.
  */
 function PaneStripActions({
   pane,

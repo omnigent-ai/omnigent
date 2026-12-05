@@ -13,6 +13,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
@@ -2041,5 +2043,59 @@ describe("automatic reconnect", () => {
     await act(async () => {});
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(screen.getByText("Bridge closed: code 4405")).toBeInTheDocument();
+  });
+});
+
+describe("files pasted or dropped on a terminal", () => {
+  function renderWithFileInput(enabled: boolean) {
+    render(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: enabled } }}
+      >
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />
+      </CapabilitiesProvider>,
+    );
+  }
+
+  /** The element the engine mounts into; a paste or drop on it bubbles through the pane. */
+  function engineMount(): HTMLElement {
+    const mount = screen.getByTestId("terminal-view").querySelector(".p-3 > div");
+    if (!(mount instanceof HTMLElement)) throw new Error("terminal mount not found");
+    return mount;
+  }
+
+  const screenshot = () => new File(["png"], "shot.png", { type: "image/png" });
+
+  it("shows a drop cue and says a dropped file wasn't added", async () => {
+    renderWithFileInput(true);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+
+    fireEvent.dragEnter(engineMount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
+      "Files can't be added to a terminal yet",
+    );
+    const delivered = fireEvent.drop(engineMount(), {
+      dataTransfer: { types: ["Files"], files: [screenshot()] },
+    });
+
+    expect(delivered).toBe(false);
+    expect(screen.queryByTestId("file-drop-overlay")).toBeNull();
+    expect(
+      await screen.findByText("shot.png wasn't added. Attach it in the chat instead."),
+    ).toBeInTheDocument();
+  });
+
+  it("leaves file pastes and drops alone while the feature is off", async () => {
+    renderWithFileInput(false);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+
+    fireEvent.dragEnter(engineMount(), { dataTransfer: { types: ["Files"], files: [] } });
+    const delivered = fireEvent.drop(engineMount(), {
+      dataTransfer: { types: ["Files"], files: [screenshot()] },
+    });
+
+    expect(delivered).toBe(true);
+    expect(screen.queryByTestId("file-drop-overlay")).toBeNull();
+    expect(screen.queryByText(/wasn't added/)).toBeNull();
   });
 });

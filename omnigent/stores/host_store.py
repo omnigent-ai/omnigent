@@ -37,10 +37,12 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
@@ -300,14 +302,16 @@ class HostStore:
         ``"sqlite:///hosts.db"``.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the host store.
 
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///hosts.db"``.
         """
-        self._engine: Engine = get_or_create_engine(storage_location)
+        self._engine: Engine = get_or_create_engine(
+            storage_location, **schema_options(schema_policy)
+        )
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
@@ -1011,19 +1015,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str

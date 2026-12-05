@@ -101,11 +101,29 @@ def is_wrong_replica(response: httpx.Response) -> bool:
 
 
 def address_request(request: httpx.Request, base_url: str, host_id: str) -> None:
-    """Key one request to a host, or send it keyless when host_id is empty."""
+    """Key one request to a host, or send it keyless when host_id is empty.
+
+    Only the routing key changes: headers the caller already set, such as an
+    explicit workspace selector or the client's User-Agent, are kept.
+    """
     request.url = request.url.copy_remove_param(_SLICE_KEY_QUERY_PARAM)
     request.headers.pop(OMNIGENT_SLICE_KEY_HEADER, None)
-    request.headers.update(databricks_request_headers(base_url, host_id=host_id))
+    for name, value in databricks_request_headers(base_url, host_id=host_id).items():
+        if name.lower() == OMNIGENT_SLICE_KEY_HEADER.lower() or name not in request.headers:
+            request.headers[name] = value
     request.extensions[REQUEST_HOST_EXTENSION] = host_id
+
+
+def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: str) -> None:
+    """Key a resend to the host a ``wrong_replica`` refusal points to.
+
+    The key is sent even when this process sends none of its own: a host whose
+    tunnels connect unkeyed opts its runners out, but they must still reach a
+    keyed host on another replica, where the default route only repeats the miss.
+    """
+    address_request(request, base_url, host_id)
+    if host_id:
+        request.headers[OMNIGENT_SLICE_KEY_HEADER] = host_id
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
@@ -194,7 +212,8 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
       and cached, and retried once if it differs from the cached host. Whatever
       remains is one keyless attempt, and nothing else is retried.
 
-    A create whose JSON body names a ``host_id`` is keyed by it and never retried.
+    A create whose JSON body or ``REQUEST_HOST_EXTENSION`` names a host id is keyed
+    by it and never retried.
     Timeouts and other failures propagate unchanged, because delivery is uncertain.
     Established event streams are never inspected or replayed; JSON routing
     refusals before stream establishment may recover like other requests.
@@ -227,18 +246,40 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             address_request(request, base_url, "")
             return await self._send(request)
         if route in _CREATE_ROUTES:
-            create_host = _create_body_host(request)
+            # A multipart create names its new host in the request extension, not a JSON body.
+            create_host = _create_body_host(request) or request.extensions.get(
+                REQUEST_HOST_EXTENSION
+            )
             if create_host is not None:
                 address_request(request, base_url, create_host)
             return await self._send(request)
         session_id = _session_key(route)
         if session_id is None:
+            if request.method == "POST" and unquote(route) in (
+                "/lead/events",
+                "/orchestrator/events",
+            ):
+                # The server resolves each manager alias. Retry only an explicit
+                # routing refusal, and never cache an alias across projects.
+                response = await self._send(request)
+                refusal = await _wrong_replica_refusal(response)
+                if refusal is not None and "slice_key" in refusal:
+                    named = refusal["slice_key"]
+                    if isinstance(named, str) or named is None:
+                        await response.aclose()
+                        _readdress_to_refused_host(request, base_url, named or "")
+                        return await self._send(request)
+                return response
             return await self._send(request)
 
         caller_headers = request.headers.copy()
         cached = get_session_host(session_id)
         if cached is not None:
             address_request(request, base_url, cached)
+        # The key ingress routed by (header, then query parameter); unkeyed when opted out.
+        refused_key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER) or request.url.params.get(
+            _SLICE_KEY_QUERY_PARAM
+        )
         response = await self._send(request)
         refusal = await _wrong_replica_refusal(response)
         if refusal is None:
@@ -250,7 +291,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             named = refusal["slice_key"]
             if isinstance(named, str):
                 set_session_host(session_id, named)
-                address_request(request, base_url, named)
+                _readdress_to_refused_host(request, base_url, named)
                 response = await self._send(request)
                 if await _wrong_replica_refusal(response) is None:
                     return response
@@ -259,8 +300,8 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             resolved, current = await self._resolve_after_refusal(
                 base_url, caller_headers, session_id
             )
-            if resolved and current is not None and current != cached:
-                address_request(request, base_url, current)
+            if resolved and current is not None and current != refused_key:
+                _readdress_to_refused_host(request, base_url, current)
                 response = await self._send(request)
                 if await _wrong_replica_refusal(response) is None:
                     return response

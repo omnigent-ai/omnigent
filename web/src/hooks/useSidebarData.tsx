@@ -6,7 +6,9 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -39,7 +41,11 @@ import {
   PinCapacityContext,
   type SidebarConfig,
 } from "@/lib/sidebarConfig";
-import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
+import {
+  filterSessionScope,
+  sessionVisibility,
+  viewerFromOwnedRows,
+} from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
@@ -89,6 +95,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const client = useQueryClient();
   const serverInfo = useServerInfo();
   const [storedView, setView] = useState(readSidebarViewPreferences);
+  // The last saved view, so updates made in one commit build on each other.
+  const latestView = useRef(storedView);
   const groupingUi = isFeatureEnabled(serverInfo, "sidebar_grouping_ui");
   const view = groupingUi ? storedView : DEFAULT_SIDEBAR_VIEW;
   const sortBy: SessionSortBy = sidebarSortBy(sidebarBaseOrdering(view));
@@ -98,9 +106,11 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const updateView = useCallback(
     (patch: Partial<SidebarViewPreferences>) => {
-      const next = { ...storedView, ...patch };
+      const previous = latestView.current;
+      const next = { ...previous, ...patch };
+      latestView.current = next;
       writeSidebarViewPreferences(next);
-      if (sidebarBaseOrdering(next) !== sidebarBaseOrdering(storedView)) {
+      if (sidebarBaseOrdering(next) !== sidebarBaseOrdering(previous)) {
         const nextSortBy = sidebarSortBy(sidebarBaseOrdering(next));
         // Clear the destination snapshots before observers switch to the selected order.
         for (const queryKey of [["conversations", "", false, null], ["project-sessions"]]) {
@@ -117,7 +127,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       }
       setView(next);
     },
-    [storedView, client],
+    [client],
   );
   const [selectedView, registerView] = useState<SessionFilter | null>(null);
   const viewNeedsShared = selectedView === "all" || selectedView === "shared";
@@ -160,7 +170,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     [shared.data, sharedActive],
   );
   const pinnedRows = pinned.data?.conversations;
-  const viewerId = useViewerId();
+  const resolvedViewerId = useViewerId();
+  // While /v1/me is retried, owner-level mine and folder rows with one owner name the viewer.
+  const viewerId = useMemo(
+    () =>
+      resolvedViewerId ?? viewerFromOwnedRows([...rawMineRows, ...[...folders.values()].flat()]),
+    [resolvedViewerId, rawMineRows, folders],
+  );
   // Answers the server has not yet reflected are subtracted from the derived rows below.
   // Observation reads the raw counts, so the server's own count drops release them.
   const localResolutions = useLocalElicitationResolutions();
@@ -209,18 +225,18 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   // A session created in Custom's cutoff second looks like history by its
   // timestamp, so save it at the top while this tab still knows it is new.
+  // Build on the latest save: the sidebar may have placed a fork this commit.
   useLayoutEffect(() => {
-    const order = view.ordering === "custom" ? view.custom : undefined;
-    if (!order || !customOrder) return;
+    const order = view.ordering === "custom" ? latestView.current.custom : undefined;
+    if (!order) return;
+    const saved = new Set(order.ids);
     const arrivals = loadedRows.filter(
       (row) =>
-        row.created_at === order.since &&
-        recentlyCreatedSessions.has(row.id) &&
-        !customOrder.positions.has(row.id),
+        row.created_at === order.since && recentlyCreatedSessions.has(row.id) && !saved.has(row.id),
     );
     if (arrivals.length > 0)
       updateView({ custom: { ...order, ids: [...arrivals.map((row) => row.id), ...order.ids] } });
-  }, [view, customOrder, loadedRows, updateView]);
+  }, [view, loadedRows, updateView]);
   const inboxRows = useMemo(
     () =>
       config.inboxIncludesShared
@@ -327,6 +343,41 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const mineView = { ...mine, data: mineData };
   const sharedView = { ...shared, data: sharedData };
+  // Only the session list shows the saved own list. Every other reader of the
+  // lists above (agents, directories, inbox, notifications) waits for fetched rows.
+  const savedMineData = useMemo(
+    () => overlayPageRows(mine.savedData, applyLocalResolutions),
+    [mine.savedData, applyLocalResolutions],
+  );
+  const savedAllData = useMemo(() => {
+    if (!savedMineData) return undefined;
+    const savedMerged = mergeScopeRows(
+      savedMineData.pages.flatMap((page) => page.data),
+      sharedRows,
+      false,
+      sharedActive && shared.hasNextPage,
+      undefined,
+      sharedCursor,
+      sortBy,
+      undefined,
+      sharedBoundary,
+    );
+    const rows = splitShared ? savedMerged.loaded : savedMerged.rows;
+    return { pages: [sessionRowsPage(rows, hasNextPage)], pageParams: [undefined] };
+  }, [
+    savedMineData,
+    sharedRows,
+    sharedActive,
+    shared.hasNextPage,
+    sharedCursor,
+    sortBy,
+    sharedBoundary,
+    splitShared,
+    hasNextPage,
+  ]);
+  const sessionList = savedMineData
+    ? { mine: { ...mineView, data: savedMineData }, all: { ...all, data: savedAllData } }
+    : { mine: mineView, all };
   return {
     config,
     view,
@@ -334,6 +385,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     sortBy,
     customOrder,
     identityReady,
+    viewerId,
+    resolvedViewerId,
     sharedAvailable: config.sharedAvailable,
     sharedActive,
     selectedView,
@@ -342,6 +395,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     mine: mineView,
     shared: sharedView,
     all,
+    /** The Mine and All lists the sidebar shows, with the saved list standing in. */
+    sessionList,
     splitShared,
     inbox: config.inboxIncludesShared ? mixed : mineView,
     pinned: { ...pinned, data: pinnedData },
@@ -365,6 +420,38 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
 
 export const SidebarDataContext = createContext<ReturnType<typeof useSidebarSources> | null>(null);
 
+/** The loaded rows (`undefined` until the first list loads) behind `useLoadedConversations`. */
+export interface LoadedRowsSnapshot {
+  rows: readonly Conversation[] | undefined;
+  isLoading: boolean;
+}
+
+interface LoadedRowsStore {
+  get: () => LoadedRowsSnapshot;
+  subscribe: (listener: () => void) => () => void;
+  publish: (next: LoadedRowsSnapshot) => void;
+}
+
+function createLoadedRowsStore(initial: LoadedRowsSnapshot): LoadedRowsStore {
+  let snapshot = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    publish: (next) => {
+      if (next.rows === snapshot.rows && next.isLoading === snapshot.isLoading) return;
+      snapshot = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+const NO_LOADED_ROWS = createLoadedRowsStore({ rows: undefined, isLoading: false });
+const LoadedRowsStoreContext = createContext<LoadedRowsStore>(NO_LOADED_ROWS);
+
 export function SidebarDataProvider({
   children,
   config = sidebarConfig,
@@ -375,17 +462,23 @@ export function SidebarDataProvider({
   identityReady?: boolean;
 }) {
   const data = useSidebarSources(config, identityReady);
+  const rows = data.loadedData === undefined ? undefined : data.loadedRows;
+  const isLoading = data.loadedData === undefined && data.all.isLoading;
+  const [rowsStore] = useState(() => createLoadedRowsStore({ rows, isLoading }));
+  useLayoutEffect(() => rowsStore.publish({ rows, isLoading }), [rowsStore, rows, isLoading]);
   return (
     <SidebarConfigContext.Provider value={config}>
-      <SidebarDataContext.Provider value={data}>
-        <PinCapacityContext.Provider
-          value={
-            (data.pinned.data?.conversations.filter(isPinOrderUnit).length ?? 0) >= config.pinCap
-          }
-        >
-          {children}
-        </PinCapacityContext.Provider>
-      </SidebarDataContext.Provider>
+      <LoadedRowsStoreContext.Provider value={rowsStore}>
+        <SidebarDataContext.Provider value={data}>
+          <PinCapacityContext.Provider
+            value={
+              (data.pinned.data?.conversations.filter(isPinOrderUnit).length ?? 0) >= config.pinCap
+            }
+          >
+            {children}
+          </PinCapacityContext.Provider>
+        </SidebarDataContext.Provider>
+      </LoadedRowsStoreContext.Provider>
     </SidebarConfigContext.Provider>
   );
 }
@@ -417,9 +510,32 @@ export function useLoadedConversations() {
   return { data, serverRows, isLoading: data === undefined && all.isLoading };
 }
 
+/**
+ * Select from the loaded rows, re-rendering only when the selected value changes.
+ * Reading the whole list re-renders on every row update, e.g. any session's turn
+ * start or end. Without a SidebarDataProvider the rows are ``undefined``.
+ */
+export function useLoadedConversationsSelector<T>(select: (snapshot: LoadedRowsSnapshot) => T): T {
+  const store = useContext(LoadedRowsStoreContext);
+  return useSyncExternalStore(store.subscribe, () => select(store.get()));
+}
+
+/** One loaded row by id; re-renders only when that row changes. */
+export function useLoadedConversation(id: string | null | undefined): Conversation | undefined {
+  return useLoadedConversationsSelector((snapshot) =>
+    id ? snapshot.rows?.find((row) => row.id === id) : undefined,
+  );
+}
+
 /** Loaded rows when a SidebarDataProvider is mounted, else ``undefined``. */
 export function useOptionalLoadedConversations() {
   return useContext(SidebarDataContext)?.loadedData;
+}
+
+/** The sidebar's viewer, inferred while `/v1/me` retries, else the resolved viewer. */
+export function useSidebarViewerId(): string | null {
+  const resolvedViewerId = useViewerId();
+  return useContext(SidebarDataContext)?.viewerId ?? resolvedViewerId;
 }
 
 /** The sidebar's "Show" row metadata when a SidebarDataProvider is mounted, else none. */

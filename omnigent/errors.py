@@ -249,7 +249,10 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
     HOST_OFFLINE = "host_offline"
@@ -287,7 +290,10 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
+    ErrorCode.STORAGE_UNAVAILABLE: 503,
+    ErrorCode.STORED_CONTENT_UNREADABLE: 500,
     # Harness protocol violations are server-side bugs in the
     # harness implementation — surface as 500 (no client action
     # can fix them; investigation needed in the harness wrap).
@@ -341,8 +347,11 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorCategory.SERVER,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorCategory.SERVER,
     # WRONG_REPLICA is a routing/sharding artifact we own. It is expected and
     # self-healing, so it must not page: keep alert severity a separate axis.
@@ -392,6 +401,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # Nothing proceeds until the caller authenticates.
     ErrorCode.UNAUTHORIZED: ErrorImpact.BLOCKING,
     ErrorCode.INTERNAL_ERROR: ErrorImpact.BLOCKING,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
@@ -412,6 +423,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
@@ -441,6 +453,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
@@ -452,6 +465,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
     # Context-driven: a backing call can be cancelled or denied while serving
     # any stage.
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,

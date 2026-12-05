@@ -1490,8 +1490,13 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        forward_task = asyncio.current_task()
         while True:
             try:
+                # A transport cancel scope can consume CancelledError while
+                # leaving the caller's cancellation request pending.
+                if forward_task is not None and forward_task.cancelling():
+                    raise asyncio.CancelledError
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
@@ -4362,10 +4367,23 @@ def _stop_failure_context(
 
 
 def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None:
-    """Observe explicit API errors without manufacturing a failed status edge."""
-    if item.failure_context is None:
-        return
+    """Observe transcript failures without manufacturing a failed status edge."""
     try:
+        if (
+            item.item_type == "error"
+            and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+        ):
+            _logger.info(
+                "Claude UserPromptSubmit hook blocked an agent delivery",
+                extra=debug_event(
+                    "claude_hook_blocked_agent_message",
+                    session_id=session_id,
+                    response_id=item.response_id,
+                    item_code=AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
+                ),
+            )
+        if item.failure_context is None:
+            return
         context = {
             **item.failure_context,
             "failure_id": native_failure_id("claude_transcript", session_id, item.source_id),
@@ -5189,6 +5207,16 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
             return durable
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Claude native hook status forwarded: session=%s status=%s "
+                "source=%s background_tasks=%s",
+                session_id,
+                status,
+                record.event_name,
+                record.background_task_summary,
+                extra={"session_id": session_id},
+            )
         retry_tracker.clear(retry_key)
         if status_response_id is not None:
             # The turn ended — record its id as a pending settle so a later

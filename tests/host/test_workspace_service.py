@@ -70,6 +70,7 @@ from omnigent.host.workspace_git.runner import Deadline, GitError, GitProblem, G
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
 from omnigent.host.workspace_service import (
     _SERVED,
+    WRITE_ACCOUNT_FEATURE,
     WorkspaceService,
     _Served,
     serve_tunnel_call,
@@ -125,12 +126,14 @@ def _server_app(
     side_chat: bool = False,
     remote_host: bool = False,
     content_search: bool = False,
+    read_only_code_hosts: tuple[str, ...] = (),
+    access: dict[str, Any] | None = None,
 ) -> FastAPI:
     """The sessions API, with the session's host answering over an in-memory tunnel.
 
     Each keyword can break one precondition of the server route, make the
     session a side chat of a host-bound source, or put the host's tunnel on
-    another replica.
+    another replica. ``access`` passes the router an auth provider and permission store.
     """
     from fastapi import Request
     from fastapi.responses import JSONResponse
@@ -206,6 +209,8 @@ def _server_app(
         store,  # type: ignore[arg-type]
         _StubAgentStore(),  # type: ignore[arg-type]
         host_registry=registry,
+        read_only_code_hosts=read_only_code_hosts,
+        **(access or {}),
     )
     app.include_router(router, prefix="/v1")
     return app
@@ -1001,6 +1006,8 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
     # Only the server's route serves pull requests, and it lists only what the caller may
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
+    # The pull request methods' own feature comes and goes with them.
+    pull_requests.add(WRITE_ACCOUNT_FEATURE)
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",

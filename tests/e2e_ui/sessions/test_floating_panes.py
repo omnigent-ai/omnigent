@@ -22,7 +22,7 @@ import pytest
 from PIL import Image
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail, seed_committed_turn
 from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT, WINDOW_CONTROLS_STRIP
 
 _VIEWPORT = {"width": 1440, "height": 900}
@@ -688,7 +688,16 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
     )
     expect(terminal_view).to_be_visible()
     expect(message_composer(page)).to_have_count(0)
-    if floating:
+    if floating and tabs_sidebar:
+        # A lone pane's row takes the switch, where its split buttons are, so the card has one
+        # toolbar: the chat's own row steps aside. ``test_panes_view.py`` checks the buttons.
+        expect(strip).to_be_hidden()
+        pane_row = terminal_view.locator("[data-pane-strip]")
+        expect(pane_row).to_have_count(1)
+        expect(
+            pane_row.get_by_role("group", name="Switch between chat and terminal")
+        ).to_be_visible()
+    elif floating:
         # The row stays over the terminal, which starts below it.
         expect(strip).to_be_visible()
         strip_box, terminal_box = strip.bounding_box(), terminal_view.bounding_box()
@@ -701,8 +710,93 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
         assert strip_bottom - 0.5 <= content_top <= strip_bottom + 1.5, (strip_box, content_top)
     _capture(page, f"{name}-terminal")
 
-    view_switch.get_by_role("button", name="Chat view").click()
+    page.get_by_role("group", name="Switch between chat and terminal").get_by_role(
+        "button", name="Chat view"
+    ).click()
     expect(message_composer(page)).to_be_visible()
+    if floating:
+        expect(strip.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+
+
+_LONE_CHAT_TOP_JS = """() => {
+  const row = document.querySelector("[data-chat-pane-strip][data-over-chat]");
+  const box = (element) => element.getBoundingClientRect();
+  const transcript = document.querySelector(".session-chat-transcript");
+  const firstUser = document.querySelector('[data-role="user"]');
+  const switchHost = row.querySelector("[data-chat-pane-view-toggle-host]");
+  // What a click lands on: beside the switch in the row, and on the switch itself.
+  const rowBox = box(row);
+  const switchBox = box(switchHost);
+  const rowMiddle = rowBox.top + rowBox.height / 2;
+  const besideSwitch = document.elementFromPoint(switchBox.left - 40, rowMiddle);
+  const onSwitch = document.elementFromPoint(
+    switchBox.left + switchBox.width / 2,
+    switchBox.top + switchBox.height / 2,
+  );
+  return {
+    besideSwitchInTranscript: transcript.contains(besideSwitch),
+    onSwitchInSwitch: switchHost.contains(onSwitch),
+    background: getComputedStyle(row).backgroundColor,
+    rowTop: box(row).top,
+    transcriptTop: box(transcript).top,
+    scrollTop: transcript.querySelector(".transcript-hide-native-scrollbar").scrollTop,
+    switchBottom: switchBox.bottom,
+    firstUserTop: box(firstUser).top,
+  };
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_lone_terminal_first_chat_scrolls_up_under_its_switch(
+    page: Page, seeded_session: tuple[str, str], scheme: str
+) -> None:
+    """A terminal-first chat alone in its card has no toolbar band: its row floats, transparent,
+    over the transcript, which runs to the card's top. At the top the first message starts clear
+    of the switch, which stays clickable."""
+    base_url, session_id = seeded_session
+    # Fewer turns than the opening window holds, long enough to overflow the card.
+    for turn in range(3):
+        seed_committed_turn(
+            session_id,
+            prompt=f"Question {turn}: how should the retry loop wait for the worker?",
+            reply=("Replace the fixed sleep with an event the worker sets once it starts. " * 30),
+            response_id=f"resp_lone_chat_{turn:02d}",
+        )
+    _open_terminal_first(page, base_url, session_id, scheme=scheme, floating=True)
+    strip = page.get_by_role("group", name="Chat pane")
+    view_switch = strip.get_by_role("group", name="Switch between chat and terminal")
+    expect(view_switch).to_be_visible()
+    expect(strip).to_have_attribute("data-over-chat", "")
+    expect(page.locator('[data-role="user"]')).to_have_count(3)
+    _settle(page)
+
+    # The transcript opens at its latest turn, with older text passing under the row.
+    reading = page.evaluate(_LONE_CHAT_TOP_JS)
+    assert reading["background"] == "rgba(0, 0, 0, 0)", reading
+    assert abs(reading["transcriptTop"] - reading["rowTop"]) <= 1, reading
+    assert reading["scrollTop"] > 0, reading
+    # Clicks beside the switch reach the transcript under the row; the switch keeps its own.
+    assert reading["besideSwitchInTranscript"], reading
+    assert reading["onSwitchInSwitch"], reading
+    _capture(page, f"lone-chat-under-switch-{scheme}")
+
+    # Scrolled to the top, the first message starts below the switch.
+    page.locator(".session-chat-transcript .transcript-hide-native-scrollbar").evaluate(
+        "(element) => element.scrollTo({ top: 0 })"
+    )
+    expect(page.get_by_text("Question 0:", exact=False)).to_be_in_viewport()
+    _settle(page)
+    reading = page.evaluate(_LONE_CHAT_TOP_JS)
+    assert reading["firstUserTop"] >= reading["switchBottom"], reading
+    _capture(page, f"lone-chat-top-{scheme}")
+
+    # Clicks reach the switch over the transcript, and back in Chat the row floats again.
+    view_switch.get_by_role("button", name=re.compile("^Terminal ")).click()
+    expect(page.get_by_test_id("split-panes-main-view")).to_be_visible()
+    shown_switch = page.get_by_role("group", name="Switch between chat and terminal")
+    shown_switch.get_by_role("button", name="Chat view").click()
+    expect(message_composer(page)).to_be_visible()
+    expect(strip).to_have_attribute("data-over-chat", "")
 
 
 _TOP_ROW_JS = """() => {
@@ -768,3 +862,125 @@ def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
             and strip["y"] < box["y"] + box["height"]
         )
         assert not overlaps, (box, strip)
+
+
+# The Workspace sidebar's body, each shown shell pane's card, and the chat's card, in CSS pixels.
+_SIDEBAR_SPLIT_JS = """() => {
+  const workspace = document.querySelector('aside[aria-label="Workspace"]');
+  const body = workspace.querySelector("[data-workspace-panel-content]");
+  const style = getComputedStyle(body);
+  const edges = (node) => {
+    const box = node.getBoundingClientRect();
+    return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+  };
+  const cards = [...workspace.querySelectorAll("[data-terminal-pane]:not([data-pane-hidden])")]
+    .map((pane) => [pane, ...pane.querySelectorAll("*")].find((node) => {
+      const card = getComputedStyle(node);
+      return (
+        parseFloat(card.borderLeftWidth) > 0 &&
+        parseFloat(card.borderTopLeftRadius) > 0 &&
+        node.getBoundingClientRect().width > 100
+      );
+    }))
+    .filter(Boolean)
+    .map(edges);
+  const chat = document.querySelector('[data-main-view="chat"] > main[data-session-id]');
+  return {
+    floats: body.hasAttribute("data-panes-float"),
+    bodyBorder: style.borderTopWidth,
+    bodyBackground: style.backgroundColor,
+    bodyImage: style.backgroundImage,
+    body: edges(body),
+    window: { right: window.innerWidth, bottom: window.innerHeight },
+    cards,
+    chat: edges(chat),
+  };
+}"""
+
+
+def _sidebar_shell(page: Page) -> Locator:
+    """A shell opened from the Workspace sidebar's "+", once it shows; its shown panes."""
+    open_right_rail(page)
+    workspace = page.get_by_role("complementary", name="Workspace")
+    workspace.get_by_role("button", name="New tab", exact=True).click()
+    expect(workspace.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
+        timeout=10_000
+    )
+    workspace.get_by_role("option", name=re.compile(r"^Terminal")).click()
+    panes = workspace.locator("[data-terminal-pane]:not([data-pane-hidden])")
+    expect(panes).to_have_count(1, timeout=30_000)
+    expect(panes.first.get_by_test_id("terminal-view")).to_have_attribute(
+        "data-state", "connected", timeout=30_000
+    )
+    return panes
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
+    page: Page, terminal_session: tuple[str, str], scheme: str
+) -> None:
+    """⌘D in the Workspace sidebar's shell → its two panes are rounded cards, and the sidebar's
+    body drops its own card, so the gap between them is the backdrop beside the chat's card."""
+    base_url, session_id = terminal_session
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    _open(
+        page,
+        base_url,
+        session_id,
+        scheme=scheme,
+        floating=True,
+        viewport={"width": 1500, "height": 900},
+        extra_features={"splittable_terminal_view_ui": True},
+    )
+    panes = _sidebar_shell(page)
+    # A lone shell stays flush in the sidebar's card.
+    lone = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert not lone["floats"], lone
+    assert lone["bodyBorder"] == "1px", lone
+    assert lone["cards"] == [], lone
+
+    keyboard = panes.first.locator("textarea.xterm-helper-textarea")
+    keyboard.focus()
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split right shows then.
+    expect(keyboard).to_be_focused()
+    workspace = page.get_by_role("complementary", name="Workspace")
+    expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
+    page.keyboard.press("Meta+d")
+    expect(panes).to_have_count(2, timeout=30_000)
+    for pane in panes.all():
+        expect(pane.get_by_test_id("terminal-view")).to_have_attribute(
+            "data-state", "connected", timeout=30_000
+        )
+    expect(page.locator("[data-workspace-panel-content][data-panes-float]")).to_have_count(1)
+    _settle(page)
+    image = _capture(page, f"sidebar-split-{scheme}")
+    split = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert split["floats"], split
+    assert split["bodyBorder"] == "0px", split
+    assert split["bodyBackground"] == "rgba(0, 0, 0, 0)", split
+    assert split["bodyImage"] == "none", split
+    first, second = sorted(split["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = split["chat"]
+    # The cards line up with the chat's card, and sit as far from it as from each other.
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), split
+    assert abs((first["left"] - chat["right"]) - (second["left"] - first["right"])) <= 0.5, split
+    # The gap between the cards paints as the backdrop beside the chat's card.
+    middle = round((first["top"] + first["bottom"]) / 2)
+    between = image.getpixel((round((first["right"] + second["left"]) / 2), middle))
+    beside = image.getpixel((round((chat["right"] + first["left"]) / 2), middle))
+    step = max(abs(a - b) for a, b in zip(between, beside, strict=True))
+    assert step <= _MAX_STEP, (between, beside)
+
+    # Full screen, the cards span the box the chat's card has under it, beside the left sidebar.
+    workspace.get_by_role("button", name="Full screen").click()
+    expect(workspace).to_have_attribute("data-maximized", "true")
+    _settle(page)
+    _capture(page, f"sidebar-split-full-screen-{scheme}")
+    full = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert full["floats"], full
+    first, second = sorted(full["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = full["chat"]
+    assert (first["left"], second["right"]) == (chat["left"], chat["right"]), full
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), full

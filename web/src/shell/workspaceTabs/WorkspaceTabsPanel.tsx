@@ -5,7 +5,7 @@ import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
 import { isPinnedTab } from "./pinnedTabs";
-import { reorderStripEntries, type StripReorderEntry } from "./stripReorder";
+import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
 import { publishRailControlsWidth } from "./railControlsWidth";
@@ -42,6 +42,7 @@ import {
   MinimizeIcon,
   SearchIcon,
   SquareTerminalIcon,
+  AppWindowIcon,
 } from "lucide-react";
 import {
   type CSSProperties,
@@ -59,15 +60,18 @@ import { toast } from "sonner";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
+import { showToast } from "@/components/ui/toast";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useInertRef } from "@/hooks/useInertRef";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "../WorkspaceMaskPlaceholder";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useTerminals";
+import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
@@ -78,8 +82,9 @@ import { subagentSessionIdFromTab, subagentTabId } from "@/lib/subagentTabs";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
-import { requestTextSearch, useFileFinderAvailable } from "@/store/fileFinder";
+import { requestTextSearch, useTextSearchAvailable } from "@/store/fileFinder";
 import { isCommandAvailable } from "@/store/paletteCommands";
+import { PaletteCommandScope } from "@/store/PaletteCommandScope";
 import { usePullRequestListCount } from "@/store/pullRequestListCounts";
 
 import { commandRegionProps } from "../commandContext";
@@ -116,6 +121,34 @@ import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceS
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { usePanesSplitsAllowed } from "../panesViewGate";
 import {
+  type AppPaneTitle,
+  appPaneDropAt,
+  appPaneKey,
+  appPaneRoomRefusal,
+  appPaneTabIds,
+  dropTabAsPane,
+  openTabAsPane,
+  setAppPaneTabActions,
+  setAppPaneTitle,
+  setPendingAppPaneDrop,
+  useAppPaneHosts,
+  useHiddenAppPanes,
+} from "../appPanes";
+import { paneDividerDrag } from "../paneDividerDrag";
+import { usePaneSplit } from "../paneSplitStore";
+import { removeSplitPane } from "../splitTargetActions";
+import {
+  dropTerminalAsPane,
+  openTerminalAsPane,
+  type TerminalMoveScope,
+  terminalPaneDropAt,
+  terminalToPaneRefusal,
+} from "../terminalPaneMoves";
+import { mainSplitTarget } from "../terminalSplitTarget";
+import type { StripDragOut } from "../workspaceSidebar/stripDrag";
+import { terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { MovableTabPanel } from "./MovableTabPanel";
+import {
   SidebarTerminalPanes,
   sidebarShellUnit,
   useShownTerminalGroups,
@@ -140,6 +173,7 @@ import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
 } from "./recentPullRequestRow";
@@ -161,11 +195,14 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
 
 export interface WorkspaceTabsPanelProps {
+  browserActive?: boolean;
   conversationId: string;
   /** Keep the panel inside an independently scoped grid workspace. */
   contained?: boolean;
@@ -183,6 +220,12 @@ export interface WorkspaceTabsPanelProps {
   inert?: boolean;
   /** The rail is about to go inert, which its host defers; focus is kept out until it does. */
   inertPending?: boolean;
+  /**
+   * Hide the sidebar's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs never show under the incoming
+   * session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   open?: boolean;
   animateVisibility?: boolean;
   resizing?: boolean;
@@ -206,6 +249,11 @@ export interface WorkspaceTabsPanelProps {
    * are known, since until then its agent's own terminal can pass for a shell.
    */
   terminalKeys: readonly string[] | null;
+  /**
+   * The agent's pane, where the session's view can show tabs as panes beside the chat: a tab
+   * dragged out of the strip opens beside it. Absent or null where it can't.
+   */
+  appPaneAgentKey?: string | null;
   /** The shell the user just opened by hand, whose terminal may take focus. */
   autoFocusTerminalKey?: string | null;
   /** Select the shell's tab and reveal the sidebar; `focus: false` leaves the keyboard where it is. */
@@ -296,6 +344,7 @@ function useWorkspaceTabs(conversationId: string): {
 
 function WorkspaceTabsPanelImpl({
   conversationId,
+  browserActive = true,
   contained = false,
   placement = "rail",
   keyboardTarget = !contained,
@@ -305,6 +354,7 @@ function WorkspaceTabsPanelImpl({
   width,
   inert,
   inertPending,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -322,6 +372,7 @@ function WorkspaceTabsPanelImpl({
   agentCount,
   rootSessionId,
   terminalKeys,
+  appPaneAgentKey = null,
   autoFocusTerminalKey = null,
   openTerminalTab,
   confirmCloseShell,
@@ -367,13 +418,41 @@ function WorkspaceTabsPanelImpl({
     const binding = knownTabs.find((tab) => tab.id === tabId)?.binding;
     return binding?.kind === "terminal" ? binding.key : null;
   };
+  // The agent's pane a tab opens beside, while this viewer may split the session's panes.
+  const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
+  // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
+  const appPaneHosts = useAppPaneHosts(conversationId);
+  const hiddenAppPanes = useHiddenAppPanes(conversationId);
+  // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
+  const mainSplit = usePaneSplit(conversationId);
+  const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
+  // Where tabs can show as panes, a shell shown as a pane of the session's split keeps its tab,
+  // out of the strip, as an app pane's does. Elsewhere its tab stays, pointing at the split.
+  // A saved split no view shows leaves its shells in the strip.
+  const isShellInMainSplit = (tabId: TabId): boolean => {
+    if (paneAgentKey === null) return false;
+    const shellKey = shellKeyOfTab(tabId);
+    return shellKey !== null && splitKeys.includes(shellKey) && shellMainKeys.includes(shellKey);
+  };
+  // A tab shown as a pane, an app's or a shell's, keeps its record but leaves every sidebar
+  // surface: the strip, All tabs, ⌘K's tab rows and commands, and the selection.
+  const isShownAsPane = (tabId: TabId): boolean =>
+    appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
+  const sidebarTabs = tabs.filter((tab) => !isShownAsPane(tab.id));
+  // The store's placeholder rules leave out the same tabs the strip does.
+  const shownAsPane = useRef(isShownAsPane);
+  shownAsPane.current = isShownAsPane;
+  useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
+  const sidebarSelectedTabId =
+    selectedTabId !== null && !isShownAsPane(selectedTabId) ? selectedTabId : null;
+  const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
   const stripEntries: StripEntry<TabId>[] = shellSplitsAllowed
     ? projectStrip(
-        tabs.map((tab) => tab.id),
+        sidebarTabs.map((tab) => tab.id),
         shellKeyOfTab,
         shellGroups,
       )
-    : tabs.map((tab) => ({ kind: "tab", id: tab.id }));
+    : sidebarTabs.map((tab) => ({ kind: "tab", id: tab.id }));
   const groupEntryOf = new Map<TabId, ShellGroupEntry>();
   for (const entry of stripEntries) {
     if (entry.kind === "group")
@@ -383,11 +462,12 @@ function WorkspaceTabsPanelImpl({
   const representativeOf = (entry: ShellGroupEntry) =>
     entry.memberIds.find((tabId) => shellKeyOfTab(tabId) === entry.group.split.focusedKey) ??
     entry.memberIds[0];
-  const selectedGroup = selectedTabId === null ? undefined : groupEntryOf.get(selectedTabId);
+  const selectedGroup =
+    sidebarSelectedTabId === null ? undefined : groupEntryOf.get(sidebarSelectedTabId);
   // Every strip entry but a pinned one shares one width, and a split shows as one entry.
   // Pinned tabs keep their icon's width and stay put while they all fit their share of the
   // strip; past it, they scroll.
-  const pinnedCount = tabs.filter(isPinnedTab).length;
+  const pinnedCount = sidebarTabs.filter(isPinnedTab).length;
   const pinnedNaturalWidth = pinnedCount === 0 ? 0 : pinnedCount * (PINNED_TAB_WIDTH + TAB_GAP) + 1;
   const pinsStayPutIn = (areaWidth: number) =>
     pinnedNaturalWidth <= pinnedTabsMaxWidth(areaWidth, NEW_TAB_BUTTON_ROOM);
@@ -404,16 +484,26 @@ function WorkspaceTabsPanelImpl({
     if (pinnedInSplitsSignature) store.setPinned(pinnedInSplitsSignature.split(" "), false);
   }, [store, pinnedInSplitsSignature]);
   // The strip's entries as a drag sees them, keyed as the strip renders them.
+  // The strip's new order, with tabs it doesn't show, such as ones shown as panes, in place.
+  const reorderShown = (shownOrder: readonly TabId[]) => {
+    const order = withUnshownInPlace(
+      store.tabs().map((tab) => tab.id),
+      shownOrder,
+    );
+    if (order) store.reorder(order);
+  };
   const reorderEntries: StripReorderEntry<TabId>[] = stripEntries.map((entry) =>
     entry.kind === "group"
       ? { key: `group:${entry.group.id}`, tabIds: entry.memberIds }
       : { key: entry.id, tabIds: [entry.id] },
   );
-  const stripValue = selectedGroup ? representativeOf(selectedGroup) : (selectedTabId ?? "");
+  const stripValue = selectedGroup ? representativeOf(selectedGroup) : (sidebarSelectedTabId ?? "");
   // The rail goes inert a frame late (WorkspaceTabsHost); focus stays out meanwhile.
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, undefined, {
+  const railRef = useRef<HTMLElement | null>(null);
+  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef, {
     pending: inertPending ?? !open,
   });
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
 
   const terminalsKnown = terminalKeys !== null;
   const terminalSignature = terminalKeys?.join("\n") ?? "";
@@ -438,6 +528,27 @@ function WorkspaceTabsPanelImpl({
     ),
   });
   const retryTerminals = tabConnections.tryAgain;
+  // A shell tab opens as a pane as the same running shell; read as each asks.
+  const terminalMoveScope = useRef<TerminalMoveScope>({
+    agentKey: null,
+    splitsAllowed: false,
+    isLive: () => false,
+  });
+  terminalMoveScope.current = {
+    agentKey: paneAgentKey,
+    splitsAllowed: paneAgentKey !== null,
+    // Running now, as the runner lists it: an exited shell stays listed, ended, for its screen.
+    isLive: (key) =>
+      terminals.some((terminal) => terminal.running && terminalTabKey(terminal) === key),
+  };
+  /** The tab a strip entry drags: a split's focused shell's, which is the shell that moves. */
+  const tabOfStripEntry = (entryKey: string): TabId | null => {
+    const group = stripEntries.find(
+      (entry) => entry.kind === "group" && `group:${entry.group.id}` === entryKey,
+    );
+    if (group?.kind === "group") return representativeOf(group);
+    return entryKey.startsWith("group:") ? null : entryKey;
+  };
   const resumeSession = () => void tabConnections.resumeSession();
   // Shell tabs that have shown their terminal, by tab and shell, so a failed list refresh
   // keeps them mounted. Recorded after commit and pruned to the tabs still open.
@@ -452,6 +563,8 @@ function WorkspaceTabsPanelImpl({
   const shellTabsSignature = shellTabKeys.join("\n");
   const liveShellTabsSignature = liveShellTabKeys.join("\n");
   const [attachedShells, setAttachedShells] = useState<ReadonlySet<string>>(() => new Set());
+  // The shown shell split into floating pane cards: the body drops its own card around them.
+  const [shellCardsShown, setShellCardsShown] = useState(false);
   useEffect(() => {
     const openShells = new Set(shellTabsSignature ? shellTabsSignature.split("\n") : []);
     const live = liveShellTabsSignature ? liveShellTabsSignature.split("\n") : [];
@@ -473,8 +586,8 @@ function WorkspaceTabsPanelImpl({
   // One host shows the selected tab's shell, or its split; the most recently shown other shell
   // tabs keep their terminals mounted there, hidden, so switching back doesn't reconnect them.
   const selectedShellKey =
-    selectedTab?.binding?.kind === "terminal" && shellShows(selectedTab)
-      ? selectedTab.binding.key
+    sidebarSelectedTab?.binding?.kind === "terminal" && shellShows(sidebarSelectedTab)
+      ? sidebarSelectedTab.binding.key
       : null;
   const shownShellKeys = [
     ...new Set(
@@ -582,6 +695,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
+  // A PR tab is named by its title only where the new page shows: the flag on and the session's
+  // route serving it. An empty session asks for no route while the flag is off.
+  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
+  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -613,6 +730,14 @@ function WorkspaceTabsPanelImpl({
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
       page: page ? { url: page.url, title: page.title } : undefined,
+      // The classic pull request page keeps its tabs' numbered names.
+      pullRequest:
+        place.kind === "pull" && newPullRequestPage
+          ? {
+              number: pullRequestFacts.details.get(place.url)?.number,
+              title: knownPullRequestTitle(place.url, pullRequestFacts),
+            }
+          : undefined,
       // An attached shell shows its terminal, so its icon follows that, not the list.
       connecting:
         binding?.kind === "terminal" &&
@@ -761,7 +886,7 @@ function WorkspaceTabsPanelImpl({
   }, [sideChatToOpen, conversationId, store, onReveal, clearSideChatToOpen]);
 
   // The New tab's "Search text" opens the same finder as ⌘K and its shortcut, where offered.
-  const textSearchAvailable = useFileFinderAvailable(conversationId);
+  const textSearchAvailable = useTextSearchAvailable(conversationId);
   const contentRef = useRef<HTMLDivElement>(null);
 
   // ── Closing ──────────────────────────────────────────────────────────────
@@ -769,7 +894,8 @@ function WorkspaceTabsPanelImpl({
   /** Why `tab` can't close: the only empty New tab stays, and a shell needs edit access. */
   const closeRefusalFor = (tab: WorkspaceTabRecord | undefined): string | undefined => {
     if (!tab) return undefined;
-    if (isOnlyEmptyNewTab(tabs, tab.id)) return LAST_NEW_TAB_REASON;
+    // Counted among the tabs the sidebar shows: one shown as a pane doesn't make room to close it.
+    if (isOnlyEmptyNewTab(sidebarTabs, tab.id)) return LAST_NEW_TAB_REASON;
     if (!isUnknownTab(tab) && tab.binding?.kind === "terminal" && !canCloseShells) {
       return TAB_NOT_CLOSABLE_REASON;
     }
@@ -848,6 +974,24 @@ function WorkspaceTabsPanelImpl({
     onReveal?.();
     return closing;
   };
+  // Moving the sidebar's last tab out as a pane leaves a New tab behind, so the sidebar is never
+  // blank: the tab stays a pane, and the sidebar shows where to open the next thing.
+  const sidebarEmptied = !pending && tabs.length > 0 && sidebarTabs.length === 0;
+  const fillingEmptySidebar = useRef(false);
+  useEffect(() => {
+    if (!sidebarEmptied) {
+      fillingEmptySidebar.current = false;
+      return;
+    }
+    if (fillingEmptySidebar.current) return;
+    fillingEmptySidebar.current = true;
+    // Opened as the last close leaves one: it doesn't take the keyboard from the new pane.
+    void store.open(
+      { place: { kind: "new" } },
+      { opener: "restore", disposition: "new", position: "end" },
+    );
+  }, [store, sidebarEmptied]);
+
   const newTab = () => {
     // "+" and its chord add the new tab at the far end, past every open tab.
     void openWorkspaceNewTab(conversationId);
@@ -859,6 +1003,38 @@ function WorkspaceTabsPanelImpl({
   const stripEntryIds = stripEntries.map((entry) =>
     entry.kind === "group" ? representativeOf(entry) : entry.id,
   );
+  // Why a strip tab can't open as a pane beside the chat now; asked as its menu or ⌘K opens.
+  const paneRefusalFor = (tabId: TabId): string | undefined => {
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      return terminalToPaneRefusal(conversationId, shellKey, terminalMoveScope.current);
+    }
+    return (
+      appPaneRefusal(tabs.find((tab) => tab.id === tabId)) ??
+      appPaneRoomRefusal(conversationId, tabId, { agentKey: paneAgentKey })
+    );
+  };
+  const openAsPane = (tabId: TabId) => {
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      const refusal = openTerminalAsPane(conversationId, shellKey, terminalMoveScope.current);
+      if (refusal) showToast(refusal);
+      return;
+    }
+    const refusal = paneRefusalFor(tabId);
+    if (refusal) showToast(refusal);
+    else if (!openTabAsPane(conversationId, tabId, { agentKey: paneAgentKey })) {
+      showToast("Open the session's terminal first, then try again.");
+    }
+  };
+  // The web pages the sidebar shows itself, not those shown as panes.
+  const sidebarBrowserViewIds = new Set(
+    knownTabs.flatMap((tab) =>
+      tab.binding?.kind === "browser-view" && !isShownAsPane(tab.id)
+        ? [browserViewId(conversationId, tab.binding.viewKey)]
+        : [],
+    ),
+  );
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -867,7 +1043,12 @@ function WorkspaceTabsPanelImpl({
     entryIds: stripEntryIds,
     selectedEntryId: stripValue === "" ? null : stripValue,
     // A split is one tab, which its own menu calls "Close split".
-    selectedLabel: selectedGroup ? "split" : selectedTab ? titleOf(selectedTab).label : undefined,
+    selectedLabel: selectedGroup
+      ? "split"
+      : sidebarSelectedTab
+        ? titleOf(sidebarSelectedTab).label
+        : undefined,
+    isHidden: isShownAsPane,
     closeRefusalFor: (tabId) => closeRefusalFor(tabs.find((tab) => tab.id === tabId)),
     canClose: (tab) => tab.binding?.kind !== "terminal" || canCloseShells,
     closeStepsFor,
@@ -886,13 +1067,25 @@ function WorkspaceTabsPanelImpl({
       if (from === -1) return false;
       const over = reorderEntries[from + delta];
       const order = over && reorderStripEntries(reorderEntries, reorderEntries[from].key, over.key);
-      if (order) store.reorder(order);
+      if (order) reorderShown(order);
       return true;
     },
-    offers: { newTab, searchTabs: () => setTabSearchOpen(true) },
+    offers: {
+      newTab,
+      searchTabs: () => setTabSearchOpen(true),
+      // Offered where the session's view can show a tab beside the chat.
+      ...(paneAgentKey !== null
+        ? { openAsPane: { open: openAsPane, refusalFor: paneRefusalFor } }
+        : {}),
+    },
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
+    ownsDesktopClose: (event) =>
+      event.browserViewId !== null
+        ? sidebarBrowserViewIds.has(event.browserViewId)
+        : railRef.current?.contains(document.activeElement) === true,
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {
@@ -932,13 +1125,13 @@ function WorkspaceTabsPanelImpl({
     browser: showBrowserTab,
     sideChat: sideChatAvailable,
     shells: shellLauncher.shells,
-    openPanels: tabs.map((tab) => {
+    openPanels: sidebarTabs.map((tab) => {
       const known = isUnknownTab(tab) ? null : tab;
       const title = known ? titleOf(known) : { label: "Unsupported tab", tooltip: "" };
       return {
         key: tab.id,
         label: title.label,
-        active: tab.id === selectedTabId,
+        active: tab.id === sidebarSelectedTabId,
         closing: false,
         closable: closeRefusalFor(tab) === undefined,
       };
@@ -954,7 +1147,7 @@ function WorkspaceTabsPanelImpl({
   const tabActionCommands = actions.commands;
   const reopenCommand = tabActionCommandFor(tabActionCommands, "reopen");
   const unsavedTabIds = session.dirtyTabIds();
-  const tabSearchEntries: TabSearchEntry[] = tabs.flatMap((tab) => {
+  const tabSearchEntries: TabSearchEntry[] = sidebarTabs.flatMap((tab) => {
     if (isUnknownTab(tab)) return [];
     const title = titleOf(tab);
     const pullRequestUrl = tabPullRequestUrl(tab);
@@ -967,7 +1160,7 @@ function WorkspaceTabsPanelImpl({
         tooltip: title.tooltip,
         icon: title.icon,
         ...(title.filePath !== undefined ? { filePath: title.filePath } : {}),
-        selected: tab.id === selectedTabId,
+        selected: tab.id === sidebarSelectedTabId,
         group: tabGroupOf(tab),
         ...(pullRequestUrl !== undefined
           ? {
@@ -1083,8 +1276,131 @@ function WorkspaceTabsPanelImpl({
   }, [selectedTab, visitedPages]);
   const dirtyTabIds = session.dirtyTabIds();
   const mountedTabs = knownTabs.filter(
-    (tab) => tab.id === selectedTabId || visitedPages.has(tab.id) || dirtyTabIds.has(tab.id),
+    (tab) =>
+      tab.id === selectedTabId ||
+      visitedPages.has(tab.id) ||
+      dirtyTabIds.has(tab.id) ||
+      appPaneHosts.has(tab.id),
   );
+  // The sidebar's own place for tab content; a tab shown as a pane moves to its pane's host.
+  const [railSlot, setRailSlot] = useState<HTMLElement | null>(null);
+
+  // A tab that became a pane leaves the strip, so the strip shows another tab.
+  const selectedInPane =
+    selectedTabId !== null &&
+    (isShellInMainSplit(selectedTabId) ||
+      (appPaneHosts.has(selectedTabId) && splitKeys.includes(appPaneKey(selectedTabId))));
+  const nextStripTabId = stripEntryIds[0] ?? null;
+  useEffect(() => {
+    if (selectedInPane && nextStripTabId !== null) store.select(nextStripTabId);
+  }, [selectedInPane, nextStripTabId, store]);
+  // Each pane's row names its tab as the strip would. A pane for a tab this window doesn't have,
+  // such as one another window opened, says so; its Close removes it.
+  useEffect(() => {
+    for (const tabId of appPaneHosts.keys()) {
+      const tab = knownTabs.find((candidate) => candidate.id === tabId);
+      if (!tab) continue;
+      const { label, tooltip, icon, filePath } = titleOf(tab);
+      setAppPaneTitle(conversationId, tabId, {
+        label,
+        tooltip,
+        icon,
+        filePath,
+      });
+    }
+    for (const tabId of appPaneTabIds(splitKeys)) {
+      if (tabs.some((tab) => tab.id === tabId)) continue;
+      setAppPaneTitle(conversationId, tabId, ELSEWHERE_PANE_TITLE);
+    }
+  });
+  // A tab closed here while it's a pane takes its pane with it. Only a tab this window has held
+  // can close here: the split is shared with the session's other windows, whose tabs this one
+  // doesn't have, so a pane for a tab it never had stays.
+  const knownTabIds = new Set(tabs.map((tab) => tab.id));
+  const heldTabIds = useRef(new Map<string, Set<TabId>>());
+  const held = heldTabIds.current.get(conversationId);
+  const closedAppPanes = appPaneTabIds(splitKeys)
+    .filter((tabId) => !knownTabIds.has(tabId) && held?.has(tabId))
+    .join("\n");
+  useEffect(() => {
+    if (pending) return;
+    const ids = heldTabIds.current.get(conversationId) ?? new Set<TabId>();
+    for (const tab of tabs) ids.add(tab.id);
+    heldTabIds.current.set(conversationId, ids);
+  });
+  useEffect(() => {
+    if (pending || !closedAppPanes) return;
+    for (const tabId of closedAppPanes.split("\n")) {
+      removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+    }
+  }, [pending, closedAppPanes, conversationId]);
+  // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
+  // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
+  const framesPaused = useRef<(() => void) | null>(null);
+  // A maximized sidebar covers the panes, so a tab dragged over it stays in the sidebar.
+  const dragOutOffered = paneAgentKey !== null && !maximized;
+  // A drag over the panes whose strip can no longer drop there, as when the agent's pane goes
+  // or the session switches, lets the frames take the pointer again and drops its preview.
+  useEffect(() => {
+    if (!dragOutOffered) return;
+    return () => {
+      if (!framesPaused.current) return;
+      framesPaused.current();
+      framesPaused.current = null;
+      setPendingAppPaneDrop(conversationId, null);
+    };
+  }, [conversationId, dragOutOffered]);
+  const paneDropAt = (tabId: TabId | null, point: { x: number; y: number }) => {
+    if (tabId === null) return null;
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      return terminalPaneDropAt(conversationId, shellKey, point, terminalMoveScope.current);
+    }
+    return appPaneRefusal(tabs.find((tab) => tab.id === tabId)) === undefined
+      ? appPaneDropAt(conversationId, point, paneAgentKey)
+      : null;
+  };
+  const tabDragOut: StripDragOut = {
+    over: (entryKey, point) => {
+      if (point && !framesPaused.current) framesPaused.current = paneDividerDrag.begin();
+      if (!point) {
+        framesPaused.current?.();
+        framesPaused.current = null;
+      }
+      setPendingAppPaneDrop(
+        conversationId,
+        point ? paneDropAt(tabOfStripEntry(entryKey), point) : null,
+      );
+    },
+    drop: (entryKey, point) => {
+      const tabId = tabOfStripEntry(entryKey);
+      // Measured again at the drop: the panes may have changed since the preview.
+      const drop = paneDropAt(tabId, point);
+      if (tabId === null || drop === null) return false;
+      const shellKey = shellKeyOfTab(tabId);
+      return shellKey !== null
+        ? dropTerminalAsPane(conversationId, shellKey, drop, terminalMoveScope.current)
+        : dropTabAsPane(conversationId, tabId, drop, paneAgentKey);
+    },
+  };
+  // A pane's Close and Move to sidebar act on its tab as the strip would.
+  const paneTabActions = useRef({ closeTab, onReveal });
+  paneTabActions.current = { closeTab, onReveal };
+  useEffect(() => {
+    setAppPaneTabActions(conversationId, {
+      // A pane whose tab this window doesn't have closes on its own.
+      close: (tabId) => {
+        if (store.findTab(tabId)) paneTabActions.current.closeTab(tabId);
+        else removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+      },
+      moveToSidebar: (tabId) => {
+        removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+        store.select(tabId);
+        paneTabActions.current.onReveal?.();
+      },
+    });
+    return () => setAppPaneTabActions(conversationId, null);
+  }, [conversationId, store]);
 
   // One stable registrar per tab, so an editor registers its guard once per dirty spell.
   const leaveGuardRegistrars = useRef(new Map<TabId, (guard: LeaveGuard) => () => void>());
@@ -1100,8 +1416,36 @@ function WorkspaceTabsPanelImpl({
     leaveGuardRegistrars.current.clear();
   }, [session]);
 
-  const renderTabContent = (tab: WorkspaceTab, selected: boolean): ReactNode => {
-    const active = selected && open && !inert;
+  // One tab takes the panel's keyboard commands, though panes keep others on screen: a tab shown
+  // as a pane once focus moves into its pane, else the sidebar's selected tab.
+  const [focusedPaneTabId, setFocusedPaneTabId] = useState<TabId | null>(null);
+  useEffect(() => {
+    // A pane that went forgets its focus, so the tab shown there again takes no keys until focused.
+    setFocusedPaneTabId((current) =>
+      current !== null && !appPaneHosts.has(current) ? null : current,
+    );
+    if (appPaneHosts.size === 0) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      let owner: TabId | null = null;
+      for (const [tabId, host] of appPaneHosts) {
+        if (target && host.contains(target)) owner = tabId;
+      }
+      // ⌘K or a menu opening over the page lists the owner's commands, so it keeps them.
+      if (owner === null && target && isInFocusOwningLayer(target)) return;
+      setFocusedPaneTabId(owner);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [appPaneHosts]);
+  const keyboardTabId =
+    focusedPaneTabId !== null && appPaneHosts.has(focusedPaneTabId)
+      ? focusedPaneTabId
+      : sidebarSelectedTabId;
+
+  const renderTabContent = (tab: WorkspaceTab, selected: boolean, inPane = false): ReactNode => {
+    // A pane beside the chat is on screen whether or not the sidebar is, unless it's hidden.
+    const active = inPane ? !hiddenAppPanes.has(tab.id) : selected && open && !inert;
     const { place } = tab;
     switch (place.kind) {
       case "new":
@@ -1121,7 +1465,7 @@ function WorkspaceTabsPanelImpl({
               const result = store.openRecent(tab.id, identity);
               if (!result.ok) toast.error(result.reason);
             }}
-            onDismiss={tabs.length > 1 ? () => closeTab(tab.id) : undefined}
+            onDismiss={sidebarTabs.length > 1 ? () => closeTab(tab.id) : undefined}
             sandbox={sandboxStatus}
             notice={
               <SandboxResumeNotice
@@ -1152,31 +1496,37 @@ function WorkspaceTabsPanelImpl({
         if ((place.kind === "pulls" || place.kind === "pull") && !showGithubTab) {
           return <Unavailable text="This session has no pull requests to show." />;
         }
+        // Each view registers its ⌘K rows in a scope of its own, so two of a kind, a pane's
+        // and the sidebar's, neither replace nor withdraw each other's; only the owner offers them.
+        const ownsKeyboard = commandsActive && tab.id === keyboardTabId;
         const view = (
-          <WorkspacePlaceView
-            conversationId={conversationId}
-            place={place}
-            filesTab={tab.role === "files"}
-            active={active}
-            keyboardTarget={commandsActive}
-            onNavigate={(next, navigateOptions) =>
-              void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
-            }
-            onOpen={(link, openOptions) => {
-              void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
-              onReveal?.();
-            }}
-            files={{
-              sort: filesPanelSort,
-              onSortChange,
-              showHidden: filesPanelShowHidden,
-              onShowHiddenChange,
-              permissionLevel,
-            }}
-            position={session.fileRequest(tab.id)?.position}
-            landing={store.landing(tab.id)}
-            registerLeaveGuard={leaveGuardRegistrar(tab.id)}
-          />
+          <PaletteCommandScope enabled={ownsKeyboard}>
+            <WorkspacePlaceView
+              conversationId={conversationId}
+              tabId={tab.id}
+              place={place}
+              filesTab={tab.role === "files"}
+              active={active}
+              keyboardTarget={ownsKeyboard}
+              onNavigate={(next, navigateOptions) =>
+                void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
+              }
+              onOpen={(link, openOptions) => {
+                void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
+                onReveal?.();
+              }}
+              files={{
+                sort: filesPanelSort,
+                onSortChange,
+                showHidden: filesPanelShowHidden,
+                onShowHiddenChange,
+                permissionLevel,
+              }}
+              position={session.fileRequest(tab.id)?.position}
+              landing={store.landing(tab.id)}
+              registerLeaveGuard={leaveGuardRegistrar(tab.id)}
+            />
+          </PaletteCommandScope>
         );
         return place.kind === "pulls" || place.kind === "pull" ? (
           <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
@@ -1252,7 +1602,7 @@ function WorkspaceTabsPanelImpl({
             key={viewKey}
             conversationId={browserViewId(conversationId, viewKey)}
             agentBrowser={viewKey === AGENT_BROWSER_TAB_ID}
-            active={active}
+            active={active && browserActive}
             className="min-h-0 flex-1"
           />
         );
@@ -1344,6 +1694,7 @@ function WorkspaceTabsPanelImpl({
         aria-label="Workspace"
         {...commandRegionProps("workspace")}
         ref={railInertRef}
+        tabIndex={-1}
         aria-hidden={!open}
         data-workspace-design="tabs"
         data-collapsed={width === 0 || undefined}
@@ -1374,7 +1725,12 @@ function WorkspaceTabsPanelImpl({
       >
         <div
           data-workspace-panel-inner
-          className="relative flex h-full min-h-0 shrink-0 flex-col"
+          className={cn(
+            "relative flex h-full min-h-0 shrink-0 flex-col",
+            // Skips rendering the subtree without discarding it, so a warm switch
+            // never shows the outgoing session's contents but pays no full recalc.
+            masked && "[content-visibility:hidden]",
+          )}
           style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
         >
           {/* Beside floating panes the rail keeps a bare separator on its left border for the
@@ -1411,11 +1767,13 @@ function WorkspaceTabsPanelImpl({
                     scope: conversationId,
                     onReorder: (activeKey, overKey) => {
                       const order = reorderStripEntries(reorderEntries, activeKey, overKey);
-                      if (order) store.reorder(order);
+                      if (order) reorderShown(order);
                     },
+                    ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                     pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
                     entries: tabs
                       .map((tab, index): WorkspaceSidebarStripEntry | null => {
+                        if (isShownAsPane(tab.id)) return null;
                         const selected = tab.id === selectedTabId;
                         const groupEntry = groupEntryOf.get(tab.id);
                         if (groupEntry) {
@@ -1456,6 +1814,10 @@ function WorkspaceTabsPanelImpl({
                                         onSelect: () =>
                                           actions.closeVisibleTab(representative, undefined, true),
                                       },
+                                      // Its focused shell opens as a pane; the others stay here.
+                                      ...actions
+                                        .menuItemsFor(representative, focusedLabel, canCloseShells)
+                                        .filter((item) => item.id === "open-as-pane"),
                                     ]}
                                   />
                                 }
@@ -1591,6 +1953,7 @@ function WorkspaceTabsPanelImpl({
               )
             }
             contentRef={contentRef}
+            panesFloat={shellCardsShown && selectedShellKey !== null}
           >
             {pending ? (
               <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
@@ -1599,19 +1962,24 @@ function WorkspaceTabsPanelImpl({
               </div>
             ) : (
               <>
+                <div ref={setRailSlot} data-workspace-tab-slot="" className="contents" />
                 {mountedTabs.map((tab) => {
-                  const selected = tab.id === selectedTabId;
+                  const paneHost = appPaneHosts.get(tab.id);
+                  const selected = paneHost !== undefined || tab.id === selectedTabId;
                   return (
-                    <WorkspaceSidebarTabPanel key={tab.id} tabId={tab.id} selected={selected}>
-                      {renderTabContent(tab, selected)}
-                    </WorkspaceSidebarTabPanel>
+                    <MovableTabPanel key={tab.id} target={paneHost ?? railSlot}>
+                      <WorkspaceSidebarTabPanel tabId={tab.id} selected={selected}>
+                        {renderTabContent(tab, selected, paneHost !== undefined)}
+                      </WorkspaceSidebarTabPanel>
+                    </MovableTabPanel>
                   );
                 })}
                 {shownShellKeys.length > 0 && (
                   <div
                     data-workspace-terminal-host=""
                     className={cn(
-                      "absolute inset-0 flex min-h-0 flex-col bg-card",
+                      "absolute inset-0 flex min-h-0 flex-col",
+                      !shellCardsShown && "bg-card",
                       selectedShellKey === null && "invisible",
                     )}
                   >
@@ -1623,6 +1991,8 @@ function WorkspaceTabsPanelImpl({
                       visible={selectedShellKey !== null && open && !inert}
                       autoFocusKey={autoFocusTerminalKey}
                       onFocusShell={selectFocusedShell}
+                      floatingCards={floatingPanes}
+                      onCardsChange={setShellCardsShown}
                     />
                   </div>
                 )}
@@ -1633,6 +2003,7 @@ function WorkspaceTabsPanelImpl({
             )}
           </WorkspaceSidebarFrame>
         </div>
+        {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
       </aside>
       {gutterHandle && (
         <WorkspaceRailGutterHandle
@@ -1682,6 +2053,19 @@ function Unavailable({ text }: { text: string }) {
       {text}
     </div>
   );
+}
+
+/** A pane's title for a tab this window doesn't have. */
+const ELSEWHERE_PANE_TITLE: AppPaneTitle = {
+  label: "This tab is in another window",
+  tooltip: "Its tab is open in another window of this session. Close this pane to remove it here.",
+  icon: AppWindowIcon,
+};
+
+/** Why `tab`, other than a shell's, can't show as a pane beside the chat; absent when it can. */
+function appPaneRefusal(tab: WorkspaceTabRecord | undefined): string | undefined {
+  if (!tab || isUnknownTab(tab)) return "This tab can't show as a pane.";
+  return undefined;
 }
 
 export const WorkspaceTabsPanel = memo(WorkspaceTabsPanelImpl);

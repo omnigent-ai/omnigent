@@ -1,0 +1,220 @@
+// How a Factory ticket's activity entries read: what each one changed, its text and tag,
+// and which runs of agent notes fold together.
+
+import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
+import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
+
+/** A note an agent session wrote for other agents; the timeline folds each run of them. */
+export function isAgentNote(event: TicketEvent): boolean {
+  return (
+    event.session_id !== null &&
+    (event.kind === "comment" || event.kind === "execution") &&
+    event.payload.audience === "agents"
+  );
+}
+
+/** The entries in order, with each run of consecutive agent notes collected into one array. */
+export function groupAgentNotes(
+  events: readonly TicketEvent[],
+  breakBeforePosition: number | null = null,
+): (TicketEvent | TicketEvent[])[] {
+  const entries: (TicketEvent | TicketEvent[])[] = [];
+  for (const event of events) {
+    const last = entries.at(-1);
+    if (!isAgentNote(event)) entries.push(event);
+    else if (Array.isArray(last) && event.position !== breakBeforePosition) last.push(event);
+    else entries.push([event]);
+  }
+  return entries;
+}
+
+/**
+ * Each fold's key, by the ids of its notes. A run that grows at either end, from a page or
+ * a live update, keeps the key one of its notes had in *previous*, so it stays one element.
+ */
+export function agentNoteFoldKeys(
+  groups: readonly (TicketEvent | TicketEvent[])[],
+  previous: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
+  const keys = new Map<string, string>();
+  const claimed = new Set<string>();
+  const selected = new Map<TicketEvent[], string>();
+
+  // After a remembered run splits, the fold containing its anchor keeps that key.
+  for (const group of folds) {
+    const anchor = group.find((note) => previous.get(note.id) === note.id)?.id;
+    if (anchor !== undefined && !claimed.has(anchor)) {
+      selected.set(group, anchor);
+      claimed.add(anchor);
+    }
+  }
+  for (const group of folds) {
+    if (selected.has(group)) continue;
+    const remembered = group
+      .map((note) => previous.get(note.id))
+      .find((key) => key !== undefined && !claimed.has(key));
+    const availableNote = group.find((note) => !claimed.has(note.id))?.id;
+    let key = remembered ?? availableNote ?? group[0].id;
+    for (let suffix = 1; claimed.has(key); suffix += 1) key = `${group[0].id}#${suffix}`;
+    selected.set(group, key);
+    claimed.add(key);
+  }
+  for (const group of folds) {
+    const key = selected.get(group)!;
+    for (const note of group) keys.set(note.id, key);
+  }
+  return keys;
+}
+
+/** The text an entry shows under its summary: a comment, an update or a question. */
+export function eventBody(event: TicketEvent): string | null {
+  const { payload } = event;
+  if (
+    (event.kind === "comment" || event.kind === "execution") &&
+    typeof payload.text === "string"
+  ) {
+    return payload.text;
+  }
+  if (event.kind === "ask" && typeof payload.question === "string") return payload.question;
+  return null;
+}
+
+/** "Final update" for an agent's closing summary, "Work update" for its progress reports. */
+export function eventTag(event: TicketEvent): string | null {
+  if (event.payload.final === true) return "Final update";
+  if (event.kind === "execution") return "Work update";
+  return null;
+}
+
+function isLabel(value: unknown): value is TicketLabel {
+  if (typeof value !== "object" || value === null) return false;
+  const { key, value: labelValue } = value as Record<string, unknown>;
+  return typeof key === "string" && typeof labelValue === "string";
+}
+
+/** The labels an entry recorded: all of them on filing, the new set on a label change. */
+function recordedLabels(event: TicketEvent): TicketLabel[] | undefined {
+  const { changes } = event.payload;
+  const raw =
+    event.kind === "created"
+      ? event.payload.labels
+      : typeof changes === "object" && changes !== null
+        ? (changes as Record<string, unknown>).labels
+        : undefined;
+  return Array.isArray(raw) ? raw.filter(isLabel) : undefined;
+}
+
+/**
+ * Each label change's labels before it, by entry id, from the latest earlier entry that
+ * recorded them. A change with no such entry among *events* isn't in the map.
+ */
+export function labelsBeforeChanges(events: readonly TicketEvent[]): Map<string, TicketLabel[]> {
+  const before = new Map<string, TicketLabel[]>();
+  let known: TicketLabel[] | undefined;
+  for (const event of events) {
+    const recorded = recordedLabels(event);
+    if (recorded === undefined) continue;
+    if (event.kind !== "created" && known !== undefined) before.set(event.id, known);
+    known = recorded;
+  }
+  return before;
+}
+
+/** How an ask ended: a comment answered it, a sign-off settled it, or someone cleared it. */
+function askEnded(clearedBy: unknown): string {
+  if (clearedBy === "comment") return "answered the ask";
+  return typeof clearedBy === "string" ? "settled the ask" : "cleared the ask";
+}
+
+/**
+ * What a label change did, in phrases: "assigned it to Engineer", "added kind: fix".
+ * The ask's own label reads as the ask, which its own entry words; *clearedBy* says what
+ * ended one.
+ */
+export function labelChanges(
+  before: readonly TicketLabel[],
+  after: readonly TicketLabel[],
+  clearedBy?: unknown,
+) {
+  const phrases: string[] = [];
+  const earlier = new Map(before.map((label) => [label.key, label]));
+  const later = new Map(after.map((label) => [label.key, label]));
+  for (const label of after) {
+    const previous = earlier.get(label.key);
+    if (previous?.value === label.value) continue;
+    if (label.key === NEEDS_HUMAN_LABEL) phrases.push("raised an ask");
+    else if (label.key === ASSIGNEE_LABEL) phrases.push(`assigned it to ${label.value}`);
+    else if (previous === undefined) phrases.push(`added ${labelText(label)}`);
+    else phrases.push(`set ${labelText(label)}`);
+  }
+  for (const label of before) {
+    if (later.has(label.key)) continue;
+    if (label.key === NEEDS_HUMAN_LABEL) phrases.push(askEnded(clearedBy));
+    else phrases.push(label.key === ASSIGNEE_LABEL ? "unassigned it" : `removed ${label.key}`);
+  }
+  return phrases;
+}
+
+function joined(phrases: readonly string[]): string {
+  if (phrases.length <= 1) return phrases.join("");
+  return `${phrases.slice(0, -1).join(", ")} and ${phrases.at(-1)}`;
+}
+
+/**
+ * What an activity entry did, in a few words. *labelsBefore* are the labels before a
+ * label change, when an earlier entry recorded them; without them the change lists the
+ * labels it left.
+ */
+export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketLabel[]): string {
+  const { payload } = event;
+  switch (event.kind) {
+    case "created":
+      return "filed the ticket";
+    case "comment":
+      return payload.audience === "agents" ? "left a note for agents" : "commented";
+    case "execution":
+      return "posted an update";
+    case "output":
+      return payload.type === "pull_request" ? "linked a pull request" : "added output";
+    case "ask":
+      return payload.reason === "question" ? "asked a question" : "asked for a person";
+    case "updated": {
+      const changes = (typeof payload.changes === "object" && payload.changes) || {};
+      const fields = changes as Record<string, unknown>;
+      const phrases: string[] = [];
+      const stage = payload.stage as { name?: unknown } | undefined;
+      const previous = payload.previous_stage as { name?: unknown } | undefined;
+      if (typeof stage?.name === "string") {
+        phrases.push(
+          typeof previous?.name === "string"
+            ? `moved it from ${previous.name} to ${stage.name}`
+            : `moved it to ${stage.name}`,
+        );
+      }
+      if (typeof fields.title === "string") phrases.push(`renamed it to “${fields.title}”`);
+      if ("description" in fields) phrases.push("edited the description");
+      const labels = recordedLabels(event);
+      const { cleared_by: clearedBy } = payload;
+      if (labels !== undefined && labelsBefore !== undefined) {
+        phrases.push(...labelChanges(labelsBefore, labels, clearedBy));
+      } else if (labels !== undefined && clearedBy === "comment") {
+        // A comment that answers an ask changes nothing but the ask's own label.
+        phrases.push(askEnded(clearedBy));
+      } else if (labels !== undefined) {
+        // The ask's label goes by name; its question is the ask entry's to show.
+        const shown = labels.map((label) =>
+          label.key === NEEDS_HUMAN_LABEL ? label.key : labelText(label),
+        );
+        phrases.push(
+          shown.length > 0 ? `set the labels to ${shown.join(", ")}` : "cleared the labels",
+        );
+        if (clearedBy !== undefined) phrases.push(askEnded(clearedBy));
+      }
+      if ("related_ids" in fields) phrases.push("changed the related tickets");
+      return phrases.length > 0 ? joined(phrases) : "updated the ticket";
+    }
+    default:
+      return `added ${event.kind}`;
+  }
+}

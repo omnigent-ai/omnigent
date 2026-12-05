@@ -1734,11 +1734,17 @@ async def stats() -> dict[str, int]:
     return {"request_count": _state.request_count}
 
 
+class ReportingServer(uvicorn.Server):
+    """Report the kernel-assigned port once the server is listening."""
+
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started:
+            port = self.servers[0].sockets[0].getsockname()[1]
+            print(f"MOCK_LLM_PORT={port}", flush=True)
+
+
 if __name__ == "__main__":
-    port = int(sys.argv[1])
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-    )
+    ReportingServer(
+        uvicorn.Config(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+    ).run()
