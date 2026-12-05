@@ -3781,11 +3781,14 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     queries = []
 
     def capture(_conn, _cursor, statement, parameters, _context, _executemany):
-        if statement.lstrip().upper().startswith("SELECT"):
-            queries.append((statement, parameters))
+        queries.append((statement, parameters))
 
     event.listen(conversation_store._engine, "before_cursor_execute", capture)
     try:
+        for limit in (0, -1):
+            with pytest.raises(ValueError, match="limit must be positive"):
+                conversation_store.list_project_conversation_ids_page(project, limit=limit)
+        assert queries == []
         assert (
             conversation_store.list_project_conversation_ids_page(project, limit=1) == expected[:1]
         )
@@ -3803,6 +3806,9 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
         )
     finally:
         event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    queries = [
+        (sql, params) for sql, params in queries if sql.lstrip().upper().startswith("SELECT")
+    ]
     assert len(queries) == 3
     assert all("conversation_metadata" in sql and "LIMIT" in sql for sql, _ in queries)
     if conversation_store._engine.dialect.name == "sqlite":

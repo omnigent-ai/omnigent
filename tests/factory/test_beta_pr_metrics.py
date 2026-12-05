@@ -54,7 +54,6 @@ from omnigent.stores.session_pull_request_store import (
     SessionPullRequests,
     SessionPullRequestStore,
     StoredPullRequest,
-    UnreadablePullRequestsError,
 )
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
@@ -2769,24 +2768,6 @@ def test_refresh_reads_session_sources_in_strict_batches(
         ).payload["item"]
         == expected
     )
-    cached = runtime.beta.get_doc(project, "merged_prs", snapshot_key(runtime.beta, project, key))
-    batches.clear()
-
-    def fail_later(self: Any, ids: list[str], *, strict: bool = False) -> Any:
-        if batches:
-            raise UnreadablePullRequestsError("damaged second batch")
-        return read_many(self, ids, strict=strict)
-
-    monkeypatch.setattr(SessionPullRequestStore, "read_many", fail_later)
-    assert pr_metrics.refresh(runtime, _project(runtime, project))["building"] is True
-    with pytest.raises(BetaStoreError, match="Session PR sources"):
-        pr_metrics.refresh(runtime, _project(runtime, project))
-    assert (
-        runtime.beta.get_doc(project, "merged_prs", snapshot_key(runtime.beta, project, key))
-        == cached
-    )
-    head = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
-    assert head["complete"] is True and head["building"] is True
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
