@@ -1969,6 +1969,20 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
 
     from omnigent.factory.beta.pr_metrics_build import Builder, BuildState
 
+    entity = _project(runtime, project)
+    pending = pr_metrics.refresh(runtime, entity)
+    assert pending["building"] is True and pending["complete"] is False
+    saved = runtime.beta.acquire_lease(name, "before-report", 60)
+    state_before_report = BuildState.model_validate(saved)
+    assert state_before_report.generation == pending["building_generation"]
+    runtime.beta.release_lease(name, "before-report")
+    assert record(runtime, project, {"stats": [{**COUNTS, "sha": "b" * 40}]}) == 1
+    assert runtime.beta.acquire_lease(name, "after-report", 60) == saved
+    runtime.beta.release_lease(name, "after-report")
+    resumed = pr_metrics.refresh(runtime, entity)
+    assert resumed["building_generation"] == state_before_report.generation
+    assert refresh(runtime, entity)["generation"] == state_before_report.generation
+
     head = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload
     assert runtime.beta.acquire_lease(name, "head-guard", 60) == {}
     state = BuildState(
