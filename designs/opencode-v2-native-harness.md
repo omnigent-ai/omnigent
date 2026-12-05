@@ -101,7 +101,7 @@ surface the forwarder tests fake. Every response is unwrapped from `data`.
 | `create_session(title, directory, permissions, model?)` | `POST /api/session {title, location:{directory}, permissions, metadata:{omnigent_conversation}}` |
 | `get_session`, `list_messages(cursor)`, `get_context` | `GET /api/session/{id}`, `/message` (paginated), `/context` |
 | `prompt(text, files, delivery="steer", message_id?)` | `POST /api/session/{id}/prompt {id, text, files:[{uri, name}], delivery}` |
-| `seed_context(text)` | `POST …/prompt {text, resume:false}`; fallback `POST …/synthetic` |
+| `seed_context(text, description)` | `POST …/synthetic {text, description, resume:false}` |
 | `set_model(provider_id, model_id, variant?)` | `POST /api/session/{id}/model` |
 | `interrupt()` | `POST /api/session/{id}/interrupt` |
 | `compact()` | `POST /api/session/{id}/compact` |
@@ -286,8 +286,9 @@ exists but is project-scoped). The live spike confirms them and resolves:
 A live spike against `opencode serve` 2.0.18 captured the wire fixtures in
 `tests/fixtures/opencode_v2/` and answered the open items:
 
-- `prompt {resume: false}` records the text without running a turn, so
-  `seed_context` needs `/synthetic` only as a fallback.
+- `prompt {resume: false}` does not run a turn, but the text stays a pending
+  user message and is sent with the next prompt, so `seed_context` uses
+  `/synthetic`, which reaches the model as its own message.
 - Config `instructions` does not reach the model as a system prompt; the
   per-session `AGENTS.md` carries it.
 - No built-in tool streams incremental progress output. `shell` progress
