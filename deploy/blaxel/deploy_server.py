@@ -1,0 +1,83 @@
+"""Deploy an Omnigent server into a Blaxel sandbox behind a public preview URL.
+
+Configuration comes from environment variables so secrets never appear in argv:
+``OMNIGENT_BLAXEL_SERVER_NAME``, ``OMNIGENT_BLAXEL_SERVER_TTL`` (default ``24h``),
+``OMNIGENT_BLAXEL_SERVER_PORT`` (default ``8000``), ``OMNIGENT_BLAXEL_HOST_IMAGE``
+and ``OMNIGENT_ADMIN_PASSWORD``. Prints ``server_url=<url>`` on success.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import urllib.error
+import urllib.request
+
+from omnigent.onboarding.sandboxes.blaxel import DEFAULT_BLAXEL_HOST_IMAGE
+
+_HEALTH_TIMEOUT_S = 300
+
+
+def _wait_healthy(url: str) -> None:
+    deadline = time.monotonic() + _HEALTH_TIMEOUT_S
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{url}/health", timeout=10) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(5)
+    raise RuntimeError(f"server did not become healthy within {_HEALTH_TIMEOUT_S}s at {url}")
+
+
+def main() -> None:
+    from blaxel.core import SyncSandboxInstance
+
+    name = os.environ.get("OMNIGENT_BLAXEL_SERVER_NAME") or "omnigent-server"
+    port = int(os.environ.get("OMNIGENT_BLAXEL_SERVER_PORT") or "8000")
+    image = os.environ.get("OMNIGENT_BLAXEL_HOST_IMAGE") or DEFAULT_BLAXEL_HOST_IMAGE
+    ttl = os.environ.get("OMNIGENT_BLAXEL_SERVER_TTL") or "24h"
+
+    sandbox = SyncSandboxInstance.create(
+        {
+            "name": name,
+            "image": image,
+            "memory": 4096,
+            "ttl": ttl,
+            "ports": [{"name": "omnigent", "target": port, "protocol": "HTTP"}],
+            "labels": {"managed-by": "omnigent-server-deploy"},
+        }
+    )
+    sandbox_id = str(sandbox.metadata.name or name)
+    try:
+        env = {}
+        if os.environ.get("OMNIGENT_ADMIN_PASSWORD"):
+            env["OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"] = os.environ["OMNIGENT_ADMIN_PASSWORD"]
+        sandbox.process.exec(
+            {
+                "name": "omnigent-server",
+                "command": f"omnigent server --host 0.0.0.0 --port {port} --no-open",
+                "env": env,
+                "wait_for_completion": False,
+                "keep_alive": True,
+                "timeout": 0,
+            }
+        )
+        preview = sandbox.previews.create(
+            {
+                "metadata": {"name": "omnigent-server"},
+                "spec": {"port": port, "public": True},
+            }
+        )
+        url = str(preview.spec.url).rstrip("/")
+        _wait_healthy(url)
+    except Exception:
+        SyncSandboxInstance.delete(sandbox_id)
+        raise
+    print(f"sandbox_id={sandbox_id}")
+    print(f"server_url={url}")
+
+
+if __name__ == "__main__":
+    main()

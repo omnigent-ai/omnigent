@@ -1,0 +1,65 @@
+name: Blaxel Server
+
+# Manual run that starts an Omnigent server in a Blaxel sandbox and exposes it
+# on a public preview URL. Feed that URL to the "Blaxel Host" workflow.
+#
+# Requires repository secrets BL_API_KEY and BL_WORKSPACE. Optional secret
+# OMNIGENT_ADMIN_PASSWORD sets the first-run admin password.
+#
+# The server uses the sandbox's local SQLite, which is deleted with the sandbox
+# at `ttl`. Treat this as a dev/demo deployment, not durable production hosting.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sandbox_name:
+        description: "Name for the server sandbox."
+        required: false
+        default: "omnigent-server"
+      ttl:
+        description: "Sandbox lifetime (e.g. 24h, 7d). The server and its data are deleted at this age."
+        required: false
+        default: "24h"
+      image:
+        description: "Optional image override. Must contain Omnigent and Blaxel sandbox-api."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup uv
+        uses: ./.github/actions/setup-uv
+
+      - name: Setup Node and pnpm
+        uses: ./.github/actions/setup-pnpm
+        with:
+          cache: ""
+
+      - name: Deploy server
+        env:
+          BL_API_KEY: ${{ secrets.BL_API_KEY }}
+          BL_WORKSPACE: ${{ secrets.BL_WORKSPACE }}
+          OMNIGENT_ADMIN_PASSWORD: ${{ secrets.OMNIGENT_ADMIN_PASSWORD }}
+          OMNIGENT_BLAXEL_SERVER_NAME: ${{ inputs.sandbox_name }}
+          OMNIGENT_BLAXEL_SERVER_TTL: ${{ inputs.ttl }}
+          OMNIGENT_BLAXEL_HOST_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          uv run --extra blaxel python deploy/blaxel/deploy_server.py | tee deploy.log
+          {
+            echo "### Omnigent server"
+            echo ""
+            grep '^server_url=' deploy.log | sed 's/^server_url=/URL: /'
+            grep '^sandbox_id=' deploy.log | sed 's/^sandbox_id=/Sandbox: /'
+            echo ""
+            echo "Delete with \`bl delete sandbox <sandbox>\`."
+          } >> "$GITHUB_STEP_SUMMARY"
