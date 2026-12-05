@@ -168,8 +168,8 @@ describe("GoToFileHost", () => {
       command.id.startsWith("go-to-file:"),
     );
     expect(rows.map((row) => [row.label, row.shortcut])).toEqual([
-      ["Go to File in Workspace…", "palette.files"],
-      ["Search Text in Workspace…", "palette.text"],
+      ["Go to file in workspace…", "palette.files"],
+      ["Search text in workspace…", "palette.text"],
     ]);
   });
 
@@ -184,7 +184,7 @@ describe("GoToFileHost", () => {
   it("opens from its ⌘K row, finds a file by name and opens it", async () => {
     const { openFile } = renderHost();
     const row = registeredPaletteCommands().find((command) =>
-      command.label.startsWith("Go to File"),
+      command.label.startsWith("Go to file"),
     )!;
     act(() => row.run());
     const field = await screen.findByTestId("go-to-file-input");
@@ -209,7 +209,7 @@ describe("GoToFileHost", () => {
     renderHost();
     act(() => void requestFileFinder(SESSION, { query: "guide" }));
     expect(await screen.findByTestId("go-to-file-input")).toHaveValue("guide");
-    // Search Text in Workspace… from a selection, with Go to File already open.
+    // Search text in workspace… from a selection, with Go to File already open.
     act(() => void requestTextSearch(SESSION, { query: "needle" }));
     await waitFor(() => expect(input()).toHaveValue("needle"));
     expect(screen.getByRole("tab", { name: /Text/ })).toHaveAttribute("aria-selected", "true");
@@ -381,7 +381,7 @@ describe("GoToFileHost", () => {
   it("offers no Search Text where the session's files can't be searched for text", () => {
     const { showTextSearch } = renderHost(SESSION, { textSearch: false });
     expect(registeredPaletteCommands().map((command) => command.label)).not.toContain(
-      "Search Text in Workspace…",
+      "Search text in workspace…",
     );
     expect(requestTextSearch(SESSION)).toBe(false);
     act(() => pressSearchText());
