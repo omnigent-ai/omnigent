@@ -1,0 +1,97 @@
+name: Blaxel Host
+
+# Manual run that ships this checkout into a new Blaxel sandbox and registers
+# it as a host with an already-running Omnigent server.
+#
+# The server is NOT started here: an Actions job is short-lived, and Blaxel must
+# reach the server at a public URL. For long-lived hosts, set `sandbox.provider:
+# blaxel` in the server config instead (see deploy/blaxel/README.md).
+#
+# Requires repository secrets BL_API_KEY and BL_WORKSPACE. The sandbox is kept
+# after the job; delete it with `bl delete sandbox <id>` or in the Blaxel console.
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Public URL of the Omnigent server the sandbox registers with."
+        required: true
+      host_name:
+        description: "Unique host name to register (defaults to the sandbox name)."
+        required: false
+        default: ""
+      sandbox_name:
+        description: "Label for the new sandbox."
+        required: false
+        default: "omnigent-actions"
+      sandbox_env:
+        description: "Comma-separated env var names (set in the job) to copy into the sandbox. Never BL_API_KEY."
+        required: false
+        default: ""
+      connect_minutes:
+        description: "Minutes to keep the host connected before the job ends (1-340). 0 creates the sandbox and skips connect."
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup uv
+        uses: ./.github/actions/setup-uv
+
+      - name: Setup Node and pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Create sandbox and connect host
+        env:
+          BL_API_KEY: ${{ secrets.BL_API_KEY }}
+          BL_WORKSPACE: ${{ secrets.BL_WORKSPACE }}
+          SERVER_URL: ${{ inputs.server_url }}
+          SANDBOX_NAME: ${{ inputs.sandbox_name }}
+          HOST_NAME: ${{ inputs.host_name }}
+          CONNECT_MINUTES: ${{ inputs.connect_minutes }}
+          OMNIGENT_BLAXEL_SANDBOX_ENV: ${{ inputs.sandbox_env }}
+        run: |
+          set -euo pipefail
+          case "$OMNIGENT_BLAXEL_SANDBOX_ENV" in
+            *BL_API_KEY*|*BL_CLIENT_CREDENTIALS*)
+              echo "Blaxel control credentials must not be copied into the sandbox." >&2
+              exit 1 ;;
+          esac
+          if ! [[ "$CONNECT_MINUTES" =~ ^[0-9]+$ ]] || [ "$CONNECT_MINUTES" -gt 340 ]; then
+            echo "connect_minutes must be an integer between 0 and 340." >&2
+            exit 1
+          fi
+
+          uv run --extra blaxel omnigent sandbox create \
+            --provider blaxel --server "$SERVER_URL" --name "$SANDBOX_NAME" \
+            | tee create.log
+          sandbox_id=$(sed -n 's/.*--sandbox-id \([^ ]*\).*/\1/p' create.log | head -n1)
+          if [ -z "$sandbox_id" ]; then
+            echo "Could not find the sandbox ID in the create output." >&2
+            exit 1
+          fi
+          echo "Sandbox ID: $sandbox_id" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$CONNECT_MINUTES" -eq 0 ]; then
+            exit 0
+          fi
+          # timeout exits 124 when the hold time elapses; that is the expected end.
+          set +e
+          timeout --signal=INT "${CONNECT_MINUTES}m" \
+            uv run --extra blaxel omnigent sandbox connect \
+              --provider blaxel --sandbox-id "$sandbox_id" \
+              --server "$SERVER_URL" --host-name "${HOST_NAME:-$SANDBOX_NAME}"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
+            exit "$status"
+          fi

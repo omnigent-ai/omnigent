@@ -1,0 +1,35 @@
+name: Blaxel Smoke Test
+
+# Manual run of the live Blaxel provider smoke test against a non-production
+# workspace. Requires repository secrets BL_API_KEY and BL_WORKSPACE.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Optional host image override (e.g. blaxel/omnigent-host:<tag>). Empty uses the default."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup uv
+        uses: ./.github/actions/setup-uv
+
+      - name: Run Blaxel smoke test
+        env:
+          BL_API_KEY: ${{ secrets.BL_API_KEY }}
+          BL_WORKSPACE: ${{ secrets.BL_WORKSPACE }}
+          OMNIGENT_BLAXEL_TEST_WORKSPACE: ${{ secrets.BL_WORKSPACE }}
+          OMNIGENT_BLAXEL_LIVE_TEST: "1"
+          OMNIGENT_BLAXEL_HOST_IMAGE: ${{ inputs.image }}
+        run: uv run --extra blaxel python tests/e2e/integrations/deploy/blaxel/blaxel_smoke_test.py
