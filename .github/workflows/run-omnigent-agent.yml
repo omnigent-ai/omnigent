@@ -7,11 +7,18 @@ on:
         description: 'Prompt for the agent'
         required: true
         type: string
-      agent:
-        description: 'Agent to run (path to agent YAML or built-in name)'
+      harness:
+        description: 'Harness to use (claude, claude-sdk, copilot, cursor, codex, grok, etc.)'
         required: false
-        default: 'claude-native-ui'
-        type: string
+        default: 'claude-sdk'
+        type: choice
+        options:
+          - claude-sdk
+          - claude
+          - cursor
+          - codex
+          - copilot
+          - grok
       model:
         description: 'Model to use (leave empty for Omnigent default)'
         required: false
@@ -127,28 +134,25 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-          OMNIGENT_MODEL: ${{ inputs.model }}
         run: |
-          echo "Running agent: ${{ inputs.agent }}"
-          echo "Model: ${OMNIGENT_MODEL:-'(Omnigent default)'}"
+          echo "Harness: ${{ inputs.harness }}"
+          echo "Model: ${{ inputs.model || '(default)' }}"
           echo "Prompt: ${{ inputs.prompt }}"
           echo "---"
           
           # Create output directory
           mkdir -p output
           
-          # Build model flag if specified
-          MODEL_FLAG=""
+          # Build command based on harness
+          CMD="omnigent run --harness ${{ inputs.harness }} -p \"${{ inputs.prompt }}\" --no-session"
+          
+          # Add model if specified
           if [ -n "${{ inputs.model }}" ]; then
-            MODEL_FLAG="--model ${{ inputs.model }}"
+            CMD="$CMD --model ${{ inputs.model }}"
           fi
           
-          # Run the agent using Omnigent's native setup
-          omnigent run "${{ inputs.agent }}" \
-            -p "${{ inputs.prompt }}" \
-            --no-session \
-            $MODEL_FLAG \
-            2>&1 | tee output/agent-output.txt
+          echo "Running: $CMD"
+          eval "$CMD" 2>&1 | tee output/agent-output.txt
           
           echo "---"
           echo "Agent run complete"
@@ -166,8 +170,8 @@ jobs:
         run: |
           echo "## Omnigent Agent Run Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Agent:** \`${{ inputs.agent }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Model:** \`${{ inputs.model || 'Omnigent default' }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Harness:** \`${{ inputs.harness }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Model:** \`${{ inputs.model || 'default' }}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Prompt:**" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           echo "${{ inputs.prompt }}" >> $GITHUB_STEP_SUMMARY
