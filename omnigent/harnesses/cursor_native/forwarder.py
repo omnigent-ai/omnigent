@@ -380,8 +380,10 @@ def preseed_resume_state(
 
 
 def _cursor_chats_root() -> Path:
-    """Return ``~/.cursor/chats`` for the process's HOME (shared with the TUI)."""
-    return Path.home() / ".cursor" / "chats"
+    """Return the canonical chat tree shared with the session config directories."""
+    from omnigent.harnesses.cursor_native.config import cursor_config_dir
+
+    return cursor_config_dir() / "chats"
 
 
 def _workspace_hash(workspace: str) -> str:

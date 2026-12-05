@@ -9,9 +9,10 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import sys
 import tempfile
 from pathlib import Path
+
+from omnigent._platform import link_directory
 
 # Prefix of each per-conversation home created under the staging root. Also
 # what identifies an Omnigent-private codex home to nested launches (see
@@ -99,14 +100,4 @@ def link_codex_skills_dir(link_path: Path, skills_dir: Path) -> None:
     :raises OSError: When the platform can create neither a symlink nor, on
         Windows, a directory junction.
     """
-    try:
-        link_path.symlink_to(skills_dir, target_is_directory=True)
-    except OSError:
-        if sys.platform == "win32":
-            # Windows refuses symlinks without Developer Mode or the symlink
-            # privilege; a junction needs neither and resolves the same way.
-            import _winapi
-
-            _winapi.CreateJunction(str(skills_dir), str(link_path))
-        else:
-            raise
+    link_directory(link_path, skills_dir)

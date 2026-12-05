@@ -710,7 +710,7 @@ def test_cursor_plumbing_allowlist_matches_the_launchers(tmp_path: Path, monkeyp
     (tmp_path / "home").mkdir()
     monkeypatch.setattr(bridge, "write_mcp_bridge_config", lambda bridge_dir: None)
     monkeypatch.setattr(bridge, "enable_mcp_for_workspace", lambda workspace: None)
-    monkeypatch.setattr(bridge, "allow_mcp_tools_in_cli_config", lambda: None)
+    monkeypatch.setattr(bridge, "allow_mcp_tools_in_cli_config", lambda _config_dir=None: None)
     monkeypatch.setattr(
         native_policy_hook, "policy_hook_wrapper_script", lambda *args: "#!/bin/sh\n"
     )

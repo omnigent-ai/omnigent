@@ -310,6 +310,45 @@ class TestDiscoverStore:
         newest = self._seed_chat(tmp_path, ws, "new", 5_000)
         assert fwd._discover_store(ws, launch_epoch_ms=4_000) == newest
 
+    @pytest.mark.parametrize("config_root", ["default", "xdg", "explicit"])
+    def test_session_config_keeps_discovery_and_resume_on_shared_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_root: str
+    ) -> None:
+        from omnigent.harnesses.cursor_native.config import prepare_cursor_config_env
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.delenv("CURSOR_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        source = tmp_path / "home" / ".cursor"
+        if config_root == "xdg":
+            source = tmp_path / "xdg" / "cursor"
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(source.parent))
+        elif config_root == "explicit":
+            source = tmp_path / "custom"
+            monkeypatch.setenv("CURSOR_CONFIG_DIR", str(source))
+        env = prepare_cursor_config_env("session")
+        isolated = Path(env["CURSOR_CONFIG_DIR"])
+        workspace = str(tmp_path / "workspace")
+        tui_store = self._seed_chat(isolated / "chats", workspace, _CHAT_ID, 5_000)
+        writer = _make_store(
+            tui_store, [("a", _assistant([{"type": "text", "text": "hello"}]))], wal=True
+        )
+        try:
+            canonical_store = source / "chats" / tui_store.relative_to(isolated / "chats")
+            assert fwd._discover_store(workspace, launch_epoch_ms=4_000) == canonical_store
+            assert (
+                fwd._read_new_items(canonical_store, 0, "cursor")[0].item_data["content"][0][
+                    "text"
+                ]
+                == "hello"
+            )
+            bridge = tmp_path / "bridge"
+            assert fwd.preseed_resume_state(bridge, workspace, _CHAT_ID, 100_000)
+            assert fwd._read_state(bridge).store_path == str(canonical_store)
+        finally:
+            writer.close()
+
     def test_excludes_chats_created_before_launch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

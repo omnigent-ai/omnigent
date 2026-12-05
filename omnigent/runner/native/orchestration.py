@@ -3483,6 +3483,7 @@ async def _auto_create_cursor_terminal(
     """
     from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.inner.sandbox import _default_sandbox_for_platform
 
     # Stamp the launch time before the TUI starts. cursor creates the chat's
     # on-disk store lazily on the first message, so its ``meta.json``
@@ -3501,6 +3502,7 @@ async def _auto_create_cursor_terminal(
         write_hooks_config,
         write_mcp_config,
     )
+    from omnigent.harnesses.cursor_native.config import prepare_cursor_config_env
     from omnigent.harnesses.cursor_native.forwarder import (
         clear_cursor_bridge_state,
         preseed_resume_state,
@@ -3510,6 +3512,8 @@ async def _auto_create_cursor_terminal(
     from omnigent.harnesses.cursor_native.usage import clear_cursor_usage_state
 
     bridge_dir = bridge_dir_for_session_id(session_id)
+    cursor_env = await asyncio.to_thread(prepare_cursor_config_env, session_id)
+    cursor_config = Path(cursor_env["CURSOR_CONFIG_DIR"])
 
     # Shared native-terminal snapshot reader (workspace + terminal_launch_args
     # + model_override), also used by the pi-native launch.
@@ -3594,7 +3598,7 @@ async def _auto_create_cursor_terminal(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-    write_mcp_config(Path(workspace), bridge_dir)
+    write_mcp_config(Path(workspace), bridge_dir, config_dir=cursor_config)
     # Register the cursor ``stop`` hook that captures per-turn token usage into
     # the bridge dir for the usage forwarder below (see cursor_native_usage).
     write_hooks_config(Path(workspace), bridge_dir)
@@ -3621,6 +3625,15 @@ async def _auto_create_cursor_terminal(
     # Otherwise launch_required_terminal selects the platform-default sandbox
     # instead of the sandbox declared by the agent spec.
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    cursor_sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    if cursor_sandbox is None:
+        cursor_sandbox = _default_sandbox_for_platform()
+    if cursor_sandbox.type != "none":
+        # The runtime config must be writable without exposing sibling sessions.
+        cursor_sandbox = dataclasses.replace(
+            cursor_sandbox,
+            write_paths=[*(cursor_sandbox.write_paths or []), str(cursor_config)],
+        )
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
         terminal_name="cursor",
@@ -3631,11 +3644,11 @@ async def _auto_create_cursor_terminal(
             os_env=OSEnvSpec(
                 type="caller_process",
                 cwd=workspace,
-                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+                sandbox=cursor_sandbox,
             ),
             command=cursor_command,
             args=cursor_args,
-            env={},
+            env={"CURSOR_CONFIG_DIR": str(cursor_config)},
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -3692,7 +3705,7 @@ async def _auto_create_cursor_terminal(
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
         )
-    approve_mcp_server_for_workspace(Path(workspace))
+    approve_mcp_server_for_workspace(Path(workspace), env=cursor_env)
 
     async def _supervise_cursor_native_bridges() -> None:
         """Run the transcript forwarder and the approval mirror together.
@@ -11022,6 +11035,7 @@ async def _delete_native_bridge_dirs(
         claude_bridge_dir(session_id),
         codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
         codex_bridge_dir(session_id),
+        # Persistent Cursor config survives archive/stop teardown for cold resume.
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),

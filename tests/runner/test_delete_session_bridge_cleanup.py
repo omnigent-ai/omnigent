@@ -173,6 +173,32 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     assert not attachment_cache_dir(bridge_dir).exists()
 
 
+@pytest.mark.parametrize("suffix", ["", "/resources"])
+async def test_native_teardown_preserves_cursor_config_for_cold_resume(
+    client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from omnigent.harnesses.cursor_native.config import prepare_cursor_config_env
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("CURSOR_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    session_id = "session-cursor-resume"
+    target = Path(prepare_cursor_config_env(session_id)["CURSOR_CONFIG_DIR"])
+    selected = '{"selectedModel": "chosen", "modelParameters": {"chosen": {"effort": "high"}}}'
+    (target / "cli-config.json").write_text(selected)
+    chat = target / "chats" / "existing-chat"
+    chat.write_text("transcript")
+
+    response = await client.delete(f"/v1/sessions/{session_id}{suffix}")
+
+    assert response.status_code == 200
+    assert (target / "cli-config.json").read_text() == selected
+    assert chat.read_text() == "transcript"
+    assert prepare_cursor_config_env(session_id)["CURSOR_CONFIG_DIR"] == str(target)
+    assert (target / "cli-config.json").read_text() == selected
+
+
 # ── #3728: spec-fill generation guard ───────────────────────────────────────
 
 _AGENT_ID_GENERATION = "ag_test_generation"
