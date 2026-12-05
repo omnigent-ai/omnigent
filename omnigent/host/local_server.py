@@ -196,6 +196,9 @@ def server_config_signature(*, include_features: bool = True) -> str:
       ``omnigent run``, ``connect``, ...) never looks like drift back to the
       origin root and silently drops a configured subpath.
 
+    The server plane is also part of the signature. A plane change is refused
+    before the config-drift restart path; it requires an explicit stop.
+
     Deliberately narrow otherwise, so unrelated env churn does not force
     needless restarts.
 
@@ -209,7 +212,7 @@ def server_config_signature(*, include_features: bool = True) -> str:
 
     from omnigent.server.auth import resolve_auth_source
     from omnigent.server.feature_flags import resolve_feature_flags
-    from omnigent.server.server_config import session_title_instructions
+    from omnigent.server.server_config import server_plane, session_title_instructions
 
     title_instructions = None
     if include_features:
@@ -230,6 +233,7 @@ def server_config_signature(*, include_features: bool = True) -> str:
         {
             "auth": resolve_auth_source(),
             "base_path": base_path,
+            "plane": server_plane() if include_features else None,
             "features": (resolve_feature_flags().enabled_names() if include_features else ()),
             "session_title_instructions": title_instructions,
             "version": version,
@@ -263,7 +267,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read_local_server_pid_file() -> tuple[int, int] | None:
-    """Read the local server pidfile (two lines: PID and port).
+    """Read the PID and port from the first two lines of the server record.
 
     :returns: ``(pid, port)`` if well-formed, ``None`` otherwise.
     """
@@ -400,7 +404,10 @@ def _write_local_server_record(
     else:
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_LOG_REF_PATH.unlink()
-    _atomic_write(_LOCAL_SERVER_PID_PATH, f"{pid}\n{port}\n")
+    from omnigent.server.server_config import server_plane
+
+    # Keep PID and port first for readers of the original two-line record.
+    _atomic_write(_LOCAL_SERVER_PID_PATH, f"{pid}\n{port}\n{server_plane()}\n")
 
 
 def _read_local_server_log_path() -> Path | None:
@@ -629,10 +636,24 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
+    from omnigent.server.server_config import server_plane
+
+    plane = server_plane()
     desired_sig = server_config_signature()
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
+        try:
+            lines = _LOCAL_SERVER_PID_PATH.read_text().splitlines()
+        except FileNotFoundError:
+            lines = []
+        # Servers predating plane selection ran in the default all mode.
+        running_plane = lines[2] if len(lines) > 2 else "all"
+        if running_plane != plane:
+            raise click.ClickException(
+                f"Running server plane is {running_plane!r}, requested {plane!r}. "
+                "Stop the server before changing OMNIGENT_PLANE."
+            )
         if _read_local_server_sig() == desired_sig:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()

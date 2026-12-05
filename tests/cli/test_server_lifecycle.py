@@ -482,3 +482,20 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
 
     assert result.exit_code == 0, result.output
     assert "Stopped the background server." in result.output
+
+
+@pytest.mark.parametrize(
+    "plane,agents,message",
+    [
+        ("unknown", [], "OMNIGENT_PLANE"),
+        ("project", ["--agent", "."], "Agent registration is unavailable"),
+    ],
+)
+def test_background_validates_plane_before_dispatch(monkeypatch, plane, agents, message):
+    called = []
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    monkeypatch.setattr("omnigent.cli._run_background_server", lambda: called.append(True))
+    result = CliRunner().invoke(cli, ["server", "--background", *agents])
+    assert result.exit_code != 0
+    assert message in result.output
+    assert called == []

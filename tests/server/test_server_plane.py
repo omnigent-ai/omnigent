@@ -220,7 +220,7 @@ async def test_session_plane_keeps_the_existing_worker_lifespan(
 
 @pytest.mark.parametrize("entrypoint", ["retry", "conversation"])
 def test_project_plane_skips_other_schema_entrypoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, db_uri: str
 ) -> None:
     from omnigent.db import utils
 
@@ -236,13 +236,65 @@ def test_project_plane_skips_other_schema_entrypoints(
         with pytest.raises(RuntimeError, match="project plane requires a ready database"):
             utils.run_migrations_with_retry(f"sqlite:///{tmp_path / 'unprepared.db'}")
     else:
-        from omnigent.db.db_models import ConversationBase
+        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
-        monkeypatch.setattr(ConversationBase.metadata, "create_all", forbid)
-        engine = utils._create_engine(f"sqlite:///{tmp_path / 'conversation.db'}")
+        uri = f"sqlite:///{tmp_path / 'conversation.db'}"
+        engine = utils._create_engine(uri)
         try:
-            utils._ensure_conversation_tables(engine)
+            with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
+                SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
             assert sa.inspect(engine).get_table_names() == []
         finally:
             engine.dispose()
     assert called == []
+
+
+@pytest.mark.parametrize("prepared", ["tables-only", "complete"])
+def test_project_plane_verifies_conversation_fts_without_writes(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prepared: str
+) -> None:
+    from omnigent.db import utils
+    from omnigent.db.db_models import ConversationBase
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    uri = f"sqlite:///{tmp_path / 'prepared-conversation.db'}"
+    engine = utils._create_engine(uri)
+    try:
+        ConversationBase.metadata.create_all(engine)
+        if prepared == "complete":
+            utils.ensure_fts_table(engine)
+        before = sa.inspect(engine).get_table_names()
+        monkeypatch.setenv("OMNIGENT_PLANE", "project")
+        if prepared == "complete":
+            SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
+        else:
+            with pytest.raises(RuntimeError, match="project plane requires a ready conversation"):
+                SqlAlchemyConversationStore(db_uri, conversation_storage_location=uri)
+        assert sa.inspect(engine).get_table_names() == before
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_project_plane_checks_existing_database_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching: bool
+) -> None:
+    from omnigent.db import utils
+
+    uri = f"sqlite:///{tmp_path / 'revision.db'}"
+    engine = utils._create_engine(uri)
+    revision = utils._get_head_db_revision(uri) if matching else "behind-head"
+    try:
+        with engine.begin() as conn:
+            conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(64))"))
+            conn.execute(sa.text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": revision})
+        monkeypatch.setenv("OMNIGENT_PLANE", "project")
+        if matching:
+            utils._initialize_or_verify_schema(engine, uri)
+        else:
+            with pytest.raises(RuntimeError, match="project plane requires a ready database"):
+                utils._initialize_or_verify_schema(engine, uri)
+        assert utils._get_current_db_revision(engine) == revision
+        assert sa.inspect(engine).get_table_names() == ["alembic_version"]
+    finally:
+        engine.dispose()

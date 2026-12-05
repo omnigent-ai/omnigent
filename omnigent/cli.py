@@ -4873,6 +4873,15 @@ def server(
         # below is the server path for the bare ``server`` group.
         return
 
+    from omnigent.server.server_config import server_plane
+
+    try:
+        plane = server_plane()
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if plane == "project" and agent_dirs:
+        raise click.UsageError("Agent registration is unavailable with OMNIGENT_PLANE=project")
+
     # Socket binds use bare IPv6 addresses; URLs use brackets.
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
@@ -5140,11 +5149,6 @@ def server(
     _runner_tunnel_tokens: frozenset[str] | None = (
         frozenset({_tunnel_token}) if _tunnel_token else None
     )
-
-    from omnigent.server.server_config import server_plane
-
-    if server_plane() == "project" and agent_dirs:
-        raise click.UsageError("Agent registration is unavailable with OMNIGENT_PLANE=project")
 
     # Refresh built-ins first so explicit --agent bundles take precedence.
     suppressed_agent_names: frozenset[str] = frozenset()

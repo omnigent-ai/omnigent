@@ -535,10 +535,11 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
 
 
 def _ensure_conversation_tables(engine: Engine) -> None:
-    """Create AP tables (conversations, conversation_items, conversation_labels) if absent."""
+    """Prepare conversation tables, or verify them without writes on the project plane."""
     from omnigent.server.server_config import server_plane
 
     if server_plane() == "project":
+        _verify_conversation_schema(engine)
         return  # The session plane owns schema setup for a separate conversation database.
 
     from omnigent.db.db_models import ConversationBase
@@ -1539,16 +1540,39 @@ def _supports_fts5(dialect_name: str) -> bool:
     return dialect_name in _FTS5_DIALECTS
 
 
+def _verify_conversation_schema(engine: Engine) -> None:
+    """Refuse an unprepared conversation database without creating any tables."""
+    from omnigent.db.db_models import ConversationBase
+
+    required = set(ConversationBase.metadata.tables)
+    if _supports_fts5(engine.dialect.name):
+        required.add(_FTS_TABLE)
+    missing = required - set(inspect(engine).get_table_names())
+    if missing:
+        raise RuntimeError(
+            "The project plane requires a ready conversation database prepared by an all "
+            f"or session server (missing tables: {', '.join(sorted(missing))})"
+        )
+
+
 def ensure_fts_table(engine: Engine) -> None:
     """
     Create the FTS5 virtual table on SQLite-family dialects. Idempotent.
 
-    On dialects without FTS5 (e.g. PostgreSQL) this is a no-op.
+    The project plane only verifies the existing conversation schema. Other
+    planes create FTS5 where supported; without FTS5 they do nothing.
 
     :param engine: The SQLAlchemy engine whose dialect is inspected.
         On a SQLite-family dialect (SQLite or Cloudflare D1) the
         ``conversation_items_fts`` virtual table is created if absent.
     """
+    from omnigent.server.server_config import server_plane
+
+    # Store construction calls this independently of the ordinary schema setup.
+    if server_plane() == "project":
+        _verify_conversation_schema(engine)
+        return
+
     if _supports_fts5(engine.dialect.name):
         with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
             conn.execute(_CREATE_FTS)
