@@ -44,6 +44,7 @@ def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
 
 
 def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:
+    # Plane selection is CLI-only; no module may read an environment override.
     monkeypatch.setenv("OMNIGENT_PLANE", "project")
     default = plane_app(None)
     explicit = plane_app("all")

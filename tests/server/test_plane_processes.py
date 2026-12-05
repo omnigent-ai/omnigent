@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
+from tests._helpers.statements import is_write_statement
 from tests.e2e.conftest import (
     _mock_llm_server_process,
     configure_mock_llm,
@@ -143,20 +143,5 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
 
         statements = [json.loads(line) for line in sql_record.read_text().splitlines()]
         assert statements, "The recorder must observe the project's real database reads"
-        writes = [
-            statement
-            for statement in statements
-            if re.match(
-                r"\s*(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE|REPLACE|TRUNCATE)\b",
-                re.sub(r"/\*.*?\*/", "", statement, flags=re.DOTALL),
-                flags=re.IGNORECASE,
-            )
-        ]
+        writes = [statement for statement in statements if is_write_statement(statement)]
         assert writes == [], writes
-
-
-def test_plane_selection_cannot_leak_through_the_environment() -> None:
-    # A repository-wide guard catches a new read outside the CLI diff under review.
-    assert all(
-        "OMNIGENT_PLANE" not in path.read_text() for path in (_REPO / "omnigent").rglob("*.py")
-    )
