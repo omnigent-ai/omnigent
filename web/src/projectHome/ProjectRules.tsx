@@ -268,7 +268,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
             </div>
             {/* Wide rows keep the tags in their own column, clear of the stage name. */}
             {(stage.is_complete || stage.id === reviewStageId) && (
-              <span aria-hidden className="hidden gap-1 self-start @min-[40rem]/rules:flex">
+              <span className="hidden gap-1 self-start @min-[40rem]/rules:flex">
                 {stage.id === reviewStageId && (
                   <span
                     className="rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground"

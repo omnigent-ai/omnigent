@@ -379,7 +379,9 @@ function ProjectHomeMain({
     // A bare link opens the Home page, so the board names itself.
     else if (nextView === "board" && hasHome) next.set(PROJECT_TAB_PARAM, PROJECT_BOARD_TAB);
     else next.delete(PROJECT_TAB_PARAM);
+    // A section belongs to the Rules or Summary page it was picked on.
     if (section) next.set(PROJECT_SECTION_PARAM, section);
+    else next.delete(PROJECT_SECTION_PARAM);
     navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`);
   };
 
@@ -387,9 +389,11 @@ function ProjectHomeMain({
   const ticketSearch = useTicketSearchEnabled() && tickets;
   const settledSearch = useSettledTicketSearch(ticketSearch ? searchQuery : "");
   const searching = settledSearch !== "";
-  // The member an ownership offer waits on sees it above every view but Rules, which holds it.
+  // The member an ownership offer waits on sees it above every view but the Rules page's
+  // People section, which holds the offer itself.
+  const offerShown = view === "rules" && searchParams.get(PROJECT_SECTION_PARAM) === "people";
   const transferBanner =
-    projectId && view !== "rules" ? (
+    projectId && !offerShown ? (
       <ProjectTransferBanner projectId={projectId} onReview={() => showTab("rules", "people")} />
     ) : null;
   // Phones keep these tools in the top bar.

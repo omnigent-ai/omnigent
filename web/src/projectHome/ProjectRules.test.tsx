@@ -247,6 +247,12 @@ describe("ProjectRules", () => {
     expect(screen.getByTestId("project-rules-review-stage").closest("li")).toHaveTextContent(
       "Agent review",
     );
+    // Narrow rows show the tags by the name and wide rows in their own column; each is read.
+    for (const tag of [
+      ...screen.getAllByText("Review stage"),
+      ...screen.getAllByText("Ends · Done"),
+    ])
+      expect(tag.closest("[aria-hidden]")).toBeNull();
     expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
     cleanup();
 

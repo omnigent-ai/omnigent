@@ -355,12 +355,19 @@ describe("ProjectHomePage views", () => {
   it("opens an ownership offer where it lives, in the Rules page's People section", () => {
     mocks.ticketsEnabled = true;
     mocks.projectId = "p".repeat(32);
-    renderPage("/projects/Payments?tab=summary");
+    // Rules sections other than People don't show the offer, so the banner stays.
+    renderPage("/projects/Payments?tab=rules");
     fireEvent.click(screen.getByRole("button", { name: "Review ownership offer" }));
     expect(screen.getByText("Rules body")).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/projects/Payments?tab=rules&section=people",
     );
+    expect(screen.queryByRole("button", { name: "Review ownership offer" })).toBeNull();
+
+    // The section stays behind when the board opens.
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+    expect(screen.getByRole("button", { name: "Review ownership offer" })).toBeTruthy();
   });
 
   it("opens, switches and collapses project tools while keeping Summary selected", () => {
