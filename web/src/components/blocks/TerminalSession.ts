@@ -886,7 +886,7 @@ export class TerminalSession implements DraftTerminal {
     // tells Esc from Alt+key by that read boundary, so never split, merge or
     // defer chunks here (no timers): a lone "\x1b" must stay its own frame.
     this.dataDispose = this.term.onData((d) => {
-      this.sendInput(this.inputTransform ? this.inputTransform(d) : d);
+      this.sendUserInput(this.inputTransform ? this.inputTransform(d) : d);
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
@@ -897,7 +897,7 @@ export class TerminalSession implements DraftTerminal {
       // the CSI-u sequence once, on keydown.
       if (e.type === "keydown") {
         e.preventDefault();
-        this.sendInput(payload);
+        this.sendUserInput(payload);
       }
       return false;
     });
@@ -905,7 +905,7 @@ export class TerminalSession implements DraftTerminal {
     // Replace xterm's lossy wheel→mouse-report conversion (trackpad deltas
     // are damped and capped to one report per event, which reads as
     // "scrolling doesn't work" on macOS trackpads) with the accumulating
-    // synthesis in wheelReportPayload. Reports go straight to sendInput —
+    // synthesis in wheelReportPayload. Reports go straight to sendUserInput —
     // not through term.input/onData — so a sticky modifier never rewrites
     // or gets consumed by a mouse report.
     this.term.attachCustomWheelEventHandler((e) => {
@@ -920,7 +920,7 @@ export class TerminalSession implements DraftTerminal {
       );
       this.wheelPartialLines = result.partial;
       if (!result.consume) return true;
-      if (result.data) this.sendInput(result.data);
+      if (result.data) this.sendUserInput(result.data);
       e.preventDefault();
       return false;
     });
@@ -1128,8 +1128,9 @@ export class TerminalSession implements DraftTerminal {
   /**
    * Send raw input as exactly one binary frame, bypassing the input transform
    * (row keys and mouse reports must never be rewritten by a sticky modifier).
+   * Unlike ``sendInput``, it counts as local input (``onInput``, ``lastUserInputAt``).
    */
-  sendInput(data: string): void {
+  sendUserInput(data: string): void {
     this.onInput?.();
     // Stamp before the readyState guard so clipboard trust still reflects
     // local input during a momentary WebSocket hiccup.

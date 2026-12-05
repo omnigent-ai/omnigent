@@ -1494,7 +1494,7 @@ describe("TerminalSession", () => {
     expect(socket.closed).toBe(false);
   });
 
-  describe("sendInput / setInputTransform (extra-keys row seams)", () => {
+  describe("sendUserInput / setInputTransform (extra-keys row seams)", () => {
     function binaryFrames(socket: FakeWebSocket): Uint8Array[] {
       // TextEncoder output comes from Node's realm, so `instanceof Uint8Array`
       // is false under jsdom; strings are the only other frame type.
@@ -1510,7 +1510,7 @@ describe("TerminalSession", () => {
       socket.open();
       const before = binaryFrames(socket).length;
 
-      session.sendInput("\x1b");
+      session.sendUserInput("\x1b");
 
       const frames = binaryFrames(socket).slice(before);
       expect(frames).toHaveLength(1);
@@ -1524,7 +1524,7 @@ describe("TerminalSession", () => {
       socket.open();
       const before = binaryFrames(socket).length;
 
-      session.sendInput("\x1bx");
+      session.sendUserInput("\x1bx");
 
       const frames = binaryFrames(socket).slice(before);
       expect(frames).toHaveLength(1);
@@ -1532,9 +1532,9 @@ describe("TerminalSession", () => {
       session.dispose();
     });
 
-    it("applies the input transform to typed data but not to sendInput", () => {
+    it("applies the input transform to typed data but not to sendUserInput", () => {
       // WHY: a sticky Ctrl rewrites the next typed character; row keys go out
-      // via sendInput and must bypass the rewrite (no double-application).
+      // via sendUserInput and must bypass the rewrite (no double-application).
       const { socket, session } = makeSession();
       const term = (session as unknown as { term: Terminal }).term;
       socket.open();
@@ -1543,7 +1543,7 @@ describe("TerminalSession", () => {
       const transform = vi.fn((d: string) => (d === "c" ? "\x03" : d));
       session.setInputTransform(transform);
       term.input("c", true);
-      session.sendInput("c");
+      session.sendUserInput("c");
 
       const frames = binaryFrames(socket).slice(before);
       expect(frames.map((f) => Array.from(f))).toEqual([[0x03], [0x63]]);
@@ -1611,7 +1611,7 @@ describe("TerminalSession", () => {
       const onInput = vi.fn();
       const { socket, session } = makeSession(undefined, onInput);
 
-      session.sendInput("\x1b");
+      session.sendUserInput("\x1b");
 
       expect(socket.sent).toHaveLength(0);
       expect(onInput).toHaveBeenCalledTimes(1);
