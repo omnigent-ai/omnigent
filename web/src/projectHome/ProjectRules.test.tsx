@@ -37,12 +37,19 @@ vi.mock("./useProjectTickets", () => ({
 vi.mock("./useProjectIdentities", () => ({
   useProjectIdentities: () => ({ data: mocks.identities }),
 }));
-vi.mock("./ProjectMandateDialog", async (importOriginal) => ({
-  ...(await importOriginal<typeof MandateModule>()),
-  usePendingMandateProposals: () => 0,
-  useProjectMandate: () => ({ data: mocks.project, isPending: false }),
-  ProjectMandateDialog: () => <div role="dialog">Mandate dialog</div>,
-}));
+vi.mock("./ProjectMandateDialog", async (importOriginal) => {
+  const original = await importOriginal<typeof MandateModule>();
+  return {
+    ...original,
+    // Counts proposals for viewers who can review them, as the real hook does.
+    usePendingMandateProposals: () =>
+      mocks.project && original.canEditMandate(mocks.project, mocks.viewer)
+        ? (mocks.project.mandate_proposals?.length ?? 0)
+        : 0,
+    useProjectMandate: () => ({ data: mocks.project, isPending: false }),
+    ProjectMandateDialog: () => <div role="dialog">Mandate dialog</div>,
+  };
+});
 vi.mock("./ProjectTicketStagesDialog", () => ({
   ProjectTicketStagesDialog: () => <div role="dialog">Stages dialog</div>,
 }));
@@ -194,6 +201,15 @@ describe("ProjectRules", () => {
     expect(screen.getByRole("dialog")).toHaveTextContent("Mandate dialog");
   });
 
+  it("marks the Mandate for someone who can review its proposed changes", () => {
+    renderRules("stages");
+    expect(screen.getByRole("link", { name: "Mandate" })).toBeTruthy();
+    cleanup();
+    mocks.project = { ...mocks.project!, shared: false };
+    renderRules("stages");
+    expect(screen.getByRole("link", { name: "Mandate, 1 proposed change" })).toBeTruthy();
+  });
+
   it("marks the review stage, and warns when the Reviewer has none", () => {
     mocks.stages = [
       TWO_STAGES[0],
@@ -206,6 +222,9 @@ describe("ProjectRules", () => {
     expect(screen.getByTestId("project-rules-review-stage").closest("li")).toHaveTextContent(
       "Agent review",
     );
+    // Screen readers hear every stage tag.
+    for (const tag of [screen.getByText("Review stage"), screen.getByText("Ends · Done")])
+      expect(tag.closest("[aria-hidden]")).toBeNull();
     expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
     cleanup();
 

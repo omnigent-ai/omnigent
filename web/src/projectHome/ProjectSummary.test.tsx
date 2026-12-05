@@ -195,6 +195,34 @@ afterEach(() => {
 });
 
 describe("ProjectSummary", () => {
+  it("mounts only the selected section and keeps the picked window across sections", async () => {
+    renderSummary();
+    const nav = within(screen.getByRole("navigation", { name: "Summary sections" }));
+    expect(await screen.findByRole("region", { name: "Headline numbers" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "KPIs" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Agents" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "30 days" }));
+    await userEvent.click(nav.getByRole("link", { name: "Agents" }));
+    expect(screen.queryByRole("region", { name: "Headline numbers" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Agents" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "30 days" })).toHaveAttribute("aria-pressed", "true");
+
+    // A window picked in Agents drives the data and carries back to Highlights.
+    await userEvent.click(screen.getByRole("button", { name: "All time" }));
+    expect(statusApi.getProjectStatusSummary).toHaveBeenLastCalledWith(
+      "project",
+      "all",
+      expect.anything(),
+    );
+    await userEvent.click(nav.getByRole("link", { name: "Highlights" }));
+    expect(await screen.findByRole("region", { name: "Headline numbers" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "All time" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
   it("shows a spinner while loading and a retry on error", async () => {
     let fail: (error: Error) => void = () => {};
     vi.mocked(statusApi.getProjectStatusSummary).mockReturnValue(

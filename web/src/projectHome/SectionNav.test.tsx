@@ -4,6 +4,7 @@ import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { FileTextIcon } from "lucide-react";
 import { afterEach, expect, it } from "vitest";
 import { SectionNavLayout, useSelectedSection } from "./SectionNav";
+import { SummarySectionHeader } from "./SummarySectionHeader";
 
 const items = [
   { key: "first", label: "First", icon: FileTextIcon },
@@ -42,6 +43,24 @@ it("replaces content, preserves other query parameters and follows Back", async 
   );
   await userEvent.click(screen.getByRole("button", { name: "Back" }));
   expect(screen.getByRole("heading")).toHaveTextContent("first content");
+});
+
+// Guards the fixed header: a section's title stays above the scrolling body; inline ones scroll.
+it("puts a section's title in the fixed header and keeps inline titles in the body", () => {
+  render(
+    <MemoryRouter>
+      <SectionNavLayout label="Sections" items={items} selected="first" testId="sections">
+        <SummarySectionHeader title="Section title" />
+        <SummarySectionHeader title="Role title" inline />
+      </SectionNavLayout>
+    </MemoryRouter>,
+  );
+  const header = screen.getByTestId("sections-header");
+  const body = screen.getByTestId("sections-content");
+  const title = screen.getByRole("heading", { name: "Section title" });
+  expect(header).toContainElement(title);
+  expect(body).not.toContainElement(title);
+  expect(body).toContainElement(screen.getByRole("heading", { name: "Role title" }));
 });
 
 it("falls back to the first available section for an unknown or unavailable section", () => {

@@ -149,6 +149,7 @@ export function SectionNavLayout<Key extends string>({
         <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:mt-0">
           <div
             ref={setHeaderTarget}
+            data-testid={testId && `${testId}-header`}
             className="shrink-0 overflow-y-hidden pr-4 [scrollbar-gutter:stable]"
           />
           <div
