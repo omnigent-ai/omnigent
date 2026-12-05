@@ -10,6 +10,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -22,10 +23,11 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import tools as beta_tools
-from omnigent.factory.notifications import FactoryNotifications
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
@@ -553,6 +555,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.ticket_store import (
         NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_PENDING,
         NOTIFICATION_QUEUED,
         EventActor,
         notification_batch,
@@ -574,9 +577,13 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
     async def idle(worker: FactoryNotifications) -> None:
         workers.append(worker)
 
-    async def deliver(session: Conversation, text: str, **kwargs: Any) -> bool:
-        delivered.append((session.id, kwargs["automatic"], text, kwargs["stable_id"]))
-        return True
+    outcome: list[bool | None] = [True]
+
+    async def deliver(session_id: str, request: TurnDeliveryRequest) -> bool | None:
+        assert request.user_id is None and request.project_id == project_id
+        assert request.workspace_id == current_workspace_id()
+        delivered.append((session_id, request.automatic, request.text, request.stable_id))
+        return outcome[0]
 
     monkeypatch.setattr(FactoryNotifications, "_run", idle)
     app = _app(db_uri, tmp_path, "")
@@ -586,7 +593,8 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         await asyncio.sleep(0)
         [worker] = workers
         actual_deliver = worker._deliver
-        monkeypatch.setattr(worker, "_deliver", deliver)
+        default_delivery = getattr(app.state, "turn_delivery", None)
+        app.state.turn_delivery = SimpleNamespace(deliver=deliver)
         factory = app.state.factory
         project_id = "1234567890abcdef1234567890abcdef"
         SqlAlchemyProjectStore(db_uri).create(project_id, "Board", None)
@@ -598,6 +606,28 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             agent_id=uuid.uuid4().hex,
             runner_id="factory-runner",
         )
+        request = TurnDeliveryRequest(
+            workspace_id=current_workspace_id(),
+            project_id="e" * 32,
+            stable_id="c" * 32,
+            text="Wrong project",
+            user_id=None,
+        )
+        assert await default_delivery.deliver(session.id, request) is False
+        with recorded_statements(db_uri) as wrong_workspace:
+            assert (
+                await default_delivery.deliver(
+                    session.id,
+                    request.model_copy(
+                        update={
+                            "workspace_id": current_workspace_id() + 1,
+                            "project_id": project_id,
+                        }
+                    ),
+                )
+                is False
+            )
+        assert wrong_workspace == [] and store.get_item(session.id, request.stable_id) is None
         assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
         ticket = factory.tickets.create_ticket(
             project_id,
@@ -633,12 +663,48 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert mention_handoff[3] and creation_digest[3]
         assert mention_handoff[3] != creation_digest[3]
         await worker.run_pass()
-        replica = FactoryNotifications(factory, deliver)
+        replica = FactoryNotifications(factory, actual_deliver)
         await replica.run_pass()
         assert delivered == [mention_handoff, creation_digest]
 
+        outcome[0] = False
+        assert (
+            await actual_deliver(
+                session,
+                "Drop this turn",
+                actor=TurnActor(None),
+                stable_id="f" * 32,
+                automatic=None,
+            )
+            is False
+        )
+        outcome[0] = None
+        through_interface = factory.tickets.append_event(
+            project_id,
+            ticket.id,
+            kind="comment",
+            actor=EventActor(None),
+            payload={"text": "@Lead injected delivery"},
+            notification_state=NOTIFICATION_PENDING,
+        )
+        assert through_interface is not None
+        await worker.run_pass()
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_PENDING
+        )
+        outcome[0] = True
+        retry_interface = FactoryNotifications(
+            factory, actual_deliver, batch_writes_enabled=lambda: True
+        )
+        await retry_interface.run_pass()
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_QUEUED
+        )
+
         # Keep the adapter's retry contract here; real capacity is tested at the service layer.
-        monkeypatch.setattr(worker, "_deliver", actual_deliver)
+        app.state.turn_delivery = default_delivery
         monkeypatch.setattr(app.state, "tunnel_registry", {"factory-runner": object()})
         inputs = app.state.session_inputs
         assert inputs is not None
