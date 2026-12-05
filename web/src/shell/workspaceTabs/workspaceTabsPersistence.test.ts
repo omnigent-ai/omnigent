@@ -41,7 +41,11 @@ const state: WorkspaceTabsSessionState = {
     { tabId: "a", place: { kind: "files", path: "a.ts", line: { start: 3, end: 9 } } },
   ],
   cursor: 1,
-  closed: [{ tab: { id: "c", place: { kind: "pulls" }, openedBy: "user" }, index: 1 }],
+  closed: [
+    { tab: { id: "c", place: { kind: "pulls" }, openedBy: "user" }, index: 1 },
+    // Closed by Switch app, which put New tab "n" in its spot.
+    { tab: { id: "d", place: { kind: "changes" }, openedBy: "user" }, index: 2, replacedBy: "n" },
+  ],
 };
 
 afterEach(() => {

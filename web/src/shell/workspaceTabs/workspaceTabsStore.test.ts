@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
 import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
-import type { WorkspaceTab } from "./workspaceTab";
+import { isUnknownTab, type WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
   parseSessionState,
@@ -262,20 +262,26 @@ describe("opening", () => {
 });
 
 describe("the unsaved-changes guard", () => {
-  it("leaves tabs, selection and history as they were on Keep editing", async () => {
-    const tab: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
-    const { store, dirty, requestLeave } = makeStore({ initial: initial([files, tab], "A") });
-    dirty.add("A");
-    requestLeave.mockResolvedValue("cancel");
-    const before = store.serialize();
-    await expect(store.navigate("A", file("b.ts"))).resolves.toEqual({
-      ok: false,
-      cancelled: true,
-    });
-    await expect(store.close("A")).resolves.toEqual({ ok: false, cancelled: true });
-    expect(store.serialize()).toEqual(before);
-    expect(requestLeave).toHaveBeenCalledTimes(2);
-  });
+  it.each([
+    ["Close", {}],
+    ["Switch app, which shows a New tab in its spot", { newTabInPlace: true }],
+  ] as const)(
+    "leaves tabs, selection and history as they were on Keep editing: %s",
+    async (_name, closeOptions) => {
+      const tab: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
+      const { store, dirty, requestLeave } = makeStore({ initial: initial([files, tab], "A") });
+      dirty.add("A");
+      requestLeave.mockResolvedValue("cancel");
+      const before = store.serialize();
+      await expect(store.navigate("A", file("b.ts"))).resolves.toEqual({
+        ok: false,
+        cancelled: true,
+      });
+      await expect(store.close("A", closeOptions)).resolves.toEqual({ ok: false, cancelled: true });
+      expect(store.serialize()).toEqual(before);
+      expect(requestLeave).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("lets the user's newer action win while the guard waits", async () => {
     const tab: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
@@ -1665,7 +1671,7 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     ).toBe("That tab shows a side chat.");
   });
 
-  it("closes the tab and shows a New tab in its spot; Reopen brings the tab back before it", async () => {
+  it("closes the tab and shows a New tab in its spot; Reopen puts the tab back in place of it", async () => {
     const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
     expect(await store.close("P", { newTabInPlace: true })).toEqual({ ok: true });
     const [, newTab] = store.tabs();
@@ -1677,9 +1683,65 @@ describe("Switch app: a New tab in a closed tab's place", () => {
 
     const reopened = store.reopenClosed();
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "pulls" });
-    expect(ids(store)).toEqual(["F", reopened, newTab.id, "C"]);
+    expect(ids(store)).toEqual(["F", reopened, "C"]);
     expect(store.selectedTabId()).toBe(reopened);
     expectInvariant(store);
+  });
+
+  it("leaves another empty New tab where it was when Reopen undoes a switch", async () => {
+    const blank: WorkspaceTab = { id: "N", place: NEW_TAB_PAGE, openedBy: "restore" };
+    const { store } = makeStore({ initial: initial([blank, files], "F") });
+    await store.close("F", { newTabInPlace: true });
+
+    const reopened = store.reopenClosed();
+    expect(ids(store)).toEqual(["N", reopened]);
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "files" });
+    expectInvariant(store);
+  });
+
+  it("keeps the New tab once an app opened in it, and Reopen puts the tab back before it", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls, changes], "F") });
+    await store.close("P", { newTabInPlace: true });
+    const newTab = store.selectedTabId()!;
+    store.fillNewTab(newTab, { kind: "tasks" });
+
+    const reopened = store.reopenClosed();
+    expect(ids(store)).toEqual(["F", reopened, newTab, "C"]);
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "tasks" });
+    expectInvariant(store);
+  });
+
+  it("reopens the tab in a full strip, in place of the New tab that took its spot", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial(many, "t0") });
+    await store.close("t5", { newTabInPlace: true });
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+
+    const reopened = store.reopenClosed();
+    expect(reopened).not.toBeNull();
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.tabs()[5]).toMatchObject({ id: reopened, place: file("f5.ts") });
+    expect(store.tabs().some((each) => !isUnknownTab(each) && each.place.kind === "new")).toBe(
+      false,
+    );
+    expectInvariant(store);
+  });
+
+  it("still has no room in a full strip once the New tab shows an app", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial(many, "t0") });
+    await store.close("t5", { newTabInPlace: true });
+    store.fillNewTab(store.selectedTabId()!, { kind: "tasks" });
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
 
   it("leaves only the New tab for a lone tab, and Reopen puts the strip back as it was", async () => {
@@ -1691,19 +1753,6 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(store.tabs()).toEqual([expect.objectContaining({ id: reopened, role: "files" })]);
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "files" });
     expectInvariant(store);
-  });
-
-  it("changes nothing when the tab has unsaved edits and the user keeps editing", async () => {
-    const edited: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
-    const { store, dirty, requestLeave } = makeStore({ initial: initial([files, edited], "A") });
-    dirty.add("A");
-    requestLeave.mockResolvedValue("cancel");
-    const before = store.serialize();
-    await expect(store.close("A", { newTabInPlace: true })).resolves.toEqual({
-      ok: false,
-      cancelled: true,
-    });
-    expect(store.serialize()).toEqual(before);
   });
 
   it("makes Files picked on the New tab the Files tab, as the closed one was", async () => {

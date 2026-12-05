@@ -273,7 +273,12 @@ export function parseSessionState(value: unknown): WorkspaceTabsSessionState | n
     for (const raw of value.closed.slice(-MAX_CLOSED_TABS)) {
       if (!isRecord(raw) || !Number.isInteger(raw.index)) continue;
       const tab = parseTab(raw.tab);
-      if (tab && !("unknown" in tab)) closed.push({ tab, index: raw.index as number });
+      if (!tab || "unknown" in tab) continue;
+      closed.push({
+        tab,
+        index: raw.index as number,
+        ...(nonEmptyString(raw.replacedBy) ? { replacedBy: raw.replacedBy } : {}),
+      });
     }
   }
   const state: WorkspaceTabsSessionState = {

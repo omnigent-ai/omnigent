@@ -874,7 +874,7 @@ describe("Switch app from a tab's menu", () => {
         .closest("[data-tab-strip-entry]")!,
     );
 
-  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
+  it("closes the tab and shows a New tab in its spot, and Reopen puts the tab back in it", async () => {
     renderPanels([{ conversationId: "s-switch-app" }]);
     const { store } = workspaceTabsSession("s-switch-app");
     const ids: Record<string, string> = {};
@@ -912,6 +912,9 @@ describe("Switch app from a tab's menu", () => {
     });
     expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
     expect(order()[changesAt]).toBe(reopened);
+    // The New tab it took the place of, still empty, gives the spot back.
+    expect(store.findTab(newTab)).toBeUndefined();
+    expect(order()).toHaveLength(2);
   });
 
   it("offers no Switch app on a pinned tab", async () => {

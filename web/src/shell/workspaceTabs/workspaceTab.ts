@@ -50,6 +50,8 @@ export function isUnknownTab(tab: WorkspaceTabRecord): tab is UnknownWorkspaceTa
 export interface ClosedTab {
   tab: WorkspaceTab;
   index: number;
+  /** The New tab Switch app put in its spot, which Reopen replaces while it's still empty. */
+  replacedBy?: TabId;
 }
 
 /** Why a tab refuses a place, as the refusal says it. */

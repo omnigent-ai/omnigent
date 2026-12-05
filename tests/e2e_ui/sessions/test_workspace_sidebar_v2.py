@@ -300,16 +300,14 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(tabs).to_have_count(tab_count)
     page.screenshot(path=str(tmp_path / "switch-app.png"), animations="disabled")
 
-    # Reopen closed tab's chord brings the Files tab back to its spot, before the New tab.
+    # Reopen closed tab's chord puts the Files tab back in its spot, in place of the New tab.
     switched_in = selected.get_attribute("data-workspace-tab-id") or ""
     page.keyboard.press("ControlOrMeta+Alt+Shift+KeyT")
     expect(file_row).to_be_visible(timeout=30_000)
     expect(picker).to_have_count(0)
     expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
-    expect(sidebar.locator(f'[data-workspace-tab-id="{switched_in}"]')).to_have_attribute(
-        "data-workspace-tab-index", str(int(files_spot) + 1)
-    )
-    expect(tabs).to_have_count(tab_count + 1)
+    expect(sidebar.locator(f'[data-workspace-tab-id="{switched_in}"]')).to_have_count(0)
+    expect(tabs).to_have_count(tab_count)
 
     # ⌘K's row does the same, and Files picked on the New tab opens in that tab.
     page.keyboard.press("ControlOrMeta+k")
@@ -324,7 +322,7 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(file_row).to_be_visible(timeout=30_000)
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
     expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
-    expect(tabs).to_have_count(tab_count + 1)
+    expect(tabs).to_have_count(tab_count)
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
