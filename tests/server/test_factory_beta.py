@@ -1101,10 +1101,6 @@ async def test_pr_metrics_routes_and_tool_enforce_access_and_refuse_agent_http(
     app.state.factory.beta.put_doc(project, "merged_prs_refresh", "refresh", legacy)
     legacy_read = await client.get(base + "/merged-prs", headers=bob)
     assert legacy_read.status_code == 409 and legacy_read.json()["error"]["code"] == "conflict"
-    assert (
-        await finish_http_pr_refresh(client, base + "/merged-prs/refresh", headers=bob)
-    ).json()["complete"] is True
-    assert (await client.get(base + "/merged-prs", headers=bob)).json()["refresh"]["generation"]
     for method, path in (
         ("GET", "/merged-prs"),
         ("POST", "/merged-prs/refresh"),

@@ -769,6 +769,8 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
     [
         "inventory",
         "deletion",
+        "initial_checkpoint",
+        "event_checkpoint",
         "after_row",
         "after_staging",
         "after_delete",
@@ -787,6 +789,7 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     monkeypatch: pytest.MonkeyPatch,
     gate_phase: str,
     db_uri: str,
+    clock: FakeClock,
 ) -> None:
     entity = _project(runtime, project)
     provider_change = gate_phase.startswith("provider_")
@@ -797,6 +800,8 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", raising=False)
     retained_ticket = _ticket(runtime, project, retained_url)
     replacement = _ticket(runtime, project, URL + "9")
+    if gate_phase == "event_checkpoint":
+        _ticket(runtime, project, None)
     assert refresh(runtime, entity)["count"] == 2
     # Use settings and a fresh project read to reproduce another request updating the gate.
     store = runtime.beta
@@ -847,6 +852,8 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     method = {
         "inventory": "list_docs",
         "deletion": "delete_doc_by_raw_key",
+        "initial_checkpoint": "get_doc",
+        "event_checkpoint": "list_events",
         "after_row": "put_doc",
         "after_staging": "put_doc",
         "after_delete": "delete_doc_by_raw_key",
@@ -858,10 +865,23 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         "provider_apply": "checkpoint_lease",
         "provider_count": "checkpoint_lease",
     }[gate_phase]
-    original = getattr(store, method)
+    target = runtime.tickets if gate_phase == "event_checkpoint" else store
+    original = getattr(target, method)
     interrupted: list[bool] = []
+    closed_at: list[int] = []
 
     def interrupt(*args: Any, **kwargs: Any) -> Any:
+        if gate_phase in {"initial_checkpoint", "event_checkpoint"}:
+            result = original(*args, **kwargs)
+            if not interrupted and (
+                gate_phase == "initial_checkpoint"
+                or not any(event.kind == "output" for event in result.items)
+            ):
+                interrupted.append(True)
+                runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+                assert _project(runtime, project) is not None and not runtime.beta_open(project)
+                closed_at.append(len(statements))
+            return result
         if provider_change:
             result = original(*args, **kwargs)
             if not interrupted and kwargs.get("state", {}).get("phase") == gate_phase.removeprefix(
@@ -877,13 +897,8 @@ def test_refresh_refuses_gate_interruptions_and_retries(
             interrupted.append(True)
             runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
             assert _project(runtime, project) is not None and runtime.beta_open(project) is False
-            try:
-                return original(*args, **kwargs)
-            finally:
-                runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
-                assert (
-                    _project(runtime, project) is not None and runtime.beta_open(project) is True
-                )
+            closed_at.append(len(statements))
+            return original(*args, **kwargs)
         if gate_phase == "checkpoint":
             state = kwargs.get("state", {})
             if not interrupted and state.get("phase") == "ticket_cleanup":
@@ -954,15 +969,24 @@ def test_refresh_refuses_gate_interruptions_and_retries(
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, method, interrupt)
-        with pytest.raises(BetaStoreError, match=r"Factory is off|Interrupted step"):
-            refresh(runtime, entity)
+        patch.setattr(target, method, interrupt)
+        with recorded_statements(engines=[store._engine]) as statements:
+            with pytest.raises(BetaStoreError, match=r"Factory is off|Interrupted step"):
+                refresh(runtime, entity)
+        if closed_at:
+            assert not any("beta_factory_" in sql for sql in statements[closed_at[0] :])
+            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+            assert _project(runtime, project) is not None
+            assert (
+                store.acquire_lease(pr_metrics._writer_name(project), "other-writer", 60) is None
+            )
+            clock.now += 61
     assert interrupted == [True]
     marker = store.get_doc(project, "merged_prs_refresh", "refresh")
     assert (
         marker is not None
         and marker.payload["complete"] is True
-        and marker.payload["building"] is True
+        and marker.payload.get("building", False) is (gate_phase != "initial_checkpoint")
     )
     assert marker.payload["generation"] == marker_before.payload["generation"]
     assert len(snapshot_page(store, project).items) == 2
@@ -988,6 +1012,15 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     assert all(doc.payload["item"]["ticket_ids"] == [retained_ticket] for doc in rows)
     assert all(doc.payload["item"]["ticket_count"] == 1 for doc in rows)
     assert store.list_docs(project, "merged_prs_staging").raw_keys == ()
+    if gate_phase == "legacy_partial":
+        head = store.get_doc(project, "merged_prs_refresh", "refresh")
+        legacy = {key: value for key, value in head.payload.items() if key != "generation"}
+        store.put_doc(project, "merged_prs_refresh", "refresh", legacy)
+        rebuilt = refresh(runtime, entity)
+        assert rebuilt["complete"] is True and rebuilt["generation"]
+        assert [doc.payload["item"] for doc in snapshot_page(store, project).items] == [
+            doc.payload["item"] for doc in rows
+        ]
 
 
 def test_refresh_refuses_unreadable_session_sources_without_deleting_cached_prs(
@@ -1536,17 +1569,20 @@ def test_a_maximum_merged_pr_payload_leaves_envelope_headroom(
     )
 
 
+@pytest.mark.parametrize("interruption", ["rate", "gate", "deadline"])
 def test_record_keeps_existing_counts_and_validates_the_whole_batch(
     runtime: FactoryRuntime,
     project: str,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
+    interruption: str,
 ) -> None:
     original = kinds.DOC_KINDS["line_stats"]
     assert original.cap == 5_000
     monkeypatch.setitem(kinds.DOC_KINDS, "line_stats", replace(original, cap=2))
     get_docs, put_doc = runtime.beta.get_docs, runtime.beta.put_doc
+    monkeypatch.setattr(runtime.beta, "_gate", runtime.beta_open)
     read_keys: list[list[str]] = []
 
     def read_batch(project_id: str, kind: str, keys: list[str]) -> Any:
@@ -1564,22 +1600,47 @@ def test_record_keeps_existing_counts_and_validates_the_whole_batch(
     runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
     assert _project(runtime, project) is not None
     attempted: list[str] = []
+    closed_at: list[int] = []
 
     def refuse_second(*args: Any, **kwargs: Any) -> bool:
         attempted.append(args[2])
         assert kwargs["insert_only"] is True
         assert kwargs["lease"].name == pr_metrics._writer_name(project)
         if args[2] == second["sha"]:
+            if interruption == "gate":
+                runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+                assert _project(runtime, project) is not None and not runtime.beta_open(project)
+                closed_at.append(len(statements))
+                return put_doc(*args, **kwargs)
             raise BetaRateLimitError("second record refused", retry_after_seconds=5)
-        return put_doc(*args, **kwargs)
+        result = put_doc(*args, **kwargs)
+        if interruption == "deadline":
+            clock.now += 60
+        return result
 
     with monkeypatch.context() as patch:
         patch.setattr(runtime.beta, "get_docs", read_batch)
         patch.setattr(runtime.beta, "put_doc", refuse_second)
+        if interruption == "deadline":
+            patch.setattr(pr_metrics, "time", SimpleNamespace(monotonic=clock))
         with recorded_statements(engines=[runtime.beta._engine]) as statements:
-            with pytest.raises(BetaRateLimitError, match="second record refused"):
+            refusal = {
+                "rate": "second record refused",
+                "gate": "Factory is off",
+                "deadline": "ran out of time",
+            }[interruption]
+            with pytest.raises(BetaStoreError, match=refusal):
                 record(runtime, project, batch)
-    assert attempted == [SHA, second["sha"]]
+    if closed_at:
+        assert not any("beta_factory_" in sql for sql in statements[closed_at[0] :])
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
+        assert _project(runtime, project) is not None
+        assert (
+            runtime.beta.acquire_lease(pr_metrics._writer_name(project), "other-writer", 65)
+            is None
+        )
+        clock.now += 66
+    assert attempted == ([SHA] if interruption == "deadline" else [SHA, second["sha"]])
     assert runtime.beta.get_doc(project, "line_stats", SHA).payload["added"] == 3
     assert runtime.beta.get_doc(project, "line_stats", second["sha"]) is None
     assert record(runtime, project, batch) == 1
@@ -1857,11 +1918,19 @@ def test_another_writer_is_refused_and_the_lease_is_removed_after_a_write(
         ).switch()
     assert runtime.beta.get_doc(project, "merged_prs_refresh", "refresh").payload == head
     runtime.beta.release_lease(name, "head-guard", completed=True)
+    runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+    assert _project(runtime, project) is not None and not runtime.beta_open(project)
     with workspace_scope(7):
         SqlAlchemyProjectStore(db_uri).create(project, "PR board", None)
         runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
         with pr_metrics._writer(runtime, project) as (_check, lease):
             assert runtime.beta.put_doc(project, "line_stats", SHA, {"v": 1}, lease=lease)
+        scoped_name = pr_metrics._writer_name(project)
+        assert runtime.beta.acquire_lease(scoped_name, "after-report", 60) == {}
+        runtime.beta.release_lease(scoped_name, "after-report", completed=True)
+        assert refresh(runtime, _project(runtime, project))["complete"]
+        assert runtime.beta.acquire_lease(scoped_name, "after-refresh", 60) == {}
+        runtime.beta.release_lease(scoped_name, "after-refresh", completed=True)
     assert runtime.beta.get_doc(project, "line_stats", SHA) is None
     assert runtime.beta.acquire_lease(name, "after-workspace-write", 300) == {}
     runtime.beta.release_lease(name, "after-workspace-write", completed=True)

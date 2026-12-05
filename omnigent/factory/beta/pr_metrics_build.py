@@ -174,13 +174,13 @@ class Builder:
         self.remaining = BATCH
 
     def check(self) -> None:
+        if not self.runtime.beta_open(self.project.id):
+            raise BetaStoreError("Factory is off for this project")
         if time.monotonic() >= self.deadline:
             raise BetaRateLimitError("The PR build step ran out of time", retry_after_seconds=1)
 
     def put(self, kind: str, key: str, payload: dict[str, Any], **kwargs: Any) -> bool:
         self.check()
-        if not self.runtime.beta_open(self.project.id):
-            raise BetaStoreError("Factory is off for this project")
         if kind == "merged_prs":
             metrics._check_payload(payload["item"])
         return self.store.put_doc(self.project.id, kind, key, payload, lease=self.lease, **kwargs)
@@ -666,6 +666,8 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
                 served_at_start=head.get("generation") if has_served else None,
                 cleanup=cleanup[:3],
             )
+            if not runtime.beta_open(project.id):
+                raise BetaStoreError("Factory is off for this project") from None
             with workspace_scope(DEFAULT_WORKSPACE_ID):
                 store.checkpoint_lease(name, holder, 60, state=state.model_dump())
         builder = Builder(runtime, project, lease, state, head)
@@ -751,5 +753,6 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
             completed = True
         raise
     finally:
-        with workspace_scope(DEFAULT_WORKSPACE_ID):
-            store.release_lease(name, holder, completed=completed)
+        if runtime.beta_open(project.id):
+            with workspace_scope(DEFAULT_WORKSPACE_ID):
+                store.release_lease(name, holder, completed=completed)
