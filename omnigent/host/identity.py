@@ -7,17 +7,15 @@ if the section does not exist.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import socket
-import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
-from omnigent.config import global_config_path
+from omnigent.config import edit_global_config, global_config_path, load_global_config
 from omnigent.host import identity_env
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -166,10 +164,7 @@ def load_or_create_host_identity(
             name=env_name,
         )
 
-    cfg: dict[str, object] = {}
-    if path.exists():
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
+    cfg = load_global_config(path)
 
     host_section = cfg.get("host")
     if not isinstance(host_section, dict):
@@ -195,25 +190,27 @@ def load_or_create_host_identity(
             name=name,
         )
 
-    # Otherwise complete the section, preserving any provided value and
-    # generating only what's missing, then persist so the identity is
-    # stable across calls.
-    host_id = (
-        _validated_host_id(host_id, source=f"host_id in {path}", remedy=config_host_id_remedy)
-        if host_id
-        else uuid.uuid4().hex
-    )
-    name = name or socket.gethostname()
-    identity = HostIdentity(host_id=host_id, name=name)
-
-    host_section["host_id"] = identity.host_id
-    host_section["name"] = identity.name
-    cfg["host"] = host_section
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
-
-    return identity
+    # Re-read under the shared writer lock before completing a partial identity.
+    with edit_global_config(path) as cfg:
+        host_section = cfg.get("host")
+        if not isinstance(host_section, dict):
+            host_section = {}
+        host_id = host_section.get("host_id")
+        name = host_section.get("name")
+        identity = HostIdentity(
+            host_id=(
+                _validated_host_id(
+                    host_id, source=f"host_id in {path}", remedy=config_host_id_remedy
+                )
+                if host_id
+                else uuid.uuid4().hex
+            ),
+            name=name or socket.gethostname(),
+        )
+        host_section["host_id"] = identity.host_id
+        host_section["name"] = identity.name
+        cfg["host"] = host_section
+        return identity
 
 
 def reset_host_id(path: Path | None = None) -> tuple[str | None, str]:
@@ -235,38 +232,16 @@ def reset_host_id(path: Path | None = None) -> tuple[str | None, str]:
         when no identity was persisted before.
     """
     path = host_config_path(path)
-    cfg: dict[str, object] = {}
-    if path.exists():
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
-
-    host_section = cfg.get("host")
-    if not isinstance(host_section, dict):
-        host_section = {}
-
-    old_host_id = host_section.get("host_id")
-    new_host_id = uuid.uuid4().hex
-    host_section["host_id"] = new_host_id
-    host_section.setdefault("name", socket.gethostname())
-    cfg["host"] = host_section
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write: reset-id is a recovery command run when things are already
-    # broken, so a crash mid-write must not truncate the whole config. Write a
-    # sibling temp file and rename it over the target (rename is atomic on the
-    # same filesystem). The rename adopts mkstemp's 0600 mode intentionally —
-    # config.yaml holds only host identity, and 0600 is the right posture for a
-    # per-user file; do not "restore" a wider umask mode here.
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
-
-    return (old_host_id if isinstance(old_host_id, str) else None), new_host_id
+    with edit_global_config(path) as cfg:
+        host_section = cfg.get("host")
+        if not isinstance(host_section, dict):
+            host_section = {}
+        old_host_id = host_section.get("host_id")
+        new_host_id = uuid.uuid4().hex
+        host_section["host_id"] = new_host_id
+        host_section.setdefault("name", socket.gethostname())
+        cfg["host"] = host_section
+        return (old_host_id if isinstance(old_host_id, str) else None), new_host_id
 
 
 def host_identity_env_override_active() -> bool:
