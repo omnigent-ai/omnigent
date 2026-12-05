@@ -44,6 +44,17 @@ function SectionNav<Key extends string>({
   testId?: string;
 }) {
   const { pathname, search } = useLocation();
+  const list = useRef<HTMLUListElement>(null);
+  // On phones the chips scroll sideways; keep the selected one in view, as when a link opens it.
+  useEffect(() => {
+    const row = list.current;
+    const chip = row?.querySelector<HTMLElement>("[aria-current='page']");
+    if (!row || !chip || row.scrollWidth <= row.clientWidth) return;
+    const start = chip.offsetLeft;
+    const end = start + chip.offsetWidth;
+    if (start < row.scrollLeft) row.scrollLeft = start;
+    else if (end > row.scrollLeft + row.clientWidth) row.scrollLeft = end - row.clientWidth;
+  }, [selected]);
   return (
     <nav
       aria-label={label}
@@ -54,7 +65,10 @@ function SectionNav<Key extends string>({
       )}
       data-testid={testId}
     >
-      <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/sections:flex-col @min-[48rem]/sections:gap-px @min-[48rem]/sections:overflow-visible">
+      <ul
+        ref={list}
+        className="relative flex gap-1.5 overflow-x-auto @min-[48rem]/sections:flex-col @min-[48rem]/sections:gap-px @min-[48rem]/sections:overflow-visible"
+      >
         {items.map((item, index) => {
           const current = item.key === selected;
           const Icon = item.icon;

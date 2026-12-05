@@ -19,7 +19,8 @@ export function SummarySectionHeader({
 }) {
   const target = useContext(SectionHeaderTarget);
   const header = (
-    <header className="flex h-16 shrink-0 items-center gap-3 pb-4">
+    // Narrow pages let the actions drop below the title instead of squeezing it out.
+    <header className="flex min-h-16 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 pb-4 @min-[48rem]/sections:h-16 @min-[48rem]/sections:flex-nowrap">
       <div className="flex min-w-0 items-center gap-2">
         <h2 className="truncate text-lg font-medium">{title}</h2>
         {about && (
@@ -39,7 +40,11 @@ export function SummarySectionHeader({
           </TooltipProvider>
         )}
       </div>
-      {actions && <div className="ml-auto flex shrink-0 items-center gap-2">{actions}</div>}
+      {actions && (
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2 @min-[48rem]/sections:shrink-0 @min-[48rem]/sections:flex-nowrap">
+          {actions}
+        </div>
+      )}
     </header>
   );
   return target && !inline ? createPortal(header, target) : header;
