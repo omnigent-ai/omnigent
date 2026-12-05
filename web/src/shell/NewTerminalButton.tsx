@@ -2,13 +2,8 @@
 // (InlineTerminalsSection, TerminalsPanel, and MainTerminalView's
 // strip on native-wrapper sessions).
 //
-// Gated on the agent's terminal access: the button renders ONLY when
-// the session agent's spec declares a non-empty `terminals:` block
-// (read via `useSessionAgent().terminals` — the same gate the server
-// enforces on POST /resources/terminals and that controls the agent's
-// own sys_terminal_* tool surface). An agent without terminal access
-// never sees the button, and a user-created terminal is always one
-// the agent can list/read/close.
+// Renders only when `useSessionAgent().terminals` (server-enforced) is non-empty:
+// declared terminals, or host shells for native wrappers and owners of agents declaring none.
 //
 // Behavior by declared-terminal shape:
 //   - One declared name → creates it directly on click.
@@ -17,8 +12,8 @@
 //     (see `native_shell_terminal_spec`). Renders a SPLIT button:
 //     clicking the primary opens the default (`declared[0]`, the user's
 //     `$SHELL`), and a caret opens a picker of all installed shells.
-//   - SDK agent with several names → distinct-purpose terminals with no
-//     "default", so a plain dropdown to pick which one to launch.
+//   - Other agents with several names → distinct-purpose terminals, or host
+//     shells for an agent declaring none; a plain dropdown to pick one.
 
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import {
@@ -64,7 +59,7 @@ export function NewTerminalButton({
   // shell picker — see the file header.
   const isNativeWrapper = useTerminalFirst()?.isNativeWrapper ?? false;
   const declared = agent?.terminals ?? [];
-  // The iff gate, UI side: no declared terminals → no affordance.
+  // The iff gate, UI side: no offered terminals → no affordance.
   if (declared.length === 0) return null;
 
   const launch = (name: string) => {
