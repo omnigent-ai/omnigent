@@ -41,7 +41,6 @@ from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_ID_MISMATCH_REASON,
-    RUNNER_PROCESS_NONCE,
     RUNNER_SIGN_IN_PENDING_WAIT_S,
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_SLOT_BUSY_CLOSE_CODE,
@@ -54,6 +53,7 @@ from omnigent.runner.identity import (
     TOKENLESS_PROXIED_REASON,
     TOKENLESS_TOKEN_BOUND_ID_REASON,
     mark_sign_in_pending,
+    runner_process_nonce,
     touch_connect_marker,
 )
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
@@ -1695,7 +1695,7 @@ async def _send_hello(
             HelloFrame(
                 runner_version=runner_version,
                 frame_protocol_version=1,
-                runner_nonce=RUNNER_PROCESS_NONCE,
+                runner_nonce=runner_process_nonce(),
                 capabilities=[
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,

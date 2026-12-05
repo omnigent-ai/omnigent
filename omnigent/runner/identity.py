@@ -85,10 +85,24 @@ TOKEN_NOT_AUTHORIZED_REASON = "runner tunnel token is not authorized"
 # Not fatal: the runner retries from its initial backoff.
 RUNNER_SLOT_BUSY_CLOSE_CODE = 4009
 RUNNER_SLOT_BUSY_REASON = "runner id is held by a live tunnel"
-# Random per runner process, drawn at import (process start). The tunnel hello and the
-# managed-runner token mint both send it, so the server can tell this process from a copy
-# of its binding token. It is never written to env or disk.
-RUNNER_PROCESS_NONCE: str = secrets.token_urlsafe(16)
+# The nonce and the pid that drew it; a forked child sees another pid and draws its own.
+_runner_process_nonce: tuple[int, str] | None = None
+
+
+def runner_process_nonce() -> str:
+    """Return this runner process's random nonce, drawn on first use in each process.
+
+    The tunnel hello and the managed-runner token mint both send it, so the server can
+    tell this process from a copy of its binding token. It is never written to env or
+    disk, and a forked child (a zygote's runner) draws its own, whichever way it forked.
+    """
+    global _runner_process_nonce
+    pid = os.getpid()
+    if _runner_process_nonce is None or _runner_process_nonce[0] != pid:
+        _runner_process_nonce = (pid, secrets.token_urlsafe(16))
+    return _runner_process_nonce[1]
+
+
 RUNNER_NONCE_HEADER = "X-Omnigent-Runner-Nonce"
 # Set to "1" on a single-user loopback server to accept tokenless runner tunnels, e.g.
 # a manual runner started with no binding token. Off by default.

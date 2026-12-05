@@ -68,7 +68,7 @@ async def _serving(
     monkeypatch.setattr(serve_module, "_INITIAL_RECONNECT_DELAY_S", 0.05)
     monkeypatch.setattr(serve_module, "_RECYCLE_RECONNECT_MIN_S", 0.05)
     monkeypatch.setattr(serve_module, "_RECYCLE_RECONNECT_MAX_S", 0.05)
-    monkeypatch.setattr(serve_module, "RUNNER_PROCESS_NONCE", _SAME_PROCESS_NONCE)
+    monkeypatch.setattr(serve_module, "runner_process_nonce", lambda: _SAME_PROCESS_NONCE)
     async with serve(fake.handle, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         task = asyncio.create_task(

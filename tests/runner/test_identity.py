@@ -13,6 +13,7 @@ from omnigent.runner.identity import (
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+    runner_process_nonce,
     strip_runner_auth_secrets,
     token_bound_runner_id,
     touch_connect_marker,
@@ -209,3 +210,39 @@ def test_pending_sign_in_marker_is_launch_scoped_and_bounded(tmp_path, monkeypat
     assert runner_sign_in_is_pending(connected, "runner-owned") is (state == "valid")
     mark_sign_in_pending("runner-owned", None)
     assert not marker.exists()
+
+
+def test_a_runner_process_keeps_one_nonce() -> None:
+    """The tunnel hello and the token mint send the same per-process nonce."""
+    assert runner_process_nonce() == runner_process_nonce()
+    assert len(runner_process_nonce()) >= 16
+
+
+def _nonce_of_a_forked_child() -> str:
+    """Fork, and return the nonce the child draws.
+
+    :returns: The child's runner nonce.
+    """
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        os.write(write_fd, runner_process_nonce().encode())
+        os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as reader:
+        nonce = reader.read().decode()
+    os.waitpid(pid, 0)
+    return nonce
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_two_forked_runners_draw_their_own_nonces() -> None:
+    """A zygote's runners each get their own nonce, not the one the zygote drew."""
+    zygote_nonce = runner_process_nonce()
+
+    first, second = _nonce_of_a_forked_child(), _nonce_of_a_forked_child()
+
+    assert first and second
+    assert len({zygote_nonce, first, second}) == 3
+    assert runner_process_nonce() == zygote_nonce

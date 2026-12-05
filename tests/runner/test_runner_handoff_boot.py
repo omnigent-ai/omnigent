@@ -124,3 +124,22 @@ def test_the_opt_out_variable_is_read_from_the_process_environment(
     _entry._load_runner_handoff_or_exit()
 
     assert seen == [None], "hardening reads os.environ itself"
+
+
+def test_the_runner_hardens_before_it_reads_its_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The secrets never sit in memory while another process could still read it.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    order: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.runner.process_hardening.harden_runner_process",
+        lambda environ=None: order.append("harden") or True,
+    )
+    monkeypatch.setattr(
+        handoff, "load_runner_handoff_from_env", lambda environ: order.append("read") or False
+    )
+
+    _entry._load_runner_handoff_or_exit()
+
+    assert order == ["harden", "read"]

@@ -1217,14 +1217,14 @@ def _mint_managed_owner_token(
     from omnigent.runner.identity import (
         OMNIGENT_INTERNAL_WS_ORIGIN,
         RUNNER_NONCE_HEADER,
-        RUNNER_PROCESS_NONCE,
         RUNNER_TUNNEL_TOKEN_HEADER,
+        runner_process_nonce,
     )
 
     headers = {
         "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
         RUNNER_TUNNEL_TOKEN_HEADER: binding_token,
-        RUNNER_NONCE_HEADER: RUNNER_PROCESS_NONCE,
+        RUNNER_NONCE_HEADER: runner_process_nonce(),
         **databricks_request_headers(server_url, bearer_token=proxy_bearer),
     }
     with httpx.Client(timeout=10.0, trust_env=not is_loopback_url(server_url)) as client:
@@ -2694,7 +2694,9 @@ def _ignore_finish_work_signal_until_handled() -> None:
 
 
 def _load_runner_handoff_or_exit() -> None:
-    """Read the launcher's handoff pipe into memory, then harden the process.
+    """Harden the process, then read the launcher's handoff pipe into memory.
+
+    Hardening first keeps the secrets out of memory another process could read.
 
     A handoff fd that is present but unreadable is fatal with its own exit code,
     so the launcher reports a startup fault. The secrets are removed from the
@@ -2714,6 +2716,7 @@ def _load_runner_handoff_or_exit() -> None:
     )
     from omnigent.runner.process_hardening import harden_runner_process
 
+    harden_runner_process()
     try:
         loaded = load_runner_handoff_from_env(os.environ)
     except RunnerHandoffError as exc:
@@ -2723,7 +2726,6 @@ def _load_runner_handoff_or_exit() -> None:
     if loaded:
         os.environ.pop(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, None)
         os.environ.pop(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR, None)
-    harden_runner_process()
 
 
 def main() -> None:
