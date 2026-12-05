@@ -75,6 +75,7 @@ async def manager(make: Any, db_uri: str) -> Any:
     response = await client.put(route, json={"task_id": task_id})
     assert response.status_code == 200, response.text
     headers = {**_bind_runner(db_uri, source), ORCHESTRATION_SOURCE_HEADER: source}
+    app.state.factory.start_beta_hooks()
     return SimpleNamespace(
         app=app,
         client=client,
@@ -863,7 +864,9 @@ async def test_manual_association_stops_displaced_automatic_manager(
     automatic_id = automatic["manager_task_id"]
     assert env.tasks.get(automatic_id).state == "active"
     removed_timers: list[str] = []
-    env.app.state.scheduled_task_scheduler = SimpleNamespace(remove=removed_timers.append)
+    env.app.state.scheduled_task_scheduler = SimpleNamespace(
+        remove=removed_timers.append, update=lambda task: None
+    )
     env.app.state.scheduled_task_dispatch_enabled = False
     if stop_fails:
 
@@ -918,3 +921,144 @@ async def test_an_existing_name_scoped_manager_keeps_forwarding(
     source = env.conversations.get_conversation(env.source)
     assert source.labels[forwarding.MANAGER_TARGET_LABEL] == f"{env.project}:{env.binding}"
     assert _context(env) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("associated", [False, True])
+async def test_manual_manager_bootstraps_then_association_resumes_it(
+    manager: Any, associated: bool
+) -> None:
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
+    from omnigent.server.scheduled import fire
+    from tests.server.scheduled.test_fire import (
+        FakeAgentStore,
+        FakeHostRegistry,
+        FakeHostStore,
+        _deps,
+        _drain,
+        _FakeAgent,
+        _FakeHost,
+    )
+
+    env = manager
+    original = env.tasks.get(env.task_id)
+    if not associated:
+        assert env.app.state.factory.beta.update_claim_metadata(
+            env.project,
+            slack_link.BINDING_KIND,
+            env.binding,
+            {"manager_task_id": None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    env.app.state.scheduled_task_dispatch_enabled = False
+    existing_routes = len(env.app.router.routes)
+    env.app.include_router(
+        create_scheduled_tasks_router(
+            env.tasks,
+            agent_store=env.app.state.agent_store,
+            conversation_store=env.conversations,
+            permission_store=env.app.state.permission_store,
+            auth_provider=UnifiedAuthProvider(source="header"),
+        ),
+        prefix="/v1",
+    )
+    # Mount before the application's fallback route, as startup does.
+    env.app.router.routes[:] = (
+        env.app.router.routes[existing_routes:] + env.app.router.routes[:existing_routes]
+    )
+    response = await env.client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Manual Slack manager",
+            "prompt": original.prompt,
+            "agent_id": original.agent_id,
+            "rrule": "FREQ=HOURLY",
+            "timezone": "UTC",
+            "session_mode": "continue",
+        },
+    )
+    assert response.status_code == 200, response.text
+    task_id = response.json()["id"]
+    assert env.tasks.get(task_id).session_id is None
+    host_id = uuid.uuid4().hex
+    env.tasks.update(task_id, host_id=host_id, workspace="/workspace")
+    launches: list[str] = []
+
+    async def launch(conv: Any, task: Any) -> None:
+        launches.append(task.id)
+
+    deps = _deps(
+        env.tasks,
+        app_state=env.app.state,
+        conversation_store=env.conversations,
+        permission_store=env.app.state.permission_store,
+        agent_store=FakeAgentStore({original.agent_id: _FakeAgent(original.agent_id)}),
+        host_store=FakeHostStore({host_id: _FakeHost(host_id, ALICE)}),
+        host_registry=FakeHostRegistry({host_id}),
+    )
+    env.app.state.scheduled_task_run_now = fire.build_run_now(deps, launch_dispatch=launch)
+    response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
+    assert response.status_code == 202, response.text
+    await _drain()
+    assert launches == [task_id]
+    task = env.tasks.get(task_id)
+    source = env.conversations.get_conversation(task.session_id)
+    assert source.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == task_id
+    assert source.labels.get(forwarding.MANAGER_TARGET_LABEL) is None
+    with pytest.raises(OmnigentError):
+        session_messaging.forwarding_context(
+            env.app.state.factory,
+            env.tasks,
+            source,
+            env.router,
+        )
+
+    # The bootstrap is one fire, even while the link still has no manager.
+    await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+    await _drain()
+    assert launches == [task_id]
+    assert env.tasks.get(task_id).state == "paused"
+    assert any(
+        "associate it to resume" in (run.error or "") for run in env.tasks.list_runs(task_id)[0]
+    )
+    unrelated = (await create_test_session(env.client))["id"]
+    env.tasks.update(task_id, session_id=unrelated)
+    rejected = await env.client.put(env.route, json={"task_id": task_id})
+    assert rejected.status_code == 400, rejected.text
+    env.tasks.update(task_id, state="active")
+    await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+    await _drain()
+    assert env.tasks.get(task_id).state == "paused"
+    assert launches == [task_id]
+    env.tasks.update(task_id, session_id=source.id)
+    synced: list[str] = []
+    env.app.state.scheduled_task_scheduler = SimpleNamespace(
+        update=lambda current: synced.append(current.id)
+    )
+    response = await env.client.put(env.route, json={"task_id": task_id})
+    assert response.status_code == 200, response.text
+    assert env.tasks.get(task_id).state == "active"
+    assert synced == [task_id]
+    with recorded_statements(
+        engines=[get_or_create_engine(env.db_uri), env.app.state.factory.beta._engine]
+    ) as statements:
+        await fire.build_on_fire(deps, launch_dispatch=launch)(0, task_id)
+        await _drain()
+    assert len(_beta_reads(statements)) == 1
+    assert launches == [task_id, task_id]
+    assert env.tasks.get(task_id).session_id == source.id
+    assert (
+        session_messaging.forwarding_context(
+            env.app.state.factory,
+            env.tasks,
+            env.conversations.get_conversation(source.id),
+            env.router,
+        )
+        is not None
+    )
+    if associated:
+        await fire.build_on_fire(deps, launch_dispatch=launch)(0, original.id)
+        await _drain()
+        assert env.tasks.get(original.id).state == "paused"
+        assert launches == [task_id, task_id]

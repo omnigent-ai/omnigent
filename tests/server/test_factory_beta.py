@@ -425,11 +425,16 @@ async def test_beta_hooks_join_whatever_the_gates_and_only_once(
 ) -> None:
     app, _, _, _ = await make("", opted_in=False)
     runtime = app.state.factory
+    assert runtime.slack_manager_preflight is None
     runtime.start_beta_hooks()
+    preflight = runtime.slack_manager_preflight
+    assert callable(preflight)
     runtime.start_beta_hooks()
+    assert runtime.slack_manager_preflight is preflight
     assert _registered(runtime) == (1, 1, True)
     # Closing stops them, and a restarted server joins them again, once.
     runtime.close()
+    assert runtime.slack_manager_preflight is None
     assert _registered(runtime) == (0, 0, False)
     runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)

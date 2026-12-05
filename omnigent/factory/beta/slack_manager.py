@@ -128,7 +128,18 @@ def matches(
     )
 
 
-def manager_state(factory: FactoryRuntime, project: Project, binding: dict[str, Any]) -> str:
+def manager_lead_started(factory: FactoryRuntime, project: Project) -> bool:
+    router = project_router(factory, project)
+    return router is not None and factory.live_identity_session(project, router) is not None
+
+
+def manager_state(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    *,
+    lead_started: bool | None = None,
+) -> str:
     """Report drift without silently changing an automation the owner edited."""
     tasks = factory.slack_manager_tasks()
     task = (
@@ -154,8 +165,9 @@ def manager_state(factory: FactoryRuntime, project: Project, binding: dict[str, 
         return "paused"
     if task.session_id is not None and _usable_manager_session(factory, task) is None:
         return "needs_repair"
-    router = project_router(factory, project)
-    if router is None or factory.live_identity_session(project, router) is None:
+    if lead_started is None:
+        lead_started = manager_lead_started(factory, project)
+    if not lead_started:
         return "lead_not_started"
     return "active"
 
@@ -171,22 +183,24 @@ def pause_unbound_manager(
         return None
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
-    if project is not None:
-        if factory_settings(project.config).get("enabled") is not True:
-            return None
-        if project.user_id == task.user_id:
-            if not factory.beta_ready():
-                raise OmnigentError(
-                    "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
-                )
-            binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
-            if (
-                binding is not None
-                and binding.payload.get("v") == 1
-                and binding.payload.get("manager_task_id") == task.id
-            ):
-                return None
     reason = "The Slack link or its project is no longer available; the manager is paused."
+    if (
+        project is not None
+        and factory_settings(project.config).get("enabled") is True
+        and project.user_id == task.user_id
+    ):
+        if not factory.beta_ready():
+            raise OmnigentError(
+                "Slack manager storage is temporarily unavailable", code=ErrorCode.CONFLICT
+            )
+        binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
+        if binding is not None and binding.payload.get("v") == 1:
+            if binding.payload.get("manager_task_id") == task.id or not task.session_id:
+                # One bootstrap fire creates the session and origin needed for association.
+                return None
+            reason = (
+                "This Slack manager isn't associated with its link; associate it to resume it."
+            )
 
     def unchanged(current: ScheduledTask) -> None:
         if current.user_id != task.user_id or factory_target(current.prompt) != target:

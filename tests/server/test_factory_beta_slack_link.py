@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +43,7 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
 
         async def build(*args: Any, _base: Any = base, **kwargs: Any) -> Any:
             app, client, project, session = await _base(*args, **kwargs)
+            app.state.factory.start_beta_hooks()
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
             seeded = await create_test_session(client)
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
@@ -194,7 +196,7 @@ async def test_channel_lookup_refuses_overflow_after_one_page_without_writes(
 
 @pytest.mark.asyncio
 async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
@@ -242,6 +244,19 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     rest = (await client.get(links, params={"limit": 1, "after": page["next_cursor"]})).json()
     assert len(page["data"]) == len(rest["data"]) == 1 and rest["next_cursor"] is None
     assert {link["id"] for link in page["data"] + rest["data"]} == {linked["id"], second["id"]}
+    from omnigent.factory.beta import slack_manager
+
+    lead_reads: list[str] = []
+    project_router = slack_manager.project_router
+
+    def router_once(factory: Any, current: Any) -> Any:
+        lead_reads.append(current.id)
+        return project_router(factory, current)
+
+    with monkeypatch.context() as checks:
+        checks.setattr(slack_manager, "project_router", router_once)
+        assert len((await client.get(links)).json()["data"]) == 2
+    assert lead_reads == [project]
     # The page asked for doesn't change which links a repeated request finds.
     assert (await _link(client, project, "C0SECOND")).json() == second
 
@@ -465,6 +480,9 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     from omnigent.factory.beta.slack_manager import SLACK_MANAGER_INTERVAL_MINUTES
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.picker_curation = replace(
+        app.state.picker_curation, default_agent_name="slack-default"
+    )
     scheduled, removed = [], []
     app.state.scheduled_task_dispatch_enabled = durable
     app.state.scheduled_task_scheduler = SimpleNamespace(
@@ -476,6 +494,7 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
     tasks = app.state.scheduled_task_store
     task = tasks.get(binding["manager_task_id"])
     assert task.user_id == ALICE and task.project_id is None
+    assert app.state.agent_store.get(task.agent_id).name == "slack-default"
     assert task.session_mode == "continue" and task.session_id is None
     assert task.rrule == f"FREQ=MINUTELY;INTERVAL={SLACK_MANAGER_INTERVAL_MINUTES}"
     assert factory_target(task.prompt) == (project, binding["id"])
@@ -549,6 +568,15 @@ async def test_manager_drift_is_visible_and_repairable(
             host_id=kept_host,
             workspace="/kept/home",
         )
+    if drift == "paused":
+        original_agent_id = tasks.get(task_id).agent_id
+        original_agent = app.state.agent_store.get(original_agent_id)
+        app.state.agent_store.create(
+            uuid.uuid4().hex, "changed-default", original_agent.bundle_location
+        )
+        app.state.picker_curation = replace(
+            app.state.picker_curation, default_agent_name="changed-default"
+        )
     visible = (await client.get(_links(project))).json()["data"][0]
     assert visible["manager_state"] == ("paused" if drift == "paused" else "needs_repair")
     if drift == "failed-update":
@@ -577,6 +605,7 @@ async def test_manager_drift_is_visible_and_repairable(
     assert task.session_mode == "continue"
     if drift == "paused":
         assert task.session_id == source_id
+        assert task.agent_id == original_agent_id
         assert (task.host_id, task.workspace) == (kept_host, "/kept/home")
     assert factory_target(task.prompt) == (project, binding["id"])
     assert CHANNEL in task.prompt

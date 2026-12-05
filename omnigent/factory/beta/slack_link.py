@@ -393,11 +393,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page = await asyncio.to_thread(
             list_links, beta(request), caller.project.id, after=after, limit=limit
         )
-        from omnigent.factory.beta.slack_manager import manager_state
+        from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
+        lead_started = (
+            await asyncio.to_thread(
+                manager_lead_started, request.app.state.factory, caller.project
+            )
+            if page.items
+            else False
+        )
         for found in page.items:
             found["manager_state"] = await asyncio.to_thread(
-                manager_state, request.app.state.factory, caller.project, found
+                manager_state,
+                request.app.state.factory,
+                caller.project,
+                found,
+                lead_started=lead_started,
             )
         return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
 
@@ -609,6 +620,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
+            if task.state == "paused":
+
+                def unchanged(current: Any) -> None:
+                    if (
+                        current.user_id != task.user_id
+                        or factory_target(current.prompt) != (caller.project.id, key)
+                        or current.session_id != task.session_id
+                        or current.state != "paused"
+                    ):
+                        raise OmnigentError(
+                            "The Slack manager changed; retry", code=ErrorCode.CONFLICT
+                        )
+
+                tasks.update(task.id, state="active", guard=unchanged)
             record(
                 store,
                 caller.project.id,
@@ -631,6 +656,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         found = await asyncio.to_thread(associate_locked)
         for stopped_task in stopped_tasks:
             await sync_manager(request, stopped_task, removed=True)
+        await sync_manager(request, task_id)
         return found
 
     @router.get(base + "/audit")

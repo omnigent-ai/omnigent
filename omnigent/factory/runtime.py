@@ -32,7 +32,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 _ROLE_LINEAGE_MAX = 32
@@ -278,6 +279,9 @@ class FactoryRuntime:
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
         self.slack_manager_permissions: Any = None
+        self.slack_manager_preflight: (
+            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
+        ) = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store

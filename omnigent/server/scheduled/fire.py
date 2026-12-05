@@ -913,13 +913,15 @@ async def _run_fire_for_task(
 
     target = factory_target(task.prompt)
     factory = getattr(deps.app_state, "factory", None)
-    if target is not None and factory is not None and factory.may_be_enabled():
-        from omnigent.factory.beta.slack_manager import pause_unbound_manager
-
+    preflight = getattr(factory, "slack_manager_preflight", None)
+    if (
+        target is not None
+        and factory is not None
+        and preflight is not None
+        and factory.may_be_enabled()
+    ):
         await recorder.check()
-        problem = await asyncio.to_thread(
-            pause_unbound_manager, factory, deps.scheduled_task_store, task, target
-        )
+        problem = await asyncio.to_thread(preflight, deps.scheduled_task_store, task, target)
         if problem is not None:
             _logger.warning("scheduled fire: Slack manager %s paused: %s", task.id, problem)
             await recorder.finish(

@@ -21,9 +21,11 @@ import logging
 import threading
 from collections import Counter
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
+from omnigent.factory.beta.slack_manager import pause_unbound_manager
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 
@@ -60,6 +62,9 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     Registers nothing for an event no feature listed a callback for. Usage also
     needs the deployment-wide background gate; each event passes its scoped gate.
     """
+    previous_preflight = runtime.slack_manager_preflight
+    preflight = partial(pause_unbound_manager, runtime)
+    runtime.slack_manager_preflight = preflight
     stops: list[Callable[[], None]] = []
     turn_callbacks = [
         callback
@@ -72,6 +77,8 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         stops.append(runtime.on_cost_delta(_dispatcher(runtime, COST_DELTA), enabled=_always))
 
     def stop() -> None:
+        if runtime.slack_manager_preflight is preflight:
+            runtime.slack_manager_preflight = previous_preflight
         for each in stops:
             each()
 
