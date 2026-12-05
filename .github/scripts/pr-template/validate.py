@@ -30,6 +30,14 @@ REQUIRED_HEADINGS = (
     "Test coverage",
 )
 
+# Exactly one of these is checked. The wording matches the PR template.
+RELEASE_NOTES_LABELS = (
+    "No — no noteworthy user-facing change.",
+    "Yes — include the entry in the Changelog section.",
+)
+_RELEASE_NO = RELEASE_NOTES_LABELS[0]
+_RELEASE_YES = RELEASE_NOTES_LABELS[1]
+
 TYPE_LABELS = (
     "Bug fix",
     "Feature",
@@ -160,7 +168,37 @@ def validate_pr_body(body: str) -> ValidationResult:
                 "so users can understand the compatibility impact."
             )
 
+    errors.extend(_release_notes(body, spans, checked_types))
+
     return ValidationResult(ok=not errors, errors=errors)
+
+
+def _release_notes(
+    body: str, spans: dict[str, tuple[int, int]], checked_types: set[str]
+) -> list[str]:
+    """Exactly one Release notes choice, and a Changelog line only when it is Yes."""
+    if "release notes" not in spans:
+        return ["Missing required section: ## Release notes"]
+    section = _section(body, spans, "Release notes")
+    errors: list[str] = []
+    missing = _missing_labels(section, RELEASE_NOTES_LABELS)
+    if missing:
+        errors.append("Release notes is missing template checkbox(es): " + ", ".join(missing))
+    checked = _checked_labels(section, RELEASE_NOTES_LABELS)
+    if len(checked) != 1:
+        errors.append("Choose exactly one Release notes checkbox.")
+    changelog_section = _section(body, spans, "Changelog") if "changelog" in spans else ""
+    described = bool(changelog_description(changelog_section))
+    if _RELEASE_YES in checked and not described:
+        errors.append("Release notes Yes requires a Changelog line describing the change.")
+    if _RELEASE_NO in checked and described:
+        errors.append(
+            "Release notes No means deleting the Changelog section "
+            "(a placeholder or omit marker is fine)."
+        )
+    if "Breaking change" in checked_types and _RELEASE_YES not in checked:
+        errors.append("A Breaking change must choose Release notes Yes.")
+    return errors
 
 
 def main() -> int:

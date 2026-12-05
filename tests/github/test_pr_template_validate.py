@@ -41,10 +41,24 @@ def _valid_body(
     coverage_notes: str | None = None,
     demo: str | None = None,
     changelog: str | None = "Stale polling no longer blocks the REPL handoff",
+    release: str | None = None,
 ) -> str:
     notes_section = "" if coverage_notes is None else f"\n## Coverage notes\n\n{coverage_notes}\n"
     demo_section = "" if demo is None else f"\n## Demo\n\n{demo}\n"
     changelog_section = "" if changelog is None else f"\n## Changelog\n\n{changelog}\n"
+    if release is None:
+        line = (changelog or "").strip()
+        omitted = line.lower() in {"", "skip", "n/a", "na", "none", "-"} or line.startswith("<")
+        release = "no" if omitted else "yes"
+    no_mark = "x" if release in {"no", "both"} else " "
+    yes_mark = "x" if release in {"yes", "both"} else " "
+    no_label, yes_label = module.RELEASE_NOTES_LABELS
+    release_section = f"""
+## Release notes
+
+- [{no_mark}] {no_label}
+- [{yes_mark}] {yes_label}
+"""
     return f"""
 ## Summary
 
@@ -57,7 +71,7 @@ def _valid_body(
 ## Type of change
 {type_checkboxes}
 ## Test coverage
-{test_checkboxes}{notes_section}{changelog_section}"""
+{test_checkboxes}{notes_section}{release_section}{changelog_section}"""
 
 
 _BREAKING_TYPE = """
@@ -298,3 +312,40 @@ def test_breaking_change_with_description_passes() -> None:
     )
     result = module.validate_pr_body(body)
     assert result.ok, result.errors
+
+
+def test_release_notes_section_is_required() -> None:
+    body = _valid_body().replace("## Release notes", "## Notes")
+    result = module.validate_pr_body(body)
+    assert "Missing required section: ## Release notes" in result.errors
+
+
+def test_release_notes_requires_exactly_one_choice() -> None:
+    body = _valid_body(release="both")
+    result = module.validate_pr_body(body)
+    assert not result.ok
+    assert "Choose exactly one Release notes checkbox." in result.errors
+
+
+def test_release_notes_yes_requires_a_changelog_line() -> None:
+    body = _valid_body(changelog=None, release="yes")
+    result = module.validate_pr_body(body)
+    assert not result.ok
+    assert any(error.startswith("Release notes Yes requires") for error in result.errors)
+
+
+def test_release_notes_no_rejects_a_changelog_line() -> None:
+    body = _valid_body(release="no")
+    result = module.validate_pr_body(body)
+    assert not result.ok
+    assert any(error.startswith("Release notes No") for error in result.errors)
+
+
+def test_breaking_change_must_choose_release_notes_yes() -> None:
+    body = _valid_body(
+        type_checkboxes=_BREAKING_TYPE,
+        changelog="Dropped the deprecated `--legacy` flag",
+        release="no",
+    )
+    result = module.validate_pr_body(body)
+    assert any("must choose Release notes Yes" in error for error in result.errors)

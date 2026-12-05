@@ -47,50 +47,31 @@ test LOC; fewer lines alone do not establish adequate coverage.
 
 ## Dependency changes
 
-When raising a dependency floor or adding a dependency, keep it installable from
-package mirrors that embargo new releases (see the dependency notes in
-`CONTRIBUTING.md`) and run `just check-internal-mirror` when you can reach the
-Databricks PyPI proxy. If a mirror lacks the version you need, keep the floor
-below it and pin the newer release only in `uv.lock`; do not work around the
-mirror with a local or temporary index. Never add the `dependency-floor-approved`
-label yourself; a human maintainer adds it after checking the mirror.
+The `young-dependency-floor` lint rejects a floor that only a release inside
+the uv cooldown can satisfy. Keep that floor below the embargoed release and
+pin the newer one in `uv.lock`; `just check-internal-mirror` is the check when
+you can reach the internal package proxy. Do not point installs at a local or
+temporary index. Never add the `dependency-floor-approved` label yourself; a
+human maintainer adds it after checking the mirror.
 
 ## Committing
 
-New text and filenames must follow the reference policy in
-`dev/lint/lint_reference_policy.py`. Use generic names and reserved example
-domains, including in tests and fixtures; do not add deployment-specific
-identifiers or access instructions. The local `reference-policy` hook checks
-staged changes and pushed commits; CI checks the branch diff. Push checks require
-a complete revision range and fail if it is unavailable. Do not add suppressions
-or expand exemptions to make a change pass.
+New text and filenames must follow `dev/lint/lint_reference_policy.py`: generic
+names, reserved example domains, and no deployment-specific identifiers or
+access instructions, including in tests and fixtures. Do not add suppressions
+or expand exemptions to make a change pass. The hook checks staged changes and
+pushed commits; a push with no complete revision range fails.
 
-The `pre-commit` hooks are the local gate, and CI runs the same checks. They
-run on `git commit` and again on `git push` only after they are installed:
-`just ensure` does that (or `just hooks` on its own), once per clone. Worktrees
-share the clone's `.git`, so one install covers them all.
-
-- Never pass `--no-verify`. A hook failure is a finding to fix, not a gate to
-  skip; the push hook will fail on the same commits anyway.
-- Files written through shell heredocs or scripts are unformatted until a hook
-  or `just lint` touches them. Let the required formatting hooks validate them;
-  a duplicate standalone Prettier run is not required before pushing. If a
-  manual check is needed, read its exit code rather than grepping hook output.
-- To check by hand, `just lint` runs the hooks over staged files and
-  `just lint-all` over the whole tree. Fix what they report, re-stage, commit.
+Install the hooks once per clone with `just ensure` or `just hooks`. They run
+on commit and again on push. Never pass `--no-verify`. A hook failure is a
+finding to fix. `just lint` checks staged files and `just lint-all` checks the
+tree. Formatting hooks rewrite files the next time they run; read a manual
+check's exit code rather than grepping its output.
 
 ## Local development shortcuts
 
-Use `just` for common tasks; run `just --list` for grouped recipes.
-
-- `just ensure` — install/check prerequisites, including the git hooks
-- `just run-ios` / `just run-android` — build/run mobile apps
-- `just dev` / `just dev-mobile` — start the omnigent dev pod
-- `just dev ui` — run only this checkout's UI against an existing server
-  (`--server <url>`, `--prod` for the production build, `--https` for HTTP/2)
-- `just electron-dev` / `just electron-build` — Electron desktop shell
-- `just lint` / `just lint-all` — run pre-commit; `just hooks` — install the git hooks
-- `just normalize-locks` — rewrite lockfile registries to PyPI/npmjs.org
+Use `just` for common tasks. `just --list` is the recipe list, including
+`dev ui` (`--server`, `--prod`, `--https`).
 
 ### Local development database
 
@@ -122,35 +103,18 @@ Use `just` for common tasks; run `just --list` for grouped recipes.
 
 ## Pull requests
 
-When you open a pull request, fill in the repo's PR template at
-`.github/pull_request_template.md` (case-sensitive on Linux — note the lowercase
-filename). Keep every section and checkbox row so reviewers can skim them,
-except the optional Changelog section as described below.
+When you open a pull request, follow `.github/pull_request_template.md`
+(lowercase path). `.github/scripts/pr-template/validate.py` checks the
+mechanical rules: required sections and checkbox rows, a Demo for a UI change,
+Coverage notes when verification is manual or not applicable, exactly one
+Release notes choice, and a Changelog line when that choice is Yes or the
+change is breaking.
 
-- **Summary** — what changed and why.
-- **Test Plan** — how you verified it.
-- **Demo** — a **video or images** showing the change. Expected on contributor
-  PRs for UI / frontend changes (check the "UI / frontend change" box under
-  *Type of change*) so reviewers can see the new behaviour without checking out
-  the branch. Use `N/A` for non-visual changes.
-- **Type of change** / **Test coverage** — check all that apply (at least one
-  each).
-- **Coverage notes** — required if you checked "Manual verification completed"
-  or "Not applicable".
-- **Release notes** — choose exactly one Yes/No checkbox and keep both rows.
-  Choose Yes only for outstanding user-facing features, bug fixes, UX changes,
-  and breaking changes. Breaking changes must choose Yes. Features behind a
-  feature flag are eligible only once the flag is enabled for users. Choose No
-  for small fixes or improvements, features behind disabled flags, and internal
-  changes with no user impact. This is the author's recommendation for
-  maintainers curating the release notes.
-- **Changelog** — if Release notes is Yes, write one line describing the change
-  for users, including compatibility impact for breaking changes. If No, delete
-  this section; the complete changelog still credits the PR using its title.
-
-Generate the description from the actual diff and this session's context — lead
-with the motivation, then the change. Don't pass a `--body` that skips these
-sections.
+Choose Release notes Yes only for an outstanding user-facing feature, bug fix,
+UX change, or breaking change. A feature behind a flag qualifies only once the
+flag is enabled for users. Choose No for a small fix, a disabled flag, or an
+internal change. That choice is the author's recommendation; maintainers curate
+the notes. Write the description from the diff: the motivation, then the change.
 
 ### Demo media
 
@@ -193,31 +157,22 @@ behavior, following the local-code-only verification preference above.
 
 ## Deprecating features
 
-When deprecating a feature, note the version in which it is expected to be
-removed so we can clean it up when that version ships. Call out the deprecation
-version in code (e.g. a `@deprecated` tag or comment naming the target release)
-and in the PR/commit description, so there's a clear marker to act on later.
+The `deprecated-version` lint requires every `@deprecated` comment to name the
+release that removes the API. Name that same release in the PR description.
 
 ## Code comments
 
-Keep comments short and focused on the code, not on the change history.
-
-- **Keep them brief** — prefer one or two lines. Avoid comments longer than
-  three lines; if you need more, the code likely needs refactoring or a doc
-  string, not a wall of inline commentary.
-- **Describe the scenario, not the PR** — explain *what* the code handles or
-  *why* it exists, in terms a future reader needs. Don't reference PR numbers,
-  issue numbers, or ticket IDs (e.g. `#1646`, `fixes JIRA-123`); the scenario
-  should be clear without chasing external links.
+Keep comments short and about the scenario the code handles, not the change
+history. Prefer one or two lines; a longer note usually wants a docstring. The
+`no-ticket-ref` lint rejects tracker ids in comments.
 
 ## Database query names
 
-Application stores use `make_named_managed_session_maker` and give every
-session a stable semantic operation name. The session-level name must describe
-the caller's intent rather than repeat SQL syntax; use a nested
-`query_name_scope` only when one transaction needs distinct names for important
-subqueries. Because the named session covers implicit flush and commit, don't
-add an explicit `flush()` only to make a query name observable.
+The `named-session-maker` lint rejects a raw `sessionmaker()` outside
+`omnigent/db/utils.py`. Name the session for the caller's intent, not the SQL.
+Use a nested `query_name_scope` only when one transaction needs distinct names
+for important subqueries. Don't add `flush()` only to make a query name
+observable; the named session already covers implicit flush and commit.
 
 ## Framework-owned instructions
 

@@ -73,13 +73,6 @@ the smallest suitable test.
 
 ## Committing and Formatting
 
-The `pre-commit` hooks are the local gate and CI runs the same checks. They
-run on `git commit` and `git push` only once installed; `just ensure` (or
-`just hooks`) installs them, once per clone.
-
-- Never use `--no-verify`. Treat a hook failure as something to fix.
-- Files written through shell heredocs or scripts are unformatted until a hook
-  or `just lint` touches them. Before pushing web changes, run
-  `cd web && pnpm exec prettier --check .` and act on its exit code.
-- If a PR's CI fails on `prettier --check` or a pre-commit hook, flag that the
-  author should run `just lint-all` locally rather than fix files one at a time.
+Root `AGENTS.md` and the `pre-commit` hooks own commit hygiene. Flag a
+`--no-verify` bypass or a hook failure as something to fix, and point the
+author at `just lint-all` rather than a file-by-file cleanup.

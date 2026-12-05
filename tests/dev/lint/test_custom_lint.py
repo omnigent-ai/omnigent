@@ -28,6 +28,11 @@ def test_session_visibility_is_registered() -> None:
     assert any(rule.name == "session-list-visibility" for rule in custom_lint.RULES)
 
 
+def test_agent_instruction_rules_are_registered() -> None:
+    names = {rule.name for rule in custom_lint.RULES}
+    assert {"deprecated-version", "named-session-maker", "no-ticket-ref"} <= names
+
+
 def test_any_rule_violation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """A single rule reporting a violation makes the runner return 1."""
     monkeypatch.setattr(

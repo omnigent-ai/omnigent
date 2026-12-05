@@ -26,7 +26,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dev.lint import (
+    lint_deprecated_version,
     lint_floating_runner_image,
+    lint_named_session_maker,
+    lint_no_ticket_refs,
     lint_session_list_visibility,
     lint_sleep_then_assert,
     lint_workspace_scoped_cache,
@@ -69,6 +72,21 @@ RULES: list[Rule] = [
         name=lint_sleep_then_assert.RULE_NAME,
         check=lint_sleep_then_assert.check,
         hint=lint_sleep_then_assert.HINT,
+    ),
+    Rule(
+        name=lint_deprecated_version.RULE_NAME,
+        check=lint_deprecated_version.check,
+        hint=lint_deprecated_version.HINT,
+    ),
+    Rule(
+        name=lint_named_session_maker.RULE_NAME,
+        check=lint_named_session_maker.check,
+        hint=lint_named_session_maker.HINT,
+    ),
+    Rule(
+        name=lint_no_ticket_refs.RULE_NAME,
+        check=lint_no_ticket_refs.check,
+        hint=lint_no_ticket_refs.HINT,
     ),
 ]
 

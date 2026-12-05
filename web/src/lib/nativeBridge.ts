@@ -1533,7 +1533,7 @@ export function setNativeServerSwitcherHidden(hidden: boolean): void {
   }
 }
 
-/** @deprecated Use setNativeServerSwitcherHidden. */
+/** @deprecated Use setNativeServerSwitcherHidden. Removal in 0.21.0. */
 export function setNativeSidebarOpen(open: boolean): void {
   setNativeServerSwitcherHidden(open);
 }
