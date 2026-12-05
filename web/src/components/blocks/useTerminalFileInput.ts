@@ -5,8 +5,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
-import { clipboardFiles } from "@/lib/attachments";
-import { terminalFilesNotice } from "@/lib/terminalFileInput";
+import { terminalFilesNotice, terminalPastedFiles } from "@/lib/terminalFileInput";
 
 export interface TerminalFileInputOptions {
   /** The terminal's pane; null binds nothing, so pastes and drops behave as the engine has them. */
@@ -43,7 +42,7 @@ export function useTerminalFileInput({
     if (!target) return;
     // Capture phase: runs before the engine's own paste handler on its input element.
     const paste = (event: ClipboardEvent): void => {
-      const files = clipboardFiles(event.clipboardData);
+      const files = terminalPastedFiles(event.clipboardData);
       if (files.length === 0) return;
       event.preventDefault();
       event.stopPropagation();

@@ -108,6 +108,19 @@ describe("useTerminalFileInput", () => {
     expect(toast.info).not.toHaveBeenCalled();
   });
 
+  // A spreadsheet's copy carries its cells as text beside an image of them.
+  it("leaves a paste of text and an image to the engine", () => {
+    renderHarness(true);
+
+    const delivered = fireEvent.paste(screen.getByTestId("engine-input"), {
+      clipboardData: clipboard([screenshot()], "cell one\tcell two"),
+    });
+
+    expect(delivered).toBe(true);
+    expect(onEnginePaste).toHaveBeenCalledTimes(1);
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+
   // Otherwise the file lands in the chat composer behind an agent terminal, or the browser opens it.
   it("claims a file drop so neither the chat surface nor the browser gets it", () => {
     renderHarness(true);

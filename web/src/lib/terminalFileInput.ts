@@ -1,11 +1,42 @@
 // Files pasted or dropped on a terminal: what the page tells the user while terminals can't
 // take files yet. Text pastes never come here; they stay with the terminal engine.
 
-import { attachmentFilename } from "./attachments";
+import { attachmentFilename, clipboardFiles } from "./attachments";
 
 export interface TerminalFilesNotice {
   title: string;
   description: string;
+}
+
+/** Whether one line of a file copy's text is `name`, or an absolute path or file URL to it. */
+function lineNamesFile(line: string, name: string): boolean {
+  if (line === name) return true;
+  let path = line;
+  if (path.startsWith("file://")) {
+    try {
+      path = decodeURIComponent(new URL(path).pathname);
+    } catch {
+      return false;
+    }
+  }
+  return path.startsWith("/") && path.slice(path.lastIndexOf("/") + 1) === name;
+}
+
+/**
+ * The files a paste carries when they are what was copied, else none. A file manager's copy
+ * comes with only the files' names or paths as text; a spreadsheet's or a rich-text app's copy
+ * carries real text beside an image, and that text belongs to the terminal.
+ */
+export function terminalPastedFiles(data: DataTransfer | null | undefined): File[] {
+  const files = clipboardFiles(data);
+  if (files.length === 0) return [];
+  const lines = (data?.getData("text/plain") ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const names = files.map((file) => file.name).filter(Boolean);
+  const onlyNames = lines.every((line) => names.some((name) => lineNamesFile(line, name)));
+  return onlyNames ? files : [];
 }
 
 /** The items a notice names: "a.png", "a.png and b.png", "a.png and 2 more". */

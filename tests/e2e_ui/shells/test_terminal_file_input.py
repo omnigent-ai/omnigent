@@ -135,6 +135,13 @@ def test_terminal_takes_file_pastes_and_drops(
     if evidence is not None:
         page.screenshot(path=str(evidence / "after-drop.png"))
 
+    # A spreadsheet's copy carries its cells beside an image of them; the cells are the paste.
+    claimed, received = _shell_receives(
+        page, terminal, tmp_path / "cells.cap", "paste", _INPUT, "cell one\tcell two"
+    )
+    assert claimed == {"paste": False}
+    assert received == "cell one\tcell two|END\n"
+
     claimed, received = _shell_receives(
         page, terminal, tmp_path / "text.cap", "text", _INPUT, "hello-text"
     )

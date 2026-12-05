@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { terminalFileItemsLabel, terminalFilesNotice } from "./terminalFileInput";
+import {
+  terminalFileItemsLabel,
+  terminalFilesNotice,
+  terminalPastedFiles,
+} from "./terminalFileInput";
 
 function file(name: string): File {
   return new File(["x"], name, { type: "image/png" });
@@ -43,5 +47,47 @@ describe("terminalFilesNotice", () => {
       title: "This terminal is view-only",
       description: "You can't type in it, so shot.png wasn't added.",
     });
+  });
+});
+
+/** A clipboard holding `files` and `text`, shaped like the DataTransfer a paste event carries. */
+function clipboard(files: File[], text: string): DataTransfer {
+  return {
+    items: files.map((item) => ({ kind: "file", getAsFile: () => item })),
+    getData: (type: string) => (type === "text/plain" ? text : ""),
+  } as unknown as DataTransfer;
+}
+
+describe("terminalPastedFiles", () => {
+  const shot = file("shot one.png");
+  const notes = file("notes.txt");
+
+  it.each([
+    ["no text", [shot], ""],
+    ["only whitespace", [shot], " \n"],
+    ["the file's name", [shot], "shot one.png"],
+    ["each file's name on its own line", [shot, notes], "shot one.png\r\nnotes.txt\n"],
+    ["an absolute path", [shot], "/home/example/Pictures/shot one.png"],
+    ["a file URL", [shot], "file:///home/example/Pictures/shot%20one.png"],
+  ])("claims files whose text is %s", (_case, files, text) => {
+    expect(terminalPastedFiles(clipboard(files, text))).toEqual(files);
+  });
+
+  // Spreadsheets and rich-text apps put real text beside an image; that text is the paste.
+  it.each([
+    ["spreadsheet cells", [shot], "cell one\tcell two"],
+    ["a sentence", [shot], "see the attached chart"],
+    ["a command naming the file", [shot], "cat ~/shot one.png"],
+    ["a relative path", [shot], "Pictures/shot one.png"],
+    ["another file's path", [shot], "/home/example/other.png"],
+    ["a name plus other text", [shot], "shot one.png\nmore text"],
+    ["a broken file URL", [shot], "file://%E0%A4%A"],
+  ])("leaves %s to the terminal", (_case, files, text) => {
+    expect(terminalPastedFiles(clipboard(files, text))).toEqual([]);
+  });
+
+  it("has nothing to claim in a text-only paste", () => {
+    expect(terminalPastedFiles(clipboard([], "echo hi"))).toEqual([]);
+    expect(terminalPastedFiles(null)).toEqual([]);
   });
 });
