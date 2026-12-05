@@ -12,7 +12,7 @@ from omnigent.factory import ticket_routes, ticket_store, tickets
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
-# These HTTP journeys reuse the server fixtures after moving under Factory tests.
+# Reuse the existing ASGI server fixtures.
 from tests.server.conftest import _first_party_origin_on_asgi as _first_party_origin_on_asgi
 from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm

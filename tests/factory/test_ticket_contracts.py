@@ -319,8 +319,9 @@ def test_concurrent_event_positions(store: Any, project: str, ticket: Any) -> No
                 for _ in range(4)
             ]
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        positions = [position for result in pool.map(append, range(2)) for position in result]
+    with _hold_concurrent_reads(store, "project_tickets"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            positions = [position for result in pool.map(append, range(2)) for position in result]
     assert sorted(positions) == list(range(1, 9))
     current = store.get_ticket(project, ticket.id)
     assert (current.comment_count, current.next_event_position) == (4, 9)
@@ -1643,12 +1644,15 @@ async def test_watch_input_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
         watcher.close()
 
 
-def test_pull_request_link_path() -> None:
-    """A pull-request link needs a pull-request path."""
+@pytest.mark.parametrize(
+    "url", ["https://git.example.com/team/repo", "https://me:pw@github.com/a/b/pull/1"]
+)
+def test_pull_request_link_path(url: str) -> None:
+    """A pull-request link needs a matching path and cannot contain credentials."""
     from omnigent.factory.ticket_outputs import pull_request_url
 
     with pytest.raises(OmnigentError) as error:
-        pull_request_url("https://git.example.com/team/repo")
+        pull_request_url(url)
     assert error.value.code == ErrorCode.INVALID_INPUT
 
 
@@ -1684,7 +1688,9 @@ def test_ticket_cipher_failure_is_atomic(
 def test_completion_history(
     service: Any, monkeypatch: pytest.MonkeyPatch, encrypted: bool
 ) -> None:
-    """End-stage chains retain their date; reopening and stage edits change its meaning."""
+    """End-stage chains retain their date across pages and removed stages."""
+    monkeypatch.setattr(tickets, "COMPLETION_FIRST_PAGE", 2)
+    monkeypatch.setattr(tickets, "COMPLETION_PAGE", 2)
     from omnigent.db import envelope
     from tests.db.test_envelope import _BatchCipher
 
@@ -1718,7 +1724,7 @@ def test_completion_history(
         is None
     )
     later = tickets.create_ticket(factory, owner, title="Later completion")["id"]
-    tickets.update_ticket(factory, owner, later, stage_id="done")
+    later_finish = tickets.update_ticket(factory, owner, later, stage_id="done")["completed_at"]
     tickets.create_ticket(factory, owner, title="Still active")
     assert [
         item["id"] for item in tickets.list_tickets(factory, owner, completed_since=second)["data"]
@@ -1732,6 +1738,14 @@ def test_completion_history(
     )
     owner = replace(owner, project=factory.project(owner.project.id))
     assert tickets.get_ticket(factory, owner, ticket)["completed_at"] == moved
+    factory.settings.update_stages(
+        owner.project.id,
+        actor=ACTOR,
+        document={"stages": [stage for stage in stages if stage["id"] != "done"]},
+        moves={"done": "cancelled"},
+    )
+    owner = replace(owner, project=factory.project(owner.project.id))
+    assert tickets.get_ticket(factory, owner, later)["completed_at"] == later_finish
 
 
 @pytest.mark.parametrize("source", ["refresh", "comment", "created_label", "updated_label"])
@@ -2361,3 +2375,203 @@ def test_projection_reads_only_needed_project_settings(
         store.update_ticket(project, ticket.id, actor=ACTOR, title="Updated", labels=labels)
     assert sum(sql.startswith("UPDATE project_tickets") for sql in statements) == 1
     assert sum("FROM projects" in sql for sql in statements) == bool(labels)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("Lead", "lead"),
+        ("orchestrator", "lead"),
+        ("CODE reviewer", "role"),
+        ("identity:" + "a" * 32, "role"),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "role"),
+        (" Pat@Example.com ", "Pat@Example.com"),
+        ("b" * 32, None),
+        ("identity:" + "b" * 32, None),
+        ("Designer", None),
+        ("", None),
+        ("@", None),
+        ("a@b", None),
+        ("identity:" + "a" * 32 + "@x", None),
+        ("x@y:z", None),
+        ("a@@example.com", None),
+        ("a b@example.com", None),
+    ],
+)
+def test_assignee_input_forms(value: str, expected: str | None) -> None:
+    """Assignees accept known role aliases and ids or a valid person's email."""
+    from omnigent.factory.assignees import identity_assignee, stored_assignee
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+
+    roles = Roles({LEAD_IDENTITY_UUID: "Lead", "a" * 32: "Code Reviewer"})
+    if expected is None:
+        with pytest.raises(OmnigentError) as error:
+            stored_assignee(value, roles)
+        assert error.value.code == ErrorCode.INVALID_INPUT
+    else:
+        wanted = {
+            "lead": identity_assignee(LEAD_IDENTITY_UUID),
+            "role": identity_assignee("a" * 32),
+        }
+        assert stored_assignee(value, roles) == wanted.get(expected, expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sqlite_deep_activity_seek(store: Any, project: str, ticket: Any, reverse: bool) -> None:
+    """Adding a catch-up bound to a deep cursor keeps the activity seek bounded."""
+    if store._dialect != "sqlite":
+        return
+    _seed_events(store, ticket, 1900)
+    first = store.list_events(project, ticket.id, since_position=1799, limit=1)
+    assert first.items[0].position == 1800 and first.next_cursor is not None
+    steps = 0
+    reads: list[tuple[str, Any]] = []
+    raw_connections: set[Any] = set()
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    def measure(conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "FROM project_ticket_events" in sql:
+            reads.append((sql, params))
+            raw = conn.connection.driver_connection
+            raw_connections.add(raw)
+            raw.set_progress_handler(tick, 1)
+
+    costs = []
+    for since in (None, 0, 1800) if not reverse else (None, 0):
+        steps = 0
+        sa.event.listen(store._engine, "before_cursor_execute", measure)
+        try:
+            page = store.list_events(
+                project,
+                ticket.id,
+                after=first.next_cursor,
+                since_position=since,
+                limit=3,
+                newest_first=reverse,
+            )
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", measure)
+            for raw in raw_connections:
+                raw.set_progress_handler(None, 0)
+        assert [row.position for row in page.items] == (
+            [1799, 1798, 1797] if reverse else [1801, 1802, 1803]
+        )
+        assert steps > 0
+        costs.append(steps)
+        sql, params = reads[-1]
+        with store._engine.connect() as connection:
+            plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+        assert "ix_project_ticket_events_position" in plan
+    assert all(cost <= costs[0] * 2 + 200 for cost in costs[1:]), costs
+
+
+@contextlib.contextmanager
+def _hold_concurrent_reads(store: Any, table: str) -> Any:
+    """Meet after the read if it is unlocked; otherwise let the lock holder proceed."""
+    read = threading.Barrier(2, timeout=1)
+
+    def hold(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and f"FROM {table}" in statement:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                read.wait()
+
+    sa.event.listen(store._engine, "after_cursor_execute", hold)
+    try:
+        yield
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", hold)
+
+
+def test_concurrent_first_session_link(store: Any, project: str, ticket: Any) -> None:
+    """First links serialize their missing-child reads and retain either writer's note."""
+    session_id = uuid.uuid4().hex
+    started = threading.Barrier(2, timeout=10)
+
+    def link(note: str | None) -> Any:
+        with workspace_scope(0):
+            started.wait()
+            return store.link_session(project, ticket.id, session_id, involvement=note)
+
+    with _hold_concurrent_reads(store, "project_ticket_sessions"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            linked = list(pool.map(link, ("Reviewed", None)))
+    assert all(row is not None and row.session_id == session_id for row in linked)
+    [row] = store.ticket_sessions(project, ticket.id).items
+    assert row.session_id == session_id and row.involvement == "Reviewed"
+
+
+@pytest.mark.parametrize("operation", ["create", "move"])
+def test_stage_removal_serializes_a_waiting_write(
+    service: Any, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """A write started during a stage edit validates the stage after that edit commits."""
+    from omnigent.factory import project_settings
+
+    factory, owner = service
+    ticket = tickets.create_ticket(factory, owner, title="Keep open")["id"]
+    held, started, read, committed = (threading.Event() for _ in range(4))
+    lock_stage = project_settings.lock_stage_tickets
+    writer_thread: int | None = None
+
+    def hold_edit(*args: Any, **kwargs: Any) -> Any:
+        rows = lock_stage(*args, **kwargs)
+        held.set()
+        assert started.wait(10)
+        # An unlocked read finishes here; a locked read waits for this edit's commit.
+        read.wait(1)
+        return rows
+
+    def before_read(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if threading.get_ident() == writer_thread and (
+            "FROM projects" in sql or sql == "BEGIN IMMEDIATE"
+        ):
+            started.set()
+
+    def after_read(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if threading.get_ident() == writer_thread and "FROM projects" in sql:
+            read.set()
+            assert committed.wait(10)
+
+    def write() -> Any:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        with workspace_scope(0):
+            assert held.wait(10)
+            try:
+                if operation == "create":
+                    return tickets.create_ticket(factory, owner, title="New", stage_id="review")
+                return tickets.update_ticket(factory, owner, ticket, stage_id="review")
+            except OmnigentError as error:
+                return error
+
+    monkeypatch.setattr(project_settings, "lock_stage_tickets", hold_edit)
+    engine = factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", before_read)
+    sa.event.listen(engine, "after_cursor_execute", after_read)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(write)
+            try:
+                factory.settings.update_stages(
+                    owner.project.id,
+                    actor=ACTOR,
+                    document={
+                        "stages": [
+                            {"id": "open", "name": "Open"},
+                            {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                        ]
+                    },
+                    moves={"review": "open"},
+                )
+            finally:
+                committed.set()
+            result = future.result(timeout=10)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", before_read)
+        sa.event.remove(engine, "after_cursor_execute", after_read)
+    assert isinstance(result, OmnigentError) and result.code == ErrorCode.INVALID_INPUT
+    assert factory.tickets.list_tickets(owner.project.id, stage_id="review").items == []
