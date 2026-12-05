@@ -46,6 +46,13 @@ answer, how a pending review is finished or discarded, and the commit history.
   account, it is a menu headed **For owner/repo on this session’s host**. Its
   choice applies to that repository for every session on the host. The menu
   waits while a change to the repository is unconfirmed.
+- `sub-agent-pull-request`: A pull request that only one of the session's
+  sub-agents links, opened from the session's Pull Requests list, shows
+  **<sub-agent> linked this pull request.** in place of its details. The
+  session's host doesn't read a pull request the session doesn't link.
+  **Open <sub-agent>** opens that sub-agent's session, where the pull request
+  shows in full, and **Open on GitHub** opens the pull request there. The list
+  row's menu offers the same **Open <sub-agent>**.
 
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies

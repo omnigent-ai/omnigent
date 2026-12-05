@@ -133,6 +133,11 @@ describe("subAgentLinkingPullRequest", () => {
       id: "child-a",
       name: "Auth fix",
     });
+    // GitHub's owner and repository names are caseless, so the path's case doesn't matter.
+    expect(subAgentLinkingPullRequest(sources, "https://github.com/Acme/App/pull/2")).toEqual({
+      id: "child-a",
+      name: "Auth fix",
+    });
   });
 
   it("names none for a PR the session links too, one nobody lists, or with no sources yet", () => {

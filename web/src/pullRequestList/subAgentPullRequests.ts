@@ -3,7 +3,7 @@
 // listed as "Also in" on that row.
 
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
-import { canonicalPullRequestUrl } from "@/lib/pullRequestReference";
+import { canonicalPullRequestUrl, pullRequestIn } from "@/lib/pullRequestReference";
 
 /** A session a row can name: a sub-agent, by its id and the name the list shows for it. */
 export interface SourceSession {
@@ -128,11 +128,7 @@ export function subAgentLinkingPullRequest(
   sources: ReadonlyMap<string, PullRequestSessionSource> | undefined,
   prUrl: string,
 ): SourceSession | null {
-  const wanted = canonicalPullRequestUrl(prUrl);
-  for (const [url, source] of sources ?? []) {
-    if (canonicalPullRequestUrl(url) === wanted) return source.session;
-  }
-  return null;
+  return (sources && pullRequestIn(sources, prUrl)?.session) ?? null;
 }
 
 /**

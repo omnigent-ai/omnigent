@@ -5864,7 +5864,7 @@ describe("pull request list", () => {
     ).toBeUndefined();
   });
 
-  it("opens a sub-agent's PR in a parent with no PRs of its own, with its details", async () => {
+  it("opens a sub-agent's PR in a parent with no PRs of its own to which sub-agent linked it", async () => {
     pageV2.set(true);
     const { prs, livePrFor } = linkThree();
     state.stored.conv_1 = [];
@@ -5882,9 +5882,12 @@ describe("pull request list", () => {
         truncated: false,
       });
     });
-    // The new page's details, with their sections, rather than the not-linked or empty state.
-    expect(await screen.findByRole("tab", { name: "Overview" })).toBeVisible();
-    expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+    // This session's host won't read a PR it doesn't link: the panel names the sub-agent instead
+    // of the details, the not-linked state or the empty state.
+    const pointer = await screen.findByText("Child linked this pull request.");
+    expect(pointer.closest("[role='status']")).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+    expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Link it" })).toBeNull();
   });
