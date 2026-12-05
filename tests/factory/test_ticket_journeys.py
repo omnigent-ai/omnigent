@@ -66,6 +66,8 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(
     call = board.request
     ticket = "/" + (await call("POST", title="Shared work"))["id"]
     await call("POST", title="Missing source", user=_token_only(ALICE), status=403)
+    done = "/" + (await call("POST", title="Finished", stage_id="done"))["id"]
+    session_path = ticket + "/sessions/" + uuid.uuid4().hex
     output = {"type": "pull_request", "url": "https://github.com/example/repo/pull/1"}
     for method, suffix, body in (
         ("POST", "", {"title": "Refused", "unknown": True}),
@@ -103,12 +105,19 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(
             ("POST", ticket + "/comments", {"text": "Ready"}),
             ("PATCH", ticket, {"title": "Updated"}),
             ("PATCH", ticket, {}),
+            ("PUT", session_path, {}),
+            ("POST", done + "/comments", {"text": FINAL, "final": True}),
         ):
             await call(method, suffix, user=AS_BOB, status=expected, **body)
         response = await board.client.put(
             f"/v1/projects/{board.project}/factory", headers=AS_BOB, json={"enabled": False}
         )
         assert response.status_code == 404
+    for key in ("product-ok", "risk-ok", "push-ok", "owner-ok", "approved"):
+        value = "a" * 40 if key in ("owner-ok", "approved") else ""
+        label = {"key": key, "value": value}
+        await call("PATCH", ticket, add_labels=[label], user=_token_only(ALICE), status=403)
+        assert label in (await call("PATCH", ticket, add_labels=[label]))["labels"]
     await call("POST", ticket + "/seen", position=0)
     await call("POST", ticket + "/seen", user=_from_agent(db_uri, ALICE), position=0, status=403)
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
@@ -146,17 +155,28 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
     created = await board.client.post(identity_path, headers=AS_ALICE, json={"name": "Builder"})
     assert created.status_code == 200
     role = created.json()["id"]
-    labels = [{"key": "assignee", "value": "Builder"}, {"key": "area", "value": "UI"}]
+    labels = [{"key": "assignee", "value": "  bUiLdEr "}, {"key": "area", "value": "UI"}]
     filed = await call("POST", title="  Ship the fix  ", stage_id="review", labels=labels)
     ticket = "/" + filed["id"]
     assert filed["title"] == "Ship the fix"
     assert filed["stage_id"] == "review" and filed["labels"][0]["identity_id"] == role
     await call("POST", title="Invalid stage", stage_id="missing", status=400)
+    await call("PATCH", ticket, stage_id="missing", status=400)
+    session = uuid.uuid4().hex
+    await call("PUT", ticket + "/sessions/" + session, involvement="Implemented")
+    for removed in (True, False):
+        assert await call("DELETE", ticket + "/sessions/" + session) == {"removed": removed}
     await call("PATCH", ticket, final=True, status=400)
     await call("PATCH", ticket, comment=FINAL, final=True, status=400)
-    await call("PATCH", ticket, add_labels=[{"key": "kind", "value": "fix"}])
-    edited = await call("PATCH", ticket, remove_labels=["area"])
-    assert [label["key"] for label in edited["labels"]] == ["assignee", "kind"]
+    await call("PATCH", ticket, add_labels=[{"key": "size", "value": "small"}])
+    edited = await call(
+        "PATCH", ticket, add_labels=[{"key": "kind", "value": "fix"}], remove_labels=["area"]
+    )
+    assert [label["key"] for label in edited["labels"]] == ["assignee", "size", "kind"]
+    replaced = await call("PATCH", ticket, add_labels=[{"key": "size", "value": "large"}])
+    assert [label for label in replaced["labels"] if label["key"] == "size"] == [
+        {"key": "size", "value": "large"}
+    ]
     renamed = await board.client.patch(
         identity_path + "/" + role, headers=AS_ALICE, json={"name": "Maintainer"}
     )
@@ -171,7 +191,16 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
     await call("POST", ticket + "/comments", text=FINAL, final=True, status=400)
     done = await call("PATCH", ticket, stage_id="done", comment=FINAL, final=True)
     assert done["stage_id"] == "done"
+
+    summary = await call("GET", "/summary")
+    assert {stage["id"]: stage["count"] for stage in summary["stages"]} == {
+        "open": 0,
+        "in_progress": 0,
+        "review": 0,
+        "done": 1,
+    }
     await call("POST", ticket + "/comments", text="Too short", final=True, status=400)
+    await call("POST", ticket + "/comments", text=FINAL, final=True)
     events = (await call("GET", ticket + "/events"))["data"]
     assert events[-1]["payload"]["final"] is True
     assert events[-1]["payload"]["audience"] == "human"
@@ -193,6 +222,22 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
         labels=[{"key": "assignee", "value": "Maintainer"}],
         status=400,
     )
+    await call(
+        "POST",
+        title="Retired ID",
+        labels=[{"key": "assignee", "value": "identity:" + role}],
+        status=400,
+    )
+    restored = await board.client.post(identity_path + "/" + role + "/restore", headers=AS_ALICE)
+    assert restored.status_code == 200
+    assigned = await call(
+        "POST", title="Restored role", labels=[{"key": "assignee", "value": "identity:" + role}]
+    )
+    assert assigned["labels"][0]["identity_id"] == role
+    assert (
+        await board.client.delete(identity_path + "/" + role, headers=AS_ALICE)
+    ).status_code == 200
+    assert (await call("GET", ticket))["labels"][0]["removed"] is True
 
 
 async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
@@ -220,7 +265,14 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
         await call(
             "PATCH", ticket, user=agent, add_labels=[{"key": key, "value": value}], status=403
         )
-    edited = await call("PATCH", ticket, user=agent, add_labels=[{"key": "note", "value": SECRET}])
+    edited = await call(
+        "PATCH",
+        ticket,
+        user=agent,
+        add_labels=[{"key": "clean", "value": "ok"}, {"key": "note", "value": SECRET}],
+    )
+    audit = (await call("GET", ticket + "/events"))["data"][-1]["payload"]["redacted"]
+    assert audit == [{"field": "label:1", "rules": ["github_token"]}]
     assert SECRET not in repr(edited)
     changed = await call("PATCH", ticket, user=agent, title=SECRET, description=SECRET)
     assert SECRET not in repr(changed)
@@ -244,6 +296,11 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     links = (await call("GET", ticket + "/sessions"))["data"]
     assert links[0]["involvement"] == "Used [REDACTED]"
     assert "Stored redacted ticket involvement" in caplog.text and SECRET not in caplog.text
+    assert all(
+        "github_token" in record.getMessage()
+        for record in caplog.records
+        if "Stored redacted ticket involvement" in record.getMessage()
+    )
     committed = caplog.text.count("Stored redacted ticket involvement")
     await call(
         "PUT",
@@ -266,6 +323,29 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     assert mixed.lower() not in repr((await call("GET", ticket + "/events"))["data"])
     human = await call("POST", ticket + "/comments", text=SECRET)
     assert human["comment"]["payload"]["text"] == SECRET
+    patched = await call(
+        "PATCH", ticket, user=agent, comment="Changed " + SECRET, audience="human"
+    )
+    event = (await call("GET", ticket + "/events"))["data"][-1]
+    assert event["payload"]["redacted"] and SECRET not in repr(patched)
+    await call(
+        "PATCH", ticket, user=agent, stage_id="done", comment=FINAL + " " + SECRET, final=True
+    )
+    final = (await call("GET", ticket + "/events"))["data"][-1]["payload"]
+    assert final["final"] is True and final["audience"] == "human" and final["redacted"]
+    human_ticket = await call(
+        "POST", title=SECRET, description=SECRET, labels=[{"key": "source", "value": SECRET}]
+    )
+    assert (
+        human_ticket["title"]
+        == human_ticket["description"]
+        == human_ticket["labels"][0]["value"]
+        == SECRET
+    )
+    human_path = "/" + human_ticket["id"]
+    url = f"https://github.com/example/{SECRET}/pull/1"
+    await call("PATCH", human_path, outputs=[{"type": "pull_request", "url": url}])
+    assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
 
 
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
@@ -282,7 +362,16 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     assert len((await call("GET", "/search?q=login+connections&limit=100"))["data"]) == 100
     assert (await call("GET", "/search?q=login+missing"))["data"] == []
     described = "/" + (await call("POST", title="Different", description="UPPERCASE clue"))["id"]
-    assert (await call("GET", "/search?q=UPPERCASE"))["data"][0]["id"] == described[1:]
+    distractor = (
+        "/"
+        + (await call("POST", title="Label only", labels=[{"key": "note", "value": "UPPERCASE"}]))[
+            "id"
+        ]
+    )
+    await call("POST", distractor + "/comments", text="UPPERCASE")
+    matches = (await call("GET", "/search?q=UPPERCASE"))["data"]
+    assert [item["id"] for item in matches] == [described[1:]]
+    assert matches[0]["match"] == {"field": "description", "snippet": "UPPERCASE clue"}
     await call("GET", "/search?q=%20%20", status=400)
     narrow = await call("GET", "/search?q=login&limit=1")
     assert len(narrow["data"]) == 1 and narrow["next_cursor"]
@@ -305,9 +394,12 @@ async def test_activity_capacity_preserves_stage_moves_and_final_updates(
         await call("POST", ticket + "/comments", text=f"Progress {index}")
     await call("POST", ticket + "/comments", text="Too much", status=409)
     await call("PATCH", ticket, stage_id="review", title="Mixed edit", status=409)
+    await call("PATCH", ticket, stage_id="done", comment="An ordinary note", status=409)
     done = await call("PATCH", ticket, stage_id="done", comment=FINAL, final=True)
     assert done["stage_id"] == "done" and done["latest_update"] == FINAL
     assert (await call("PATCH", ticket, stage_id="review"))["stage_id"] == "review"
+    await call("PATCH", ticket, stage_id="done", status=409)
+    assert (await call("GET", ticket))["stage_id"] == "review"
 
 
 async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directions(
@@ -316,10 +408,12 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     call = board.request
     ticket = "/" + (await call("POST", title="Link the work"))["id"]
     pr = "https://github.com/example/repo/pull/1"
-    outputs = [{"type": "pull_request", "url": url} for url in (pr, pr + "/files")]
+    other = pr + "1"
+    outputs = [{"type": "pull_request", "url": url} for url in (pr, pr + "/files", other)]
     await call("POST", ticket + "/comments", text="Opened the fix", outputs=outputs)
-    credential = AsyncMock(return_value=("viewer", None))
-    statuses = AsyncMock(return_value=[])
+    credential = AsyncMock(side_effect=[("alice", "alice-token"), ("bob", "bob-token")])
+    expected = [{"url": pr, "state": "MERGED"}]
+    statuses = AsyncMock(return_value=expected)
     monkeypatch.setattr(github_pr_status, "viewer_credential", credential)
     monkeypatch.setattr(github_pr_status, "pull_request_statuses", statuses)
     await call(
@@ -327,19 +421,31 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     )
     credential.assert_not_awaited()
     statuses.assert_not_awaited()
-    await call("GET", ticket + "/pull-requests/status")
+    assert (await call("GET", ticket + "/pull-requests/status"))["data"] == expected
     assert credential.await_args.args[1] == ALICE
+    statuses.assert_awaited_once_with([other, pr], scope="alice", token="alice-token")
+    _share(db_uri, board.project, LEVEL_READ)
+    assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == expected
+    assert credential.await_args.args[1] == BOB
+    statuses.assert_awaited_with([other, pr], scope="bob", token="bob-token")
     events = (await call("GET", ticket + "/events"))["data"]
-    assert [event["kind"] for event in events] == ["created", "comment", "output"]
-    assert (await call("GET", ticket + "/pull-requests"))["data"] == [{"url": pr}]
+    assert [event["kind"] for event in events] == ["created", "comment", "output", "output"]
+    assert (await call("GET", ticket + "/pull-requests"))["data"] == [{"url": other}, {"url": pr}]
     forward = await call("GET", ticket + "/events?limit=1")
     assert forward["next_cursor"] and forward["data"][0]["position"] == 0
     after = await call("GET", ticket + "/events?since_position=0&limit=1")
     assert after["data"][0]["position"] == 1 and after["next_cursor"]
     resumed = await call("GET", ticket + "/events?after=" + after["next_cursor"])
-    assert [event["position"] for event in resumed["data"]] == [2]
+    assert [event["position"] for event in resumed["data"]] == [2, 3]
     reverse = await call("GET", ticket + "/events?newest_first=true&limit=1")
-    assert reverse["data"][0]["position"] == 2 and reverse["next_cursor"]
+    assert reverse["data"][0]["position"] == 3 and reverse["next_cursor"]
+    resumed = await call(
+        "GET",
+        ticket
+        + "/events?newest_first=true&since_position=0&limit=1&after="
+        + reverse["next_cursor"],
+    )
+    assert [event["position"] for event in resumed["data"]] == [2]
     monkeypatch.setattr(tickets, "PULL_REQUESTS_MAX", 1)
     await call("PATCH", ticket, outputs=[{"type": "pull_request", "url": pr + "2"}])
     links = await call("GET", ticket + "/pull-requests")
@@ -358,6 +464,41 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
         if cursor is None:
             break
     assert sorted(found) == sorted(children) and cursor is None
+    await call("PATCH", ticket, related_ids=[])
+    assert (await call("GET", ticket + "/related"))["data"] == []
+
+
+async def test_cleanup_keeps_committed_batches(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed cleanup request keeps committed batches and can finish on retry."""
+    ticket = (await board.request("POST", title="Interrupted cleanup"))["id"]
+    for _ in range(3):
+        await board.request("POST", "/" + ticket + "/comments", text="History")
+    store = board.factory.tickets
+    delete_batch = store.delete_project_ticket_batch
+    calls = 0
+
+    def interrupted(project: str) -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("Interrupted cleanup")
+        return delete_batch(project)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "DELETE_BATCH", 2)
+        patch.setattr(ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0))
+        patch.setattr(store, "delete_project_ticket_batch", interrupted)
+        with pytest.raises(RuntimeError, match="Interrupted cleanup"):
+            await board.request("POST", ":delete-all")
+    assert len(store.list_events(board.project, ticket).items) == 2
+    assert (await board.request("POST", ":delete-all")) == {
+        "deleted": 1,
+        "removed_rows": 3,
+        "remaining": 0,
+    }
+    assert store.get_ticket(board.project, ticket) is None
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -389,3 +530,51 @@ async def test_storage_errors_keep_status_retry_advice_and_private_text_separate
     )
     assert response.headers.get("retry-after") == ("1" if unavailable else None)
     assert "private" not in response.text and "private" not in caplog.text
+
+
+async def test_filter_routes_bind_capabilities_lanes_and_counts(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filter capability metadata and owner, lane and repeated-value queries agree through HTTP."""
+    call = board.request
+    settings_path = f"/v1/projects/{board.project}/factory"
+    settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
+    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
+    with monkeypatch.context() as patch:
+        patch.setattr(board.factory.tickets, "filter_groups", lambda: ())
+        assert (await board.client.get(settings_path, headers=AS_ALICE)).json()[
+            "ticket_filter_groups"
+        ] == []
+        for suffix in (
+            "?owner=" + ALICE,
+            "/lanes?group=owner",
+            "/counts?group=owner&value=" + ALICE,
+        ):
+            await call("GET", suffix, status=409)
+        await call("GET")
+    _share(db_uri, board.project, LEVEL_EDIT)
+    for user in (AS_ALICE, AS_ALICE, AS_BOB):
+        await call("POST", title="Owned", user=user)
+    unowned = board.factory.tickets.create_ticket(
+        board.project,
+        title="Unowned",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+    )
+    assert [item["id"] for item in (await call("GET", "?owner="))["data"]] == [unowned.id]
+    _share(db_uri, board.project, LEVEL_READ)
+    monkeypatch.setattr(ticket_store, "FILTER_LANES_MAX", 1)
+    first = await call("GET", "/lanes?group=owner", user=AS_BOB)
+    assert first["lanes"] == [{"value": ALICE}] and first["has_more"]
+    last = await call("GET", "/lanes?group=owner&after=" + first["next_cursor"], user=AS_BOB)
+    assert (
+        last["lanes"] == [{"value": BOB}, {"value": "", "no_value": True}]
+        and last["next_cursor"] is None
+    )
+    counts = await call("GET", "/counts?group=owner&value=" + ALICE + "&value=", user=AS_BOB)
+    assert [lane["value"] for lane in counts["lanes"]] == [ALICE, ""]
+    assert [lane["stages"][0] for lane in counts["lanes"]] == [
+        {"id": "open", "count": 2, "more": False},
+        {"id": "open", "count": 1, "more": False},
+    ]

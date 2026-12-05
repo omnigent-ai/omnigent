@@ -20,7 +20,7 @@ from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.assignees import Roles
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.ticket_kinds import project_kinds
+from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
 from omnigent.factory.ticket_store import (
     EventActor,
     SqlAlchemyProjectTicketStore,
@@ -50,6 +50,21 @@ def store(db_uri: str, project: str) -> Any:
 @pytest.fixture
 def ticket(store: Any, project: str) -> Any:
     return _create(store, project)
+
+
+@pytest.fixture
+def service(store: Any, db_uri: str, project: str) -> Any:
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+    )
+    owner = factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+    try:
+        yield factory, FactoryCaller(ALICE, owner, LEVEL_MANAGE)
+    finally:
+        factory.close()
 
 
 @contextlib.contextmanager
@@ -157,6 +172,7 @@ def test_service_permissions(db_uri: str) -> None:
             reader = FactoryCaller(user, owned, level)
             for required, action, args in actions:
                 if user is not None and level >= required:
+                    action(factory, reader, **args)
                     continue
                 with pytest.raises(OmnigentError) as error:
                     action(factory, reader, **args)
@@ -170,7 +186,10 @@ def test_service_permissions(db_uri: str) -> None:
         filed = tickets.create_ticket(factory, local_owner, title="Local ticket")
         assert tickets.get_ticket(factory, local_owner, filed["id"])["id"] == filed["id"]
         tickets.comment_on_ticket(factory, local_owner, filed["id"], text="Local comment")
+        before = tickets.list_events(factory, local_owner, filed["id"])
         tickets.update_ticket(factory, local_owner, filed["id"])
+        assert tickets.list_events(factory, local_owner, filed["id"]) == before
+        tickets.link_session(factory, local_owner, filed["id"], uuid.uuid4().hex)
     finally:
         factory.close()
 
@@ -206,8 +225,10 @@ def test_scanner_failure_redacts(monkeypatch: pytest.MonkeyPatch, caplog: Any) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("removal", [False, True])
 async def test_watch_retries_unsent_frames(
     monkeypatch: pytest.MonkeyPatch,
+    removal: bool,
 ) -> None:
     """Ten watches survive failed sends and reads, and idle scans emit no duplicates."""
     listener = []
@@ -215,34 +236,58 @@ async def test_watch_retries_unsent_frames(
         on_ticket_events=lambda callback: listener.append(callback) or listener.clear
     )
     watcher = SocketTickets(runtime, ALICE)
-    project = uuid.uuid4().hex
+    project, other = uuid.uuid4().hex, uuid.uuid4().hex
     ids = [uuid.uuid4().hex for _ in range(10)]
     positions = dict.fromkeys(ids, 7)
     monkeypatch.setattr(watcher, "_read_positions", lambda *_args: positions)
     try:
-        watcher.watch({"tickets": [{"project_id": project, "ticket_id": key} for key in ids]})
+        watcher.watch(
+            {
+                "tickets": [
+                    {"project_id": project if index < 7 else other, "ticket_id": key}
+                    for index, key in enumerate(ids)
+                ]
+            }
+        )
         frames = watcher.frames()
         first = await anext(frames)
         await frames.aclose()
         retried = [frame async for frame in watcher.frames()]
         assert len(retried) == 10 and retried[0] == first
         assert [frame async for frame in watcher.frames()] == []
-        with monkeypatch.context() as patch:
-            patch.setattr(watcher, "_read_positions", lambda *_args: 1 / 0)
-            positions[ids[0]] = 8
-            assert [frame async for frame in watcher.frames()] == []
-        assert [frame["position"] async for frame in watcher.frames()] == [8]
-        positions.clear()
-        assert len([frame async for frame in watcher.frames()]) == 10
+        if removal:
+            positions.clear()
+        else:
+            positions[ids[0]] = positions[ids[7]] = 8
+        failed = False
+
+        def read(read_project: str, keys: list[str]) -> dict[str, int]:
+            nonlocal failed
+            if read_project == other and not failed:
+                failed = True
+                raise RuntimeError("Temporary read failure")
+            return {key: positions[key] for key in keys if key in positions}
+
+        monkeypatch.setattr(watcher, "_read_positions", read)
+        frames = watcher.frames()
+        first = await anext(frames)
+        await frames.aclose()
+        delivered = [frame async for frame in watcher.frames()]
+        assert delivered[0] == first
+        assert [frame["ticket_id"] for frame in delivered] == (ids[:7] if removal else ids[:1])
+        retried = [frame async for frame in watcher.frames()]
+        assert [frame["ticket_id"] for frame in retried] == (ids[7:] if removal else ids[7:8])
+        assert [frame async for frame in watcher.frames()] == []
     finally:
         watcher.close()
     assert listener == []
 
 
 def test_parent_locks_and_query_bounds(store: Any, project: str, ticket: Any) -> None:
-    """Appends lock counters, and ticket/activity SQL has limits and its MySQL range hint."""
+    """Appends and links lock counters; ticket/activity SQL keeps its bounds and MySQL hint."""
     with queries(store) as captured:
         store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
+        store.link_session(project, ticket.id, uuid.uuid4().hex)
     parents = [query for query in captured if "FROM project_tickets" in str(query)]
     assert parents and all(query._for_update_arg is not None for query in parents)
     with queries(store) as captured:
@@ -305,6 +350,19 @@ def test_bounded_scoped_cleanup(
             project, title="Other workspace", description="", stage_id="open", actor=ACTOR
         )
     monkeypatch.setattr(ticket_store, "DELETE_BATCH", 2)
+    before_events = store.list_events(project, ticket.id)
+    delete_child_batch = ticket_store._delete_child_batch
+
+    def interrupted(*args: Any, **kwargs: Any) -> int:
+        delete_child_batch(*args, **kwargs)
+        raise RuntimeError("Interrupted batch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "_delete_child_batch", interrupted)
+        with pytest.raises(RuntimeError, match="Interrupted batch"):
+            store.delete_project_ticket_batch(project)
+    assert store.get_ticket(project, ticket.id) is not None
+    assert store.list_events(project, ticket.id) == before_events
     progress = store.delete_project_ticket_batch(project)
     assert progress == {"deleted": 0, "removed_rows": 2, "remaining": 1}
     assert len(store.list_events(project, ticket.id).items) == 1
@@ -360,9 +418,12 @@ def test_bounded_scoped_cleanup(
             TicketStoreError,
         ),
         (lambda s, t: ticket_store._page_limit(0, 100), TicketStoreError),
-        (lambda s, t: ticket_store._page_limit(101, 100), 100),
         (lambda s, t: ticket_store._cursor_int(str(2**31 - 1), bits=32), 2**31 - 1),
+        (lambda s, t: ticket_store._cursor_int("1.5"), TicketStoreError),
+        (lambda s, t: ticket_store._cursor_int(str(-(2**31) - 1), bits=32), TicketStoreError),
         (lambda s, t: ticket_store.owner_filter_id("BuildBot"), "BuildBot"),
+        (lambda s, t: ticket_store.owner_filter_id("none"), "none"),
+        (lambda s, t: is_kind_id(""), False),
         (lambda s, t: project_kinds({"factory": {"kinds": "bug"}}), frozenset()),
         (
             lambda s, t: project_kinds(
@@ -379,8 +440,10 @@ def test_bounded_scoped_cleanup(
 def test_store_input_validation(store: Any, ticket: Any, call: Any, expected: Any) -> None:
     """Malformed or oversized inputs fail before writes; valid bounds and canonical IDs survive."""
     if isinstance(expected, type):
-        with pytest.raises(expected):
+        with pytest.raises(expected) as error:
             call(store, ticket)
+        if expected is TicketStoreError:
+            assert not isinstance(error.value, TicketValueTooLargeError)
     else:
         assert call(store, ticket) == expected
 
@@ -623,6 +686,8 @@ def test_overlapping_digest_reservations(
         for item in pending
     )
     assert store.delete_ticket(project, deleted.id)
+    missing = next(item for item in pending if item.ticket_id == deleted.id)
+    assert store.notification_event(missing) is None
     survivor = next(item for item in pending if item.ticket_id == keeper.id)
     opened = store.notification_event(survivor)
     assert ticket_store.notification_batch(opened) == batch
@@ -780,11 +845,13 @@ def test_fenced_rollback_cleanup(
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
         ("Bug", None, None),
+        (" bug ", None, None),
         ("a" * 65, None, None),
         ("incident", ["incident"], "incident"),
         ("b" * 64, ["b" * 64], "b" * 64),
         ("bug", ["incident"], None),
         ("none", ["none"], "none"),
+        ("none", ["incident"], None),
     ],
 )
 def test_safe_filter_projections(
@@ -810,7 +877,7 @@ def test_safe_filter_projections(
             )
     ticket = None
     if writer != "create":
-        ticket = _create(store, project, requested_by="BuildBot")
+        ticket = _create(store, project, labels=labels, requested_by="BuildBot")
         with store._session_immediate("seed_stale_filter_columns") as session:
             row = session.get(SqlProjectTicket, (0, project, ticket.id))
             row.owner_id = row.assignee_id = None
@@ -819,18 +886,17 @@ def test_safe_filter_projections(
         if writer == "create":
             ticket = _create(store, project, labels=labels, requested_by="BuildBot")
         elif writer == "update":
-            store.update_ticket(project, ticket.id, actor=ACTOR, labels=labels)
+            store.update_ticket(project, ticket.id, actor=ACTOR, title="Updated")
         elif writer == "edit":
             store.edit_ticket(
                 project,
                 ticket.id,
                 actor=ACTOR,
-                edit=lambda *_args: ticket_store.TicketChange(labels=labels),
+                edit=lambda *_args: ticket_store.TicketChange(title="Edited"),
             )
         else:
             with store._session_immediate("move_test_ticket") as session:
                 row = session.get(SqlProjectTicket, (0, project, ticket.id), with_for_update=True)
-                row.labels = labels
                 ticket_store.move_locked_ticket(
                     session,
                     row,
@@ -972,8 +1038,19 @@ def test_service_input_validation(call: Any) -> None:
 
 
 @pytest.mark.parametrize("early", [False, True])
-def test_card_summary_redaction(early: bool) -> None:
-    """Card summaries stay within 300 characters and audit only secrets in that visible prefix."""
+@pytest.mark.parametrize("failed", [False, True])
+def test_card_summary_redaction(
+    early: bool, failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Card summaries stay bounded and safe even when only their audit scan fails."""
+    scan = tickets.redaction.redact_log_text_with_hits
+
+    def scan_summary(text: str, **kwargs: Any) -> Any:
+        if failed and kwargs.get("hit_prefix_chars") is not None:
+            raise RuntimeError("Summary scanner unavailable")
+        return scan(text, **kwargs)
+
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", scan_summary)
     secret = "gh" + "p_" + "Example0123456789abcdef"
     original = secret + "word " * 60 if early else "word " * 60 + secret
     caller = FactoryCaller(
@@ -984,43 +1061,21 @@ def test_card_summary_redaction(early: bool) -> None:
     assert len(summary) == 300 and secret not in summary
     audits = {entry["field"]: entry["rules"] for entry in posted["redacted"]}
     assert audits == (
-        {"comment": ["github_token"], "latest_update": ["github_token"]}
+        {
+            "comment": ["github_token"],
+            "latest_update": [tickets.SCAN_FAILED_RULE if failed else "github_token"],
+        }
         if early
         else {"comment": ["github_token"]}
     )
-
-
-def test_encrypted_view_damage(
-    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Encrypted views reject damaged asks and role names only when the view needs them."""
-    from omnigent.db.envelope import EnvelopeDecodeError
-
-    error = EnvelopeDecodeError("Private stored content")
-    owner = SimpleNamespace(id=project, user_id=ALICE, config={})
-    caller = FactoryCaller(ALICE, owner, LEVEL_MANAGE)
-    runtime = SimpleNamespace(
-        tickets=SimpleNamespace(get_ticket_with_context=lambda *_args: (ticket, {}, error))
-    )
-    monkeypatch.setattr(tickets, "get_envelope_cipher", lambda **_kwargs: object())
-    assert tickets.get_ticket(runtime, caller, ticket.id)["ask"] is None
-    ticket = replace(ticket, labels=[{"key": "needs-human", "value": "Please decide"}])
-    with pytest.raises(EnvelopeDecodeError) as caught:
-        tickets.get_ticket(runtime, caller, ticket.id)
-    assert caught.value is error
-    identity = uuid.uuid4().hex
-    assert tickets._view_roles(owner, {identity: error}, [[]]).names == {}
-    with pytest.raises(EnvelopeDecodeError) as caught:
-        tickets._view_roles(
-            owner, {identity: error}, [[{"key": "assignee", "value": "identity:" + identity}]]
-        )
-    assert caught.value is error
 
 
 def test_exact_owner_filters(store: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Lists, lanes and counts refuse owner comparisons that the database cannot make exactly."""
     runtime = SimpleNamespace(tickets=store)
     caller = FactoryCaller(ALICE, SimpleNamespace(id=project, config={}), LEVEL_MANAGE)
+    filed = _create(store, project, requested_by=ALICE)
+    groups = store.filter_groups
     monkeypatch.setattr(store, "filter_groups", lambda: ())
     for action in (
         lambda: tickets.list_tickets(runtime, caller, owner=ALICE),
@@ -1033,6 +1088,11 @@ def test_exact_owner_filters(store: Any, project: str, monkeypatch: pytest.Monke
     with pytest.raises(OmnigentError) as error:
         tickets._require_exact(runtime, "unknown")
     assert error.value.code == ErrorCode.INVALID_INPUT
+    assert [item["id"] for item in tickets.list_tickets(runtime, caller)["data"]] == [filed.id]
+    monkeypatch.setattr(store, "filter_groups", groups)
+    assert [item["id"] for item in tickets.list_tickets(runtime, caller, owner=ALICE)["data"]] == [
+        filed.id
+    ]
     with pytest.raises(OmnigentError) as error:
         tickets.list_tickets(runtime, caller, owner=ALICE, completed_since=0)
     assert error.value.code == ErrorCode.INVALID_INPUT
@@ -1067,6 +1127,15 @@ def test_completion_scan_budget(store: Any, project: str, monkeypatch: pytest.Mo
         if cursor is None:
             break
     assert len(set(found)) == 3
+    ticket = replace(store.get_ticket(project, found[0]), next_event_position=20)
+    history = [
+        SimpleNamespace(position=19 - index, created_at=3 if index == 0 else 1, payload={})
+        for index in range(10)
+    ]
+    read = Mock(side_effect=[history, []])
+    monkeypatch.setattr(store, "recent_events", read)
+    assert tickets._completion(runtime, ticket, tickets._stages(caller.project), since=2) is None
+    read.assert_called_once()
 
 
 def test_lane_cursor_group() -> None:
@@ -1152,13 +1221,12 @@ def test_store_page_limits(store: Any, project: str, ticket: Any, method: str) -
             {"stage_id": "open", "choose_stage": lambda _project: ("open", {})},
             "give stage_id or choose_stage",
         ),
-        ({"stage_id": "open", "actor": EventActor(agent_id="bad")}, "agent is not an id"),
     ],
 )
 def test_store_creation_guards(
     store: Any, project: str, changes: dict[str, Any], problem: str
 ) -> None:
-    """Creation requires one stage source and validates actor IDs before writing."""
+    """Creation requires exactly one source for its initial stage."""
     arguments = {"title": "Refused", "description": "", "actor": ACTOR, **changes}
     with pytest.raises(TicketStoreError, match=problem):
         store.create_ticket(project, **arguments)
@@ -1169,6 +1237,9 @@ def test_store_keys_and_owner_comparisons(
     store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Counter and view reads keep their keys; owner lanes require exact comparisons."""
+    with recorded_statements(engines=[store._engine]) as rejected, pytest.raises(ValueError):
+        store.newest_positions(project, [ticket.id] * (ticket_store.EVENT_PAGE_MAX + 1))
+    assert rejected == []
     with queries(store) as captured:
         assert store.newest_positions(project, [ticket.id]) == {ticket.id: 0}
     sql = str(captured[0])
@@ -1208,6 +1279,9 @@ def test_store_keys_and_owner_comparisons(
         with workspace_scope(workspace):
             assert all(not read(scope) for read in readers)
     assert store.get_ticket(project, ticket.id) == ticket
+    assert {
+        row.id for row in store.list_tickets(project, after=f"{2**63 - 1}:{ticket.id}").items
+    } == {ticket.id, other.id}
     monkeypatch.setattr(store, "owner_comparisons_exact", lambda: False)
     assert store.filter_groups() == ()
 
@@ -1226,10 +1300,14 @@ def test_actor_ids_are_validated_before_writes(
         "append_event": {"kind": "comment", "payload": {}},
     }[method]
     ids = (project,) if method == "create_ticket" else (project, ticket.id)
-    with pytest.raises(TicketStoreError, match="agent is not an id"):
-        getattr(store, method)(*ids, actor=EventActor(agent_id="bad"), **arguments)
-    assert store.get_ticket(project, ticket.id) == ticket
-    assert len(store.list_events(project, ticket.id).items) == 1
+    for field in ("agent", "session"):
+        for malformed in ("bad", "", "ab" * 15 + "  "):
+            actor = EventActor(**{f"{field}_id": malformed})
+            with pytest.raises(TicketStoreError, match=f"{field} is not an id") as error:
+                getattr(store, method)(*ids, actor=actor, **arguments)
+            assert not isinstance(error.value, TicketValueTooLargeError)
+            assert store.get_ticket(project, ticket.id) == ticket
+            assert len(store.list_events(project, ticket.id).items) == 1
 
 
 def _collected_pages(fetch: Any, key: Any, limit: int) -> list[Any]:
@@ -1268,6 +1346,25 @@ def test_event_and_session_pages(
         2,
     )
     assert [row.position for row in events] == [4, 3, 2, 1]
+    for reverse in (False, True):
+        with queries(store) as captured:
+            resumed = _collected_pages(
+                lambda after, reverse=reverse: store.list_events(
+                    project,
+                    ticket.id,
+                    after=after,
+                    since_position=1,
+                    limit=1,
+                    newest_first=reverse,
+                ),
+                lambda row: row.id,
+                1,
+            )
+        assert [row.position for row in resumed] == ([4, 3, 2] if reverse else [2, 3, 4])
+        assert captured and all(
+            query._limit_clause is not None and query._limit_clause.value == 2
+            for query in captured
+        )
     with recorded_statements(engines=[store._engine]) as statements:
         with pytest.raises(TicketStoreError):
             store.append_event(project, ticket.id, kind="unknown", payload={}, actor=ACTOR)
@@ -1276,6 +1373,11 @@ def test_event_and_session_pages(
     for index, session in enumerate(sessions):
         monkeypatch.setattr(ticket_store, "now_epoch", lambda index=index: 100 + index // 2)
         store.link_session(project, ticket.id, session)
+    assert (
+        store.link_session(project, ticket.id, sessions[0], involvement="Reviewed").involvement
+        == "Reviewed"
+    )
+    assert store.link_session(project, ticket.id, sessions[0]).involvement == "Reviewed"
     store.link_session(project, other.id, "f" * 32)
     for newest in (False, True):
         linked = _collected_pages(
@@ -1437,17 +1539,29 @@ def test_owner_cells_counts_and_stage_locks(store: Any, project: str) -> None:
 def test_handoff_reads_bound_each_state(
     store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Handoff reads take one bounded page in each delivery state without mixing the states."""
+    """Handoff pages stay bounded, and replies settle their session's entries atomically."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    worker, other = uuid.uuid4().hex, uuid.uuid4().hex
     states = (ticket_store.NOTIFICATION_AWAITING_WORKER, ticket_store.NOTIFICATION_HANDOFF_PENDING)
+    expected = {}
     for state in states:
-        for _ in range(3):
-            store.append_event(
+        for index in range(3):
+            recipient = other if index == 1 else worker
+            event = store.append_event(
                 project,
                 ticket.id,
                 kind="comment",
-                payload={},
+                payload={ticket_store.HANDOFF_PAYLOAD_KEY: {"pending": [recipient]}},
                 actor=ACTOR,
                 notification_state=state,
+            )
+            expected[event.id] = (
+                ticket_store.NOTIFICATION_QUEUED if index == 2 and state == states[0] else state,
+                [] if index == 2 else [recipient],
             )
     monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
     with store._session_immediate("check_handoff_pages") as session, queries(store) as captured:
@@ -1457,13 +1571,57 @@ def test_handoff_reads_bound_each_state(
         query._limit_clause is not None and query._limit_clause.value == 2 for query in captured
     )
 
+    def history() -> list[Any]:
+        return _collected_pages(
+            lambda cursor: store.list_events(project, ticket.id, after=cursor, limit=2),
+            lambda row: row.id,
+            2,
+        )
+
+    def reply() -> None:
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            edit=lambda *_: ticket_store.TicketChange(
+                comment={"text": "Answered"}, settles_handoffs_for=worker
+            ),
+        )
+
+    before = store.get_ticket(project, ticket.id), history()
+    select_rows = ticket_store.select_envelope_rows
+
+    def broken(session: Any, statement: Any, model: Any) -> Any:
+        with monkeypatch.context() as patch:
+            if model is SqlProjectTicketEvent:
+                patch.setattr(cipher, "failure", "decrypt")
+            return select_rows(session, statement, model)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_store, "select_envelope_rows", broken)
+        with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+            reply()
+    assert (store.get_ticket(project, ticket.id), history()) == before
+    reply()
+    assert {
+        row.id: (row.notification_state, row.payload[ticket_store.HANDOFF_PAYLOAD_KEY]["pending"])
+        for row in history()
+        if ticket_store.HANDOFF_PAYLOAD_KEY in row.payload
+    } == expected
+
 
 @pytest.mark.asyncio
 async def test_watch_input_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     """Watch input is sanitized, deduplicated and capped before it reaches the database."""
     runtime = SimpleNamespace(on_ticket_events=lambda _callback: lambda: None)
     watcher = SocketTickets(runtime, ALICE)
-    monkeypatch.setattr(watcher, "_read_positions", lambda _project, keys: dict.fromkeys(keys, 0))
+    reads = []
+
+    def read(project: str, keys: list[str]) -> dict[str, int]:
+        reads.append((project, list(keys)))
+        return dict.fromkeys(keys, 0)
+
+    monkeypatch.setattr(watcher, "_read_positions", read)
     projects = [uuid.uuid4().hex, uuid.uuid4().hex]
     keys = [uuid.uuid4().hex for _ in range(12)]
     inputs = [
@@ -1477,8 +1635,10 @@ async def test_watch_input_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         frames = [frame async for frame in watcher.frames()]
         assert [frame["ticket_id"] for frame in frames] == keys[:10]
+        assert reads == [(projects[0], keys[:7]), (projects[1], keys[7:10])]
         watcher.watch({"tickets": []})
         assert [frame async for frame in watcher.frames()] == []
+        assert len(reads) == 2
     finally:
         watcher.close()
 
@@ -1490,3 +1650,714 @@ def test_pull_request_link_path() -> None:
     with pytest.raises(OmnigentError) as error:
         pull_request_url("https://git.example.com/team/repo")
     assert error.value.code == ErrorCode.INVALID_INPUT
+
+
+def test_ticket_cipher_failure_is_atomic(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed sealing changes neither an existing ticket nor a newly created one."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    ticket = _create(store, project)
+    assert cipher.calls == [("encrypt", 0, 5)]
+    cipher.calls.clear()
+    assert store.list_tickets(project).items == [ticket]
+    assert cipher.calls == [("decrypt", 0, 4)]
+    events = store.list_events(project, ticket.id)
+    for write in (
+        lambda: store.update_ticket(project, ticket.id, actor=ACTOR, title="Not saved"),
+        lambda: _create(store, project, "Not created"),
+    ):
+        cipher.failure = "encrypt"
+        with pytest.raises(envelope.EnvelopeCipherUnavailableError):
+            write()
+        cipher.failure = None
+        assert store.get_ticket(project, ticket.id) == ticket
+        assert store.list_events(project, ticket.id) == events
+        assert [row.id for row in store.list_tickets(project).items] == [ticket.id]
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_completion_history(
+    service: Any, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    """End-stage chains retain their date; reopening and stage edits change its meaning."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    if encrypted:
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    factory, owner = service
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    stages = [
+        {"id": "open", "name": "Open"},
+        {"id": "review", "name": "Review"},
+        {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+    ]
+    factory.settings.update_stages(
+        owner.project.id, actor=ACTOR, document={"stages": stages}, moves={}
+    )
+    owner = replace(owner, project=factory.project(owner.project.id))
+    ticket = tickets.create_ticket(factory, owner, title="Completion history")["id"]
+    first = tickets.update_ticket(factory, owner, ticket, stage_id="done")["completed_at"]
+    assert first is not None
+    for stage in ("cancelled", "done"):
+        assert (
+            tickets.update_ticket(factory, owner, ticket, stage_id=stage)["completed_at"] == first
+        )
+    assert tickets.update_ticket(factory, owner, ticket, stage_id="open")["completed_at"] is None
+    second = tickets.update_ticket(factory, owner, ticket, stage_id="done")["completed_at"]
+    assert second > first
+    assert (
+        tickets.create_ticket(factory, owner, title="Filed done", stage_id="done")["completed_at"]
+        is None
+    )
+    later = tickets.create_ticket(factory, owner, title="Later completion")["id"]
+    tickets.update_ticket(factory, owner, later, stage_id="done")
+    tickets.create_ticket(factory, owner, title="Still active")
+    assert [
+        item["id"] for item in tickets.list_tickets(factory, owner, completed_since=second)["data"]
+    ] == [later, ticket]
+    tickets.update_ticket(factory, owner, ticket, stage_id="open")
+    tickets.update_ticket(factory, owner, ticket, stage_id="review")
+    moved = factory.tickets.latest_event(owner.project.id, ticket, "updated").created_at
+    stages[1] = {**stages[1], "is_complete": True, "outcome": "done"}
+    factory.settings.update_stages(
+        owner.project.id, actor=ACTOR, document={"stages": stages}, moves={}
+    )
+    owner = replace(owner, project=factory.project(owner.project.id))
+    assert tickets.get_ticket(factory, owner, ticket)["completed_at"] == moved
+
+
+@pytest.mark.parametrize("source", ["refresh", "comment", "created_label", "updated_label"])
+def test_redacted_ask_boundaries(
+    service: Any, db_uri: str, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated redacted asks refresh routing, and truncation keeps the intended recipient."""
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    peer = "peer@example.test"
+    monkeypatch.setattr(
+        factory,
+        "project_members",
+        lambda *_args, **_kwargs: {ALICE: LEVEL_MANAGE, peer: LEVEL_EDIT},
+    )
+    if source == "refresh":
+        secret = "gh" + "p_" + "Example0123456789abcdef"
+        filed = tickets.create_ticket(
+            factory,
+            agent,
+            title="Repeated ask",
+            labels=[{"key": "needs-human", "value": secret + "?"}],
+        )
+        for suffix in ("", "B", "B"):
+            previous = filed["ask"]["position"]
+            filed = tickets.update_ticket(
+                factory,
+                agent,
+                filed["id"],
+                add_labels=[{"key": "needs-human", "value": secret + suffix + "?"}],
+                comment="@peer please review.",
+            )
+            assert filed["ask"]["responders"] == [peer]
+            assert filed["ask"]["position"] > previous
+        previous = filed["ask"]["position"]
+        filed = tickets.update_ticket(
+            factory,
+            agent,
+            filed["id"],
+            add_labels=[{"key": "needs-human", "value": "sk-" + "TestKey123" * 2 + "?"}],
+        )
+        assert filed["ask"]["position"] > previous
+        latest = tickets.list_events(factory, owner, filed["id"])["data"][-1]
+        assert latest["kind"] == "ask"
+        assert latest["payload"]["redacted"] == [{"field": "label:0", "rules": ["sk_api_key"]}]
+        followup = tickets.comment_on_ticket(
+            factory, agent, filed["id"], text="Still checking " + secret
+        )
+        assert followup["comment"]["payload"]["audience"] == "human"
+        assert {entry["field"] for entry in followup["comment"]["payload"]["redacted"]} == {
+            "comment",
+            "latest_update",
+        }
+    else:
+        text = "Notes. " + "x " * (236 if source == "comment" else 116) + "token=x @peer"
+        labels = [{"key": "needs-human", "value": "Question" if source == "comment" else text}]
+        if source == "created_label":
+            filed = tickets.create_ticket(factory, agent, title="Question", labels=labels)
+        else:
+            ticket = tickets.create_ticket(factory, owner, title="Question")["id"]
+            filed = tickets.update_ticket(
+                factory,
+                agent,
+                ticket,
+                add_labels=labels,
+                comment=text if source == "comment" else None,
+            )
+        assert filed["ask"]["responders"] == [peer]
+        assert "token=[REDACTED]" in filed["ask"]["question"]
+    assert "token=x" not in repr(factory.tickets.get_ticket(owner.project.id, filed["id"]))
+
+
+def test_legacy_label_projection(store: Any, project: str, ticket: Any) -> None:
+    """A title-only write preserves a legacy label whose value is absent."""
+    with store._session_immediate("seed_legacy_test_label") as session:
+        row = session.get(SqlProjectTicket, (0, project, ticket.id))
+        row.labels = [{"key": "kind"}]
+    updated = store.update_ticket(project, ticket.id, actor=ACTOR, title="Renamed")
+    assert updated.labels == [{"key": "kind"}]
+    assert _filter_columns(store, updated, "kind") == (None,)
+
+
+def test_creation_retries_the_whole_transaction(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A serialization retry creates one ticket and exactly one initial event."""
+    from omnigent.db import utils
+
+    class SerializationFailure(Exception):
+        sqlstate = "40001"
+
+    commits = 0
+    commit = sa.orm.Session.commit
+
+    def interrupted(session: Any) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
+            raise sa.exc.DBAPIError("COMMIT", {}, SerializationFailure(), False)
+        commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "is_cockroachdb", lambda _dialect: True)
+        patch.setattr(sa.orm.Session, "commit", interrupted)
+        ticket = _create(store, project)
+    assert commits == 2 and store.list_tickets(project).items == [ticket]
+    assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
+        ("created", 0)
+    ]
+
+
+def test_edits_use_locked_state(store: Any, project: str, ticket: Any) -> None:
+    """No-op edits write nothing; project-dependent edits need the locked project."""
+    with recorded_statements(engines=[store._engine]) as statements:
+        unchanged = store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            edit=lambda *_: ticket_store.TicketChange(title=ticket.title),
+        )
+    assert unchanged == (ticket, [])
+    assert not any(sql.startswith("UPDATE project_tickets") for sql in statements)
+    orphan = _create(store, uuid.uuid4().hex)
+    assert (
+        store.edit_ticket(
+            orphan.project_id,
+            orphan.id,
+            actor=ACTOR,
+            lock_project=True,
+            edit=lambda *_: ticket_store.TicketChange(title="Not saved"),
+        )
+        is None
+    )
+    chosen = store.create_ticket(
+        project,
+        title="Chosen",
+        description="",
+        actor=ACTOR,
+        choose_stage=lambda locked: ("review", {"chosen": locked.id}),
+        payload={"source": "board"},
+    )
+    assert chosen.stage_id == "review"
+    assert store.list_events(project, chosen.id).items[0].payload == {
+        "source": "board",
+        "chosen": project,
+    }
+
+
+def test_oversized_event_is_not_appended(store: Any, project: str, ticket: Any) -> None:
+    """An oversized event is refused without advancing the ticket or its history."""
+    import random
+
+    with pytest.raises(TicketValueTooLargeError):
+        store.append_event(
+            project,
+            ticket.id,
+            kind="comment",
+            actor=ACTOR,
+            payload={"text": random.Random(0).randbytes(20_000).hex()},
+        )
+    assert store.get_ticket(project, ticket.id) == ticket
+    assert len(store.list_events(project, ticket.id).items) == 1
+
+
+def test_binding_errors_keep_their_type() -> None:
+    """An unrelated binding error must not be reported as a stored-size overflow."""
+    error = sa.exc.StatementError("binding failed", None, None, ValueError("invalid value"))
+    with pytest.raises(sa.exc.StatementError) as caught:
+        ticket_store._sized(Mock(side_effect=error))
+    assert caught.value is error
+
+
+def test_outbox_deduplicates_state_scans(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated states cost one scan each, and a row moving between scans appears once."""
+    pending, queued = ticket_store.NOTIFICATION_PENDING, ticket_store.NOTIFICATION_QUEUED
+    first = store.list_events(project, ticket.id).items[0]
+    second = store.append_event(
+        project, ticket.id, kind="comment", actor=ACTOR, payload={}, notification_state=queued
+    )
+    with queries(store) as captured:
+        page = store.pending_notifications((pending, queued) * 3)
+    assert len(captured) == 2 and [row.id for row in page.items] == [first.id, second.id]
+    maker = store._session
+
+    @contextlib.contextmanager
+    def moving(query_name: str) -> Any:
+        with maker(query_name) as session:
+            execute = session.execute
+            reads = 0
+
+            def read(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal reads
+                reads += 1
+                if reads == 2:
+                    execute(
+                        sa.update(SqlProjectTicketEvent)
+                        .where(
+                            SqlProjectTicketEvent.workspace_id == 0,
+                            SqlProjectTicketEvent.project_id == project,
+                            SqlProjectTicketEvent.id == first.id,
+                        )
+                        .values(notification_state=queued)
+                    )
+                return execute(statement, *args, **kwargs)
+
+            session.execute = read
+            yield session
+
+    monkeypatch.setattr(store, "_session", moving)
+    assert [row.id for row in store.pending_notifications((pending, queued)).items] == [
+        first.id,
+        second.id,
+    ]
+
+
+@pytest.mark.parametrize("payload", [None, b"invalid-envelope"])
+def test_notification_damage_is_isolated(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch, payload: Any
+) -> None:
+    """A damaged payload keeps its error slot and metric while the rest open in one batch."""
+    from omnigent.db import envelope, envelope_rows
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    ticket = _create(store, project)
+    bad, good = [
+        store.append_event(project, ticket.id, kind="comment", actor=ACTOR, payload={"text": text})
+        for text in ("Bad", "Good")
+    ]
+    stored = (
+        payload
+        if isinstance(payload, bytes)
+        else envelope.seal_envelopes(
+            0,
+            [payload],
+            max_stored_bytes=ticket_store.PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.id == bad.id,
+            )
+            .values(payload=sa.type_coerce(stored, sa.LargeBinary))
+        )
+    pending = store.pending_notifications([ticket_store.NOTIFICATION_PENDING]).items
+    before = envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__]
+    cipher.calls.clear()
+    opened = store.notification_events(pending)
+    assert isinstance(opened[bad.id], envelope.EnvelopeDecodeError) and opened[good.id] == good
+    assert envelope_rows.UNREADABLE_ROWS[SqlProjectTicketEvent.__tablename__] == before + 1
+    assert cipher.calls == [("decrypt", 0, len(pending) - int(isinstance(payload, bytes)))]
+
+
+def test_owner_views_preserve_filers_and_cells(
+    service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner pages bind stages and serialize each lane's own count and saturation flag."""
+    factory, owner = service
+    peer = replace(owner, user_id="peer@example.test", level=LEVEL_EDIT)
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    owned = [tickets.create_ticket(factory, owner, title="Owned")["id"] for _ in range(3)]
+    other = tickets.create_ticket(factory, peer, title="Peer")
+    assert other["requested_by"] == peer.user_id
+    unowned = [_create(factory.tickets, owner.project.id).id for _ in range(2)]
+    assert {item["id"] for item in tickets.list_tickets(factory, owner, owner="")["data"]} == set(
+        unowned
+    )
+    tickets.update_ticket(factory, owner, owned[0], stage_id="review")
+    page = tickets.list_tickets(factory, owner, owner=ALICE, stage_id="open", limit=1)
+    assert [item["id"] for item in page["data"]] == [owned[2]]
+    assert [
+        item["id"]
+        for item in tickets.list_tickets(
+            factory, owner, owner=ALICE, stage_id="open", after=page["next_cursor"]
+        )["data"]
+    ] == [owned[1]]
+    with pytest.raises(OmnigentError) as error:
+        tickets.list_tickets(
+            factory, owner, owner=ALICE, stage_id="review", after=page["next_cursor"]
+        )
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert tickets.ticket_lanes(factory, owner, "owner")["lanes"] == [
+        {"value": ALICE},
+        {"value": peer.user_id},
+        {"value": "", "no_value": True},
+    ]
+    monkeypatch.setattr(tickets, "FILTER_COUNT_MAX", 1)
+    counts = tickets.ticket_counts(factory, owner, "owner", [ALICE, peer.user_id, ""])
+    assert [lane["stages"][0] for lane in counts["lanes"]] == [
+        {"id": "open", "count": 1, "more": True},
+        {"id": "open", "count": 1, "more": False},
+        {"id": "open", "count": 1, "more": True},
+    ]
+
+
+def test_stage_writes_refresh_the_locked_project(service: Any) -> None:
+    """A stale caller cannot file or move a ticket into a stage that was removed."""
+    factory, stale = service
+    ticket = tickets.create_ticket(factory, stale, title="Keep open")["id"]
+    factory.settings.update_stages(
+        stale.project.id,
+        actor=ACTOR,
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+            ]
+        },
+        moves={},
+    )
+    for action in (
+        lambda: tickets.create_ticket(factory, stale, title="Removed", stage_id="review"),
+        lambda: tickets.update_ticket(factory, stale, ticket, stage_id="review"),
+    ):
+        with pytest.raises(OmnigentError) as error:
+            action()
+        assert error.value.code == ErrorCode.INVALID_INPUT
+    assert factory.tickets.count_project_tickets(stale.project.id) == 1
+    assert factory.tickets.get_ticket(stale.project.id, ticket).stage_id == "open"
+
+
+def test_summary_totals_keep_outcomes_separate(
+    service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delivered and cancelled totals count current stages and propagate capped cells."""
+    factory, owner = service
+    factory.settings.update_stages(
+        owner.project.id,
+        actor=ACTOR,
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                {"id": "shipped", "name": "Shipped", "is_complete": True, "outcome": "done"},
+                {
+                    "id": "cancelled",
+                    "name": "Cancelled",
+                    "is_complete": True,
+                    "outcome": "cancelled",
+                },
+            ]
+        },
+        moves={},
+    )
+    owner = replace(owner, project=factory.project(owner.project.id))
+    for stage in ("done", "done", "shipped", "done"):
+        filed = tickets.create_ticket(factory, owner, title="Completed")["id"]
+        tickets.update_ticket(factory, owner, filed, stage_id=stage)
+    tickets.update_ticket(factory, owner, filed, stage_id="cancelled")
+    summary = tickets.ticket_summary(factory, owner)
+    assert summary["delivered"] == {"count": 3, "more": False}
+    assert summary["cancelled"] == {"count": 1, "more": False}
+    monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 1)
+    summary = tickets.ticket_summary(factory, owner)
+    assert summary["delivered"] == {"count": 2, "more": True}
+    assert summary["cancelled"] == {"count": 1, "more": False}
+
+
+def test_agent_audits_describe_only_changed_fields(
+    service: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clean and unchanged agent fields have no audit; redaction expansion stays bounded."""
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    secret = "gh" + "p_" + "Example0123456789abcdef"
+    filed = tickets.create_ticket(factory, agent, title="Clean", description="Clean")
+
+    def latest() -> Any:
+        return tickets.list_events(factory, owner, filed["id"])["data"][-1]["payload"]
+
+    assert "redacted" not in latest()
+    for field in ("title", "description"):
+        tickets.update_ticket(factory, agent, filed["id"], **{field: "Rotate " + secret})
+        assert latest()["redacted"] == [{"field": field, "rules": ["github_token"]}]
+    tickets.update_ticket(
+        factory,
+        agent,
+        filed["id"],
+        title="Rotate " + secret,
+        add_labels=[{"key": "area", "value": "login"}],
+    )
+    assert "redacted" not in latest()
+    expanded = tickets.update_ticket(factory, agent, filed["id"], title="token=x " * 20)
+    assert expanded["title"] == ("token=[REDACTED] " * 20)[: tickets.TITLE_MAX_CHARS]
+    tickets.comment_on_ticket(factory, owner, filed["id"], text="Human summary")
+    assert (
+        tickets.comment_on_ticket(
+            factory, agent, filed["id"], text="Private progress", audience="agents"
+        )["ticket"]["latest_update"]
+        == "Human summary"
+    )
+
+    before = tickets.get_ticket(factory, owner, filed["id"])
+    history = tickets.list_events(factory, owner, filed["id"])
+    with pytest.raises(OmnigentError) as error:
+        tickets.update_ticket(
+            factory,
+            agent,
+            filed["id"],
+            title="Changed",
+            add_labels=[{"key": "assignee", "value": "CaseMix1234567890" * 2 + "@example.test"}],
+        )
+    assert error.value.code == ErrorCode.INVALID_INPUT
+    assert tickets.get_ticket(factory, owner, filed["id"]) == before
+    assert tickets.list_events(factory, owner, filed["id"]) == history
+    question = {"key": "needs-human", "value": "Which browser?"}
+    clean = tickets.create_ticket(factory, agent, title="Clean ask", labels=[question])
+    events = tickets.list_events(factory, owner, clean["id"])
+    assert (
+        tickets.update_ticket(factory, agent, clean["id"], add_labels=[question])["ask"]
+        == clean["ask"]
+    )
+    assert tickets.list_events(factory, owner, clean["id"]) == events
+
+    def broken_scan(_text: str, **_kwargs: Any) -> Any:
+        raise RuntimeError("Scanner unavailable")
+
+    monkeypatch.setattr(tickets.redaction, "redact_log_text_with_hits", broken_scan)
+    with pytest.raises(OmnigentError):
+        tickets.update_ticket(
+            factory,
+            agent,
+            filed["id"],
+            stage_id="done",
+            comment="People can read this update about the work we completed. " * 5,
+            final=True,
+        )
+    assert tickets.get_ticket(factory, owner, filed["id"]) == before
+    assert tickets.list_events(factory, owner, filed["id"]) == history
+
+
+def test_encrypted_views_share_one_batch(service: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ticket views decrypt fields, public role names and asks together, excluding instructions."""
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    factory, owner = service
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    role = factory.identities.create_identity(
+        owner.project.id,
+        name="Builder",
+        actor_user_id=ALICE,
+        instructions="private-role-instructions",
+    )
+    decrypted: list[Any] = []
+    decrypt = cipher.decrypt_many
+
+    def record(workspace: Any, items: Any) -> Any:
+        result = decrypt(workspace, items)
+        decrypted.extend(result)
+        return result
+
+    monkeypatch.setattr(cipher, "decrypt_many", record)
+    filed = tickets.create_ticket(
+        factory,
+        owner,
+        title="Assigned",
+        labels=[
+            {"key": "assignee", "value": role.name},
+            {"key": "needs-human", "value": "Proceed?"},
+        ],
+    )
+    assert factory._stores["usage_delivery"].flush()
+    for read in (
+        lambda: tickets.get_ticket(factory, owner, filed["id"]),
+        lambda: tickets.list_tickets(factory, owner),
+        lambda: tickets.list_tickets(factory, owner, stage_id=filed["stage_id"], owner=ALICE),
+        lambda: tickets.list_tickets(factory, owner, owner=ALICE),
+    ):
+        cipher.calls.clear()
+        decrypted.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(
+                cipher, "decrypt", Mock(side_effect=AssertionError("Scalar decryption"))
+            )
+            result = read()
+        view = result["data"][0] if "data" in result else result
+        assert view["labels"][0]["value"] == "Builder"
+        assert [(operation, workspace) for operation, workspace, _ in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        assert not any(
+            isinstance(value, bytes) and b"private-role-instructions" in value
+            for value in decrypted
+        )
+        if "data" not in result:
+            assert view["ask"] == filed["ask"]
+
+
+@pytest.mark.parametrize("damage", ["ask-envelope", "ask-json", "role"])
+@pytest.mark.parametrize("needed", [False, True])
+def test_encrypted_damage_is_read_only_when_needed(
+    service: Any, monkeypatch: pytest.MonkeyPatch, damage: str, needed: bool
+) -> None:
+    """Real damaged envelopes and decoded values block views only while their fields are needed."""
+    from omnigent.db import envelope
+    from omnigent.db.db_models import (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        SqlProjectIdentity,
+    )
+    from tests.db.test_envelope import _BatchCipher
+
+    factory, owner = service
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    role = factory.identities.create_identity(
+        owner.project.id, name="Builder", actor_user_id=ALICE
+    )
+    labels = [{"key": "assignee", "value": role.name}] if damage == "role" and needed else []
+    if damage.startswith("ask"):
+        labels = [{"key": "needs-human", "value": "Proceed?"}]
+    filed = tickets.create_ticket(factory, owner, title="Readable", labels=labels)
+    if damage.startswith("ask") and not needed:
+        tickets.update_ticket(factory, owner, filed["id"], remove_labels=["needs-human"])
+    raw = (
+        envelope.seal_envelopes(
+            0,
+            ["not an object"],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+        if damage == "ask-json"
+        else b"invalid-envelope"
+    )
+    with factory.tickets._session("damage_view_field") as session:
+        statement = (
+            sa.update(SqlProjectIdentity)
+            .where(
+                SqlProjectIdentity.project_id == owner.project.id, SqlProjectIdentity.id == role.id
+            )
+            .values(name=sa.literal(raw, type_=sa.LargeBinary))
+            if damage == "role"
+            else sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.ticket_id == filed["id"],
+                SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["ask"],
+            )
+            .values(payload=sa.literal(raw, type_=sa.LargeBinary))
+        )
+        assert session.execute(statement).rowcount == 1
+    reads = [lambda: tickets.get_ticket(factory, owner, filed["id"])]
+    if damage == "role":
+        reads.append(lambda: tickets.list_tickets(factory, owner))
+    from omnigent.db.envelope_rows import UNREADABLE_ROWS
+
+    before = UNREADABLE_ROWS[SqlProjectIdentity.__tablename__]
+    for read in reads:
+        if needed:
+            with pytest.raises(envelope.EnvelopeDecodeError):
+                read()
+        else:
+            result = read()
+            view = result["data"][0] if "data" in result else result
+            assert view["title"] == "Readable"
+
+    if damage == "role":
+        assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if needed else 0)
+
+
+def test_rejected_store_edits_leave_no_changes(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rejected edits roll back their fields and counters, including mixed stage moves."""
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 5)
+    monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 2)
+    ticket = _create(store, project)
+    for _ in range(2):
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=ACTOR)
+    before = store.get_ticket(project, ticket.id)
+    for changes in ({"title": "No room"}, {"stage_id": "review", "title": "Mixed"}):
+        with pytest.raises(ticket_store.TicketEventCapError):
+            store.update_ticket(project, ticket.id, actor=ACTOR, **changes)
+        assert store.get_ticket(project, ticket.id) == before
+
+
+@pytest.mark.parametrize("consumer", ["tickets", "events", "outbox"])
+def test_invalid_cursors_do_not_query(
+    store: Any, project: str, ticket: Any, consumer: str
+) -> None:
+    """Malformed cursors and outbox position overflow fail before storage access."""
+    for number in ("1.5", str(2**63), str(-(2**63) - 1)):
+        after = f"{number}:{ticket.id}"
+        args = (project,)
+        call = store.list_tickets
+        if consumer == "events":
+            call, args = store.list_events, (project, ticket.id)
+        elif consumer == "outbox":
+            after = f"0:{project}:{ticket.id}:{number}:{ticket.id}"
+            call, args = store.pending_notifications, ((ticket_store.NOTIFICATION_PENDING,),)
+        with recorded_statements(engines=[store._engine]) as statements:
+            with pytest.raises(TicketStoreError):
+                call(*args, after=after)
+        assert statements == []
+    if consumer == "outbox":
+        with pytest.raises(TicketStoreError):
+            store.pending_notifications(
+                (ticket_store.NOTIFICATION_PENDING,),
+                after=f"0:{project}:{ticket.id}:{2**31}:{ticket.id}",
+            )
+
+
+@pytest.mark.parametrize("kind", [None, "bug"])
+def test_projection_reads_only_needed_project_settings(
+    store: Any, project: str, kind: str | None
+) -> None:
+    """A projection uses one ticket update and reads project settings only for a kind label."""
+    ticket = _create(store, project)
+    labels = [] if kind is None else [{"key": "kind", "value": kind}]
+    with recorded_statements(engines=[store._engine]) as statements:
+        store.update_ticket(project, ticket.id, actor=ACTOR, title="Updated", labels=labels)
+    assert sum(sql.startswith("UPDATE project_tickets") for sql in statements) == 1
+    assert sum("FROM projects" in sql for sql in statements) == bool(labels)
