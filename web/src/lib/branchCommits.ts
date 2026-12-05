@@ -60,6 +60,8 @@ export type BranchCommits =
       truncated: boolean;
       /** HEAD's uncommitted changes, captured as a commit above it by the host; null if none. */
       workingCopy?: WorkingCopyEntry | null;
+      /** The host is capturing the working copy, so a newer entry will follow. */
+      capturingWorkingCopy?: boolean;
       /** The base counted from, such as `origin/main`. */
       baseDisplay: string;
     }
@@ -103,6 +105,7 @@ export async function fetchBranchCommits(
     commits: response.commits.map(branchCommit).filter((commit) => commit !== null),
     truncated: response.truncated,
     workingCopy: workingCopyEntry(response.workingCopy),
+    capturingWorkingCopy: response.workingCopy?.capturing ?? false,
     baseDisplay: response.base?.baseDisplay || response.base?.reference || "",
   };
 }

@@ -89,6 +89,7 @@ describe("fetchBranchCommits", () => {
       ],
       truncated: true,
       workingCopy: null,
+      capturingWorkingCopy: false,
       baseDisplay: "origin/main",
     });
     expect(listed).toHaveBeenCalledWith(SESSION, BRANCH_RANGE);
