@@ -3609,13 +3609,12 @@ function AppShellImpl() {
         </Suspense>
       )}
       {/* The finder serves every window with the tabs sidebar, at any width: Go to File and Search
-        Text for its session, Sessions on any page. Its code, with the preview's editor, loads only
-        then. */}
+        Text for its session. Its code, with the preview's editor, loads only then. */}
       {tabsSidebar && (
         <Suspense fallback={null}>
           <LazyGoToFileHost
             key={serverConversationId ?? "no-session"}
-            // Files and Text only where the session's files can be browsed; Sessions always.
+            // Only where the session's files can be browsed.
             sessionId={showFilesPanel ? (serverConversationId ?? null) : null}
             openFile={openFileViewer}
             showTextSearch={() => showTabsPage("content-search")}
