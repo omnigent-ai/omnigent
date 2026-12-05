@@ -1752,6 +1752,7 @@ async def test_native_revision_refreshes_relay_before_turn_without_reset(
 @pytest.mark.asyncio
 async def test_native_relay_updates_workflow_tools_after_server_reconnect(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runner.journal_tools import JOURNAL_TOOL_NAMES
 
@@ -1761,6 +1762,19 @@ async def test_native_relay_updates_workflow_tools_after_server_reconnect(
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
     bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
     relay_file = bridge_dir / _TOOL_RELAY_FILE
+    ensure_secure_dir = bridge._ensure_secure_dir
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+
+    def ensure_with_loop_probe(path: Path) -> None:
+        if path == bridge_dir and relay_file.exists():
+            loop_progress = threading.Event()
+            loop.call_soon_threadsafe(loop_progress.set)
+            assert loop_progress.wait(5), "relay advertisement write blocked the runner loop"
+            assert threading.get_ident() != loop_thread
+        ensure_secure_dir(path)
+
+    monkeypatch.setattr(bridge, "_ensure_secure_dir", ensure_with_loop_probe)
 
     try:
         async with httpx.AsyncClient(
