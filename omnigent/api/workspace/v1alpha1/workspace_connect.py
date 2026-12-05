@@ -65,7 +65,8 @@ class WorkspaceService(Protocol):
     async def search_files(self, request: SearchFilesRequest, ctx: RequestContext[SearchFilesRequest, SearchFilesResponse], /) -> SearchFilesResponse:
         """
         Finds files by path: ranked fuzzy matches for Go to File, or the REST
-        file search's case-insensitive substring matches.
+        file search's case-insensitive substring matches. In a Git repository it
+        searches only the files in the index, never untracked or ignored ones.
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1332,7 +1333,8 @@ class WorkspaceServiceClient(ConnectClient):
     ) -> SearchFilesResponse:
         """
         Finds files by path: ranked fuzzy matches for Go to File, or the REST
-        file search's case-insensitive substring matches.
+        file search's case-insensitive substring matches. In a Git repository it
+        searches only the files in the index, never untracked or ignored ones.
         """
         return await self.execute_unary(
             request=request,
@@ -2845,7 +2847,8 @@ class WorkspaceServiceSync(Protocol):
     def search_files(self, request: SearchFilesRequest, ctx: RequestContext[SearchFilesRequest, SearchFilesResponse], /) -> SearchFilesResponse:
         """
         Finds files by path: ranked fuzzy matches for Go to File, or the REST
-        file search's case-insensitive substring matches.
+        file search's case-insensitive substring matches. In a Git repository it
+        searches only the files in the index, never untracked or ignored ones.
         """
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -4110,7 +4113,8 @@ class WorkspaceServiceClientSync(ConnectClientSync):
     ) -> SearchFilesResponse:
         """
         Finds files by path: ranked fuzzy matches for Go to File, or the REST
-        file search's case-insensitive substring matches.
+        file search's case-insensitive substring matches. In a Git repository it
+        searches only the files in the index, never untracked or ignored ones.
         """
         return self.execute_unary(
             request=request,

@@ -793,11 +793,11 @@ async def test_reader_for_refusal_reaches_the_client(
 async def test_search_files_matches_the_rest_file_search(
     tmp_path: Path, client_for: ClientFor, query: str, fields: dict[str, Any]
 ) -> None:
-    """With ignored files included, a tree within the walk budget answers as REST does."""
+    """When Git tracks every file, the index answers as the REST walk does."""
     root = _workspace(tmp_path)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
-    subprocess.run(["git", "-C", str(root), "add", "notes.md", "src"], check=True)
     (root / ".gitignore").write_text("big.txt\n")
+    subprocess.run(["git", "-C", str(root), "add", "-f", "."], check=True)
     reader = WorkspaceReader(root)
     client = client_for(root)
 

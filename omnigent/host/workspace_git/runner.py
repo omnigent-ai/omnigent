@@ -32,8 +32,6 @@ from typing import IO
 # Git children running at once for the whole host, and for one repository.
 _HOST_CONCURRENCY = 4
 _REPOSITORY_CONCURRENCY = 2
-# Long background walks run in their own slots, so they never hold up the calls above.
-_BACKGROUND_CONCURRENCY = 2
 # Stderr kept for a failure's summary; the rest is drained and dropped.
 _STDERR_BYTES = 64 * 1024
 SMALL_OUTPUT_BYTES = 64 * 1024
@@ -181,9 +179,6 @@ class GitOutput:
 _host_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
-_background_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
-    weakref.WeakKeyDictionary()
-)
 _repository_slots: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Semaphore]
 ] = weakref.WeakKeyDictionary()
@@ -196,14 +191,6 @@ def _host_semaphore() -> asyncio.Semaphore:
     slots = _host_slots.get(loop)
     if slots is None:
         slots = _host_slots[loop] = asyncio.Semaphore(_HOST_CONCURRENCY)
-    return slots
-
-
-def _background_semaphore() -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    slots = _background_slots.get(loop)
-    if slots is None:
-        slots = _background_slots[loop] = asyncio.Semaphore(_BACKGROUND_CONCURRENCY)
     return slots
 
 
@@ -752,7 +739,6 @@ class GitRepository:
         stdout_bytes: int = SMALL_OUTPUT_BYTES,
         allow_partial: bool = False,
         stdout_sink: Callable[[bytes], None] | None = None,
-        background: bool = False,
     ) -> GitOutput:
         """Run a command on this repository and return its output whatever its exit status.
 
@@ -760,8 +746,6 @@ class GitRepository:
             set, instead of failing with OUTPUT_TOO_LARGE.
         :param stdout_sink: Takes the output in chunks as it arrives, up to the cap,
             so a large listing is never held whole; ``stdout`` is then empty.
-        :param background: A long call no request waits on, run in the host's background
-            slots instead of the ones requests share.
         """
         assert self._slots is not None
         subcommand, *rest = arguments
@@ -773,12 +757,11 @@ class GitRepository:
             "--no-optional-locks",
         ]
         # The repository's slot first, then the host's, always in that order.
-        slots = [_background_semaphore()] if background else [self._slots, _host_semaphore()]
         return await _run(
             self.working_directory,
             [*repository, *command],
             deadline=deadline,
-            slots=slots,
+            slots=[self._slots, _host_semaphore()],
             stdin=stdin,
             stdout_bytes=stdout_bytes,
             allow_partial=allow_partial,

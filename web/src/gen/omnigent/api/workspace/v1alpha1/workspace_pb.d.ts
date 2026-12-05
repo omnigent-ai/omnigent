@@ -379,7 +379,9 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
   exclude: string[];
 
   /**
-   * Also search files Git ignores.
+   * Unused: in a Git repository only the files in its index are searched, so
+   * a search never waits on walking the disk. Kept so older clients can still
+   * send it.
    *
    * @generated from field: bool include_git_ignored = 7;
    */
@@ -399,8 +401,8 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
   excludeDirectories: string[];
 
   /**
-   * Look for untracked files again now, even if a search just did. Send it
-   * once, for the user's retry, not on follow-up requests.
+   * Unused: untracked files aren't searched, so there's nothing to look for
+   * again. Kept so older clients can still send it.
    *
    * @generated from field: bool retry_untracked = 10;
    */
@@ -487,8 +489,8 @@ export declare type SearchFilesResponse = Message<"omnigent.api.workspace.v1alph
   refreshing: boolean;
 
   /**
-   * Untracked files couldn't be listed, so new files not yet in Git may be
-   * missing. Ask again with `retry_untracked`.
+   * Never set: untracked files aren't searched, which isn't a failure to list
+   * them. Kept so older clients can still read it.
    *
    * @generated from field: bool untracked_unavailable = 6;
    */
@@ -4479,7 +4481,8 @@ export declare const WorkspaceService: GenService<{
   },
   /**
    * Finds files by path: ranked fuzzy matches for Go to File, or the REST
-   * file search's case-insensitive substring matches.
+   * file search's case-insensitive substring matches. In a Git repository it
+   * searches only the files in the index, never untracked or ignored ones.
    *
    * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.SearchFiles
    */

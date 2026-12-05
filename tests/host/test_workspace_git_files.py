@@ -5,16 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from omnigent.host.workspace_git import files as files_module
-from omnigent.host.workspace_git import runner as runner_module
 from omnigent.host.workspace_git.files import WorkspaceFiles, workspace_files
 from omnigent.host.workspace_git.runner import Deadline, GitError
-from tests._helpers.polling import poll_until_async
 from tests.host.test_workspace_git_runner import _fake_git, _git, _repository
 
 pytestmark = pytest.mark.skipif(
@@ -30,9 +27,7 @@ def _git_state(root: Path) -> dict[str, str]:
     }
 
 
-async def test_lists_tracked_and_unignored_untracked_files_beneath_the_workspace(
-    tmp_path: Path,
-) -> None:
+async def test_lists_tracked_files_without_untracked_files(tmp_path: Path) -> None:
     root = _repository(tmp_path / "repo")
     (root / "src" / "deep").mkdir(parents=True)
     (root / "src" / "kept.py").write_text("x")
@@ -46,7 +41,6 @@ async def test_lists_tracked_and_unignored_untracked_files_beneath_the_workspace
 
     assert listing is not None
     assert listing.tracked == ["kept.py"]
-    assert sorted(listing.untracked or []) == [".gitignore", "nested", "new.py"]
     assert not listing.incomplete
 
 
@@ -62,23 +56,14 @@ async def test_a_cold_listing_writes_nothing_to_the_repository(tmp_path: Path) -
 
     files = WorkspaceFiles(root)
     await files.list_files(Deadline(10))
-    await files.list_files(Deadline(10), retry_untracked=True)
+    await files.list_files(Deadline(10))
 
     assert _git_state(root) == before
 
 
-async def test_untracked_files_are_reused_briefly_unless_retried(tmp_path: Path) -> None:
+async def test_the_lister_for_a_workspace_is_shared(tmp_path: Path) -> None:
     root = _repository(tmp_path / "repo")
-    files = workspace_files(root)
-    assert workspace_files(root) is files
-    await files.list_files(Deadline(10))
-    (root / "later.txt").write_text("x")
-
-    reused = await files.list_files(Deadline(10))
-    retried = await files.list_files(Deadline(10), retry_untracked=True)
-
-    assert reused is not None and "later.txt" not in (reused.untracked or [])
-    assert retried is not None and "later.txt" in (retried.untracked or [])
+    assert workspace_files(root) is workspace_files(root)
 
 
 async def test_tracked_files_are_reused_until_the_index_changes(tmp_path: Path) -> None:
@@ -108,134 +93,22 @@ async def test_tracked_files_are_listed_every_time_without_an_index(
     assert again.tracked == first.tracked and again.tracked is not first.tracked
 
 
-def _slow_untracked_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float) -> Path:
-    """A fake Git whose untracked walk takes ``seconds`` and counts its runs in ``walks``."""
-    return _fake_git(
-        tmp_path,
-        monkeypatch,
-        f'case "$*" in *--others*) echo x >> "{tmp_path}/walks"; sleep {seconds}; '
-        'printf "new.txt\\0"; exit 0;; esac\nprintf "a.txt\\0"\n',
-    )
-
-
-def _walk_finished(files: WorkspaceFiles) -> bool:
-    refresh = files._untracked_refresh
-    return refresh is not None and refresh.done()
-
-
-def _walks(tmp_path: Path) -> int:
-    walks = tmp_path / "walks"
-    return len(walks.read_text().splitlines()) if walks.exists() else 0
-
-
-async def test_a_slow_untracked_walk_answers_without_it_and_finishes_in_the_background(
+async def test_never_walks_the_workspace_for_untracked_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _slow_untracked_git(tmp_path, monkeypatch, 1.5)
-    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.2)
-    files = WorkspaceFiles(root)
-
-    started = time.monotonic()
-    first = await files.list_files(Deadline(10))
-    waited = time.monotonic() - started
-    typed = await files.list_files(Deadline(10))  # past the wait, so it doesn't wait again
-    waited_for_both = time.monotonic() - started
-    await poll_until_async(lambda: _walk_finished(files), timeout_s=5)
-    later = await files.list_files(Deadline(10))
-
-    assert first is not None and first.tracked == ["a.txt"] and first.untracked is None
-    assert typed is not None and typed.untracked is None
-    assert waited < 1.0 and waited_for_both - waited < 0.15
-    assert later is not None and later.untracked == ["new.txt"]
-    assert _walks(tmp_path) == 1
-
-
-async def test_searches_during_a_slow_walk_share_it_and_reuse_the_last_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _slow_untracked_git(tmp_path, monkeypatch, 0.6)
-    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.2)
-    monkeypatch.setattr(files_module, "_UNTRACKED_TTL_S", 0.0)
-    monkeypatch.setattr(files_module, "_UNTRACKED_REUSE_FACTOR", 0)
-    files = WorkspaceFiles(root)
-    await files.list_files(Deadline(10), retry_untracked=True)  # the first list, known slow
-
-    started = time.monotonic()
-    during = [await files.list_files(Deadline(10)) for _ in range(3)]
-    waited = time.monotonic() - started
-
-    assert all(listing is not None and listing.untracked == ["new.txt"] for listing in during)
-    assert waited < 0.4  # none waits for the walk the first one started
-    assert _walks(tmp_path) == 2
-
-
-async def test_a_slow_walk_is_reused_for_longer_than_a_quick_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _slow_untracked_git(tmp_path, monkeypatch, 0.5)
-    monkeypatch.setattr(files_module, "_UNTRACKED_TTL_S", 0.0)
-    files = WorkspaceFiles(root)
-
-    await files.list_files(Deadline(10))
-    # Past the TTL, within twice the walk's time.
-    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- a reuse window
-    await files.list_files(Deadline(10))
-
-    assert _walks(tmp_path) == 1
-
-
-async def test_slow_walks_leave_the_repository_slots_to_the_searches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Workspaces in one repository walk at once; their searches still list tracked files."""
-    root = _slow_untracked_git(tmp_path, monkeypatch, 5)
-    monkeypatch.setattr(files_module, "_UNTRACKED_WAIT_S", 0.1)
-    # Each lister walks on its own, as the workspaces of several sessions in one checkout do.
-    for _ in range(runner_module._REPOSITORY_CONCURRENCY):
-        await WorkspaceFiles(root).list_files(Deadline(10))
-    await poll_until_async(lambda: _walks(tmp_path) == runner_module._REPOSITORY_CONCURRENCY)
-
-    started = time.monotonic()
-    listing = await WorkspaceFiles(root).list_files(Deadline(2))
-
-    assert listing is not None and listing.tracked == ["a.txt"]
-    assert time.monotonic() - started < 1.0
-
-
-async def test_a_failed_untracked_walk_is_not_retried_until_due(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    """Walking a large checkout for untracked files takes minutes, so a search never does."""
     root = _fake_git(
         tmp_path,
         monkeypatch,
-        f'case "$*" in *--others*) echo x >> "{tmp_path}/walks"; exit 128;; esac\n'
-        'printf "a.txt\\0"\n',
-    )
-    files = WorkspaceFiles(root)
-
-    first = await files.list_files(Deadline(10))
-    again = await files.list_files(Deadline(10))
-    retried = await files.list_files(Deadline(10), retry_untracked=True)
-
-    assert first is not None and again is not None and retried is not None
-    assert first.untracked is None and again.untracked is None and retried.untracked is None
-    assert _walks(tmp_path) == 2  # the retry walks again
-
-
-async def test_an_untracked_listing_failure_leaves_the_tracked_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _fake_git(
-        tmp_path,
-        monkeypatch,
-        'case "$*" in *--others*) exit 128;; esac\nprintf "a.txt\\0b.txt\\0"\n',
+        f'echo "$*" >> "{tmp_path}/calls"\nprintf "a.txt\\0b.txt\\0"\n',
     )
 
     listing = await WorkspaceFiles(root).list_files(Deadline(10))
 
     assert listing is not None
     assert listing.tracked == ["a.txt", "b.txt"]
-    assert listing.untracked is None
+    calls = (tmp_path / "calls").read_text()
+    assert "--cached" in calls and "--others" not in calls
 
 
 async def test_a_tracked_listing_failure_is_an_error(

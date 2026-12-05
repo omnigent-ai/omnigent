@@ -2,8 +2,10 @@
 
 SearchFiles answers in the REST file search's substring mode, and in fuzzy mode
 where the host can rank paths. Candidates come from Git through the hardened
-runner (tracked, and untracked unignored files) and, when ignored files are
-wanted or there is no repository, from the REST search's budgeted walk.
+runner: the files in its index, and nothing else, so a search never waits on the
+disk. Walking a large checkout for untracked or ignored files takes seconds to
+minutes, so `include_git_ignored` is ignored there. Outside a repository the
+REST search's budgeted walk is the only list.
 SearchText runs the REST content search's ripgrep script and streams its
 matches. Directory scopes are literal workspace paths matched by whole
 components, never globs.
@@ -12,9 +14,7 @@ components, never globs.
 from __future__ import annotations
 
 import asyncio
-import bisect
 import contextlib
-import functools
 import heapq
 import logging
 import os
@@ -270,9 +270,7 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
         return _link_entry(workspace, prefix + path, path, own)
 
     try:
-        listing = await workspace_files(root).list_files(
-            Deadline(_FILE_SEARCH_DEADLINE_S), retry_untracked=request.retry_untracked
-        )
+        listing = await workspace_files(root).list_files(Deadline(_FILE_SEARCH_DEADLINE_S))
     except GitError as exc:
         raise ConnectError(Code.UNAVAILABLE, f"Git couldn't list the workspace: {exc}") from exc
     if fuzzy:
@@ -285,7 +283,6 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
                 limit=limit,
                 include=include,
                 exclude=exclude,
-                include_git_ignored=request.include_git_ignored,
                 listing=listing,
                 in_scope=in_scope,
                 describe_link=describe_link,
@@ -293,7 +290,7 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
         )
     candidates: list[str] = []
     if listing is not None:
-        candidates = paths_under([*listing.tracked, *(listing.untracked or [])], base)
+        candidates = paths_under(listing.tracked, base)
     # One more than the limit says whether more matched.
     indexed = await run_sync_on_thread(
         search_indexed_paths,
@@ -308,7 +305,8 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
     )
     walked: list[FilesystemEntry] = []
     walk_truncated = False
-    if listing is None or request.include_git_ignored:
+    # Only a workspace outside Git is walked: a search in a repository never waits on the disk.
+    if listing is None:
         walked, walk_truncated = await run_sync_on_thread(
             walk_search,
             search_root,
@@ -329,7 +327,6 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
         truncated=len(merged) > limit,
         indexed_paths=len(candidates),
         index_incomplete=walk_truncated or (listing is not None and listing.incomplete),
-        untracked_unavailable=listing is not None and listing.untracked is None,
     )
 
 
@@ -344,15 +341,14 @@ class _FuzzySearch:
     limit: int
     include: list[str]
     exclude: list[str]
-    include_git_ignored: bool
     listing: FileListing | None
     in_scope: Callable[[str], bool]
     describe_link: Callable[[str, os.stat_result], FilesystemEntry]
 
 
 def _git_corpora(search: _FuzzySearch) -> list[PathCorpus]:
-    """Corpora of the tracked and untracked files beneath ``base``, in path order."""
-    if search.listing is None:
+    """The corpus of the tracked files beneath ``base``, in path order."""
+    if search.listing is None or not search.listing.tracked:
         return []
     restricted = bool(
         search.include or search.exclude or search.scope.includes or search.scope.excludes
@@ -362,35 +358,14 @@ def _git_corpora(search: _FuzzySearch) -> list[PathCorpus]:
         if restricted
         else None
     )
+    tracked = search.listing.tracked
 
-    def paths(source: list[str], tracked: list[str] | None = None) -> list[str]:
-        beneath = paths_under(source, search.base)
-        if tracked is not None:
-            # A file staged since the untracked list was read is in both lists.
-            beneath = [path for path in beneath if not _listed(tracked, prefix + path)]
+    def paths() -> list[str]:
+        beneath = paths_under(tracked, search.base)
         return sorted(filter(kept, beneath) if kept else beneath)
 
-    prefix = f"{search.base}/" if search.base else ""
     filters = (search.base, tuple(search.include), tuple(search.exclude), search.scope)
-    tracked, untracked = search.listing.tracked, search.listing.untracked
-    corpora = []
-    if tracked:
-        key = (search.root, "tracked", filters)
-        corpora.append(_corpora.corpus(key, (tracked,), functools.partial(paths, tracked)))
-    if untracked:
-        key = (search.root, "untracked", filters)
-        corpora.append(
-            _corpora.corpus(
-                key, (tracked, untracked), functools.partial(paths, untracked, tracked)
-            )
-        )
-    return corpora
-
-
-def _listed(paths: list[str], path: str) -> bool:
-    """Whether ``path`` is in ``paths``, which is in path order."""
-    index = bisect.bisect_left(paths, path)
-    return index < len(paths) and paths[index] == path
+    return [_corpora.corpus((search.root, "tracked", filters), (tracked,), paths)]
 
 
 def _first_files(
@@ -419,7 +394,8 @@ async def _search_fuzzy(search: _FuzzySearch) -> SearchFilesResponse:
     indexed = sum(len(corpus) for corpus in corpora)
     walked: dict[str, FilesystemEntry] = {}
     walk_truncated = False
-    if search.listing is None or search.include_git_ignored:
+    # Only a workspace outside Git is walked: a search in a repository never waits on the disk.
+    if search.listing is None:
         found, walk_truncated = await run_sync_on_thread(
             walk_search,
             search_root,
@@ -474,7 +450,6 @@ async def _search_fuzzy(search: _FuzzySearch) -> SearchFilesResponse:
         truncated=truncated,
         indexed_paths=indexed,
         index_incomplete=walk_truncated or (listing is not None and listing.incomplete),
-        untracked_unavailable=listing is not None and listing.untracked is None,
     )
 
 
