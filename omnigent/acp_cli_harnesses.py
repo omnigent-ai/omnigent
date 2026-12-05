@@ -36,9 +36,9 @@ so the registry, onboarding, and runner layers can all read it without cycles.
 
 from __future__ import annotations
 
-import shlex
 from dataclasses import dataclass
 
+from omnigent.command_text import join_command
 from omnigent.harness_install_spec import HarnessInstallSpec
 
 
@@ -84,7 +84,7 @@ class AcpCliHarness:
         """The vendor login command to show in setup steps, or ``None``."""
         if self.install.login_args is None:
             return None
-        return shlex.join([self.binary, *self.install.login_args])
+        return join_command([self.binary, *self.install.login_args], consumer="terminal")
 
 
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations

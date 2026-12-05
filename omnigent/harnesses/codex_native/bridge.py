@@ -20,6 +20,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from omnigent.command_text import toml_basic_string
 from omnigent.harnesses.codex_egress import CertificateFailure
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -434,21 +435,21 @@ def codex_mcp_config_overrides(
     # -I: codex launches this MCP server in the workspace, so cwd must stay off
     # sys.path or a workspace that is an omnigent checkout shadows the installed
     # package. Matches every other bridge's serve-mcp invocation.
-    args_toml = json.dumps(
-        [
-            "-I",
-            "-m",
-            "omnigent.harnesses.claude_native.bridge",
-            "serve-mcp",
-            "--bridge-dir",
-            str(bridge_dir),
-        ]
-    )
+    args = [
+        "-I",
+        "-m",
+        "omnigent.harnesses.claude_native.bridge",
+        "serve-mcp",
+        "--bridge-dir",
+        str(bridge_dir),
+    ]
+    args_toml = "[" + ", ".join(toml_basic_string(arg) for arg in args) + "]"
+    data_dir_toml = toml_basic_string(str(native_bridge_common.native_bridge_data_dir()))
     return [
-        f'mcp_servers.omnigent.command="{python}"',
+        f"mcp_servers.omnigent.command={toml_basic_string(python)}",
         f"mcp_servers.omnigent.args={args_toml}",
         f"mcp_servers.omnigent.tool_timeout_sec={OMNIGENT_MCP_TOOL_TIMEOUT_S}",
-        f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={json.dumps(str(native_bridge_common.native_bridge_data_dir()))}",
+        f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={data_dir_toml}",
     ]
 
 

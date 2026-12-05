@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from omnigent.inner.datamodel import OSEnvSpec
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.command_text import join_command
 from omnigent.entities import (
     NON_CONTENT_ITEM_TYPES,
     CompactionData,
@@ -2021,7 +2022,7 @@ def _build_acp_cli_spawn_env(
         or row.binary
     )
     env = {
-        "HARNESS_ACP_COMMAND": shlex.join([executable, *row.args]),
+        "HARNESS_ACP_COMMAND": join_command([executable, *row.args]),
         "HARNESS_ACP_NAME": row.label,
         # Rows whose CLI doesn't yet support session-scoped MCP and ignores
         # session/new mcpServers (e.g. jcode) opt out of advertising the
