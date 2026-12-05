@@ -197,6 +197,26 @@ def test_ensure_host_daemon_remote_spawns_server_flag(
     )
 
 
+@pytest.mark.parametrize("plane", ["session", "project"])
+@pytest.mark.parametrize("server_url", [None, "https://server.example.com"])
+def test_host_daemon_refuses_non_all_planes_before_lifecycle_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, plane: str, server_url: str | None
+) -> None:
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    stopped = []
+    monkeypatch.setattr(cli, "stop_local_omnigent_server", lambda: stopped.append(True))
+    monkeypatch.setattr(cli, "_terminate_daemon", lambda *args, **kwargs: stopped.append(True))
+
+    with pytest.raises(click.ClickException, match="supported only for a foreground"):
+        _ensure_host_daemon(server_url)
+
+    assert stopped == []
+    assert "args" not in captured
+    assert not (tmp_path / "host.pid").exists()
+
+
 def test_ensure_host_daemon_local_spawns_local_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -205,6 +225,7 @@ def test_ensure_host_daemon_local_spawns_local_flag(
     The pidfile target is the ``"local"`` marker so a later local-mode
     invocation reuses it (and a remote request respawns).
     """
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
 
@@ -662,29 +683,30 @@ def test_ensure_host_daemon_reuses_equivalent_host_identity(
     assert torn_down == []
 
 
-@pytest.mark.parametrize("identity_changed", [False, True])
+@pytest.mark.parametrize("daemon_state", ["absent", "matching", "identity-changed"])
 def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, identity_changed: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, daemon_state: str
 ) -> None:
     from omnigent.host import local_server
 
     captured: dict[str, object] = {}
     _patch_daemon_spawn(monkeypatch, tmp_path, captured)
-    monkeypatch.setenv("OMNIGENT_PLANE", "all")
-    _write_daemon_registry_record(
-        tmp_path,
-        pid=4242,
-        target="local",
-        mode="local",
-        server_url=None,
-        log_path=str(tmp_path / "daemon.log"),
-        started_at=1_000_000,
-        host_id="host_old" if identity_changed else "host_abc",
-        config_sig=cli.server_config_signature(),
-        resolved_server_url="http://127.0.0.1:8123",
-    )
+    monkeypatch.setenv("OMNIGENT_PLANE", "project")
+    if daemon_state != "absent":
+        _write_daemon_registry_record(
+            tmp_path,
+            pid=4242,
+            target="local",
+            mode="local",
+            server_url=None,
+            log_path=str(tmp_path / "daemon.log"),
+            started_at=1_000_000,
+            host_id="host_old" if daemon_state == "identity-changed" else "host_abc",
+            config_sig=cli.server_config_signature(),
+            resolved_server_url="http://127.0.0.1:8123",
+        )
     pid_file = tmp_path / "local_server.pid"
-    pid_file.write_text("4243\n8123\nall\n")
+    pid_file.write_text("4243\n8123\nproject\n")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: True)
     terminated = []
@@ -693,7 +715,7 @@ def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
         cli, "_terminate_daemon", lambda record, *, force: terminated.append(record.pid)
     )
     monkeypatch.setattr(cli, "stop_local_omnigent_server", lambda: stopped.append(True))
-    monkeypatch.setenv("OMNIGENT_PLANE", "project")
+    monkeypatch.setenv("OMNIGENT_PLANE", "all")
 
     with pytest.raises(click.ClickException, match=r"Running server plane.*Stop the server"):
         _ensure_host_daemon(None)
@@ -701,8 +723,12 @@ def test_ensure_host_daemon_refuses_plane_drift_before_teardown(
     assert terminated == []
     assert stopped == []
     assert "args" not in captured
-    assert pid_file.read_text() == "4243\n8123\nall\n"
-    assert cli._find_daemon_record("local").pid == 4242
+    assert pid_file.read_text() == "4243\n8123\nproject\n"
+    record = cli._find_daemon_record("local")
+    if daemon_state == "absent":
+        assert record is None
+    else:
+        assert record is not None and record.pid == 4242
 
 
 def test_ensure_host_daemon_respawns_on_config_drift(

@@ -550,3 +550,21 @@ def test_foreground_server_checks_plane_before_reuse(
     stop.assert_not_called()
     spawn.assert_not_called()
     detach.assert_not_called()
+
+
+@pytest.mark.parametrize("plane", ["session", "project"])
+@pytest.mark.parametrize("command", [["server", "--background"], ["server", "start"]])
+def test_background_server_refuses_non_all_planes(monkeypatch, plane, command):
+    called = []
+    monkeypatch.setenv("OMNIGENT_PLANE", plane)
+    monkeypatch.setattr(
+        "omnigent.cli.ensure_local_omnigent_server", lambda: called.append("start")
+    )
+    monkeypatch.setattr("omnigent.cli.stop_local_omnigent_server", lambda: called.append("stop"))
+
+    result = CliRunner().invoke(cli, command)
+
+    assert result.exit_code != 0
+    assert f"OMNIGENT_PLANE={plane}" in result.output
+    assert "supported only for a foreground" in result.output
+    assert called == []

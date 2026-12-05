@@ -3249,19 +3249,19 @@ def _reuse_existing_daemon_record(target: str) -> _DaemonReuseDecision:
     :param target: Normalized daemon target, e.g. ``"local"``.
     :returns: A :class:`_DaemonReuseDecision`.
     """
+    if target == _LOCAL_DAEMON_MARKER:
+        from omnigent.host.local_server import require_local_server_plane
+        from omnigent.server.server_config import server_plane
+
+        # Refuse a plane change before either starting a daemon or stopping its server.
+        require_local_server_plane(server_plane())
+
     existing = _find_daemon_record(target)
     if existing is None:
         return _DaemonReuseDecision(reuse=False, config_changed=False)
     if not _daemon_owner_is_live(existing):
         _delete_daemon_record(existing)
         return _DaemonReuseDecision(reuse=False, config_changed=False)
-
-    if target == _LOCAL_DAEMON_MARKER:
-        from omnigent.host.local_server import require_local_server_plane
-        from omnigent.server.server_config import server_plane
-
-        # Refuse a plane change before config or identity drift can stop the server.
-        require_local_server_plane(server_plane())
 
     background = existing.log_path is not None
     if background and _daemon_host_identity_changed(existing):
@@ -3886,6 +3886,17 @@ def _load_or_create_host_id() -> str | None:
         return None
 
 
+def _require_all_plane_for_daemon() -> None:
+    """Limit CLI daemon startup and reuse to the combined plane in Phase 0."""
+    from omnigent.server.server_config import server_plane
+
+    plane = server_plane()
+    if plane != "all":
+        raise click.ClickException(
+            f"OMNIGENT_PLANE={plane} is supported only for a foreground `omnigent server`."
+        )
+
+
 def _ensure_host_daemon(server_url: str | None) -> bool:
     """Start or reuse a host daemon for one target.
 
@@ -3898,6 +3909,7 @@ def _ensure_host_daemon(server_url: str | None) -> bool:
         rather than continue this command mid-restart. ``False`` for a plain
         reuse, a transparent tunnel-health heal, or a first spawn.
     """
+    _require_all_plane_for_daemon()
     ensure_started_at = time.monotonic()
     target = _normalize_daemon_target(server_url)
     existing_before = _find_daemon_record(target)
@@ -5444,6 +5456,7 @@ def _run_background_server() -> None:
 
     :returns: None.
     """
+    _require_all_plane_for_daemon()
     startup = ensure_local_omnigent_server()
     verb = (
         "Started background server at"
