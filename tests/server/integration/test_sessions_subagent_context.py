@@ -40,6 +40,7 @@ from omnigent.entities.conversation import (
     NewConversationItem,
 )
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime import set_runner_router
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -624,7 +625,9 @@ async def test_bundled_agent_uploaded_as_child_stays_private(
 
 
 _ROUTING_HOST_ID = "5c7f0d3a8b1e4f6a9c2d7e8f0a1b2c3d"
-_ROUTING_RUNNER_ID = "runner_token_two_replica_routing"
+# A host-launched runner: its id is the one its binding token derives, and it presents the token.
+_ROUTING_BINDING_TOKEN = "two-replica-routing-binding-token"
+_ROUTING_RUNNER_ID = token_bound_runner_id(_ROUTING_BINDING_TOKEN)
 
 
 @dataclass
@@ -777,7 +780,9 @@ async def test_codex_subagent_child_routes_like_its_parent_across_replicas(
         ),
         owner=RESERVED_USER_LOCAL,
     )
-    communicator = await _connect_runner_tunnel(stack.tunnel_replica, _ROUTING_RUNNER_ID)
+    communicator = await _connect_runner_tunnel(
+        stack.tunnel_replica, _ROUTING_RUNNER_ID, binding_token=_ROUTING_BINDING_TOKEN
+    )
     try:
         await _send_runner_hello_and_wait(
             communicator,

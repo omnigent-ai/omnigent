@@ -36,6 +36,8 @@ from tests.server.integration.test_sessions_permissions import _end_stream_via_c
 
 pytestmark = pytest.mark.asyncio
 
+_RUNNER_PROCESS = "recovery-runner-process-nonce"
+
 
 @pytest.fixture
 def agent(app: FastAPI) -> Agent:
@@ -220,7 +222,10 @@ async def test_replaced_tunnel_cleanup_cannot_settle_a_newer_outage_as_idle(
     init_task = None
     init_client = None
     try:
-        await _send_hello(first, registry, connection_id="old-idle-tunnel")
+        # One runner process reconnects, so both tunnels carry its nonce.
+        await _send_hello(
+            first, registry, connection_id="old-idle-tunnel", runner_nonce=_RUNNER_PROCESS
+        )
         await asyncio.wait_for(first_ready.wait(), budget(2))
         if cleanup_stage == "initializer":
             init_started = asyncio.Event()
@@ -257,7 +262,9 @@ async def test_replaced_tunnel_cleanup_cannot_settle_a_newer_outage_as_idle(
             # Remove the old session so the replacement only owns the new turn below.
             await store.delete_conversation(init_conv.id)
         second = await _connect_route(app, _TUNNEL_PATH)
-        await _send_hello(second, registry, connection_id="new-active-tunnel")
+        await _send_hello(
+            second, registry, connection_id="new-active-tunnel", runner_nonce=_RUNNER_PROCESS
+        )
         await asyncio.wait_for(second_ready.wait(), budget(2))
         conv = store.create_conversation(agent_id=agent.id, runner_id=_RUNNER_ID)
         store.set_session_live_status(conv.id, "running")

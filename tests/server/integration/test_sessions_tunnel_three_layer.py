@@ -57,6 +57,7 @@ from omnigent_client._sessions import SessionsNamespace
 
 from omnigent.repl._repl import _SessionsChatReplAdapter
 from omnigent.runner.app import create_runner_app
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
     RequestFrame,
@@ -208,8 +209,17 @@ def _websocket_scope(
     path: str,
     *,
     client_host: str = "127.0.0.1",
+    binding_token: str | None = None,
 ) -> dict[str, object]:
-    """Build a minimal ASGI WebSocket scope for the tunnel route."""
+    """Build a minimal ASGI WebSocket scope for the tunnel route.
+
+    :param binding_token: The runner's binding token to present, or ``None`` for none.
+    """
+    headers = (
+        [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), binding_token.encode())]
+        if binding_token is not None
+        else []
+    )
     return {
         "type": "websocket",
         "asgi": {"version": "3.0"},
@@ -217,7 +227,7 @@ def _websocket_scope(
         "path": path,
         "raw_path": path.encode("ascii"),
         "query_string": b"",
-        "headers": [],
+        "headers": headers,
         "client": (client_host, 50000),
         "server": ("testserver", 80),
         "subprotocols": [],
@@ -227,14 +237,17 @@ def _websocket_scope(
 async def _connect_runner_tunnel(
     app: FastAPI,
     runner_id: str,
+    *,
+    binding_token: str | None = None,
 ) -> ApplicationCommunicator:
     """Open an ASGI WebSocket against the runner tunnel route.
 
+    :param binding_token: The runner's binding token, for a token-bound runner id.
     :returns: A communicator already past ``websocket.accept``.
     """
     communicator = ApplicationCommunicator(
         app,
-        _websocket_scope(f"/v1/runners/{runner_id}/tunnel"),
+        _websocket_scope(f"/v1/runners/{runner_id}/tunnel", binding_token=binding_token),
     )
     await communicator.send_input({"type": "websocket.connect"})
     accepted = await communicator.receive_output(timeout=budget(2.0))
@@ -416,6 +429,8 @@ async def tunnel_three_layer_stack(
         agent_cache=agent_cache,
         host_store=HostStore(db_uri) if getattr(request, "param", False) else None,
         host_session_recovery=getattr(request, "param", False) == "recovery",
+        # Single-user loopback server: its test runner connects without a token.
+        allow_tokenless_runner_tunnel=True,
     )
     set_runner_router(ap_app.state.runner_router)
 
@@ -2884,7 +2899,10 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
                             host_conn.pending_launches.pop(frame.request_id).set_result(
                                 {"status": "launched", "runner_id": replacement_id}
                             )
-                            reconnect = await _connect_runner_tunnel(ap_app, replacement_id)
+                            # A host-launched runner presents the token its id derives from.
+                            reconnect = await _connect_runner_tunnel(
+                                ap_app, replacement_id, binding_token=frame.binding_token
+                            )
                             await _send_hello_and_wait(
                                 reconnect, ap_app, replacement_id, harnesses=[_TEST_HARNESS_NAME]
                             )

@@ -293,7 +293,7 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     # TUI-typed turns skip the executor's refresh, so the runner owns one per launch.
     supervised: list[tuple[Path, str]] = []
 
-    async def _supervise(bridge_dir: Path, url: str) -> None:
+    async def _supervise(bridge_dir: Path, url: str, *, session_id: str | None = None) -> None:
         supervised.append((bridge_dir, url))
 
     monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: lambda: "tok")
