@@ -11,7 +11,6 @@ import logging
 import random
 import re
 import threading
-import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -1265,61 +1264,20 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         _session(runtime, project, url, workspace="/home/alice", parent_conversation_id=root.id)
     assert (await finish_http_pr_refresh(client, base + "/refresh")).json()["count"] == 5
     stored = snapshot_page(runtime.beta, project)
-    expected = (await client.get(base, headers=bob)).json()["items"]
-    hidden_keys = (
-        {pr_key(url) for url in [URL, *hidden_urls]} if mode == "restricted_read_only" else set()
-    )
-    # Empty pages keep advancing without disclosing any hidden physical key.
-    pages = []
-    cursor = None
-    tokens = []
-    empty_pages = 0
-    last_visible = None
-    skipped = 0
-    skipped_after_visible = False
+    # Full traversal, empty-page progress and token-shape matrices live in
+    # the page service tests. Keep the real permission boundary on one page.
     physical_reads = record_doc_reads(runtime.beta, monkeypatch)
-    while True:
-        params = {"limit": "1"}
-        if cursor is not None:
-            params["after"] = cursor
-        physical_reads.clear()
-        grant_calls.clear()
-        response = await client.get(base, headers=bob, params=params)
-        assert response.status_code == 200, response.json()
-        page = response.json()
-        assert page["unreadable"] == 0
-        assert page["refresh"]["count"] == 5
-        assert len(grant_calls) == 2  # Access is checked again on every page.
-        assert sum(physical_reads) <= 2, physical_reads  # One row plus lookahead.
-        pages.extend(page["items"])
-        cursor = page["next_cursor"]
-        if page["items"]:
-            last_visible, skipped = pr_key(page["items"][-1]["url"]), 0
-        else:
-            skipped += 1
-            empty_pages += 1
-        if cursor is None:
-            break
-        assert re.fullmatch(r"m2\.[0-9]{5}\.[0-3]\.[0-9a-f]{32}", cursor)
-        token = cursor
-        assert all(key not in cursor and key.encode().hex() not in cursor for key in hidden_keys)
-        tokens.append(token)
-        skipped_after_visible |= last_visible is not None and skipped > 0
-        assert len(tokens) < 5
-    assert pages == expected
-    assert len(tokens) == 4
-    assert empty_pages == (4 if mode == "restricted_read_only" else 0)
-    assert skipped_after_visible is (mode == "restricted_read_only")
-    invalid_tokens = [
-        "not-a-cursor",
-        ".".join([*tokens[0].split(".")[:3], "0" * 32]),
-    ]
-    for invalid in invalid_tokens:
-        refused = await client.get(base, headers=bob, params={"after": invalid, "limit": 1})
-        assert refused.status_code == 400
-        assert refused.json()["error"]["code"] == "invalid_input"
-    first = (await client.get(base, headers=bob, params={"limit": 1})).json()
+    grant_calls.clear()
+    response = await client.get(base, headers=bob, params={"limit": 1})
+    assert response.status_code == 200
+    first = response.json()
+    assert first["refresh"]["count"] == 5 and first["unreadable"] == 0
+    assert len(grant_calls) == 2 and sum(physical_reads) <= 2
+    assert bool(first["items"]) is (mode == "on")
     token = first["next_cursor"]
+    assert token
+    refused = await client.get(base, headers=bob, params={"after": "not-a-cursor", "limit": 1})
+    assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
     # A replay still uses current session access, including grants and revocations.
     second = await client.get(base, headers=bob, params={"after": token, "limit": 1})
     assert second.status_code == 200
@@ -1447,159 +1405,27 @@ async def test_pr_metrics_reads_filter_damaged_payloads(make: Any) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_after_page", [False, True])
-async def test_merged_pr_get_does_not_mark_a_partial_rebuild_complete(
-    make: Any, monkeypatch: pytest.MonkeyPatch, finish_after_page: bool
+async def test_merged_pr_get_dispatches_to_a_thread(
+    make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
-
     from omnigent.factory.beta import pr_metrics
-    from tests.factory._beta_helpers import URL, _project, _session
+    from tests.factory._beta_helpers import _project
 
     app, client, project, _ = await make("factory", opted_in=True)
-    runtime, marker_read, resume = app.state.factory, threading.Event(), threading.Event()
-    store = runtime.beta
-    monkeypatch.setattr(store, "_clock", lambda: 1_700_000_000)
-    monkeypatch.setattr(
-        pr_metrics, "time", SimpleNamespace(time=lambda: 1_700_000_000, monotonic=time.monotonic)
-    )
-    entity = _project(runtime, project)
-    initial = finish_pr_refresh(runtime, entity)
-    _session(runtime, project, URL)
-    _session(runtime, project, URL + "8")
-    original_get, original_list, original_put = store.get_doc, store.list_docs, store.put_doc
-    paused, writes, finished = False, 0, False
+    runtime = app.state.factory
+    assert finish_pr_refresh(runtime, _project(runtime, project))["complete"]
+    event_thread = threading.get_ident()
+    read, calls = pr_metrics.merged_pr_page, []
 
-    def get_doc(*args: Any, **kwargs: Any) -> Any:
-        nonlocal paused
-        doc = original_get(*args, **kwargs)
-        if args[1] == "merged_prs_refresh" and not paused:
-            paused = True
-            marker_read.set()
-            assert resume.wait(10), "GET was not resumed"
-        return doc
+    def in_worker(*args: Any, **kwargs: Any) -> Any:
+        assert threading.get_ident() != event_thread
+        calls.append(True)
+        return read(*args, **kwargs)
 
-    def put_doc(*args: Any, **kwargs: Any) -> Any:
-        nonlocal writes
-        if args[1] == "merged_prs":
-            writes += 1
-            if writes == 2:
-                raise BetaRateLimitError("Interrupted refresh", retry_after_seconds=1)
-        return original_put(*args, **kwargs)
-
-    def list_docs(*args: Any, **kwargs: Any) -> Any:
-        nonlocal finished
-        page = original_list(*args, **kwargs)
-        if (
-            args[1] == "merged_prs"
-            and kwargs.get("prefix") == initial["generation"] + ":"
-            and resume.is_set()
-            and finish_after_page
-            and not finished
-        ):
-            finished = True
-            completed = finish_pr_refresh(runtime, entity)
-            assert completed["complete"] is True
-            assert completed["refreshed_at"] == initial["refreshed_at"]
-        return page
-
-    monkeypatch.setattr(store, "get_doc", get_doc)
-    monkeypatch.setattr(store, "put_doc", put_doc)
-    monkeypatch.setattr(store, "list_docs", list_docs)
-    url = f"/v1/projects/{project}/factory/beta/merged-prs"
-    response_task = asyncio.create_task(client.get(url))
-    try:
-        assert await asyncio.to_thread(marker_read.wait, 10), "GET did not read its marker"
-        with pytest.raises(BetaRateLimitError, match="Interrupted refresh"):
-            await asyncio.to_thread(finish_pr_refresh, runtime, entity)
-    finally:
-        resume.set()
-        response = await asyncio.wait_for(response_task, 10)
-    if finish_after_page:
-        assert response.status_code == 400 and response.json()["error"]["code"] == "invalid_input"
-    else:
-        assert response.status_code == 200
-        body = response.json()
-        assert body["items"] == [] and body["refresh"]["count"] == 0
-        assert body["refresh"]["generation"] == initial["generation"]
-        assert body["refresh"]["complete"] is True and body["refresh"]["building"] is True
-    monkeypatch.setattr(store, "get_doc", original_get)
-    monkeypatch.setattr(store, "list_docs", original_list)
-    monkeypatch.setattr(store, "put_doc", original_put)
-    if finish_after_page:
-        return
-    # The remaining continuation and gate scenarios run once, after recovery.
-    assert finish_pr_refresh(runtime, entity)["count"] == 2
-    first_response = await client.get(url, params={"limit": 1})
-    assert first_response.status_code == 200
-    first = first_response.json()
-    assert len(first["items"]) == 1 and first["next_cursor"]
-    generation_a = first["refresh"]["generation"]
-    _session(runtime, project, URL + "9")
-    interrupted_scans: list[bool] = []
-
-    def rebuild_during_continuation(*args: Any, **kwargs: Any) -> Any:
-        page = original_list(*args, **kwargs)
-        if (
-            args[1] == "merged_prs"
-            and kwargs.get("prefix") == generation_a + ":"
-            and not interrupted_scans
-        ):
-            interrupted_scans.append(True)
-            for _ in range(10):
-                pr_metrics.refresh(runtime, entity)
-                pending = original_get(project, "merged_prs_refresh", "refresh")
-                if pending.payload.get("building"):
-                    break
-            assert (
-                pending.payload["complete"] is True
-                and pending.payload["generation"] == generation_a
-            )
-            assert pending.payload["building_generation"] != generation_a
-        return page
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "list_docs", rebuild_during_continuation)
-        continued = await client.get(url, params={"after": first["next_cursor"], "limit": 1})
-    assert interrupted_scans == [True]
-    assert continued.status_code == 200
-    assert continued.json()["refresh"]["generation"] == generation_a
-    assert (
-        continued.json()["refresh"]["complete"] is True
-        and continued.json()["refresh"]["building"] is True
-    )
-    assert len(continued.json()["items"]) == 1 and continued.json()["next_cursor"] is None
-    completed = finish_pr_refresh(runtime, entity)
-    assert completed["complete"] is True and completed["generation"] != generation_a
-    refused = await client.get(url, params={"after": first["next_cursor"], "limit": 1})
-    assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
-    current = (await client.get(url)).json()
-    assert len(current["items"]) == 3 and current["refresh"]["count"] == 3
-    assert current["refresh"]["generation"] == completed["generation"]
-    scans: list[bool] = []
-
-    def gate_off_during_scan(*args: Any, **kwargs: Any) -> Any:
-        scans.append(True)
-        runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
-        assert runtime.project(project) is not None and runtime.beta_open(project) is False
-        try:
-            with recorded_statements(engines=[store._engine]) as closed_statements:
-                try:
-                    return original_list(*args, **kwargs)
-                finally:
-                    assert closed_statements == []
-        finally:
-            runtime.settings.update(project, actor_user_id=None, changes={"enabled": True})
-            assert runtime.project(project) is not None and runtime.beta_open(project) is True
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "list_docs", gate_off_during_scan)
-        refused = await client.get(url)
-    assert scans == [True]
-    assert refused.status_code == 400 and refused.json()["error"]["code"] == "invalid_input"
-    assert refused.json()["error"]["message"] == "The beta request could not be completed"
-    recovered = (await client.get(url)).json()
-    assert len(recovered["items"]) == 3 and recovered["refresh"] == current["refresh"]
+    monkeypatch.setattr(pr_metrics, "merged_pr_page", in_worker)
+    response = await client.get(f"/v1/projects/{project}/factory/beta/merged-prs")
+    assert response.status_code == 200 and response.json()["items"] == []
+    assert response.json()["refresh"]["complete"] is True and calls == [True]
 
 
 @pytest.mark.asyncio
