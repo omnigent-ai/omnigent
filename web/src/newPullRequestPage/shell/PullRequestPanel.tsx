@@ -1654,12 +1654,11 @@ export type PullRequestTabsMode =
       kind: "overview";
       /**
        * `background`: behind the overview, as a browser's ⌘-click opens a link; `foreground`:
-       * in its own tab in front, as ⇧⌘-click does. `linkedCount`: how many PRs the list shows
-       * for the session, live or stored, or its branch's alone.
+       * in its own tab in front, as ⇧⌘-click does.
        */
       onOpenPullRequest: (
         url: string,
-        options?: { background?: boolean; foreground?: true; linkedCount?: number },
+        options?: { background?: boolean; foreground?: true },
       ) => void;
     }
   | {
@@ -2648,7 +2647,6 @@ export function PullRequestPanel({
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
                   ...(intent === "foreground" ? { foreground: true as const } : {}),
-                  linkedCount: listSource.length,
                 });
                 return;
               }

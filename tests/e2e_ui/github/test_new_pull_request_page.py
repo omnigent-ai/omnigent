@@ -5,11 +5,13 @@ The page reads only through the workspace API, so this runs its own server, with
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. The list shows each PR's diff size and last update
-from the host's stats read, newest update first. A PR link in the chat opens a menu that shows
-the PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
-Outdated, until the new ones load. With ``pull_requests_v2`` off, the same host's session shows
-the classic page in the tabs sidebar. On a server with sidebar v2 and Pull Requests v2 off,
-⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns them off again.
+from the host's stats read, newest update first. A PR opened from the list shows full width,
+and the list shows beside it only once shown in that tab, which keeps it. A PR link in the chat
+opens a menu that shows the PR in a sidebar tab. A push while Changes is open keeps the
+previous push's changes, marked Outdated, until the new ones load. With ``pull_requests_v2``
+off, the same host's session shows the classic page in the tabs sidebar. On a server with
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -327,6 +329,50 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         sidebar.get_by_role("button", name="Full screen").click()
         for index, diff in enumerate(["+40−3", "+1.2k−85", "+9−2"]):
             expect(rows.nth(index)).to_contain_text(re.compile(r"\s*".join(map(re.escape, diff))))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def _open_listed_pull_request(
+    sidebar: Locator, number: int, list_root: Locator | None = None
+) -> None:
+    """Open ``number`` from the list on screen, or the one in ``list_root``; wait for its page."""
+    url = f"https://github.com/{_REPO}/pull/{number}"
+    row = (list_root or sidebar).locator(f'[data-pull-request-row="{url}"]')
+    # A hidden tab keeps its list mounted, so only the row on screen opens here.
+    row.filter(visible=True).locator("a").first.click()
+    header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{number} on GitHub")
+    expect(header_link.filter(visible=True)).to_have_count(1, timeout=60_000)
+
+
+def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_shows_the_list(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """The list folds on open; shown in one tab, it stays beside that tab's PRs, not another's."""
+    others = {12: "Split words on any whitespace", 9: "Keep blank lines out of the output"}
+    beside = page.get_by_test_id("workspace-pull-request-list-beside")
+    with _pull_request_stack(tmp_path, others=others) as session:
+        sidebar = _open_pull_request_list(page, session)
+        expect(sidebar.locator("[data-pull-request-row]")).to_have_count(3, timeout=60_000)
+        # Room for the list beside a pull request, so folding it is the tab's choice.
+        sidebar.get_by_role("button", name="Full screen").click()
+        _open_listed_pull_request(sidebar, 12)
+        expect(beside.filter(visible=True)).to_have_count(0)
+        show_list = sidebar.get_by_role("button", name="Show the pull request list")
+        expect(show_list).to_have_attribute("aria-pressed", "false")
+
+        show_list.click()
+        expect(beside).to_be_visible()
+        _open_listed_pull_request(sidebar, 9, beside)
+        expect(beside).to_be_visible()
+
+        # Another tab's list opens its pull request full width.
+        sidebar = _open_pull_requests_app(page)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        expect(beside.filter(visible=True)).to_have_count(0)
+
+        # The first tab still shows its list.
+        sidebar.get_by_role("tab", name=re.compile(r"#9\b")).click()
+        expect(beside).to_be_visible()
         _assert_no_gh_call_failed(session.gh_binary)
 
 

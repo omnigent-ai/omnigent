@@ -137,10 +137,21 @@ if args[:2] == ["pr", "ready"]:
 # The checkout's branch has this one PR.
 if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and f"head={owner}:feature" in args:
     answer([pull()] if on_branch() else [])
-# Each other PR is the one PR on its own branch.
+# Each other PR is the one PR on its own branch, with one commit and no changed files.
 for other in config.get("others", []):
     if args[:1] == ["api"] and f"head={owner}:{other['headRefName']}" in args:
         answer([other_pull(other)])
+    other_number = str(other["number"])
+    if args[:1] == ["api"] and f"repos/{repo}/pulls/{other_number}" in args:
+        answer({**other_pull(other), "changed_files": 0})
+    if args[:1] == ["api"] and f"repos/{repo}/pulls/{other_number}/files?per_page=100" in args:
+        answer([[]] if "--slurp" in args else [])
+    if args[:1] == ["api"] and f"repos/{repo}/pulls/{other_number}/commits?per_page=100" in args:
+        commit = {"sha": other["headRefOid"], "commit": {"message": other["title"],
+                  "author": {"name": "octo", "date": "2026-12-01T00:00:00Z"}}}
+        answer([[commit]] if "--slurp" in args else [commit])
+    if args[:2] == ["pr", "diff"] and other_number in args:
+        finish(0, text="")
 # The PR's REST read, which a pinned read checks its head and base against.
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
     answer({**pull(), "changed_files": len(revision["files"])})
