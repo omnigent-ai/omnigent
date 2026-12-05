@@ -631,6 +631,7 @@ def test_refresh_recovers_a_lost_head_with_bounded_cleanup(
         "inventory",
         "deletion",
         "after_row",
+        "after_staging",
         "after_delete",
         "checkpoint",
         "damaged_state",
@@ -691,10 +692,21 @@ def test_refresh_refuses_gate_interruptions_and_retries(
             actor=EventActor(),
             payload={"type": "pull_request", "url": url},
         )
+    if gate_phase == "after_staging":
+        # Repeated canonical identities span several event pages and must apply once.
+        for index in range(2 * pr_metrics_build.BATCH + 1):
+            runtime.tickets.append_event(
+                project,
+                retained_ticket,
+                kind="output",
+                actor=EventActor(),
+                payload={"type": "pull_request", "url": retained_url + f"/files?page={index}"},
+            )
     method = {
         "inventory": "list_docs",
         "deletion": "delete_doc_by_raw_key",
         "after_row": "put_doc",
+        "after_staging": "put_doc",
         "after_delete": "delete_doc_by_raw_key",
         "checkpoint": "checkpoint_lease",
         "damaged_state": "put_doc",
@@ -751,7 +763,12 @@ def test_refresh_refuses_gate_interruptions_and_retries(
             in {"after_row", "damaged_state", "legacy_partial", "legacy_normalization"}
             else "merged_prs_staging"
         )
-        if args[1] == kind and result and not interrupted:
+        if (
+            args[1] == kind
+            and result
+            and not interrupted
+            and (gate_phase != "after_staging" or args[3]["url"] == canonical_pr_url(retained_url))
+        ):
             interrupted.append(True)
             if gate_phase in {"damaged_state", "legacy_partial", "legacy_normalization"}:
                 lease = kwargs["lease"]
@@ -783,6 +800,9 @@ def test_refresh_refuses_gate_interruptions_and_retries(
     )
     assert marker.payload["generation"] == marker_before.payload["generation"]
     assert len(snapshot_page(store, project).items) == 2
+    if gate_phase == "after_staging":
+        staged = store.list_docs(project, "merged_prs_staging").items
+        assert len(staged) == 1 and staged[0].payload["url"] == canonical_pr_url(retained_url)
     completed = refresh(runtime, entity)
     assert completed["count"] == 1 + len(extra_urls) and completed["skipped_invalid_urls"] == 1
     if (
@@ -2544,8 +2564,14 @@ def test_refresh_reads_more_than_500_sessions_in_strict_batches(
     assert head["complete"] is True and head["building"] is True
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
 def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
-    runtime: FactoryRuntime, project: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    corrupt: bool,
 ) -> None:
     clock.now = 1_800_000_000
     monkeypatch.setattr(pr_metrics, "time", SimpleNamespace(time=clock, monotonic=time.monotonic))
@@ -2578,10 +2604,40 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
             "count": len(urls),
         },
     )
-    physical_reads = record_doc_reads(runtime.beta, monkeypatch)
     keys = sorted(pr_key(url) for url in urls)
+    damaged = {1, 16, 31} if corrupt else set()
+    if corrupt:
+        clock.now += 1
+        runtime.beta.update_doc(
+            project,
+            "merged_prs",
+            f"{generation}:{keys[31]}",
+            lambda doc: {**doc, "v": 99},
+        )
+        with get_or_create_engine(db_uri).begin() as connection:
+            for index in (1, 16):
+                changes = (
+                    {"doc_key": f"{generation}:{keys[index][:-1]}".encode() + b"\xff"}
+                    if index == 1
+                    else {"payload": sa.type_coerce(b"damaged", sa.LargeBinary)}
+                )
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == 0,
+                        SqlBetaFactoryDoc.project_id == project,
+                        SqlBetaFactoryDoc.kind == kinds.DOC_KINDS["merged_prs"].code,
+                        SqlBetaFactoryDoc.doc_key == f"{generation}:{keys[index]}".encode(),
+                    )
+                    .values(**changes)
+                )
+    physical_reads = record_doc_reads(runtime.beta, monkeypatch)
     for alternating in (False, True):
-        expected_keys = keys[::2] if alternating else []
+        expected_keys = (
+            [key for index, key in enumerate(keys) if index % 2 == 0 and index not in damaged]
+            if alternating
+            else []
+        )
         if alternating:
             for key in expected_keys:
                 clock.now += 1
@@ -2591,7 +2647,7 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
                     f"{generation}:{key}",
                     lambda doc: {**doc, "ticket_count": 1},
                 )
-        cursor, gathered, page_count, total_reads = None, [], 0, 0
+        cursor, gathered, page_count, total_reads, unreadable = None, [], 0, 0, 0
         while True:
             clock.now += 1
             physical_reads.clear()
@@ -2599,6 +2655,8 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
                 runtime.beta, project, None, lambda _ids: set(), limit=1, after=cursor
             )
             assert sum(physical_reads) <= 2, physical_reads
+            assert page["unreadable"] == int(page_count in damaged)
+            unreadable += page["unreadable"]
             total_reads += sum(physical_reads)
             gathered.extend(pr_key(row["url"]) for row in page["items"])
             assert all(row["session_id"] is None for row in page["items"])
@@ -2612,4 +2670,5 @@ def test_merged_pr_pages_traverse_hidden_and_alternating_full_inventory(
             if cursor is None:
                 break
         assert page_count == len(urls) and total_reads == 2 * len(urls) - 1
+        assert unreadable == len(damaged)
         assert gathered == expected_keys and len(set(gathered)) == len(gathered)

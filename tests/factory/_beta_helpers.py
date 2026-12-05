@@ -193,7 +193,10 @@ async def finish_http_pr_refresh(client: Any, url: str, **kwargs: Any) -> Any:
 
 @contextmanager
 def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
-    """Bound fetched rows from LIMITs and exact-key batches, including auxiliary SQL."""
+    """Bound requested rows from LIMITs and exact-key batches, including auxiliary SQL.
+
+    This observes request budgets, not physical rows scanned by the database.
+    """
     budget = {"reads": 0, "writes": 0, "deletes": 0}
 
     def key_bound(statement: Any, table: Any, context: Any) -> int:
