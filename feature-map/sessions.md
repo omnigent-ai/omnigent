@@ -85,6 +85,10 @@ the header menu), and each place is a separate entry point.
   corners** still turns the floating off on a device). On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
+  **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
+  panes and terminal-styled shell output the active theme's colors, custom themes
+  included, following theme changes without reconnecting; Off keeps the fixed
+  terminal palette.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -1368,6 +1372,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/FeatureFlagsPicker.test.tsx`, `web/src/shell/CommandPalette.test.tsx`,
   and `web/src/shell/ChatHeader.test.tsx`; storage and server gating are covered
   in `web/src/lib/uiFeatureOverrides.test.ts` and `tests/server/test_ui_feature_overrides.py`.
+  **Terminal theme colors**, on and off:
+  `tests/e2e_ui/sessions/test_terminal_theme.py` (`test_terminal_follows_a_custom_theme_and_changes_with_it`,
+  `test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off`), with unit coverage in
+  `web/src/components/theme/useTerminalIsDark.test.ts` and `web/src/lib/terminalPalette.test.ts`.
   Manually: enable the preview from the old palette, choose an override in
   QuickPick, then use the amber header flag to restore Automatic. Each changed
   choice reloads; selecting the current choice returns without reloading.
