@@ -72,17 +72,21 @@ def _history_size(events: list[Any]) -> int:
     )
 
 
-_ticket_history_cache: WorkspaceScopedCache[tuple[object, str, str, int], list[Any]] = (
-    WorkspaceScopedCache(
+def _new_history_cache() -> WorkspaceScopedCache[
+    tuple[object, str, str, int], tuple[int, list[Any]]
+]:
+    return WorkspaceScopedCache(
         lambda: TTLCache(
             maxsize=HISTORY_CACHE_BYTES,
             ttl=HISTORY_CACHE_SECONDS,
             timer=lambda: time.monotonic(),
-            getsizeof=_history_size,
+            getsizeof=lambda entry: entry[0],
         ),
         reset_on_error=True,
     )
-)
+
+
+_ticket_history_cache = _new_history_cache()
 
 
 class KpiHistoryLimitError(BetaCapError):
@@ -188,7 +192,8 @@ def _tickets(
     for ticket in tickets:
         before = skipped["ticket_events"]
         key = (runtime.tickets, project, ticket.id, ticket.next_event_position)
-        events = _ticket_history_cache.get(key) if not load_links else None
+        cached = _ticket_history_cache.get(key) if not load_links else None
+        events = cached[1] if cached is not None else None
         if events is None:
             try:
                 events = _pages(
@@ -207,9 +212,10 @@ def _tickets(
                 not load_links
                 and len(events) == ticket.next_event_position
                 and skipped["ticket_events"] == before
-                and _history_size(events) <= HISTORY_CACHE_BYTES
             ):
-                _ticket_history_cache[key] = events
+                weight = _history_size(events)
+                if weight <= HISTORY_CACHE_BYTES:
+                    _ticket_history_cache[key] = (weight, events)
         elif len(events) > remaining:
             raise KpiHistoryLimitError()
         remaining -= len(events) + skipped["ticket_events"] - before

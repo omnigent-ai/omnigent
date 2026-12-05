@@ -220,9 +220,36 @@ def test_ticket_metrics_deduplicate_reopens_cancelled_and_latency(
     clock.now += kpi_values.HISTORY_CACHE_SECONDS + 1
     with monkeypatch.context() as patch:
         patch.setattr(kpi_values, "HISTORY_CACHE_BYTES", 1)
+        patch.setattr(kpi_values, "_ticket_history_cache", kpi_values._new_history_cache())
         assert values(runtime, project, now=NOW) == result
         assert values(runtime, project, now=NOW) == result
     assert len(reads) == 13
+
+
+def test_ticket_history_cache_scopes_entries_and_bounds_weight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = [SimpleNamespace(payload={"text": "first"})]
+    second = [SimpleNamespace(payload={"text": "other"})]
+    weight = kpi_values._history_size(first)
+    assert kpi_values._history_size(second) == weight
+    monkeypatch.setattr(kpi_values, "HISTORY_CACHE_BYTES", 2 * weight)
+    cache = kpi_values._new_history_cache()
+    key = (object(), "project", "ticket", 1)
+    with workspace_scope(1):
+        cache[key] = (weight, first)
+    with workspace_scope(2):
+        assert cache.get(key) is None
+        cache[key] = (weight, second)
+        assert cache[key][1] is second
+    with workspace_scope(1):
+        assert cache[key][1] is first
+    assert cache._backing.currsize == 2 * weight
+    with workspace_scope(3):
+        cache[key] = (weight, second)
+    assert len(cache.all_values()) == 2
+    assert sum(kpi_values._history_size(events) for _, events in cache.all_values()) == 2 * weight
+    assert cache._backing.currsize == 2 * weight
 
 
 def test_spend_ratio_windows_and_target_trends(
@@ -1033,25 +1060,40 @@ def test_unreadable_rows_still_consume_the_source_budget(
     assert skipped == {"records": 3}
 
 
+@pytest.mark.parametrize("fault", ["missing", "unreadable"])
 def test_incomplete_ticket_history_does_not_hide_other_tickets(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     moves = [((TODAY - 2) * DAY, OPEN), ((TODAY - 1) * DAY, DONE)]
     damaged = ticket(runtime, project, monkeypatch, moves)
     ticket(runtime, project, monkeypatch, moves)
+    if fault == "unreadable":
+        runtime.tickets.append_event(
+            project, damaged, kind="comment", actor=EventActor(), payload={"text": "Activity"}
+        )
     define(runtime, project, "tickets_shipped")
     read = runtime.tickets.list_events
+    damaged_reads = []
 
     def missing_history(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
         page = read(project_id, ticket_id, **kwargs)
-        # An explicitly incomplete core ticket page has no beta unreadable count.
-        return replace(page, items=[]) if ticket_id == damaged else page
+        if ticket_id != damaged:
+            return page
+        damaged_reads.append(ticket_id)
+        if fault == "missing":
+            # An explicitly incomplete core ticket page has no beta unreadable count.
+            return replace(page, items=[])
+        # Drop a damaged comment while preserving the complete stage history.
+        return SimpleNamespace(items=page.items[:-1], next_cursor=page.next_cursor, unreadable=1)
 
     monkeypatch.setattr(runtime.tickets, "list_events", missing_history)
-    result = values(runtime, project, now=NOW)
-    assert result["kpis"][0]["value"] == 1
-    assert result["partial"] is True and result["skipped"] == 1
-    assert result["skipped_by_source"] == {"ticket_history": 1}
+    for _ in range(2):
+        result = values(runtime, project, now=NOW)
+        assert result["kpis"][0]["value"] == (1 if fault == "missing" else 2)
+        assert result["partial"] is True and result["skipped"] == 1
+        source = "ticket_history" if fault == "missing" else "ticket_events"
+        assert result["skipped_by_source"] == {source: 1}
+    assert damaged_reads == [damaged, damaged]
 
 
 @pytest.mark.parametrize("metric", ["spend_usd", "merged_prs", "tickets_shipped"])
