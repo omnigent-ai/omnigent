@@ -291,6 +291,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _heal_subagent_runner_binding_via_parent,
     _host_launch_failure_message,
     _is_native_terminal_session,
+    _managed_host_connected_elsewhere,
     _mark_dispatch_in_flight,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
@@ -528,6 +529,8 @@ async def _raise_if_runner_on_another_replica(
     conv: Conversation,
     app_state: Any,
     conversation_store: ConversationStore,
+    *,
+    consult_managed_provider: bool = False,
 ) -> None:
     """
     Re-address a routing miss instead of treating the runner as gone.
@@ -543,6 +546,8 @@ async def _raise_if_runner_on_another_replica(
     :param app_state: ``request.app.state`` — supplies the host registry and
         the host store.
     :param conversation_store: Store used to resolve a sub-agent's ancestors.
+    :param consult_managed_provider: Let a managed host's provider overrule its
+        live row, for a caller whose next step wakes a paused sandbox.
     :raises WrongReplicaError: When the routing host is live on another
         replica.
     """
@@ -554,8 +559,15 @@ async def _raise_if_runner_on_another_replica(
     if host_id is None or host_registry.get(host_id) is not None:
         return
     host = await asyncio.to_thread(host_store.get_host, host_id)
-    if host is not None and host_is_live(host):
-        raise WrongReplicaError("session runner is on another replica", host_id=host_id)
+    if host is None or not host_is_live(host):
+        return
+    if (
+        consult_managed_provider
+        and host.sandbox_provider is not None
+        and not await _managed_host_connected_elsewhere(conv, host, app_state)
+    ):
+        return
+    raise WrongReplicaError("session runner is on another replica", host_id=host_id)
 
 
 async def _raise_if_runner_re_tunnelled_to_another_replica(

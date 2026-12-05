@@ -555,7 +555,9 @@ async def _wake_runner_for_model_change(
         _raise_if_runner_on_another_replica,
     )
 
-    await _raise_if_runner_on_another_replica(conv, request.app.state, conversation_store)
+    await _raise_if_runner_on_another_replica(
+        conv, request.app.state, conversation_store, consult_managed_provider=True
+    )
     runner_client, conv = await ensure_runner_connected(
         session_id=conv.id,
         conv=conv,

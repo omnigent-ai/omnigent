@@ -9449,7 +9449,7 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
-    #: A scheduled task's run created the session and pinned its model.
+    #: A scheduled task's run created the session and pinned its model; forks drop this.
     scheduled_task_session: bool = False
 
 
@@ -9461,7 +9461,7 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9487,7 +9487,7 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
-        scheduled_task_session=bool(snapshot.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)),
+        scheduled_task_session=bool(snapshot.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)),
     )
 
 
@@ -9501,7 +9501,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9560,7 +9560,7 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
-        scheduled_task_session=bool(labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)),
+        scheduled_task_session=bool(labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY)),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 

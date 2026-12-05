@@ -2504,7 +2504,23 @@ async def test_auto_create_claude_terminal_honors_compatible_claude_env_override
 
 
 @pytest.mark.asyncio
-async def test_claude_launch_metadata_envelope_never_calls_server() -> None:
+@pytest.mark.parametrize(
+    ("scheduled_labels", "scheduled_task_session"),
+    [
+        (
+            {
+                "omnigent.scheduled_task_origin": "task_nightly",
+                "omnigent.scheduled_task_initial_run": "run_nightly",
+            },
+            True,
+        ),
+        ({"omnigent.scheduled_task_origin": "task_nightly"}, False),
+    ],
+    ids=["scheduled_run", "fork_of_scheduled_run"],
+)
+async def test_claude_launch_metadata_envelope_never_calls_server(
+    scheduled_labels: dict[str, str], scheduled_task_session: bool
+) -> None:
     """Resume configuration comes entirely from a v2 envelope."""
 
     class _NoCallbackClient:
@@ -2525,10 +2541,7 @@ async def test_claude_launch_metadata_envelope_never_calls_server() -> None:
                 "model_override": "claude-opus-4-7",
                 "terminal_launch_args": ["--verbose"],
                 "external_session_id": "claude-session-id",
-                "labels": {
-                    "omnigent.fork.carry_history": "1",
-                    "omnigent.scheduled_task_origin": "task_nightly",
-                },
+                "labels": {"omnigent.fork.carry_history": "1", **scheduled_labels},
             },
         }
     )
@@ -2544,7 +2557,7 @@ async def test_claude_launch_metadata_envelope_never_calls_server() -> None:
     assert metadata.terminal_launch_args == ["--verbose"]
     assert metadata.external_session_id == "claude-session-id"
     assert metadata.fork_carry_history is True
-    assert metadata.scheduled_task_session is True
+    assert metadata.scheduled_task_session is scheduled_task_session
 
 
 def test_agent_os_env_from_spec_unwraps_resolved_and_handles_none() -> None:
@@ -7802,21 +7815,32 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
     await fake_client.aclose()
 
 
+_SCHEDULED_RUN_LABELS = {
+    "omnigent.scheduled_task_origin": "task_nightly",
+    "omnigent.scheduled_task_initial_run": "run_nightly",
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session", "labels", "external_session_id"),
     [
         ("interactive", {}, None),
-        ("scheduled_run", {"omnigent.scheduled_task_origin": "task_nightly"}, None),
+        ("scheduled_run", _SCHEDULED_RUN_LABELS, None),
         (
             "scheduled_run_with_carried_history",
-            {"omnigent.scheduled_task_origin": "task_nightly", "omnigent.fork.carry_history": "1"},
+            {**_SCHEDULED_RUN_LABELS, "omnigent.fork.carry_history": "1"},
             None,
         ),
         (
             "resumed_scheduled_session",
-            {"omnigent.scheduled_task_origin": "task_nightly"},
+            _SCHEDULED_RUN_LABELS,
             "5d1e8f0a-2b3c-4d5e-8f9a-0b1c2d3e4f5a",
+        ),
+        (
+            "forked_scheduled_session",
+            {"omnigent.scheduled_task_origin": "task_nightly", "omnigent.fork.carry_history": "1"},
+            None,
         ),
     ],
     ids=[
@@ -7824,6 +7848,7 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
         "scheduled_run",
         "scheduled_run_with_carried_history",
         "resumed_scheduled_session",
+        "forked_scheduled_session",
     ],
 )
 async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_default(
@@ -7841,7 +7866,8 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     launch (the fresh catalog's ``isDefault`` row), clears the persisted pick,
     and tells the session which model it now runs. A scheduled run's first
     launch fails instead, keeping the pick, since no one would see the notice;
-    its retry still refuses, even after carried history was rebuilt.
+    its retry still refuses, even after carried history was rebuilt. A fork of
+    that session is interactive, so it falls back.
     """
     from omnigent.harnesses.claude_native import main as claude_native
 
