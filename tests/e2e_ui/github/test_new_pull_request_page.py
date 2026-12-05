@@ -446,6 +446,54 @@ def test_a_chat_pull_request_link_opens_its_menu(
     )
 
 
+def test_a_chat_pull_request_link_shows_its_hover_card(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Hovering the agent's PR link shows the PR's title and state, read through the host.
+
+    The link takes the PR's state, and the card's action shows the PR in a sidebar tab.
+    """
+    session = pull_request_session
+    # A link-only table column beside wide prose, which used to collapse a short link's column.
+    prose = "Teaches the parser to strip input before splitting it into words for every caller"
+    table = f"| PR | What |\n| --- | --- |\n| [#{_NUMBER}]({_PR_URL}) | {prose} |"
+    httpx.post(
+        f"{session.base_url}/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "external_assistant_message",
+            "data": {"agent": session.agent_name, "text": table},
+        },
+        timeout=10.0,
+        trust_env=False,
+    ).raise_for_status()
+    link = _open_chat_pull_request_link(page, session)
+    # The chat draws a plain link until the server's flags arrive, then the PR's; a hover on
+    # the plain one would be lost with it, so the hover waits for the PR's state.
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=30_000)
+
+    # In the table, the PR's link keeps one line in a column as wide as it, in its state's color.
+    cell_link = page.locator('[data-streamdown="table-cell"] a[data-pull-request-state]').first
+    expect(cell_link).to_have_attribute("data-pull-request-state", "open", timeout=30_000)
+    assert cell_link.evaluate("el => el.getClientRects().length") == 1
+    cell_width = cell_link.evaluate(
+        'el => el.closest("[data-streamdown=\\"table-cell\\"]").clientWidth'
+    )
+    assert cell_width >= cell_link.evaluate("el => el.getBoundingClientRect().width")
+    color = "el => getComputedStyle(el).color"
+    assert cell_link.evaluate(color) == link.evaluate(color)
+    link.hover()
+    card = page.get_by_test_id("pull-request-reference-card")
+    expect(card).to_be_visible(timeout=30_000)
+    expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(_TITLE)
+    expect(card.get_by_test_id("pull-request-reference-card-state")).to_have_text("Open")
+    card.get_by_test_id("pull-request-reference-open-in-sidebar").click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:

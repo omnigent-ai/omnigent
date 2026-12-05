@@ -4,7 +4,8 @@ On a host that serves the workspace API's pull request methods, the list's rows 
 through the host, and the host runs ``gh`` for each read: the account, the PR's overview
 (``gh pr view``), its comment timeline and draft state (GraphQL), the branch's PRs (a
 REST ``pulls?head=`` lookup) and, with none on the branch, the commit's PRs and the repository
-(``gh repo view``). This stand-in answers those from ``config.json`` beside it: the
+(``gh repo view``), and one PR's title and state by URL, for a PR link's hover card. This
+stand-in answers those from ``config.json`` beside it: the
 branch's PR, and any others the session links, read by URL or number. The list's batched
 stats read answers each PR's diff size and update time from ``config["stats"]``.
 Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
@@ -179,6 +180,13 @@ if args[:1] == ["api"] and "graphql" in args:
         answer({"data": {"repository": {"pullRequest": {
             "comments": {"nodes": []},
             "timelineItems": {"pageInfo": {"hasPreviousPage": False}, "nodes": []}}}}})
+    # One PR's title and state by URL, as a chat link's hover card reads it; it names isDraft
+    # too, so it's matched before the draft read.
+    if "url number title state isDraft updatedAt" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "url": config["pr"]["url"], "number": config["pr"]["number"],
+            "title": config["pr"]["title"], "state": "OPEN", "isDraft": is_draft(),
+            "updatedAt": "2026-12-01T00:00:00Z"}}}})
     if "isDraft" in query and "pullRequest(number" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", "headRefOid": head, "state": "OPEN", "isDraft": is_draft()}}}})
