@@ -64,7 +64,6 @@ from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import (
     FakeClock,
     finish_http_pr_refresh,
-    finish_pr_refresh,
     snapshot_key,
     snapshot_page,
 )
@@ -1364,6 +1363,7 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
 async def test_pr_metrics_reads_filter_damaged_payloads(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.factory.beta import pr_metrics
     from omnigent.factory.beta.pr_metrics import pr_key
     from tests.factory._beta_helpers import URL, _session
 
@@ -1381,7 +1381,20 @@ async def test_pr_metrics_reads_filter_damaged_payloads(
             snapshot_key(app.state.factory.beta, project, pr_key(url)),
             {**good, "url": url, "v": 2},
         )
-    result = (await client.get(base + "/merged-prs")).json()
+    event_thread = threading.get_ident()
+    read, calls = pr_metrics.merged_pr_page, []
+
+    def in_worker(*args: Any, **kwargs: Any) -> Any:
+        assert threading.get_ident() != event_thread
+        calls.append(True)
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pr_metrics, "merged_pr_page", in_worker)
+        response = await client.get(base + "/merged-prs")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["refresh"]["complete"] is True and calls == [True]
     assert result["items"] == [good] and result["unreadable"] == 2
     # Keep representative HTTP conflict and rate-limit mappings at this boundary.
     from dataclasses import replace
@@ -1423,30 +1436,6 @@ async def test_pr_metrics_reads_filter_damaged_payloads(
         assert refused.json()["error"]["code"] == (
             "invalid_input" if "after" in params else "conflict"
         )
-
-
-@pytest.mark.asyncio
-async def test_merged_pr_get_dispatches_to_a_thread(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.factory.beta import pr_metrics
-    from tests.factory._beta_helpers import _project
-
-    app, client, project, _ = await make("factory", opted_in=True)
-    runtime = app.state.factory
-    assert finish_pr_refresh(runtime, _project(runtime, project))["complete"]
-    event_thread = threading.get_ident()
-    read, calls = pr_metrics.merged_pr_page, []
-
-    def in_worker(*args: Any, **kwargs: Any) -> Any:
-        assert threading.get_ident() != event_thread
-        calls.append(True)
-        return read(*args, **kwargs)
-
-    monkeypatch.setattr(pr_metrics, "merged_pr_page", in_worker)
-    response = await client.get(f"/v1/projects/{project}/factory/beta/merged-prs")
-    assert response.status_code == 200 and response.json()["items"] == []
-    assert response.json()["refresh"]["complete"] is True and calls == [True]
 
 
 @pytest.mark.asyncio
