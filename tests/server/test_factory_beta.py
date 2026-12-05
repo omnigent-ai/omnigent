@@ -1331,6 +1331,34 @@ async def test_merged_pr_reads_follow_session_access_in_one_batch(
         == []
     )
 
+    # Cached representatives can disappear after building, even with stale grants.
+    stored = snapshot_page(runtime.beta, project)
+    assert await conversations.delete_conversation(ticket_backed)
+
+    def hydrate_without_root(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        loaded = load_sessions(ids, label_keys=label_keys)
+        loaded.pop(root.id, None)
+        return loaded
+
+    for missing in ("root", "session"):
+        if missing == "session":
+            assert await conversations.delete_conversation(session_only)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                conversations,
+                "get_conversations",
+                hydrate_without_root if missing == "root" else hydrate,
+            )
+            response = await client.get(base, headers=bob)
+        assert response.status_code == 200
+        remaining = {row["url"]: row for row in response.json()["items"]}
+        assert URL not in remaining
+        ticket_row = next(row for row in owner["items"] if row["url"] == ticket_url)
+        assert remaining[ticket_url] == {**ticket_row, "session_id": None}
+        assert response.json()["refresh"]["count"] == 6
+        assert response.json()["unreadable"] == 0
+        assert snapshot_page(runtime.beta, project) == stored
+
 
 @pytest.mark.asyncio
 async def test_pr_metrics_reads_filter_damaged_payloads(

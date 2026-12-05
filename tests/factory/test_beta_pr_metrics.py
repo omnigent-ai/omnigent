@@ -1139,47 +1139,33 @@ def test_source_bounds_refuse_instead_of_publishing_partial_counts(
     )
 
 
-def test_merged_pr_output_cap_refuses_before_mutating_cached_rows(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("exhausted", ["output", "events"])
+def test_build_budget_refuses_before_replacing_served_generation(
+    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch, exhausted: str
 ) -> None:
-    _session(runtime, project)
+    first = _ticket(runtime, project) if exhausted == "events" else _session(runtime, project)
     entity = _project(runtime, project)
     assert refresh(runtime, entity)["count"] == 1
     cached = snapshot_page(runtime.beta, project).items
-    spec = kinds.DOC_KINDS["merged_prs"]
-    from omnigent.factory.beta import pr_metrics_build
+    second = _ticket(runtime, project, URL + "8")
+    if exhausted == "output":
+        from omnigent.factory.beta import pr_metrics_build
 
-    monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs", replace(spec, cap=2))
-    monkeypatch.setattr(pr_metrics_build, "URL_MAX", 1)
-    _ticket(runtime, project, URL + "8")
-    with pytest.raises(BetaCapError, match="merged_prs"):
+        spec = kinds.DOC_KINDS["merged_prs"]
+        monkeypatch.setitem(kinds.DOC_KINDS, "merged_prs", replace(spec, cap=2))
+        monkeypatch.setattr(pr_metrics_build, "URL_MAX", 1)
+        message = "merged_prs"
+    else:
+        counts = [
+            len(runtime.tickets.list_events(project, ticket).items) for ticket in (first, second)
+        ]
+        budget = max(counts)
+        assert all(count <= budget for count in counts) and sum(counts) > budget
+        monkeypatch.setattr(pr_metrics, "EVENT_MAX", budget)
+        message = "events"
+    with pytest.raises(BetaCapError, match=message):
         refresh(runtime, entity)
     assert snapshot_page(runtime.beta, project).items == cached
-    marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
-    assert (
-        marker is not None
-        and marker.payload["complete"] is True
-        and marker.payload["building"] is False
-    )
-
-
-def test_event_budget_refuses_before_mutating_derived_rows(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    first = _ticket(runtime, project)
-    entity = _project(runtime, project)
-    assert refresh(runtime, entity)["complete"] is True
-    existing = snapshot_page(runtime.beta, project).items
-    second = _ticket(runtime, project, URL + "8")
-    counts = [
-        len(runtime.tickets.list_events(project, ticket).items) for ticket in (first, second)
-    ]
-    budget = max(counts)
-    assert all(count <= budget for count in counts) and sum(counts) > budget
-    monkeypatch.setattr(pr_metrics, "EVENT_MAX", budget)
-    with pytest.raises(BetaCapError, match="events"):
-        refresh(runtime, entity)
-    assert snapshot_page(runtime.beta, project).items == existing
     marker = runtime.beta.get_doc(project, "merged_prs_refresh", "refresh")
     assert (
         marker is not None
