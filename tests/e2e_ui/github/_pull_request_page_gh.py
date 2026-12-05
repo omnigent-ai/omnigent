@@ -230,6 +230,7 @@ def pull_request_config(
     login: str,
     draft: bool = False,
     others: dict[int, str] | None = None,
+    merged: frozenset[int] = frozenset(),
     stats: dict[int, dict[str, Any]] | None = None,
     other_logins: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -237,6 +238,7 @@ def pull_request_config(
 
     :param draft: Whether the PR starts as a draft.
     :param others: Titles by number of more open PRs in ``repo``, each on a branch of its own.
+    :param merged: Numbers among ``others`` that are merged rather than open.
     :param stats: By number, the ``additions``, ``deletions`` and ``updatedAt`` the list's
         stats read answers; a PR without an entry is one GitHub doesn't answer for.
     :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
@@ -248,7 +250,10 @@ def pull_request_config(
         "other_logins": list(other_logins or []),
         "pr": pr,
         "others": [
-            _overview(repo, other, other_title, draft=False, branch=f"topic-{other}")
+            {
+                **_overview(repo, other, other_title, draft=False, branch=f"topic-{other}"),
+                **({"state": "MERGED"} if other in merged else {}),
+            }
             for other, other_title in (others or {}).items()
         ],
         "stats": {str(pr_number): entry for pr_number, entry in (stats or {}).items()},
