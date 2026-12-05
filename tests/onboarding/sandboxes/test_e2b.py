@@ -584,8 +584,8 @@ def test_provision_caches_handle_so_run_skips_connect(sdk: _State) -> None:
 def test_wheel_install_command_overlays_wheels(sdk: _State) -> None:
     cmd = E2BSandboxLauncher().wheel_install_command("/tmp/oa-wheels.tgz")
     assert "tar xzf /tmp/oa-wheels.tgz" in cmd
-    assert "--force-reinstall" in cmd
-    assert "--no-deps" in cmd
+    assert "pip uninstall --quiet --yes omnigent" in cmd
+    assert "--no-deps" not in cmd
 
 
 def test_capability_surface() -> None:

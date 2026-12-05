@@ -33,7 +33,7 @@ on:
 jobs:
   run-agent:
     name: Run Omnigent Agent
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
@@ -74,22 +74,22 @@ jobs:
           # Install ttyd (web terminal)
           sudo apt-get update
           sudo apt-get install -y ttyd
-          
+
           # Start ttyd on port 7681
           ttyd -p 7681 bash &
           sleep 2
-          
+
           # Expose via localhost.run (free, no signup)
           echo ""
           echo "============================================================"
           echo "   STARTING WEB TERMINAL..."
           echo "============================================================"
           echo ""
-          
+
           # Use localhost.run to expose the web terminal
           ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -R 80:localhost:7681 nokey@localhost.run 2>&1 | tee /tmp/tunnel.log &
           TUNNEL_PID=$!
-          
+
           # Wait for URL to appear
           for i in {1..30}; do
             URL=$(grep -oE 'https://[a-z0-9]+\.lhr\.life' /tmp/tunnel.log | head -1 || true)
@@ -98,7 +98,7 @@ jobs:
             fi
             sleep 2
           done
-          
+
           echo ""
           echo "============================================================"
           echo "   WEB TERMINAL READY!"
@@ -111,7 +111,7 @@ jobs:
           echo "   Once connected, run: omnigent setup"
           echo "============================================================"
           echo ""
-          
+
           # Write to job summary
           echo "## Web Terminal Ready" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -122,7 +122,7 @@ jobs:
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Then run: \`omnigent setup\`" >> $GITHUB_STEP_SUMMARY
-          
+
           # Keep alive for 55 minutes
           sleep 3300
 
@@ -139,21 +139,21 @@ jobs:
           echo "Model: ${{ inputs.model || '(default)' }}"
           echo "Prompt: ${{ inputs.prompt }}"
           echo "---"
-          
+
           # Create output directory
           mkdir -p output
-          
+
           # Build command based on harness
           CMD="omnigent run --harness ${{ inputs.harness }} -p \"${{ inputs.prompt }}\" --no-session"
-          
+
           # Add model if specified
           if [ -n "${{ inputs.model }}" ]; then
             CMD="$CMD --model ${{ inputs.model }}"
           fi
-          
+
           echo "Running: $CMD"
           eval "$CMD" 2>&1 | tee output/agent-output.txt
-          
+
           echo "---"
           echo "Agent run complete"
 

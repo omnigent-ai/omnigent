@@ -161,17 +161,12 @@ def host_image_wheel_install_command(remote_tgz_path: str) -> str:
     (Modal, Daytona): the right pip flags are a property of the image,
     not the provider.
 
-    ``--force-reinstall`` is required because the host image bakes
-    omnigent at the same ``0.1.0`` version. Without it, pip sees the
-    version satisfied and silently skips, leaving the sandbox on the
-    baked code while the CLI reports success.
-
-    ``--no-deps`` skips the (already baked) dependency tree, so the
-    overlay is just the three local wheels. A local checkout that adds
-    a brand-new dependency surfaces as ImportError at runtime until
-    the official image rebuilds with it (next main commit) — one-time
-    manual pip-install of that package per affected sandbox in the
-    meantime.
+    The baked omnigent shares the local wheels' version, so pip would
+    skip the install and leave the sandbox on baked code. The three
+    packages are therefore uninstalled first, then the local wheels are
+    installed with dependency resolution: already-baked dependencies are
+    left alone and any dependency added since the image was built (e.g.
+    ``filelock``) is fetched, instead of surfacing as an ImportError.
 
     The image's venv pip is first on PATH, so the install lands in the
     venv and entry points stay in ``/opt/venv/bin``.
@@ -183,8 +178,8 @@ def host_image_wheel_install_command(remote_tgz_path: str) -> str:
     return (
         "cd /tmp && rm -rf oa-wheels && mkdir oa-wheels && "
         f"tar xzf {remote_tgz_path} -C oa-wheels --warning=no-unknown-keyword && "
-        "pip install --quiet --force-reinstall --no-deps "
-        "--no-warn-script-location oa-wheels/*.whl"
+        "pip uninstall --quiet --yes omnigent omnigent-client omnigent-ui-sdk && "
+        "pip install --quiet --no-warn-script-location oa-wheels/*.whl"
     )
 
 

@@ -1215,15 +1215,15 @@ def test_put_wraps_sdk_errors_with_provider_reason(fake_daytona: _FakeDaytonaSta
 
 def test_wheel_install_command_overlays_baked_install(fake_daytona: _FakeDaytonaState) -> None:
     """
-    The install command must force-reinstall without deps: the host
-    image bakes omnigent at the same version, so plain pip would
-    silently skip the freshly-shipped wheels.
+    The install command must uninstall the baked packages first (same
+    version would make pip skip the shipped wheels) and keep dependency
+    resolution so newly added dependencies get installed.
     """
     command = DaytonaSandboxLauncher().wheel_install_command("/tmp/oa-wheels.tgz")
 
     assert "tar xzf /tmp/oa-wheels.tgz" in command
-    assert "--force-reinstall" in command
-    assert "--no-deps" in command
+    assert "pip uninstall --quiet --yes omnigent omnigent-client omnigent-ui-sdk" in command
+    assert "--no-deps" not in command
 
 
 # ── exec_foreground ─────────────────────────────────────────

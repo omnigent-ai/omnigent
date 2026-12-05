@@ -312,7 +312,7 @@ def test_capabilities_match_exec_provider_contract() -> None:
 
     with pytest.raises(SandboxCapabilityError, match="cannot forward a local port"):
         launcher.forward_local_port("sb", 8022)
-    assert "--force-reinstall" in launcher.wheel_install_command("/tmp/wheels.tgz")
+    assert "pip uninstall" in launcher.wheel_install_command("/tmp/wheels.tgz")
 
 
 @pytest.mark.parametrize(

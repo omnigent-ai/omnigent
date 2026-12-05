@@ -662,16 +662,15 @@ def test_exec_foreground_kills_remote_on_interrupt(monkeypatch: pytest.MonkeyPat
 def test_wheel_install_command_overlays_baked_install() -> None:
     """
     The prebaked host image carries omnigent at the same 0.1.0
-    version, so the overlay must --force-reinstall (pip would otherwise
-    see the version satisfied and silently keep the baked code) and
-    --no-deps (the dependency tree is baked; reinstalling it would
-    defeat the prebaked image's fast boot).
+    version, so the overlay must uninstall first (pip would otherwise
+    see the version satisfied and silently keep the baked code) and keep
+    dependency resolution so newly added dependencies get installed.
     """
     command = ModalSandboxLauncher().wheel_install_command("/tmp/oa-wheels.tgz")
     assert "tar xzf /tmp/oa-wheels.tgz" in command
     assert "pip install" in command
-    assert "--force-reinstall" in command
-    assert "--no-deps" in command
+    assert "pip uninstall --quiet --yes omnigent" in command
+    assert "--no-deps" not in command
 
 
 def test_provision_explicit_image_overrides_env_and_gets_secret(
