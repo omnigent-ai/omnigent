@@ -63,49 +63,9 @@ def family(
             session_stream.close(session_id)
 
 
-@pytest.mark.parametrize("handoff", ["stopped", "rebound", "failed"])
-async def test_host_stop_ack_settles_late_native_activity(
-    family: tuple[SqlAlchemyConversationStore, dict[str, str]],
-    monkeypatch: pytest.MonkeyPatch,
-    handoff: str,
-) -> None:
-    store, ids = family
-    child_id = ids["active"]
-    session_live_state.configure(store)
-
-    async def teardown(*_args, **_kwargs):
-        # The relay ends before the native status forwarder finishes shutting down.
-        sessions._intentional_stop_sessions.pop(child_id, None)
-        helpers._publish_status(child_id, "idle")
-        helpers._publish_status(child_id, "running")
-        if handoff == "rebound":
-            store.replace_runner_id(child_id, "runner-replacement")
-        elif handoff == "failed":
-            helpers._publish_status(child_id, "failed")
-        return True
-
-    monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
-    try:
-        assert await orchestration._stop_host_runner_intentionally(
-            ids["parent"], "host", _RUNNER, None, store
-        )
-        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
-        expected = {"stopped": "idle", "rebound": "running", "failed": "failed"}[handoff]
-        assert sessions._session_status_cache[child_id] == expected
-        assert store.get_conversation(child_id).live_status == expected
-        if handoff == "stopped":
-            await sessions._mark_runner_sessions_offline(
-                [store.get_conversation(child_id)],
-                ErrorDetail(code="runner_disconnected", message="Runner disappeared."),
-                store,
-            )
-            assert sessions._session_status_cache[child_id] == "idle"
-            assert not sessions._last_task_error_from_labels(
-                store.get_conversation(child_id).labels
-            )
-    finally:
-        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
-        session_live_state.configure(None)
+_PROMPT = ElicitationRequestParams(
+    mode="form", message="Run command?", requestedSchema={"type": "object"}
+)
 
 
 class _HookRequest:
@@ -119,27 +79,103 @@ class _HookRequest:
         return {"type": "http.disconnect"}
 
 
+def _wait_for_hook_prompt(
+    request: _HookRequest,
+    store: SqlAlchemyConversationStore,
+    session_id: str,
+    elicitation_id: str,
+) -> asyncio.Task[object]:
+    return asyncio.create_task(
+        orchestration._publish_and_wait_for_harness_elicitation(
+            request,
+            session_id=session_id,
+            params=_PROMPT,
+            timeout_s=300,
+            conversation_store=store,
+            elicitation_id=elicitation_id,
+        )
+    )
+
+
+def _pending(session_id: str) -> set[str]:
+    return {event["elicitation_id"] for event in pending_elicitations.snapshot_for(session_id)}
+
+
 async def _collect_resolved(session_id: str, resolved: list[dict]) -> None:
     async for event in session_stream.subscribe(session_id):
         if event["type"] == "response.elicitation_resolved":
             resolved.append(event)
 
 
-@pytest.mark.parametrize("acknowledged", [True, False])
+@pytest.mark.parametrize("handoff", ["stopped", "rebound", "failed"])
+async def test_host_stop_ack_settles_late_native_activity(
+    family: tuple[SqlAlchemyConversationStore, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    handoff: str,
+) -> None:
+    store, ids = family
+    child_id = ids["active"]
+    session_live_state.configure(store)
+    hook_waits: list[asyncio.Task[object]] = []
+
+    async def teardown(*_args, **_kwargs):
+        # The relay ends before the native status forwarder finishes shutting down.
+        sessions._intentional_stop_sessions.pop(child_id, None)
+        helpers._publish_status(child_id, "idle")
+        helpers._publish_status(child_id, "running")
+        if handoff == "rebound":
+            store.replace_runner_id(child_id, "runner-replacement")
+        elif handoff == "failed":
+            helpers._publish_status(child_id, "failed")
+        # A hook of whichever runner now owns the session asks for approval.
+        hook_waits.append(
+            _wait_for_hook_prompt(_HookRequest(), store, child_id, "elicit_agy_late")
+        )
+        async with asyncio.timeout(budget(5.0)):
+            while not _pending(child_id):
+                await asyncio.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+    try:
+        assert await orchestration._stop_host_runner_intentionally(
+            ids["parent"], "host", _RUNNER, None, store
+        )
+        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        expected = {"stopped": "idle", "rebound": "running", "failed": "failed"}[handoff]
+        assert sessions._session_status_cache[child_id] == expected
+        assert _pending(child_id) == ({"elicit_agy_late"} if handoff == "rebound" else set())
+        assert store.get_conversation(child_id).live_status == expected
+        if handoff == "stopped":
+            await sessions._mark_runner_sessions_offline(
+                [store.get_conversation(child_id)],
+                ErrorDetail(code="runner_disconnected", message="Runner disappeared."),
+                store,
+            )
+            assert sessions._session_status_cache[child_id] == "idle"
+            assert not sessions._last_task_error_from_labels(
+                store.get_conversation(child_id).labels
+            )
+    finally:
+        for wait in hook_waits:
+            wait.cancel()
+        await asyncio.gather(*hook_waits, return_exceptions=True)
+        await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
+        session_live_state.configure(None)
+
+
+@pytest.mark.parametrize("stop", ["acknowledged", "unacknowledged", "binding_unavailable"])
 @pytest.mark.parametrize("hook", ["parked", "severed"])
 async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
     hook: str,
-    acknowledged: bool,
+    stop: str,
 ) -> None:
     store, ids = family
     child_id, other_id = ids["active"], ids["elsewhere"]
     prompt_ids = {child_id: "elicit_agy_stopped", other_id: "elicit_agy_other_runner"}
     requests = {session_id: _HookRequest() for session_id in prompt_ids}
-    params = ElicitationRequestParams(
-        mode="form", message="Run command?", requestedSchema={"type": "object"}
-    )
     existing_clears = set(sessions._deferred_elicitation_clear_tasks)
     resolved: dict[str, list[dict]] = {child_id: [], ids["parent"]: []}
     collectors = [
@@ -147,29 +183,32 @@ async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
         for session_id, events in resolved.items()
     ]
     waits = {
-        session_id: asyncio.create_task(
-            orchestration._publish_and_wait_for_harness_elicitation(
-                requests[session_id],
-                session_id=session_id,
-                params=params,
-                timeout_s=300,
-                conversation_store=store,
-                elicitation_id=elicitation_id,
-            )
-        )
+        session_id: _wait_for_hook_prompt(requests[session_id], store, session_id, elicitation_id)
         for session_id, elicitation_id in prompt_ids.items()
     }
-
-    def pending(session_id: str) -> set[str]:
-        return {event["elicitation_id"] for event in pending_elicitations.snapshot_for(session_id)}
+    # Prompts outside the hook registries, such as policy approvals, are not the runner's.
+    session_stream.publish(
+        child_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_policy_approval",
+            "params": _PROMPT.model_dump(),
+        },
+    )
 
     async def teardown(*_args, **_kwargs):
-        return acknowledged
+        return stop != "unacknowledged"
 
     monkeypatch.setattr(sessions, "_stop_session_host_runner", teardown)
+    if stop == "binding_unavailable":
+
+        def unavailable(_session_ids):
+            raise RuntimeError("store temporarily unavailable")
+
+        monkeypatch.setattr(store, "get_runner_ids", unavailable)
     try:
         async with asyncio.timeout(budget(5.0)):
-            while pending(ids["parent"]) != set(prompt_ids.values()):
+            while _pending(ids["parent"]) != set(prompt_ids.values()):
                 await asyncio.sleep(0.01)
         if hook == "severed":
             for request in requests.values():
@@ -179,27 +218,24 @@ async def test_host_stop_ack_expires_the_stopped_runners_hook_prompts(
                 None,
             ]
             # The card outlives a severed hook so its retry can re-park it.
-            assert pending(child_id) == {prompt_ids[child_id]}
+            assert _pending(child_id) == {prompt_ids[child_id], "elicit_policy_approval"}
 
-        assert (
-            await orchestration._stop_host_runner_intentionally(
-                ids["parent"], "host", _RUNNER, None, store
-            )
-            is acknowledged
-        )
-        if not acknowledged:
-            # Without the host ack the runner may still answer its prompts.
-            assert pending(child_id) == {prompt_ids[child_id]}
-            assert pending(ids["parent"]) == set(prompt_ids.values())
+        assert await orchestration._stop_host_runner_intentionally(
+            ids["parent"], "host", _RUNNER, None, store
+        ) is (stop != "unacknowledged")
+        if stop != "acknowledged":
+            # The runner may still answer its prompts unless the host confirmed it exited.
+            assert _pending(child_id) == {prompt_ids[child_id], "elicit_policy_approval"}
+            assert _pending(ids["parent"]) == set(prompt_ids.values())
             if hook == "parked":
                 parked = sessions._harness_parked_elicitations[prompt_ids[child_id]]
                 assert not parked.resolved_elsewhere.is_set()
             return
         if hook == "parked":
             assert await asyncio.wait_for(waits[child_id], budget(5.0)) is None
-        assert pending(child_id) == set()
-        assert pending(ids["parent"]) == {prompt_ids[other_id]}
-        assert pending(other_id) == {prompt_ids[other_id]}
+        assert _pending(child_id) == {"elicit_policy_approval"}
+        assert _pending(ids["parent"]) == {prompt_ids[other_id]}
+        assert _pending(other_id) == {prompt_ids[other_id]}
         async with asyncio.timeout(budget(5.0)):
             while not all(resolved.values()):
                 await asyncio.sleep(0.01)

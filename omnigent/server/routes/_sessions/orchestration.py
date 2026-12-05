@@ -1066,11 +1066,26 @@ async def _stop_host_runner_intentionally(
         if acknowledged:
             # Native forwarders and hooks can outlive the relay. The host
             # acknowledgement confirms they have exited.
+            bindings: dict[str, str | None] | None = None
+            try:
+                bindings = await asyncio.to_thread(
+                    conversation_store.get_runner_ids, sorted(stop_targets)
+                )
+            except Exception:  # noqa: BLE001
+                # The re-park grace and hook timeout still clear the prompts.
+                _logger.warning(
+                    "Cannot confirm session bindings for stopped runner %s; keeping hook prompts",
+                    runner_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
             for related_id in stop_targets:
                 handle = _runner_relay_tasks.get(related_id)
                 if handle is not None and handle.runner_id != runner_id:
                     continue
-                await _expire_stopped_runner_elicitations(related_id, conversation_store)
+                # A replacement runner's hooks may own the rebound session's prompts.
+                if bindings is not None and bindings.get(related_id) in (None, runner_id):
+                    await _expire_stopped_runner_elicitations(related_id, conversation_store)
                 if (
                     _session_status_cache.get(related_id, statuses[related_id])
                     not in _MID_TURN_STATUSES
