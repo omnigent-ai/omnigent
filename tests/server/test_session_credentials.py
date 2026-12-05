@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import os
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from starlette.requests import Request
 
@@ -443,7 +445,7 @@ async def test_a_runner_with_credentials_gets_one_and_marks_the_session(db_uri: 
     app = _app_with_tunnel(conversations, [SESSION_CREDENTIALS_CAPABILITY])
 
     payload = await with_session_credential(
-        _init_payload(session.id), conversations.get_conversation(session.id), app
+        _init_payload(session.id), conversations.get_conversation(session.id), app.state
     )
 
     envelope = payload[SESSION_INIT_PAYLOAD_KEY]
@@ -461,7 +463,9 @@ async def test_an_older_runner_gets_none_and_keeps_an_ordinary_session_working(
     payload = _init_payload(session.id)
 
     assert (
-        await with_session_credential(payload, conversations.get_conversation(session.id), app)
+        await with_session_credential(
+            payload, conversations.get_conversation(session.id), app.state
+        )
         == payload
     )
     assert conversations.session_credential_state(session.id).required is False
@@ -482,7 +486,7 @@ async def test_an_older_runner_cannot_host_a_session_that_needs_a_credential(
 
     with pytest.raises(OmnigentError) as refused:
         await with_session_credential(
-            _init_payload(session.id), conversations.get_conversation(session.id), app
+            _init_payload(session.id), conversations.get_conversation(session.id), app.state
         )
 
     assert refused.value.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
@@ -495,7 +499,7 @@ async def test_an_embedded_runner_gets_one_without_marking(db_uri: str) -> None:
     app = _app_with_tunnel(conversations, None)
     conversation = conversations.get_conversation(session.id)
 
-    payload = await with_session_credential(_init_payload(session.id), conversation, app)
+    payload = await with_session_credential(_init_payload(session.id), conversation, app.state)
 
     assert payload[SESSION_INIT_PAYLOAD_KEY]["session_credential"] == _credential(
         conversations, session.id
@@ -529,3 +533,71 @@ def test_a_request_without_a_runners_markers_is_the_persons_and_isnt_checked(
     check = check_session_credential(_request({}, app), session.id, conversations)
 
     assert check is CredentialCheck.ABSENT
+
+
+# ── Wakes nobody asked for in chat ──────────────────────────────────────────
+
+
+class _CapturingRunner:
+    """A runner that records each session-init body and accepts it."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, Any]] = []
+
+    async def post(self, path: str, **kwargs: Any) -> httpx.Response:
+        self.bodies.append(kwargs["json"])
+        return httpx.Response(201, json={}, request=httpx.Request("POST", path))
+
+
+async def test_an_unattended_wake_re_sends_the_current_credential(db_uri: str) -> None:
+    """A doorbell, scheduled fire or goal wake of an idle session re-delivers its credential.
+
+    After a runner or server restart the runner's copy is stale. These wakes initialize
+    without the readiness cache, so each one re-sends session-init with the current one.
+    """
+    from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation()
+    assert conversations.set_runner_id(session.id, _RUNNER)
+    app = _app_with_tunnel(conversations, [SESSION_CREDENTIALS_CAPABILITY])
+    conversation = replace(conversations.get_conversation(session.id), agent_id="agent_test")
+    runner = _CapturingRunner()
+
+    for _wake in range(2):
+        await _ensure_runner_session_initialized(
+            session.id,
+            conversation,
+            runner,  # type: ignore[arg-type]
+            conversations,
+            credentials_state=app.state,
+        )
+
+    expected = _credential(conversations, session.id)
+    assert [body[SESSION_INIT_PAYLOAD_KEY]["session_credential"] for body in runner.bodies] == [
+        expected,
+        expected,
+    ]
+
+
+def test_a_malformed_secret_stops_the_server_at_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    monkeypatch.setenv(SESSION_CREDENTIAL_SECRET_ENV_VAR, "not-hex")
+    uri = f"sqlite:///{tmp_path / 'startup.db'}"
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+
+    with pytest.raises(ValueError, match="hexadecimal"):
+        create_app(
+            agent_store=SqlAlchemyAgentStore(uri),
+            file_store=SqlAlchemyFileStore(uri),
+            conversation_store=SqlAlchemyConversationStore(uri),
+            artifact_store=artifacts,
+            agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        )

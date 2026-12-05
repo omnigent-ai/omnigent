@@ -7554,6 +7554,7 @@ async def _ensure_runner_session_initialized(
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
     trigger: str = "session_ensure",
+    credentials_state: Any = None,
 ) -> bool:
     """
     Drive — and wait for — the runner's session-init handshake.
@@ -7604,6 +7605,8 @@ async def _ensure_runner_session_initialized(
         finishes.
     :param require_success: Raise ``runner_unavailable`` when the handshake
         fails instead of using the message path's best-effort fallback.
+    :param credentials_state: Without an *initializer*, the server app's state, so the
+        handshake still delivers the session's credential; ``None`` for an embedded runner.
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
@@ -7631,7 +7634,7 @@ async def _ensure_runner_session_initialized(
                         conv,
                     ),
                     conv,
-                    None,
+                    credentials_state,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
             )

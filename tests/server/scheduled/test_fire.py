@@ -1793,7 +1793,7 @@ async def test_connected_host_dispatch_uses_resolved_local_owner(
         return object()
 
     async def _ensure_runner_session_initialized(*args: Any, **kwargs: Any) -> None:
-        return None
+        captured["credentials_state"] = kwargs.get("credentials_state")
 
     async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
         captured["agent_revision"] = kwargs.get("agent_revision")
@@ -1814,6 +1814,7 @@ async def test_connected_host_dispatch_uses_resolved_local_owner(
     )
 
     store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    app_state = SimpleNamespace()
     dispatch = fire_mod._make_connected_host_dispatch(
         _deps(
             store,
@@ -1821,12 +1822,15 @@ async def test_connected_host_dispatch_uses_resolved_local_owner(
             host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
             host_registry=FakeHostRegistry(online={"host_1"}),
             agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/rev1")}),
+            app_state=app_state,
         )
     )
 
     await dispatch(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
 
     assert captured["user_id"] == RESERVED_USER_LOCAL
+    # The fire re-sends session-init with the server's state, so it carries the credential.
+    assert captured["credentials_state"] is app_state
     # The kickoff names the bundle it runs, so the runner sees a later reinstall.
     assert captured["agent_revision"] == "ag_1/rev1"
 
@@ -4264,7 +4268,7 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
     store = FakeScheduledTaskStore(rows=tasks)
     sent: list[str] = []
 
-    async def _runner_start(conv_id: str, *args: Any) -> None:
+    async def _runner_start(conv_id: str, *args: Any, **kwargs: Any) -> None:
         if failure == "after_a_later_stamp":
             real.set_labels(conv_id, {SCHEDULED_TASK_RUN_LABEL_KEY: run_c})
         if failure == "cancelled_before_send":

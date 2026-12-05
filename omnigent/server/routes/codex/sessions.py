@@ -277,6 +277,7 @@ async def _initialize_codex_goal_runner(
     session_id: str,
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
+    credentials_state: Any = None,
 ) -> None:
     """
     Run the session-init handshake before retrying a goal RPC.
@@ -290,6 +291,8 @@ async def _initialize_codex_goal_runner(
     :param runner_client: Connected runner client to initialize.
     :param conversation_store: Store used to reload the post-relaunch
         conversation row.
+    :param credentials_state: The server app's state, so the handshake delivers the
+        session's credential.
     :returns: None.
     :raises OmnigentError: If the session disappeared before init.
     """
@@ -300,7 +303,11 @@ async def _initialize_codex_goal_runner(
             code=ErrorCode.NOT_FOUND,
         )
     await _ensure_runner_session_initialized(
-        session_id, refreshed_conv, runner_client, conversation_store
+        session_id,
+        refreshed_conv,
+        runner_client,
+        conversation_store,
+        credentials_state=credentials_state,
     )
 
 
@@ -375,7 +382,9 @@ async def _launch_runner_for_codex_goal(
     )
     if runner_client is None:
         return None
-    await _initialize_codex_goal_runner(session_id, runner_client, conversation_store)
+    await _initialize_codex_goal_runner(
+        session_id, runner_client, conversation_store, request.app.state
+    )
     return runner_client
 
 

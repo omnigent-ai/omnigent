@@ -122,9 +122,9 @@ def presented_session_credential(connection: HTTPConnection) -> str | None:
     return value or None
 
 
-def runner_holds_session_credentials(app: Any, runner_id: str | None) -> bool:
+def runner_holds_session_credentials(app_state: Any, runner_id: str | None) -> bool:
     """Whether *runner_id* is connected here over a tunnel that advertises credentials."""
-    registry = getattr(app.state, "tunnel_registry", None)
+    registry = getattr(app_state, "tunnel_registry", None)
     connection = registry.get(runner_id) if registry is not None and runner_id else None
     return (
         connection is not None and SESSION_CREDENTIALS_CAPABILITY in connection.hello.capabilities
@@ -132,7 +132,7 @@ def runner_holds_session_credentials(app: Any, runner_id: str | None) -> bool:
 
 
 def identity_requires_credential(
-    app: Any, conversations: ConversationStore, session_id: str
+    app_state: Any, conversations: ConversationStore, session_id: str
 ) -> bool:
     """Whether the session is Otto's, a role's or a project's Lead.
 
@@ -144,7 +144,7 @@ def identity_requires_credential(
         return False
     if any(key in (session.labels or {}) for key in SESSION_CREDENTIAL_LABEL_KEYS):
         return True
-    projects = getattr(app.state, "project_store", None)
+    projects = getattr(app_state, "project_store", None)
     if not session.project_id or projects is None:
         return False
     project = projects.get_for_access([session.project_id]).get(session.project_id)
@@ -152,7 +152,7 @@ def identity_requires_credential(
 
 
 def session_requires_credential(
-    app: Any,
+    app_state: Any,
     conversations: ConversationStore,
     session_id: str,
     state: SessionCredentialState,
@@ -164,15 +164,19 @@ def session_requires_credential(
     """
     return (
         state.required
-        or runner_holds_session_credentials(app, state.runner_id)
-        or identity_requires_credential(app, conversations, session_id)
+        or runner_holds_session_credentials(app_state, state.runner_id)
+        or identity_requires_credential(app_state, conversations, session_id)
     )
 
 
-def session_needs_credential(app: Any, session_id: str, conversations: ConversationStore) -> bool:
+def session_needs_credential(
+    app_state: Any, session_id: str, conversations: ConversationStore
+) -> bool:
     """Whether a claim to be *session_id* must carry its credential, read fresh."""
     state = conversations.session_credential_state(session_id)
-    return state is not None and session_requires_credential(app, conversations, session_id, state)
+    return state is not None and session_requires_credential(
+        app_state, conversations, session_id, state
+    )
 
 
 class CredentialCheck(Enum):
@@ -196,7 +200,7 @@ def check_session_credential(
     """
     if not any(header in connection.headers for header in _AGENT_MARKER_HEADERS):
         return CredentialCheck.ABSENT
-    app = connection.app
+    app_state = connection.app.state
     session_id = normalize_uuid(session_id) or session_id
     presented = presented_session_credential(connection)
     state = conversations.session_credential_state(session_id)
@@ -208,7 +212,7 @@ def check_session_credential(
         if expected is not None and hmac.compare_digest(presented, expected):
             return CredentialCheck.PROVEN
         return CredentialCheck.REFUSED
-    if session_requires_credential(app, conversations, session_id, state):
+    if session_requires_credential(app_state, conversations, session_id, state):
         return CredentialCheck.REFUSED
     return CredentialCheck.ABSENT
 
@@ -273,12 +277,12 @@ def _runner_cannot_hold_credential_error() -> OmnigentError:
 
 
 async def with_session_credential(
-    payload: dict[str, object], conversation: Conversation, app: Any
+    payload: dict[str, object], conversation: Conversation, app_state: Any
 ) -> dict[str, object]:
     """Add *conversation*'s credential to a session-init *payload* for its runner.
 
-    *app* is the server app whose stores and tunnels apply; ``None``, for an embedded
-    runner without one, sends no credential.
+    *app_state* is the server app's state, whose stores and tunnels apply; ``None``, for
+    an embedded runner without a server app, sends no credential.
 
     The runner is the one *conversation* is bound to. A runner connected here over a
     tunnel without credentials gets none, and is refused for a session that requires
@@ -290,10 +294,10 @@ async def with_session_credential(
     """
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     runner_id = conversation.runner_id
-    if app is None or not runner_id or not isinstance(envelope, dict):
+    if app_state is None or not runner_id or not isinstance(envelope, dict):
         return payload
-    conversations: ConversationStore = app.state.conversation_store
-    registry = getattr(app.state, "tunnel_registry", None)
+    conversations: ConversationStore = app_state.conversation_store
+    registry = getattr(app_state, "tunnel_registry", None)
     tunnel = registry.get(runner_id) if registry is not None else None
     state = await asyncio.to_thread(conversations.session_credential_state, conversation.id)
     if state is None or state.runner_id != runner_id:
@@ -301,7 +305,7 @@ async def with_session_credential(
         return payload
     if tunnel is not None and SESSION_CREDENTIALS_CAPABILITY not in tunnel.hello.capabilities:
         if await asyncio.to_thread(
-            session_requires_credential, app, conversations, conversation.id, state
+            session_requires_credential, app_state, conversations, conversation.id, state
         ):
             raise _runner_cannot_hold_credential_error()
         return payload

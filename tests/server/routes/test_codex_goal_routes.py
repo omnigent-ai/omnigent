@@ -288,7 +288,7 @@ async def test_initialize_runner_requires_the_session_and_runs_the_handshake(
 
     seen: list[tuple[Any, ...]] = []
 
-    async def _init(*args: Any) -> None:
+    async def _init(*args: Any, **kwargs: Any) -> None:
         seen.append(args)
 
     monkeypatch.setattr(codex, "_ensure_runner_session_initialized", _init)
@@ -366,7 +366,7 @@ async def test_launch_for_goal_initializes_the_relaunched_runner(
     relaunched = object()
     initialized: list[Any] = []
 
-    async def _init(session_id: str, client: Any, store: Any) -> None:
+    async def _init(session_id: str, client: Any, store: Any, credentials_state: Any) -> None:
         initialized.append(client)
 
     monkeypatch.setattr(codex, "_initialize_codex_goal_runner", _init)
@@ -892,3 +892,28 @@ async def test_goal_routes_refuse_non_codex_and_missing_sessions(
     resp = await client.delete("/v1/sessions/conv_does_not_exist/codex_goal")
     assert resp.status_code == 404
     assert staged.events == []
+
+
+async def test_a_goal_wake_re_sends_session_init_with_the_servers_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opening the Goal dialog wakes an idle session; its init delivers the credential."""
+    seen: list[Any] = []
+
+    async def initialized(*args: Any, **kwargs: Any) -> None:
+        seen.append(kwargs.get("credentials_state"))
+
+    monkeypatch.setattr(codex, "_ensure_runner_session_initialized", initialized)
+    conversations = SimpleNamespace(
+        get_conversation=lambda session_id: SimpleNamespace(id=session_id)
+    )
+    app_state = SimpleNamespace()
+
+    await codex._initialize_codex_goal_runner(
+        "conv_goal",
+        object(),
+        conversations,
+        app_state,  # type: ignore[arg-type]
+    )
+
+    assert seen == [app_state]

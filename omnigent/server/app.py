@@ -3019,7 +3019,11 @@ def create_app(
     app.state.runner_router = runner_router
     app.state.runner_session_initializer = runner_session_initializer
     # Session-init sends deliver credentials from this app's stores and tunnels.
-    runner_session_initializer.credentials_app = app
+    runner_session_initializer.credentials_state = app.state
+    from omnigent.server.session_credentials import session_credential_secret
+
+    # A malformed OMNIGENT_SESSION_CREDENTIAL_SECRET stops startup, not each request.
+    session_credential_secret()
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn

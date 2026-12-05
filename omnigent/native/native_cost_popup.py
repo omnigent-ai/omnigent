@@ -414,6 +414,21 @@ def _read_omnigent_routing(config_file: Path) -> dict[str, object]:
     return raw
 
 
+def person_verdict_headers(configured: dict[object, object]) -> dict[str, str]:
+    """The configured headers minus a session credential, which marks an agent's request.
+
+    The person answers here, so the verdict must reach the server as the person's, even
+    when the popup reads a harness config that carries its session's credential.
+    """
+    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+
+    return {
+        str(key): str(value)
+        for key, value in configured.items()
+        if str(key).lower() != SESSION_CREDENTIAL_HEADER.lower()
+    }
+
+
 def _prompt_verdict(message: str, *, policy_name: str | None = None) -> str | None:
     """
     Render the approval checkpoint and read an approve/decline answer.
@@ -618,9 +633,7 @@ def main(argv: list[str] | None = None) -> int:
     config = _read_omnigent_routing(Path(args.config_file))
     ap_server_url = str(config["ap_server_url"])
     raw_headers = config.get("ap_auth_headers")
-    auth_headers = (
-        {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
-    )
+    auth_headers = person_verdict_headers(raw_headers if isinstance(raw_headers, dict) else {})
     _start_resolution_watcher(
         ap_server_url=ap_server_url,
         auth_headers=auth_headers,

@@ -211,6 +211,31 @@ def test_main_posts_verdict_to_resolve_endpoint(
     assert harness.captured.headers.get("Authorization") == "Bearer test-token"
 
 
+def test_main_never_sends_a_session_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The person answers in the popup, so a credential in its config isn't sent.
+
+    The server reads a session credential as an agent's marker and refuses an agent's
+    verdict, so forwarding it would make the person's own answer fail.
+    """
+    from omnigent.runner.identity import SESSION_CREDENTIAL_HEADER
+
+    harness = _install_popup_harness(
+        monkeypatch,
+        tmp_path,
+        answer="y",
+        auth_headers={"Authorization": "Bearer test-token", SESSION_CREDENTIAL_HEADER: "a" * 64},
+    )
+
+    assert _run_main(harness) == 0
+    assert harness.captured is not None
+    sent = {name.lower() for name in harness.captured.headers}
+    assert SESSION_CREDENTIAL_HEADER.lower() not in sent
+    assert harness.captured.headers.get("Authorization") == "Bearer test-token"
+
+
 def test_main_dismissal_issues_no_request(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

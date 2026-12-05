@@ -563,7 +563,10 @@ def make_runner_ring(
         )
         if runner_client is None:
             return False
-        await _ensure_runner_session_initialized(conv.id, conv, runner_client, conversation_store)
+        # Every ring re-sends session-init, so the runner holds the current credential.
+        await _ensure_runner_session_initialized(
+            conv.id, conv, runner_client, conversation_store, credentials_state=app_state
+        )
         if is_busy is not None and await is_busy(conv.id):
             raise RingDeferred(conv.id)
         result = await _dispatch_session_event_to_runner(

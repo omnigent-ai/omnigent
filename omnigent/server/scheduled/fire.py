@@ -3108,8 +3108,13 @@ async def _send_prompt(
     )
 
     with fire_stage("runner_start", session_id=conv.id):
+        # Every fire re-sends session-init, so the runner holds the current credential.
         await _ensure_runner_session_initialized(
-            conv.id, conv, runner_client, deps.conversation_store
+            conv.id,
+            conv,
+            runner_client,
+            deps.conversation_store,
+            credentials_state=deps.app_state,
         )
     with fire_stage("prompt_prepare", session_id=conv.id):
         agent_revision = await _agent_revision(deps, conv)

@@ -297,8 +297,10 @@ async def test_the_runner_ring_sends_a_hidden_doorbell_as_the_owner(
         assert kwargs["unattended"] is True
         return object(), conv
 
+    initialized_with: list[Any] = []
+
     async def initialized(*args: Any, **kwargs: Any) -> None:
-        return None
+        initialized_with.append(kwargs.get("credentials_state"))
 
     async def dispatch(session_id: str, _conv: Any, event: Any, *args: Any, **kwargs: Any) -> Any:
         sent.append({"event": event, **kwargs})
@@ -312,8 +314,9 @@ async def test_the_runner_ring_sends_a_hidden_doorbell_as_the_owner(
     monkeypatch.setattr(routes, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(routes, "_evaluate_input_policy", allow)
     conversations = SimpleNamespace(get_conversation=lambda session_id: conv)
+    app_state = SimpleNamespace()
     ring = make_runner_ring(
-        app_state=None,
+        app_state=app_state,
         conversation_store=conversations,
         agent_store=object(),
         runner_router=None,
@@ -322,6 +325,8 @@ async def test_the_runner_ring_sends_a_hidden_doorbell_as_the_owner(
     )
 
     assert await ring(_OTTO, _OWNER)
+    # The ring re-sends session-init with the server's state, so it carries the credential.
+    assert initialized_with == [app_state]
     (call,) = sent
     assert call["event"].data["is_meta"] is True
     assert call["event"].data["content"][0]["text"] == mailbox_module.DOORBELL_TEXT

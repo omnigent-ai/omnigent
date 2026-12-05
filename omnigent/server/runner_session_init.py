@@ -110,8 +110,8 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
-        # The server app whose stores and tunnels decide session credentials, once set.
-        self.credentials_app: Any = None
+        # The server app's state, whose stores and tunnels decide session credentials.
+        self.credentials_state: Any = None
         # Runner, tunnel generation, session, agent, sub-agent, credential epoch, resume.
         self._tasks: dict[
             tuple[str, int, str, str, str | None, int, bool],
@@ -304,7 +304,7 @@ class RunnerSessionInitializer:
                     payload, conversation, store_slots=store_slots
                 )
                 session_payload = await with_session_credential(
-                    session_payload, conversation, self.credentials_app
+                    session_payload, conversation, self.credentials_state
                 )
                 self.require_generation(runner_id, runner_client, generation)
                 return await self._post_initialize(

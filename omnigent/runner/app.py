@@ -4699,9 +4699,9 @@ def create_runner_app(
     )
 
     async def _native_cost_popup_config_file(conv_id: str, harness: str) -> Path:
+        from omnigent.cli_auth import databricks_request_headers
         from omnigent.harnesses.opencode_native.bridge import write_cost_popup_config
         from omnigent.runner._entry import _make_auth_token_factory
-        from omnigent.runner.session_credentials import harness_server_headers
 
         if harness == "claude-native":
             from omnigent.harnesses.claude_native import bridge as _cnb
@@ -4728,9 +4728,9 @@ def create_runner_app(
             write_cost_popup_config,
             bridge_dir,
             ap_server_url=_server_url,
-            ap_auth_headers=harness_server_headers(
-                _server_url, bearer_token=_token, session_id=conv_id
-            ),
+            # The person answers here, so the popup carries no session credential, which
+            # would mark its verdict as an agent's.
+            ap_auth_headers=databricks_request_headers(_server_url, bearer_token=_token),
         )
 
     async def _repop_pending_cost_popup_on_attach(

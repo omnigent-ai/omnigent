@@ -385,7 +385,7 @@ def register_agent_routes(
             runner_spec_fetch
             and request.headers.get(SESSION_CREDENTIALS_CAPABILITY_HEADER) != "1"
             and await asyncio.to_thread(
-                session_needs_credential, request.app, conv.id, conversation_store
+                session_needs_credential, request.app.state, conv.id, conversation_store
             )
         ):
             raise OmnigentError(

@@ -2484,7 +2484,7 @@ def register_core_routes(
                                     conv,
                                 ),
                                 conv,
-                                request.app,
+                                request.app.state,
                             )
                         except Exception:
                             # Must not fail the create, but the degradation loses the
@@ -3099,7 +3099,7 @@ def register_core_routes(
                         result.agent_id,
                         runner_router,
                         conversation_store=conversation_store,
-                        app=request.app,
+                        app_state=request.app.state,
                     )
                 # Grant the creator ownership BEFORE scheduling the managed
                 # launch, mirroring the JSON path: a managed-guard failure
@@ -5400,7 +5400,7 @@ def register_core_routes(
                                     conv,
                                 ),
                                 conv,
-                                request.app,
+                                request.app.state,
                             ),
                             timeout=10.0,
                         )

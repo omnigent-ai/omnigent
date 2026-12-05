@@ -12626,7 +12626,7 @@ async def _notify_runner_of_bundled_child(
     conversation: Conversation | None = None,
     *,
     conversation_store: ConversationStore | None = None,
-    app: Any = None,
+    app_state: Any = None,
 ) -> None:
     """
     Notify the inherited runner that a bundled child session exists.
@@ -12677,7 +12677,7 @@ async def _notify_runner_of_bundled_child(
                         conversation,
                     ),
                     conversation,
-                    app,
+                    app_state,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.

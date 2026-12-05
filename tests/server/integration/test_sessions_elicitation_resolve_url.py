@@ -43,7 +43,11 @@ from fastapi import FastAPI
 
 from omnigent.cli_auth import databricks_request_headers
 from omnigent.native import native_cost_popup
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
+)
 from omnigent.runtime import get_caps, pending_elicitations, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -1526,6 +1530,66 @@ async def test_resolve_url_allows_native_cost_popup_verdict(
         urlsplit(popup_request.full_url).path,
         content=popup_request.data,
         headers=dict(popup_request.header_items()),
+    )
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+    assert resp.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+
+async def test_a_popup_verdict_passes_only_without_the_sessions_credential(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A session credential marks an agent, so the popup drops it from what its config holds.
+
+    With it, the verdict is refused like any agent's answer; without it, the same verdict
+    resolves the prompt as the person's.
+    """
+    agent = await create_test_agent(client, "test-resolve-url-cost-popup-credential")
+    session_id = await _create_session(client, agent["id"])
+    hook_task, elicitation_id = await _park_permission_hook(client, session_id)
+    server_url = "http://omnigent.test"
+    configured = {
+        **databricks_request_headers(server_url, bearer_token="popup-token"),
+        SESSION_CREDENTIAL_HEADER: "a" * 64,
+    }
+    sent: list[urllib_request.Request] = []
+
+    def _capture_urlopen(req: urllib_request.Request, timeout: float) -> contextlib.nullcontext:
+        sent.append(req)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(
+        native_cost_popup,
+        "request",
+        SimpleNamespace(Request=urllib_request.Request, urlopen=_capture_urlopen),
+    )
+    for headers in (configured, native_cost_popup.person_verdict_headers(configured)):
+        native_cost_popup._post_verdict(
+            ap_server_url=server_url,
+            auth_headers=headers,
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            action="accept",
+        )
+    with_credential, as_sent = sent
+
+    refused = await client.post(
+        urlsplit(with_credential.full_url).path,
+        content=with_credential.data,
+        headers=dict(with_credential.header_items()),
+    )
+    assert refused.status_code == 403
+    assert "Agents cannot answer approval prompts" in refused.text
+    assert SESSION_CREDENTIAL_HEADER.lower() not in {
+        name.lower() for name, _ in as_sent.header_items()
+    }
+    verdict = await client.post(
+        urlsplit(as_sent.full_url).path,
+        content=as_sent.data,
+        headers=dict(as_sent.header_items()),
     )
     assert verdict.status_code == 202, verdict.text
     resp = await hook_task
