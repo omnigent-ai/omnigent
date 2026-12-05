@@ -380,6 +380,7 @@ export function useSpaceRailTabState(
     onMaximizedChange,
     mobile = false,
     routed = true,
+    open = true,
   }: {
     readOnly: boolean;
     /** Whether the panel shows its space tab mode now. */
@@ -396,6 +397,8 @@ export function useSpaceRailTabState(
     mobile?: boolean;
     /** Whether this is the page's own panel, which names its full screen space in the URL. */
     routed?: boolean;
+    /** Whether the panel is open; a closed panel names no space in the browser tab title. */
+    open?: boolean;
   },
 ): SpaceRailTabState {
   useLinkedSpacesSync();
@@ -709,11 +712,12 @@ export function useSpaceRailTabState(
     () => new Map((spaces ?? []).map((space) => [spaceRailKey(space.id), space])),
     [spaces],
   );
-  // The page's browser tab names the space its panel has selected.
-  const selectedSpaceName = selected === null ? null : (byKey.get(selected)?.name ?? null);
+  // The browser tab names the space the panel shows now: none while it is closed or on another tab.
+  const shownSpaceName =
+    routed && open && showing && selected !== null ? (byKey.get(selected)?.name ?? null) : null;
   useEffect(() => {
-    if (routed) setSelectedSpaceName(selectedSpaceName);
-  }, [routed, selectedSpaceName]);
+    if (routed) setSelectedSpaceName(shownSpaceName);
+  }, [routed, shownSpaceName]);
   useEffect(
     () => () => {
       if (routed) setSelectedSpaceName(null);

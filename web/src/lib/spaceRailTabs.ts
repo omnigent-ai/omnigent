@@ -19,7 +19,7 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
-  /** The name of the space tab a session's side panel has selected, for the browser tab title. */
+  /** The name of the space a session's side panel shows now, for the browser tab title. */
   selectedSpaceName: string | null;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
@@ -100,7 +100,7 @@ export function withSpaceFullScreen(path: string, spaceId: string): string {
   return `${pathname}?${params.toString()}${hash}`;
 }
 
-/** Names the space a session's side panel has selected, or none (null). */
+/** Names the space a session's side panel shows now, or none (null). */
 export function setSelectedSpaceName(name: string | null): void {
   if (useSpaceRailRequest.getState().selectedSpaceName !== name)
     useSpaceRailRequest.setState({ selectedSpaceName: name });
