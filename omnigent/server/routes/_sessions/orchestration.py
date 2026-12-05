@@ -263,6 +263,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
+    _session_status_revisions,
     _session_terminal_pending_cache,
     _unbound_managed_launch_tasks,
     get_caps,
@@ -4934,6 +4935,7 @@ async def _publish_runner_recovered_status_impl(
         if last_error is None or last_error.get("code") != "runner_disconnected":
             return
     _session_status_cache[session_id] = "idle"
+    _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
         type="session.status",
@@ -10141,6 +10143,7 @@ class _RelayTransportLost(Exception):
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
+    _session_status_revisions.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -10851,6 +10854,7 @@ async def _relay_runner_stream_once(
                         event = json.loads(payload)
                     except json.JSONDecodeError:
                         continue
+                    status_revision = _session_status_revisions.get(session_id, 0)
                     evt_type = event.get("type", "")
                     # The runner emits session.status events
                     # directly.
@@ -11076,6 +11080,7 @@ async def _relay_runner_stream_once(
                                     if isinstance(raw_response_id, str) and raw_response_id
                                     else None
                                 ),
+                                expected_revision=status_revision,
                                 failure_origin="relayed_runner_status",
                                 failure_intake=(
                                     failed_status_intake_attributes(

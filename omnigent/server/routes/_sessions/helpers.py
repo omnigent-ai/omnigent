@@ -275,6 +275,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
+    _session_status_revisions,
     _session_terminal_pending_cache,
     _unbound_managed_launch_tasks,
     build_policy_engine,
@@ -5434,6 +5435,7 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    expected_revision: int | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -5451,6 +5453,8 @@ def _publish_status(
     claude-native forwarder — leave the sidebar stuck on "idle"
     while the chat itself shows "Working…".
 
+    :param expected_revision: Revision captured before awaiting status preparation.
+        A newer publication supersedes this edge, without undoing label writes.
     :param session_id: Session/conversation identifier.
     :param status: New session status value.
     :param error: Failure detail to forward on a ``"failed"``
@@ -5478,6 +5482,20 @@ def _publish_status(
         left running, on its ``"waiting"`` edge. Kept for snapshots until the
         next non-``waiting`` edge; ignored on every other status.
     """
+    if (
+        expected_revision is not None
+        and _session_status_revisions.get(session_id, 0) != expected_revision
+    ):
+        _logger.debug(
+            "Dropping stale session status for session=%s: incoming=%s current=%s "
+            "expected_revision=%s current_revision=%s",
+            session_id,
+            status,
+            _session_status_cache.get(session_id),
+            expected_revision,
+            _session_status_revisions.get(session_id, 0),
+        )
+        return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
     # follow-on quiescence signal. This matters for claude-native: the
@@ -5504,6 +5522,7 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    _session_status_revisions[session_id] = _session_status_revisions.get(session_id, 0) + 1
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)
