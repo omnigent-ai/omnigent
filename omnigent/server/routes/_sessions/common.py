@@ -645,6 +645,26 @@ _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Sessions whose ``_session_status_cache`` entry was not written by a relayed
+# status: an orphan settle here wrote it, or this replica handed the runner off.
+# Such an entry sits on a replica that does not relay the session, so no later
+# status replaces it; reads use the persisted row instead, and a settle may run.
+_settled_status_sessions: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache()
+
+
+def _cached_live_status(conversation_id: str, db_status: str | None = None) -> str | None:
+    """
+    Return this replica's status for a session, falling back to its persisted row.
+
+    :param conversation_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param db_status: ``Conversation.live_status`` when the caller has the row.
+    :returns: The relayed status, else *db_status* on a cache miss or when the
+        entry came from a settle here (see :data:`_settled_status_sessions`).
+    """
+    cached = _session_status_cache.get(conversation_id)
+    if cached is None or (db_status is not None and conversation_id in _settled_status_sessions):
+        return db_status
+    return cached
 
 
 @dataclass

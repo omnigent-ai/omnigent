@@ -256,6 +256,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _UPLOAD_READ_CHUNK_BYTES,
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
+    _cached_live_status,
     _catalog_prefetch_tasks,
     _logger,
     _managed_launch_tasks,
@@ -276,6 +277,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
+    _settled_status_sessions,
     _unbound_managed_launch_tasks,
     build_policy_engine,
     get_agent_cache,
@@ -1374,9 +1376,7 @@ def _session_status_from_cache(
         the row, else ``None``.
     :returns: One of ``"idle"``, ``"running"``, ``"failed"``.
     """
-    cached = _session_status_cache.get(conversation_id)
-    if cached is None:
-        cached = db_status
+    cached = _cached_live_status(conversation_id, db_status)
     if cached in ("running", "waiting"):
         return "running"
     if cached == "failed":
@@ -5504,6 +5504,7 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    _settled_status_sessions.pop(session_id, None)
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)
@@ -5701,6 +5702,10 @@ def reconcile_orphaned_running_status(
         persist_live_status=False,
         scheduled_run_outcome="failed",
     )
+    # Mark after publishing, which clears the mark for relayed statuses. The
+    # holder can later persist a newer status that this replica never sees.
+    if _session_status_cache.get(session_id) == "idle":
+        _settled_status_sessions[session_id] = True
     return True
 
 

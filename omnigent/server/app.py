@@ -5183,6 +5183,7 @@ def create_app(
             ``RUNNER_IDLE_SHUTDOWN_CLOSE_REASON``. Its idle watchdog found no
             active work, so a stale mid-turn status is settled like a Stop.
         """
+        from omnigent.server.routes._sessions.orchestration import _defer_session_live_state
         from omnigent.server.routes.sessions import (
             HOST_OFFLINE_HOLD_S,
             RUNNER_DISCONNECT_GRACE_S,
@@ -5192,6 +5193,24 @@ def create_app(
             _runner_live_on_another_replica_from_conversations,
         )
         from omnigent.server.schemas import ErrorDetail
+
+        # The replica the runner was handed to writes these sessions' live
+        # status now. Reads here follow its row instead of this replica's
+        # cache, and the dedupe here must not swallow an edge if the runner
+        # comes back. Done before the grace wait, which a handoff never ends.
+        if shutdown_state.runner_handoff_reason(runner_id) is not None:
+            try:
+                handed = await asyncio.to_thread(
+                    conversation_store.list_conversations_by_runner_id, runner_id
+                )
+            except Exception:  # Display state only; the handoff proceeds regardless.
+                _logger.warning(
+                    "Could not list sessions of handed-off runner %s", runner_id, exc_info=True
+                )
+            else:
+                if tunnel_registry.get(runner_id) is None:
+                    for conv in handed:
+                        _defer_session_live_state(conv.id)
 
         # Event-driven: `register` resolves the wait the instant the runner
         # reconnects here. A non-positive grace collapses to an immediate
@@ -5380,11 +5399,11 @@ def create_app(
         The interrupted input may already have executed, so only the user's next
         message starts new work. Stop and newer bindings retain ownership.
         """
+        from omnigent.server.routes._sessions.common import _cached_live_status
         from omnigent.server.routes.sessions import (
             _intentional_stop_sessions,
             _last_task_error_from_labels,
             _launch_runner_on_host,
-            _session_status_cache,
         )
 
         host_conn = host_registry.get(host_id)
@@ -5407,7 +5426,7 @@ def create_app(
                     or fresh.runner_id != conv.runner_id
                     or fresh.host_id != host_id
                     or conv.id in _intentional_stop_sessions
-                    or _session_status_cache.get(conv.id, fresh.live_status) != "failed"
+                    or _cached_live_status(conv.id, fresh.live_status) != "failed"
                     or last_error is None
                     or last_error["code"] != "runner_interrupted"
                     or tunnel_registry.get(fresh.runner_id) is not None
@@ -5434,20 +5453,20 @@ def create_app(
             ``"runner_reconnected"``, ``"server_shutdown"``, ``"expired"``,
             or ``"host_back_without_runner"`` (the host returned without its runner).
         """
+        from omnigent.server.routes._sessions.common import _cached_live_status
         from omnigent.server.routes.sessions import (
             _MID_TURN_STATUSES,
             HOST_OFFLINE_HOLD_S,
             HOST_OFFLINE_RECHECK_S,
             RUNNER_DISCONNECT_GRACE_S,
             _intentional_stop_sessions,
-            _session_status_cache,
         )
 
         held = [
             conv
             for conv in affected
             if conv.id not in _intentional_stop_sessions
-            and _session_status_cache.get(conv.id, conv.live_status) in _MID_TURN_STATUSES
+            and _cached_live_status(conv.id, conv.live_status) in _MID_TURN_STATUSES
         ]
         host_id = await _routing_host_id(held)
         if not held or await _host_offline(host_id) is not True:
@@ -5729,8 +5748,8 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
+            _cached_live_status,
             _session_sandbox_status_cache,
-            _session_status_cache,
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes.sessions import (
@@ -5772,7 +5791,7 @@ def create_app(
                 return False
             # Idle runtimes are recreated on their next interaction. Unknown,
             # in-flight, failed, and approval-blocked sessions recover now.
-            status = _session_status_cache.get(conv.id, conv.live_status)
+            status = _cached_live_status(conv.id, conv.live_status)
             pending = max(
                 conv.pending_elicitation_count or 0,
                 pending_elicitations.count_for(conv.id),
@@ -5970,7 +5989,7 @@ def create_app(
                         decision="initialize_now" if initialize_runtime else "defer",
                         reason=reason,
                         eager_recovery=conv.id in eager_root_ids,
-                        live_status=_session_status_cache.get(conv.id, conv.live_status),
+                        live_status=_cached_live_status(conv.id, conv.live_status),
                         pending_elicitation_count=max(
                             conv.pending_elicitation_count or 0,
                             pending_elicitations.count_for(conv.id),
