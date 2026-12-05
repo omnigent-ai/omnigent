@@ -5,6 +5,8 @@ repository. See `CONTRIBUTING.md` for the full contributor workflow.
 
 ## Reuse and design
 
+- For UI design work, read
+  [Ajay Alfred's interface design principles](ajayalfred-interface-design-principles.md).
 - Search for and reuse existing helpers before adding code. Refactor an existing
   implementation if that avoids duplication.
 - Use descriptive names; avoid unexplained abbreviations and single-letter names.
