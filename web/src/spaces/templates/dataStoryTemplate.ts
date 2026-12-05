@@ -611,13 +611,25 @@ ${SPACE_KIT_HELPERS}
     // Tick labels get at most 40% of the width, so the plot keeps room whatever the values are.
     var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
     var tickRoom = Math.floor(width * 0.4);
-    var maxChars = Math.max(4, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    var maxChars = Math.max(7, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    // A tick keeps its magnitude: the unit goes first, then the number's compact or exponent form.
+    // When the unit does not fit on a tick, it moves to the axis title.
+    var unitOnTicks = true;
     var tickText = ticks.map(function (value) {
-      var text = format(value, unit);
-      return text.length > maxChars ? text.slice(0, maxChars - 1) + '…' : text;
+      var full = format(value, unit);
+      if (full.length <= maxChars) return full;
+      unitOnTicks = false;
+      var bare = format(value);
+      return bare.length <= maxChars ? bare : value.toExponential(1).replace('+', '');
     });
     var widest = Math.max.apply(null, tickText.map(function (text) { return text.length; }));
-    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (data.y_label ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
+    // The axis title is the y label plus the unit when the unit is off the ticks. A title too long for
+    // the plot's height keeps the unit and drops the label, since the unit is what reads the numbers.
+    var titleRoom = Math.floor((height - 16 - (data.x_label ? 42 : 28)) / 5.5);
+    var unitTitle = !unitOnTicks && unit ? '(' + unit + ')' : '';
+    var fullTitle = [data.y_label || '', unitTitle].filter(Boolean).join(' ');
+    var axisTitle = fullTitle.length <= titleRoom || !unitTitle ? fullTitle : unitTitle;
+    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (axisTitle ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
@@ -626,8 +638,9 @@ ${SPACE_KIT_HELPERS}
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
       node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: tickText[index] }));
     });
-    if (data.y_label) {
-      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: String(data.y_label).slice(0, 60) }));
+    if (axisTitle) {
+      var titleText = axisTitle.length > titleRoom ? axisTitle.slice(0, titleRoom - 1) + '…' : axisTitle;
+      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: titleText }));
     }
     var every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(width / 90))));
     var keyY = height - (data.x_label ? 22 : 8);

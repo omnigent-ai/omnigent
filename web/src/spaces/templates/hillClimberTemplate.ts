@@ -722,7 +722,6 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
-    if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message);
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
       e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
@@ -784,12 +783,6 @@ const PAGE_SCRIPT = `
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
   const waiting = (t) => NEEDS.includes(t.value.status);
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
-  // A blocked task that waits on a decision another waiting task already asks counts as that decision.
-  const decisionKeys = (t) => [t.value.session_id && "s:" + t.value.session_id, t.value.hypothesis_id && "h:" + t.value.hypothesis_id].filter(Boolean);
-  function decisionCount(tasks) {
-    const asked = new Set(tasks.filter((t) => t.value.status !== "blocked").flatMap(decisionKeys));
-    return tasks.filter((t) => t.value.status !== "blocked" || !decisionKeys(t).some((key) => asked.has(key))).length;
-  }
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (c) => mine("tasks", c), getRelated: (t) => t.value.hypothesis_id && store.hypotheses.get(t.value.hypothesis_id),
     waiting, rel, openSessionBtn, detailsBox, pending: pendingInput,
@@ -836,7 +829,7 @@ const PAGE_SCRIPT = `
   function renderTop() {
     const c = theClimb();
     document.getElementById("crumb").textContent = c ? c.value.title : "";
-    const n = c ? decisionCount(waitingTasks(c)) : 0;
+    const n = c ? waitingTasks(c).length : 0;
     const plan = planWaiting(c);
     const node = document.getElementById("needs-top");
     if (!n && !plan) { node.replaceChildren(); return; }

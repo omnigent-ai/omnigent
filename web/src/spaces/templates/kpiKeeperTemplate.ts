@@ -826,13 +826,15 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
-  // Both edges count as inside. The operands are scaled by the largest of them first, so the
-  // differences cannot overflow; binary floats leave a decimal edge (1.5 ± 0.3) a few ulps off, and
-  // the allowance covers that in the scaled units.
+  // Both edges count as inside. The operands are halved before subtracting, so the difference cannot
+  // overflow. A decimal edge (1.5 ± 0.3) is a few ulps off in binary, so the allowance is a few ulps
+  // of the largest operand; integer readings below 2^52 keep their exact difference.
   const withinBand = (value, center, half) => {
-    const scale = Math.max(Math.abs(value), Math.abs(center), Math.abs(half)) || 1;
-    return Math.abs(value / scale - center / scale) <= half / scale + 8 * Number.EPSILON;
+    const slack = 2 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+    return Math.abs(value / 2 - center / 2) <= half / 2 + slack;
   };
+  // The finite edges of the band: an edge that overflows is not drawn or listed.
+  const bandEdgesOf = (st) => (isNum(st.target) && isNum(st.tolerance) ? [st.target - st.tolerance, st.target + st.tolerance] : []).filter(isNum);
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -1302,7 +1304,6 @@ const PAGE_SCRIPT = `
         h("span", { class: "sub small-text" }, "Latest " + fmt(st.latest, st.unit)),
         h("button", { type: "button", class: "small", "aria-pressed": ui.open[tableKey] ? "true" : "false", onclick: () => { ui.open[tableKey] = !ui.open[tableKey]; scheduleRender(); } }, ui.open[tableKey] ? "Chart" : "Table")));
     if (!st.pts.length) return h("div", Object.assign({ class: "card" }, refAttrs("series", s, st.name || "metric")), head, h("p", { class: "muted" }, "No passes yet."));
-    const bandEdge = isNum(st.target) && isNum(st.tolerance) ? (st.dir === "higher" ? st.target - st.tolerance : st.target + st.tolerance) : null;
     let body;
     if (ui.open[tableKey]) body = pointsTable(st, w);
     else {
@@ -1311,7 +1312,7 @@ const PAGE_SCRIPT = `
         h("div", { class: "legend", "aria-hidden": "true" },
           h("span", {}, swatchDot(false), "Pass"),
           isNum(st.target) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Target (objective)") : null,
-          isNum(bandEdge) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
+          bandEdgesOf(st).length ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
         h("div", { class: "chart-box", "data-chart": s.id, role: "img",
           "aria-label": st.name + ": " + st.pts.length + " passes, latest " + fmt(st.latest, st.unit) + (isNum(st.target) ? ", objective " + fmt(st.target, st.unit) : "") }),
       ];
@@ -1350,7 +1351,7 @@ const PAGE_SCRIPT = `
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
     // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
-    const bandEdges = (isNum(target) && isNum(st.tolerance) ? [target - st.tolerance, target + st.tolerance] : []).filter(isNum);
+    const bandEdges = bandEdgesOf(st);
     const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));

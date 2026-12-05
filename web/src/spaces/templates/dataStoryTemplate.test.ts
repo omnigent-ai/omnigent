@@ -474,6 +474,13 @@ describe("data story template", () => {
     );
     expect(dots).toHaveLength(2);
     expect(dots[1]).toBeGreaterThan(dots[0]);
+    // Ticks keep the magnitude in exponent form, and the unit moves to the axis title.
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks.length).toBeGreaterThan(0);
+    for (const tick of ticks) expect(tick).toMatch(/e\d+$/);
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("(milliseconds/request)");
   });
 
   it.each([

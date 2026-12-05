@@ -1043,6 +1043,8 @@ describe("kpi keeper band and chart", () => {
     });
     await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
     expect(document.querySelector("[data-chart] svg")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    // The finite lower edge is drawn, so the legend still names the band edge.
+    expect(document.querySelector(".legend")?.textContent).toContain("Threshold (band edge)");
   });
 
   it("classifies a reading against an extreme band without overflow", async () => {
@@ -1061,6 +1063,25 @@ describe("kpi keeper band and chart", () => {
     });
     await waitFor(() => expect(document.body.textContent).toContain("Latest"));
     // The band runs from 0 to 2 × MAX_VALUE, so a reading of -MAX_VALUE is outside it.
+    expect(document.body.textContent).toContain("Latest is outside the band");
+  });
+
+  it("keeps a zero-width integer band exact below 2^52", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 1e15,
+          tolerance: 0,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 1e15 + 1 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    // One unit off a zero-width band is outside it, even at 10^15.
     expect(document.body.textContent).toContain("Latest is outside the band");
   });
 

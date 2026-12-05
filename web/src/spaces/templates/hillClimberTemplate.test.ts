@@ -2512,67 +2512,6 @@ describe("hill climber page order and counts", () => {
     expect(upNext).toEqual(["hypotheses/h3", "hypotheses/h4", "hypotheses/h1", "hypotheses/h2"]);
   });
 
-  it("counts a blocked task once with the decision another waiting task asks", async () => {
-    const { load, ready } = startClimber();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({
-      climbs: { c1: CLIMBING },
-      hypotheses: {
-        h6: {
-          climb_id: "c1",
-          title: "Paginate on the server",
-          status: "queued",
-          source: "agent",
-          order: 1,
-        },
-      },
-      tasks: {
-        t5: WAITING_TASK,
-        t6: {
-          climb_id: "c1",
-          session_id: "s6",
-          hypothesis_id: "h6",
-          title: "Pick the default page size",
-          kind: "analysis",
-          status: "needs_input",
-          ask: "Which default page size should the experiment use?",
-        },
-        t7: {
-          climb_id: "c1",
-          hypothesis_id: "h6",
-          title: "Implement server-side pagination",
-          kind: "code_change",
-          status: "blocked",
-          detail: "Waiting on the page size decision.",
-          ask: "How should the experiment proceed while the page size is undecided?",
-        },
-        // Blocked on its own, with no shared decision: still a waiting item.
-        t8: {
-          climb_id: "c1",
-          title: "Wait for the staging window",
-          kind: "deploy",
-          status: "blocked",
-          detail: "Waiting on the staging window.",
-        },
-        // Blocked on the page size decision by its session, under another hypothesis.
-        t9: {
-          climb_id: "c1",
-          session_id: "s6",
-          hypothesis_id: "h9",
-          title: "Document the new page size",
-          kind: "other",
-          status: "blocked",
-          detail: "Waiting on the page size decision.",
-        },
-      },
-    });
-    await waitFor(() =>
-      expect(document.getElementById("needs-top")?.textContent).toContain("waiting on you"),
-    );
-    // The approval, the page size decision and the staging window: three decisions, not five items.
-    expect(document.getElementById("needs-top")?.textContent).toContain("3 waiting on you");
-  });
-
   it("counts open suggestions only and lists saved ones apart", async () => {
     const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
