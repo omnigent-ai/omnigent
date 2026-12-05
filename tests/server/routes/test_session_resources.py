@@ -167,6 +167,10 @@ class _ConversationStore:
         """Return the conversation or None."""
         return self._conversations.get(conversation_id)
 
+    def session_credential_state(self, conversation_id: str) -> None:
+        """Report no credential state, as the base store does for a store without credentials."""
+        del conversation_id
+
     def get_item(self, conversation_id: str, item_id: str) -> Any:
         """Return an appended item by stable id or fake id, else ``None``."""
         del conversation_id

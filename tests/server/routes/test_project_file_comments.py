@@ -22,7 +22,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.integration.test_sessions_attribution import _bind_runner_with_credential
 from tests.server.routes.test_projects_crud import ALICE, BOB, PROJECT_AGENT_ID, _as_user
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
@@ -100,7 +100,7 @@ async def test_agent_reads_replies_and_resolves_a_file_comment(
         )
     ).json()
     session_id = _agent_session(db_uri, project_id, identity["id"])
-    token = _bind_runner(db_uri, session_id)
+    token = _bind_runner_with_credential(db_uri, session_id)
     runner = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=multi_user_app),
         base_url="http://test",
@@ -155,7 +155,10 @@ async def test_agents_outside_the_project_or_unbound_are_refused(multi_user_clie
     path = f"/v1/projects/{project_id}/files/{file_id}/comments"
 
     outsider = _agent_session(db_uri, other_project["id"])
-    other = {**_bind_runner(db_uri, outsider), ORCHESTRATION_SOURCE_HEADER: outsider}
+    other = {
+        **_bind_runner_with_credential(db_uri, outsider),
+        ORCHESTRATION_SOURCE_HEADER: outsider,
+    }
     assert (await client.get(path, headers={**_as_user(ALICE), **other})).status_code == 403
 
     # Naming a session without its runner token isn't treated as the person either.
@@ -270,6 +273,9 @@ async def test_address_all_sends_open_comments_to_the_assignee_then_the_lead(
     assert [target for target, _ in delivered] == [lead_id]
 
     # Only a person sends them; an agent can't.
-    agent = {**_bind_runner(db_uri, session_id), ORCHESTRATION_SOURCE_HEADER: session_id}
+    agent = {
+        **_bind_runner_with_credential(db_uri, session_id),
+        ORCHESTRATION_SOURCE_HEADER: session_id,
+    }
     refused = await client.post(path, json={}, headers={**_as_user(ALICE), **agent})
     assert refused.status_code == 403

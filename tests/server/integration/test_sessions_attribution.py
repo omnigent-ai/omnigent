@@ -22,7 +22,11 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.entities import MessageData, NewConversationItem
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
@@ -45,6 +49,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests.server.assistant_support import issued_session_credential
 from tests.server.helpers import create_test_agent
 
 _RUNNER_BINDING_TOKEN = "runner-created-by-token"
@@ -55,6 +60,19 @@ def _bind_runner(db_uri: str, session_id: str) -> dict[str, str]:
     runner_id = token_bound_runner_id(_RUNNER_BINDING_TOKEN)
     assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, runner_id) is True
     return {RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN}
+
+
+def _bind_runner_with_credential(db_uri: str, session_id: str) -> dict[str, str]:
+    """Bind the test runner to *session_id*; its requests for that session carry its credential.
+
+    A runner that holds session credentials sends one with each request it makes as a session.
+    """
+    headers = _bind_runner(db_uri, session_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    return {
+        **headers,
+        SESSION_CREDENTIAL_HEADER: issued_session_credential(conversations, session_id),
+    }
 
 
 # ── Route helper: actor is stamped onto the new item ─────────────────────────

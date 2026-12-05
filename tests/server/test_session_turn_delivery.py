@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.entities import MessageData, NewConversationItem
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
@@ -29,6 +30,11 @@ from tests.server.integration.test_sessions_web_send_stable_id import _stub_runn
 from tests.server.test_factory_lifecycle import client_for as client_for
 
 RUNNER = "runner-1"
+
+
+def _runner_connection() -> SimpleNamespace:
+    """The tunnel connection the registry holds for a runner: it carries the runner's hello."""
+    return SimpleNamespace(hello=HelloFrame(runner_version="0.1.0-test", frame_protocol_version=1))
 
 
 async def _settled(inputs: ManagedStartupInputs) -> None:
@@ -68,7 +74,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
     inputs.dispatch = dispatch
     elsewhere = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
-    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: _runner_connection()}))
     first, second = "a" * 32, "b" * 32
     # A server without the session's runner saves nothing.
     assert (
@@ -177,7 +183,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         # A replica without the runner cannot resume either accepted turn.
         inputs.runner_changed(here, RUNNER)
         assert not inputs._runner_workers
-        here.state.tunnel_registry[RUNNER] = object()
+        here.state.tunnel_registry[RUNNER] = _runner_connection()
         if managed_recovery:
             await inputs._recover_session(here, session.id, SimpleNamespace(host_id=host_id))
         else:
@@ -261,7 +267,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     assert app.state.startup_inputs is not None
     inputs = app.state.session_inputs
     assert inputs is not None
-    monkeypatch.setattr(app.state, "tunnel_registry", {RUNNER: object()})
+    monkeypatch.setattr(app.state, "tunnel_registry", {RUNNER: _runner_connection()})
 
     async def refuse(*_args: Any) -> dict[str, bool | str]:
         raise RuntimeError("the runner went away")
@@ -349,7 +355,7 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
         return {"queued": True}
 
     inputs.dispatch = dispatch
-    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: _runner_connection()}))
     try:
         assert await deliver_turn(
             app, inputs, session, "Hi", user_id="editor@example.com", stable_id="d" * 32

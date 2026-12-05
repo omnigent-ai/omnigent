@@ -627,8 +627,13 @@ async def test_profile_runner_replacement_rejects_live_or_changed_binding(env, m
         json={"session_id": session_id, "workspace": "/workspace"},
     )
     assert response.status_code == 409, response.text
+    # Binding a different runner starts a new credential epoch; the other races keep the binding.
     expected = (
-        dataclasses.replace(before, runner_id="concurrent-runner")
+        dataclasses.replace(
+            before,
+            runner_id="concurrent-runner",
+            session_credential_epoch=before.session_credential_epoch + 1,
+        )
         if race == "new-binding"
         else before
     )

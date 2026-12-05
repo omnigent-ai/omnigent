@@ -27,6 +27,7 @@ from omnigent.host.frames import (
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.transports.ws_tunnel.frames import SESSION_CREDENTIALS_CAPABILITY
 from omnigent.runtime.project_ticket_instructions import PROJECT_TICKET_WORK_INSTRUCTION
 from omnigent.server import project_ticket_notifications as notifications_module
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
@@ -2089,7 +2090,8 @@ async def test_notifications_drain_through_normal_dispatch_after_reconnect(
                 echoed += 1
             await asyncio.sleep(0.05)
 
-    register_test_runner(project_app, runner_id)
+    # The Lead's runner holds session credentials, as a current runner does.
+    register_test_runner(project_app, runner_id, capabilities=[SESSION_CREDENTIALS_CAPABILITY])
     try:
         if external_host:
             project_app.state.host_registry.register(

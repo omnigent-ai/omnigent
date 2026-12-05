@@ -2,7 +2,7 @@
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.routes import project_lead_messages as lead_messages
-from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.integration.test_sessions_attribution import _bind_runner_with_credential
 from tests.server.routes.test_project_intake import CAROL, _agent_headers, _project
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
@@ -13,7 +13,11 @@ from tests.server.routes.test_projects_crud import project_agents as project_age
 def _lead_headers(db_uri: str, project: dict, user: str) -> dict[str, str]:
     """Headers for *project*'s Lead session, on its bound runner."""
     lead = project["main_session_id"]
-    return {**_as_user(user), **_bind_runner(db_uri, lead), ORCHESTRATION_SOURCE_HEADER: lead}
+    return {
+        **_as_user(user),
+        **_bind_runner_with_credential(db_uri, lead),
+        ORCHESTRATION_SOURCE_HEADER: lead,
+    }
 
 
 async def test_leads_exchange_attributed_messages_across_a_shared_project_and_nothing_more(

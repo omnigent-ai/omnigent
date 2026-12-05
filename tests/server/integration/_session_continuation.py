@@ -66,9 +66,16 @@ class LiveRunner:
 
 @asynccontextmanager
 async def install_live_runner(
-    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    capabilities: list[str] | None = None,
 ) -> AsyncIterator[LiveRunner]:
-    """Register a live runner on *app* and record what the server sends it."""
+    """Register a live runner on *app* and record what the server sends it.
+
+    :param capabilities: Capabilities the runner's hello advertises, e.g.
+        ``[SESSION_CREDENTIALS_CAPABILITY]`` for a runner that holds session credentials.
+    """
     state = LiveRunner()
 
     async def run(hook: Callable[[], object] | None) -> None:
@@ -89,7 +96,7 @@ async def install_live_runner(
         return httpx.Response(201 if request.url.path == "/v1/sessions" else 200, json={})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://runner")
-    register_test_runner(app, _RUNNER_ID)
+    register_test_runner(app, _RUNNER_ID, capabilities=capabilities)
     monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=client))
     monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
     monkeypatch.setattr(

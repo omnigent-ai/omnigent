@@ -26,8 +26,10 @@ from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.transports.ws_tunnel.frames import SESSION_CREDENTIALS_CAPABILITY
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, UnifiedAuthProvider
@@ -49,6 +51,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.server.assistant_support import bind_runner
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 
 pytestmark = pytest.mark.asyncio
@@ -572,8 +575,13 @@ def _agent_in(
     permissions.ensure_user(ALICE)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
     token = f"runner-{uuid.uuid4().hex}"
-    conversations.set_runner_id(session.id, token_bound_runner_id(token))
-    return {**HEADERS, ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    credential = bind_runner(conversations, session.id, token)
+    return {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: session.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+        SESSION_CREDENTIAL_HEADER: credential,
+    }
 
 
 def _message(text: str) -> dict[str, Any]:
@@ -1972,7 +1980,9 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
 
         monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant_source_only)
 
-    async with install_live_runner(app, monkeypatch) as runner:
+    async with install_live_runner(
+        app, monkeypatch, capabilities=[SESSION_CREDENTIALS_CAPABILITY]
+    ) as runner:
         runner.posts.clear()
 
         def observe_handoff() -> None:

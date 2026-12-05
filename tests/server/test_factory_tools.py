@@ -17,7 +17,7 @@ from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, M
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
-    token_bound_runner_id,
+    SESSION_CREDENTIAL_HEADER,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
@@ -26,6 +26,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.assistant_support import bind_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -65,6 +66,7 @@ async def _rpc(
             **HEADERS,
             "X-Omnigent-Session-Id": session_id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
+            SESSION_CREDENTIAL_HEADER: headers[SESSION_CREDENTIAL_HEADER],
         },
         json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
     )
@@ -375,14 +377,13 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
     assert not failed, started
     conversations = SqlAlchemyConversationStore(db_uri)
     # The role's own session coordinates.
+    role_token = f"runner-{uuid.uuid4().hex}"
     role = {
         **owner_agent,
         ORCHESTRATION_SOURCE_HEADER: started["session_id"],
-        RUNNER_TUNNEL_TOKEN_HEADER: f"runner-{uuid.uuid4().hex}",
+        RUNNER_TUNNEL_TOKEN_HEADER: role_token,
+        SESSION_CREDENTIAL_HEADER: bind_runner(conversations, started["session_id"], role_token),
     }
-    conversations.set_runner_id(
-        started["session_id"], token_bound_runner_id(role[RUNNER_TUNNEL_TOKEN_HEADER])
-    )
     failed, ticket = await _call(client, role, "ticket_create", title="From the role")
     assert not failed, ticket
     # A side chat of it, and a sub-agent of that side chat, keep only reads and comments.
@@ -402,11 +403,11 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
     for session in (side, child):
         token = f"runner-{uuid.uuid4().hex}"
         permissions.grant(ALICE, session.id, LEVEL_OWNER)
-        conversations.set_runner_id(session.id, token_bound_runner_id(token))
         chat = {
             **owner_agent,
             ORCHESTRATION_SOURCE_HEADER: session.id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
+            SESSION_CREDENTIAL_HEADER: bind_runner(conversations, session.id, token),
         }
         for name, arguments in (
             ("ticket_create", {"title": "From a side chat"}),

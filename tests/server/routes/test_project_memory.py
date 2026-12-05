@@ -24,7 +24,7 @@ from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.integration.test_sessions_attribution import _bind_runner_with_credential
 from tests.server.routes.test_project_intake import _agent_headers
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import project_agents as project_agents
@@ -72,7 +72,7 @@ def _session_headers(db_uri: str, session_id: str, user: str) -> dict[str, str]:
     """Headers for a tool call from *session_id* on its bound runner."""
     return {
         **_as_user(user),
-        **_bind_runner(db_uri, session_id),
+        **_bind_runner_with_credential(db_uri, session_id),
         ORCHESTRATION_SOURCE_HEADER: session_id,
     }
 

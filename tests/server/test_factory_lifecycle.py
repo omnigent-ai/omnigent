@@ -558,6 +558,7 @@ async def test_role_continuations_detach_only_deleted_identities(
 ) -> None:
     from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.runner.transports.ws_tunnel.frames import SESSION_CREDENTIALS_CAPABILITY
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -606,7 +607,9 @@ async def test_role_continuations_detach_only_deleted_identities(
     assert source is not None
 
     with recorded_statements(db_uri) as statements:
-        async with install_live_runner(app, monkeypatch):
+        async with install_live_runner(
+            app, monkeypatch, capabilities=[SESSION_CREDENTIALS_CAPABILITY]
+        ):
             if command == "native":
                 token = f"runner-{uuid.uuid4().hex}"
                 store.replace_runner_id(source_id, token_bound_runner_id(token))

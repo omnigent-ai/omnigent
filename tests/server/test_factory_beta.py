@@ -53,7 +53,11 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    SESSION_CREDENTIAL_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
@@ -69,6 +73,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock, record_doc_reads
 from tests.factory.conftest import TEST_KEY
+from tests.server.assistant_support import issued_session_credential
 from tests.server.helpers import create_test_session, seed_native_agents
 from tests.server.test_factory_lifecycle import _PilotOnlyFlags
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc, _selection
@@ -900,6 +905,8 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     assert app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, session_id)
+    # The Lead's session proves itself with its credential, not the runner token alone.
+    proof = {SESSION_CREDENTIAL_HEADER: issued_session_credential(conversations, session_id)}
     memory = ProjectMemory(app.state.factory.beta, project)
     memory.write("/identities/someone-else/note", "someone else's note")
     other = (await client.post("/v1/projects", json={"name": "Other"})).json()["id"]
@@ -907,7 +914,7 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
         other, actor_user_id=None, changes={"enabled": True}
     )
     ProjectMemory(app.state.factory.beta, other).write("/project/foreign", "foreign private text")
-    listed = (await _rpc(client, session_id, "tools/list")).json()["result"]["tools"]
+    listed = (await _rpc(client, session_id, "tools/list", **proof)).json()["result"]["tools"]
     assert {tool["name"] for tool in listed} == {
         "mandate_propose",
         "project_telemetry",
@@ -925,6 +932,7 @@ async def test_memory_tools_own_project_role_areas_fences_and_argument_validatio
             session_id,
             "tools/call",
             {"name": f"memory_{operation}", "arguments": arguments},
+            **proof,
         )
         return result.json()["result"]
 

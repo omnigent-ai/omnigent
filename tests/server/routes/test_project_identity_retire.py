@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, SESSION_CREDENTIAL_HEADER
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.assistant_support import issued_session_credential
+from tests.server.integration.test_sessions_attribution import _bind_runner_with_credential
 from tests.server.routes.test_project_file_comments import _agent_session
 from tests.server.routes.test_project_file_comments import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import ALICE, _as_user
@@ -46,12 +47,19 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
         user_id=ALICE,
         expected_session_id=designer.get("active_session_id"),
     )
-    runner = _bind_runner(db_uri, lead_id)
-    SqlAlchemyConversationStore(db_uri).set_runner_id(
-        designer_session, SqlAlchemyConversationStore(db_uri).get_conversation(lead_id).runner_id
+    runner = _bind_runner_with_credential(db_uri, lead_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_runner_id(
+        designer_session, conversations.get_conversation(lead_id).runner_id
     )
     as_lead = {**owner, **runner, ORCHESTRATION_SOURCE_HEADER: lead_id}
-    as_designer = {**owner, **runner, ORCHESTRATION_SOURCE_HEADER: designer_session}
+    # The designer's session is bound to the Lead's runner, so it has its own credential.
+    as_designer = {
+        **owner,
+        **runner,
+        ORCHESTRATION_SOURCE_HEADER: designer_session,
+        SESSION_CREDENTIAL_HEADER: issued_session_credential(conversations, designer_session),
+    }
     reason = {"reason": "Merged into the Product Designer, as the owner approved."}
 
     async def retire(identity: dict, headers: dict) -> tuple[int, str]:

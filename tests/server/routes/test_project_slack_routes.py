@@ -13,7 +13,7 @@ from omnigent.stores.conversation_store import SLACK_RESPONDER_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_slack_relay_store import SlackEvent, SlackRelayStore
-from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.integration.test_sessions_attribution import _bind_runner_with_credential
 from tests.server.routes.test_project_intake import _project
 from tests.server.routes.test_project_lead_messages import _lead_headers
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
@@ -208,7 +208,7 @@ def _responder_sessions(app, db_uri: str, monkeypatch) -> _Responders:
 def _session_headers(db_uri: str, session_id: str, user: str) -> dict[str, str]:
     return {
         **_as_user(user),
-        **_bind_runner(db_uri, session_id),
+        **_bind_runner_with_credential(db_uri, session_id),
         ORCHESTRATION_SOURCE_HEADER: session_id,
     }
 
