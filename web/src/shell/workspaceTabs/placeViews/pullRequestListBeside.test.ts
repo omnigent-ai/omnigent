@@ -67,6 +67,34 @@ describe("a tab's list beside its pull request", () => {
     expect(shown("conv_2", "tab_1").current).toBe(false);
     expect(pullRequestListShownNow("conv_1", "tab_2")).toBe(false);
   });
+
+  it("follows a reader's new tab or session at once, and ignores its former one", () => {
+    const reader = (initialProps: { sessionId: string; tabId: string }) =>
+      renderHook(({ sessionId, tabId }) => usePullRequestListShown(sessionId, tabId), {
+        initialProps,
+      });
+    const byTab = reader({ sessionId: "conv_1", tabId: "tab_1" });
+    const bySession = reader({ sessionId: "conv_1", tabId: "tab_1" });
+    act(() => pullRequestListChosen("conv_1", "tab_2", true));
+    act(() => pullRequestListChosen("conv_2", "tab_1", true));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(false);
+
+    byTab.rerender({ sessionId: "conv_1", tabId: "tab_2" });
+    bySession.rerender({ sessionId: "conv_2", tabId: "tab_1" });
+    expect(byTab.result.current).toBe(true);
+    expect(bySession.result.current).toBe(true);
+
+    // Their own keys' writes reach them; a write to the key they both left reaches neither.
+    act(() => pullRequestListChosen("conv_1", "tab_2", false));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(true);
+    act(() => pullRequestListChosen("conv_2", "tab_1", false));
+    expect(bySession.result.current).toBe(false);
+    act(() => pullRequestListChosen("conv_1", "tab_1", true));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(false);
+  });
 });
 
 describe("showSessionPullRequests", () => {
