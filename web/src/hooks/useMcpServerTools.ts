@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/sessionsApi";
 
 export interface McpServerTools {
   tools: { name: string; description: string | null }[];
-  connection: "connected" | "needs_auth" | "unreachable" | "timeout" | "unsupported";
+  connection: "connected" | "needs_auth" | "forbidden" | "unreachable" | "timeout" | "unsupported";
   truncated: boolean;
 }
 
@@ -23,7 +23,13 @@ export function useMcpServerTools(
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ harness, server, plugin, source_id: sourceId }),
+          body: JSON.stringify({
+            harness,
+            server,
+            plugin,
+            source_id: sourceId,
+            accepts_forbidden: true,
+          }),
           signal,
         },
       );

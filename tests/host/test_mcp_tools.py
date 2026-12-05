@@ -158,15 +158,23 @@ async def test_cancellation_reaps_stdio_tree(tmp_path, monkeypatch):
             await task
 
 
+@pytest.mark.parametrize(
+    ("status_line", "expected"),
+    [(b"401 Unauthorized", "needs_auth"), (b"403 Forbidden", "forbidden")],
+    ids=["401", "403"],
+)
 @pytest.mark.parametrize("via_proxy", [False, True])
-async def test_http_401_needs_auth_without_private_logs(monkeypatch, caplog, capfd, via_proxy):
+async def test_http_auth_rejection_without_private_logs(
+    monkeypatch, caplog, capfd, via_proxy, status_line, expected
+):
+    """401 asks for sign-in; 403 means signed in but refused, which sign-in cannot fix."""
     for key in mcp_tools._HTTP_ENV_VARS:
         monkeypatch.delenv(key, raising=False)
 
     async def reject(reader, writer):
         await reader.read(8192)
         writer.write(
-            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            b"HTTP/1.1 " + status_line + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
         await writer.drain()
         writer.close()
@@ -188,7 +196,7 @@ async def test_http_401_needs_auth_without_private_logs(monkeypatch, caplog, cap
         )
         monkeypatch.setattr(mcp_tools, "configured_mcp_servers", lambda: [entry])
         result = await HostMcpTools().probe("claude", "docs")
-    assert result["connection"] == "needs_auth"
+    assert result["connection"] == expected
     output = json.dumps(result) + caplog.text + str(capfd.readouterr())
     assert "synthetic-url-secret" not in output
     assert "synthetic-header-secret" not in output

@@ -181,8 +181,9 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
-    :param error: The harness's reason for a failed connection, or ``None``.
+        ``"pending"``, ``"disabled"``, or ``"forbidden"`` (signed in, but the
+        server refuses this account); other harness values pass through.
+    :param error: The reason for a failed or refused connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
 
