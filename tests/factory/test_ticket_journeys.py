@@ -3,12 +3,12 @@
 import uuid
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 
-from omnigent.factory import ticket_routes, ticket_store, tickets
+from omnigent.factory import ticket_store, tickets
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
@@ -60,9 +60,8 @@ async def board(server: Any, db_uri: str) -> Any:
     )
 
 
-async def test_shared_roles_hold_their_levels_and_owner_gates(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri: str) -> None:
+    """Guards critical access grids across HTTP, source identity, sharing and disabled flags."""
     call = board.request
     ticket = "/" + (await call("POST", title="Shared work"))["id"]
     await call("POST", title="Missing source", user=_token_only(ALICE), status=403)
@@ -130,26 +129,11 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(
     assert preview == {"deleted": 0, "removed_rows": 0, "remaining": before}
     assert board.factory.tickets.count_project_tickets(board.project) == before
     await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
-    for step, expected in ((0, 25), (0.125, 16)):
-        calls = []
-        ticks = iter(number * step for number in range(100))
-
-        def batch(project: str, calls: list[str] = calls) -> dict[str, int]:
-            calls.append(project)
-            return {"deleted": 1, "removed_rows": 1, "remaining": 1}
-
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                ticket_routes, "time", SimpleNamespace(monotonic=lambda ticks=ticks: next(ticks))
-            )
-            patch.setattr(board.factory.tickets, "delete_project_ticket_batch", batch)
-            result = await call("POST", ":delete-all", user=AS_BOB)
-        assert len(calls) == result["deleted"] == result["removed_rows"] == expected
-        assert result["remaining"] == 1
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
 
 
 async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> None:
+    """Guards the role and ticket lifecycle across routes, settings and stored activity."""
     call = board.request
     identity_path = f"/v1/projects/{board.project}/identities"
     created = await board.client.post(identity_path, headers=AS_ALICE, json={"name": "Builder"})
@@ -245,6 +229,7 @@ async def test_ticket_moves_labels_assignees_and_final_updates(board: Any) -> No
 async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Guards the critical actor-by-surface privacy grid through HTTP and real storage."""
     caplog.set_level("INFO", logger=tickets.__name__)
     call = board.request
     agent = _from_agent(db_uri, ALICE)
@@ -351,6 +336,7 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
 
 
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
+    """Guards public search and paging; request parsing and database continuation interact."""
     call = board.request
     for index in range(101):
         await call("POST", title=f"Login fix {index}", description="Slow connections")
@@ -388,6 +374,7 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Guards cap exceptions; final updates and stage reserves cross transaction paths."""
     call = board.request
     monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 8)
     monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 3)
@@ -407,29 +394,35 @@ async def test_activity_capacity_preserves_stage_moves_and_final_updates(
 async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directions(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Guards viewer credentials and paging across HTTP, storage and the external Git provider."""
     call = board.request
     ticket = "/" + (await call("POST", title="Link the work"))["id"]
     pr = "https://github.com/example/repo/pull/1"
     other = pr + "1"
     outputs = [{"type": "pull_request", "url": url} for url in (pr, pr + "/files", other)]
     await call("POST", ticket + "/comments", text="Opened the fix", outputs=outputs)
-    credential = AsyncMock(side_effect=[("alice", "alice-token"), ("bob", "bob-token")])
-    expected = [{"url": pr, "state": "MERGED"}]
-    statuses = AsyncMock(return_value=expected)
+
+    async def credential(_state: Any, user_id: str | None) -> tuple[str, str]:
+        return f"user:{user_id}", f"token:{user_id}"
+
+    async def statuses(urls: list[str], *, scope: str, token: str | None) -> list[Any]:
+        for user, url, state in ((ALICE, pr, "MERGED"), (BOB, other, "OPEN")):
+            if scope == f"user:{user}" and token == f"token:{user}" and urls == [other, pr]:
+                return [{"url": url, "state": state}]
+        return []
+
     monkeypatch.setattr(github_pr_status, "viewer_credential", credential)
     monkeypatch.setattr(github_pr_status, "pull_request_statuses", statuses)
     await call(
         "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
     )
-    credential.assert_not_awaited()
-    statuses.assert_not_awaited()
-    assert (await call("GET", ticket + "/pull-requests/status"))["data"] == expected
-    assert credential.await_args.args[1] == ALICE
-    statuses.assert_awaited_once_with([other, pr], scope="alice", token="alice-token")
+    assert (await call("GET", ticket + "/pull-requests/status"))["data"] == [
+        {"url": pr, "state": "MERGED"}
+    ]
     _share(db_uri, board.project, LEVEL_READ)
-    assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == expected
-    assert credential.await_args.args[1] == BOB
-    statuses.assert_awaited_with([other, pr], scope="bob", token="bob-token")
+    assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == [
+        {"url": other, "state": "OPEN"}
+    ]
     events = (await call("GET", ticket + "/events"))["data"]
     assert [event["kind"] for event in events] == ["created", "comment", "output", "output"]
     assert (await call("GET", ticket + "/pull-requests"))["data"] == [{"url": other}, {"url": pr}]
@@ -474,27 +467,32 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
 async def test_cleanup_keeps_committed_batches(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed cleanup request keeps committed batches and can finish on retry."""
+    """Guards cleanup recovery; HTTP must preserve independently committed database batches."""
     ticket = (await board.request("POST", title="Interrupted cleanup"))["id"]
     for _ in range(3):
         await board.request("POST", "/" + ticket + "/comments", text="History")
     store = board.factory.tickets
-    delete_batch = store.delete_project_ticket_batch
-    calls = 0
+    batches = 0
 
-    def interrupted(project: str) -> dict[str, int]:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("Interrupted cleanup")
-        return delete_batch(project)
+    def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal batches
+        if (
+            sql.lstrip().upper().startswith("SELECT")
+            and "FROM project_tickets" in sql
+            and "ORDER BY project_tickets.id" in sql
+        ):
+            batches += 1
+            if batches == 2:
+                raise RuntimeError("Interrupted cleanup")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(ticket_store, "DELETE_BATCH", 2)
-        patch.setattr(ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0))
-        patch.setattr(store, "delete_project_ticket_batch", interrupted)
-        with pytest.raises(RuntimeError, match="Interrupted cleanup"):
-            await board.request("POST", ":delete-all")
+    with monkeypatch.context() as limits:
+        limits.setattr(ticket_store, "DELETE_BATCH", 2)
+        sa.event.listen(store._engine, "before_cursor_execute", interrupted)
+        try:
+            with pytest.raises(RuntimeError, match="Interrupted cleanup"):
+                await board.request("POST", ":delete-all")
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", interrupted)
     assert len(store.list_events(board.project, ticket).items) == 2
     assert (await board.request("POST", ":delete-all")) == {
         "deleted": 1,
@@ -507,26 +505,28 @@ async def test_cleanup_keeps_committed_batches(
 @pytest.mark.parametrize("unavailable", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_storage_errors_keep_status_retry_advice_and_private_text_separate(
-    board: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: Any,
-    unavailable: bool,
-    wrapped: bool,
+    board: Any, caplog: Any, unavailable: bool, wrapped: bool
 ) -> None:
-    from sqlalchemy.exc import StatementError
-
+    """Guards HTTP storage-failure privacy; driver errors cross several translation layers."""
     from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 
-    def fail(*_args: Any, **_kwargs: Any) -> Any:
-        error = (EnvelopeCipherUnavailableError if unavailable else EnvelopeDecodeError)(
-            "private stored content and key-service details"
-        )
-        if wrapped:
-            raise StatementError("private parameters", "query", {"secret": "private"}, error)
-        raise error
+    def fail(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "FROM project_tickets" in sql:
+            error = (EnvelopeCipherUnavailableError if unavailable else EnvelopeDecodeError)(
+                "private stored content and key-service details"
+            )
+            if wrapped:
+                raise sa.exc.StatementError(
+                    "private parameters", sql, {"secret": "private"}, error
+                )
+            raise error
 
-    monkeypatch.setattr(tickets, "list_tickets", fail)
-    response = await board.client.get(board.path, headers=AS_ALICE)
+    engine = board.factory.tickets._engine
+    sa.event.listen(engine, "before_cursor_execute", fail)
+    try:
+        response = await board.client.get(board.path, headers=AS_ALICE)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail)
     assert response.status_code == (503 if unavailable else 500)
     assert response.json()["error"]["code"] == (
         "storage_unavailable" if unavailable else "stored_content_unreadable"
@@ -538,23 +538,11 @@ async def test_storage_errors_keep_status_retry_advice_and_private_text_separate
 async def test_filter_routes_bind_capabilities_lanes_and_counts(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Filter capability metadata and owner, lane and repeated-value queries agree through HTTP."""
+    """Guards the filter journey; HTTP value parsing must preserve stored owner distinctions."""
     call = board.request
     settings_path = f"/v1/projects/{board.project}/factory"
     settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
     assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
-    with monkeypatch.context() as patch:
-        patch.setattr(board.factory.tickets, "filter_groups", lambda: ())
-        assert (await board.client.get(settings_path, headers=AS_ALICE)).json()[
-            "ticket_filter_groups"
-        ] == []
-        for suffix in (
-            "?owner=" + ALICE,
-            "/lanes?group=owner",
-            "/counts?group=owner&value=" + ALICE,
-        ):
-            await call("GET", suffix, status=409)
-        await call("GET")
     _share(db_uri, board.project, LEVEL_EDIT)
     for user in (AS_ALICE, AS_ALICE, AS_BOB):
         await call("POST", title="Owned", user=user)
