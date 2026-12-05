@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
@@ -2729,11 +2730,13 @@ async def _persist_external_session_usage(
         )
 
     # Each roll-up reads the whole spawn tree, so a busy tree's flushes share
-    # one bounded-rate roll-up instead of each paying for their own. A store
+    # one bounded-rate roll-up instead of each paying for their own. Keyed by
+    # workspace too: tree ids repeat across workspaces (imported sessions), and
+    # a batch runs in the workspace of the request that started it. A store
     # whose calls are scoped to the request supplies ``create_background_task``
     # so the later roll-up keeps a valid scope after this request returns.
     ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
-        root_conversation_id or session_id,
+        f"{current_workspace_id()}:{root_conversation_id or session_id}",
         session_id,
         publish_now,
         publish_batch,
