@@ -188,6 +188,8 @@ export interface TicketPullRequestStatus {
 
 export interface TicketReadState {
   ticket_id: string;
+  last_position: number;
+  seen_position: number | null;
   unread: boolean;
 }
 

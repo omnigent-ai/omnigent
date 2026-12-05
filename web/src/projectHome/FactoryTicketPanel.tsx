@@ -57,6 +57,7 @@ import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTic
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import {
@@ -725,6 +726,7 @@ function TicketActivity({
   // made twice.
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
   const posting = useIsMutating({ mutationKey }) > 0;
+  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   const comment = useTicketWrite(
     projectId,
     ticketId,
@@ -750,6 +752,7 @@ function TicketActivity({
           projectId={projectId}
           ticketId={ticketId}
           lastPosition={lastPosition}
+          firstUnreadPosition={firstUnreadPosition}
           viewerId={viewerId}
           fileSessionId={fileSessionId}
         />
