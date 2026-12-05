@@ -2,17 +2,22 @@ import { useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
+  ChartNoAxesCombinedIcon,
+  TargetIcon,
+  UsersIcon,
+  BotIcon,
+  LightbulbIcon,
   ArrowDownIcon,
   ArrowUpIcon,
-  BotIcon,
   HouseIcon,
-  LayoutDashboardIcon,
-  LightbulbIcon,
   PencilIcon,
   SquareKanbanIcon,
   ScrollTextIcon,
-  TargetIcon,
-  UsersIcon,
+  GitPullRequestArrowIcon,
+  GitCommitHorizontalIcon,
+  WalletIcon,
+  CircleCheckIcon,
+  type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -24,7 +29,6 @@ import {
   formatLines,
   getProjectStatusSummary,
   projectStatusSummaryKey,
-  prsMergedZeroNote,
   sortStatusMembers,
   type ProjectStatusMember,
   type ProjectStatusSortKey,
@@ -33,6 +37,8 @@ import {
 } from "@/lib/projectStatusApi";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { SummarySectionHeader } from "./SummarySectionHeader";
+import { SectionNavLayout, useSelectedSection, type SectionNavItem } from "./SectionNav";
 import { ProjectDescriptionDialog } from "./ProjectDescriptionDialog";
 import { MemberName, memberDisplayName } from "./MemberName";
 import { ProjectInsightsSection } from "./ProjectInsights";
@@ -45,49 +51,24 @@ import { type ProjectHomeView, projectRulesPath } from "./projectHomeNavigation"
 import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
 import { ProjectMilestoneNote } from "./ProjectMilestoneNote";
-import { type SectionNavItem, SectionNavLayout, useSelectedSection } from "./SectionNav";
 import { useTicketProject } from "./useProjectTickets";
 
-type SummarySection = "overview" | "kpis" | "agents" | "people" | "insights";
-const SUMMARY_SECTIONS: readonly SectionNavItem<SummarySection>[] = [
-  { key: "overview", label: "Overview", icon: LayoutDashboardIcon },
+type SummarySection = "about" | "status" | "kpis" | "agents" | "people" | "insights";
+const SUMMARY_SECTIONS: SectionNavItem<SummarySection>[] = [
+  { key: "status", label: "Overview", icon: ChartNoAxesCombinedIcon },
   { key: "kpis", label: "KPIs", icon: TargetIcon },
+  { key: "insights", label: "Insights", icon: LightbulbIcon, dividerAfter: true },
   { key: "agents", label: "Agents", icon: BotIcon },
   { key: "people", label: "People", icon: UsersIcon },
-  { key: "insights", label: "Insights", icon: LightbulbIcon },
+  { key: "about", label: "About this project", icon: AlignLeftIcon },
 ];
-const SUMMARY_KEYS = SUMMARY_SECTIONS.map((section) => section.key);
 
-/** A Summary section's title row, with its controls at the end. */
-function SummaryHeading({
-  title,
-  note,
-  children,
-}: {
-  title: string;
-  note?: string;
-  children?: ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="min-w-0 text-[length:calc(var(--text-ui)+2px)] font-bold">{title}</h2>
-        {children}
-      </div>
-      {note && <p className="text-xs text-muted-foreground">{note}</p>}
-    </div>
-  );
-}
-
-/**
- * The project's Summary tab: an overview (charter and headline numbers), KPIs, agents,
- * people and insights, one at a time. The window picked carries across sections.
- */
+/** The project's Summary tab: its charter, headline numbers, KPIs and per-member table. */
 export function ProjectSummary({ projectName }: { projectName: string }) {
   const { projectId, projects } = useTicketProject(projectName);
+  const selected = useSelectedSection(SUMMARY_SECTIONS.map((item) => item.key));
   const [statusWindow, setStatusWindow] = useState<ProjectStatusWindow>("7d");
   const [drilldown, setDrilldown] = useState<StatusDrilldown | null>(null);
-  const selected = useSelectedSection(SUMMARY_KEYS);
   const summary = useQuery({
     queryKey: projectStatusSummaryKey(projectId, statusWindow),
     queryFn: ({ signal }) => getProjectStatusSummary(projectId as string, statusWindow, signal),
@@ -105,115 +86,117 @@ export function ProjectSummary({ projectName }: { projectName: string }) {
   if (projects.isLoading) return <Spinner aria-label="Loading project" />;
   if (projectId === null)
     return (
-      <div className="mx-auto w-full max-w-5xl px-1 pt-3">
+      <div className="mx-auto w-full max-w-6xl px-1 pt-3">
         <TicketLoadError error={projects.error ?? new Error("Project not found.")} />
       </div>
     );
-  const windowPicker = <WindowPicker value={statusWindow} onChange={setStatusWindow} />;
   return (
     <div
-      className="mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
+      className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-1 pt-6 max-sm:px-4"
       data-testid="project-summary"
     >
+      <ProjectMilestoneNote projectId={projectId} />
       <SectionNavLayout
         label="Summary sections"
         items={SUMMARY_SECTIONS}
         selected={selected}
         testId="project-summary-nav"
       >
-        <div className="space-y-8">
-          {selected === "overview" && (
-            <>
-              <ProjectMilestoneNote projectId={projectId} />
-              <ProjectCharter
-                projectName={projectName}
-                projectId={projectId}
-                summary={summary.data}
-              />
-              <section aria-label="Headline numbers" className="space-y-3">
-                <SummaryHeading title="Status">{windowPicker}</SummaryHeading>
-                <TicketLoadError
-                  error={summary.error}
-                  hasData={summary.data !== undefined}
-                  onRetry={() => void summary.refetch()}
-                />
-                {summary.data ? (
-                  <>
-                    <HeadlineNumbers summary={summary.data} onDrill={setDrilldown} />
-                    <ProjectTrends
-                      projectId={projectId}
-                      statusWindow={statusWindow}
-                      onDrill={setDrilldown}
-                    />
-                    <p className="text-xs text-muted-foreground">
+        {selected === "about" && (
+          <ProjectCharter projectName={projectName} projectId={projectId} summary={summary.data} />
+        )}
+        {selected === "status" && (
+          <section aria-label="Headline numbers" className="@container/scorecards">
+            <SummarySectionHeader
+              title="Overview"
+              about="Project activity and results over the selected time period."
+              actions={
+                <>
+                  {summary.data && (
+                    <span className="text-sm text-muted-foreground">
                       {summary.data.since_day_utc
-                        ? `${summary.data.since_day_utc} to ${summary.data.today_utc}, UTC`
-                        : `All time to ${summary.data.today_utc}, UTC`}
-                    </p>
-                  </>
-                ) : summary.isPending ? (
-                  <Spinner aria-label="Loading summary" />
-                ) : null}
-              </section>
-            </>
-          )}
-          {selected === "kpis" && (
-            <>
-              <ProjectKpiTiles projectId={projectId} onDrill={setDrilldown} />
-              <RoleKpis projectId={projectId} />
-            </>
-          )}
-          {selected === "agents" && (
-            <section aria-label="Agents" className="space-y-3">
-              <SummaryHeading
-                title="Agents"
-                note="The work agents did and what it cost. People’s own chats count here too, since that’s where their spend comes from."
-              >
-                {windowPicker}
-              </SummaryHeading>
-              {summary.data ? (
-                <AgentsTable
-                  summary={summary.data}
-                  statusWindow={statusWindow}
-                  onDrill={setDrilldown}
-                />
-              ) : summary.isPending ? (
-                <Spinner aria-label="Loading agents" />
-              ) : (
-                <p className="text-sm text-muted-foreground">Agents are unavailable right now.</p>
-              )}
-            </section>
-          )}
-          {selected === "people" && (
-            <section aria-label="People" className="space-y-3">
-              <SummaryHeading
-                title="People"
-                note="Tickets each person asked for, including ones an agent filed for them."
-              >
-                {windowPicker}
-              </SummaryHeading>
-              {summary.data ? (
-                <PeopleTable
-                  members={summary.data.members}
-                  statusWindow={statusWindow}
-                  onDrill={setDrilldown}
-                />
-              ) : summary.isPending ? (
-                <Spinner aria-label="Loading people" />
-              ) : (
-                <p className="text-sm text-muted-foreground">People are unavailable right now.</p>
-              )}
-            </section>
-          )}
-          {selected === "insights" && (
-            <ProjectInsightsSection
-              projectId={projectId}
-              statusWindow={statusWindow}
-              isOwner={projectRow.data !== undefined && projectRow.data.shared !== true}
-              action={windowPicker}
+                        ? `${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).formatRange(new Date(`${summary.data.since_day_utc}T00:00:00Z`), new Date(`${summary.data.today_utc}T00:00:00Z`))} · UTC`
+                        : `All time through ${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).format(new Date(`${summary.data.today_utc}T00:00:00Z`))} · UTC`}
+                    </span>
+                  )}
+                  <WindowPicker value={statusWindow} onChange={setStatusWindow} />
+                </>
+              }
             />
-          )}
-        </div>
+            <TicketLoadError
+              error={summary.error}
+              hasData={summary.data !== undefined}
+              onRetry={() => void summary.refetch()}
+            />
+            {summary.data ? (
+              <>
+                <HeadlineNumbers summary={summary.data} onDrill={setDrilldown} />
+                <hr className="mb-6 border-border/60" />
+                <ProjectTrends
+                  projectId={projectId}
+                  statusWindow={statusWindow}
+                  onDrill={setDrilldown}
+                />
+              </>
+            ) : summary.isPending ? (
+              <Spinner aria-label="Loading summary" />
+            ) : null}
+          </section>
+        )}
+        {selected === "kpis" && (
+          <div className="space-y-8">
+            <ProjectKpiTiles projectId={projectId} onDrill={setDrilldown} />
+            <RoleKpis projectId={projectId} />
+          </div>
+        )}
+        {selected === "agents" && (
+          <section aria-label="Agents">
+            <SummarySectionHeader
+              title="Agents"
+              about="The work agents did and what it cost. People's own chats count here too, since that is where their spend comes from."
+              actions={<WindowPicker value={statusWindow} onChange={setStatusWindow} />}
+            />
+            {summary.data ? (
+              <AgentsTable
+                summary={summary.data}
+                statusWindow={statusWindow}
+                onDrill={setDrilldown}
+              />
+            ) : summary.isPending ? (
+              <Spinner aria-label="Loading agents" />
+            ) : (
+              <p className="text-sm text-muted-foreground">Agents are unavailable right now.</p>
+            )}
+          </section>
+        )}
+        {selected === "people" && (
+          <section aria-label="People">
+            <SummarySectionHeader
+              title="People"
+              about="Tickets each person asked for, including ones an agent filed for them."
+              actions={<WindowPicker value={statusWindow} onChange={setStatusWindow} />}
+            />
+            {summary.data ? (
+              <PeopleTable
+                members={summary.data.members}
+                statusWindow={statusWindow}
+                onDrill={setDrilldown}
+              />
+            ) : summary.isPending ? (
+              <Spinner aria-label="Loading people" />
+            ) : (
+              <p className="text-sm text-muted-foreground">People are unavailable right now.</p>
+            )}
+          </section>
+        )}
+        {selected === "insights" && (
+          <ProjectInsightsSection
+            projectId={projectId}
+            statusWindow={statusWindow}
+            isOwner={projectRow.data !== undefined && projectRow.data.shared !== true}
+            headerActions={<WindowPicker value={statusWindow} onChange={setStatusWindow} />}
+          />
+        )}
       </SectionNavLayout>
       {drilldown && (
         <ProjectStatusItemsDialog
@@ -245,25 +228,26 @@ function ProjectCharter({
   const canEdit = descriptionEnabled && project.data !== undefined && project.data.shared !== true;
   const description = (project.data?.description ?? summary?.description ?? "").trim();
   return (
-    <section aria-label="Description" className="space-y-2">
-      {/* On a phone the actions drop below the title rather than squeezing it. */}
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <h2 className="mr-auto text-[length:calc(var(--text-ui)+2px)] font-bold">
-          About this project
-        </h2>
-        <Button asChild variant="ghost" size="sm" data-testid="project-summary-rules-link">
-          <Link to={projectRulesPath(projectId)}>
-            <ScrollTextIcon aria-hidden />
-            How this project works
-          </Link>
-        </Button>
-        {canEdit && (
-          <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
-            <PencilIcon aria-hidden />
-            {description ? "Edit" : "Add description"}
-          </Button>
-        )}
-      </div>
+    <section aria-label="Description">
+      <SummarySectionHeader
+        title="About this project"
+        actions={
+          <>
+            <Button asChild variant="outline" size="sm" data-testid="project-summary-rules-link">
+              <Link to={projectRulesPath(projectId)}>
+                <ScrollTextIcon aria-hidden />
+                How this project works
+              </Link>
+            </Button>
+            {canEdit && (
+              <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
+                <PencilIcon aria-hidden />
+                {description ? "Edit" : "Add description"}
+              </Button>
+            )}
+          </>
+        }
+      />
       {project.isPending && !summary ? (
         <Spinner aria-label="Loading description" />
       ) : description ? (
@@ -316,57 +300,53 @@ function HeadlineNumbers({
 }) {
   const { totals, sources, window: range } = summary;
   return (
-    // Columns follow the Summary's own width, which a side chat beside it narrows.
-    <div className="@container/status">
-      <dl
-        data-testid="status-numbers"
-        className={cn(
-          "grid grid-cols-2 gap-3",
-          totals.changes_landed != null
-            ? "@lg/status:grid-cols-3 @4xl/status:grid-cols-5"
-            : "@xl/status:grid-cols-4",
-        )}
-      >
+    <dl
+      data-testid="status-numbers"
+      className={cn(
+        "mb-6 grid grid-cols-1 gap-4 @min-[24rem]/scorecards:grid-cols-2",
+        totals.changes_landed != null
+          ? "@min-[48rem]/scorecards:grid-cols-3 @min-[60rem]/scorecards:grid-cols-5"
+          : "@min-[48rem]/scorecards:grid-cols-4",
+      )}
+    >
+      <StatTile
+        icon={GitPullRequestArrowIcon}
+        label="PRs merged"
+        value={totals.prs_merged === null ? "—" : String(totals.prs_merged)}
+        onOpen={
+          totals.prs_merged === null
+            ? undefined
+            : () => onDrill({ label: "PRs merged", metric: "merged_prs", range })
+        }
+      />
+      {totals.changes_landed != null && (
         <StatTile
-          label="PRs merged"
-          value={totals.prs_merged === null ? "—" : String(totals.prs_merged)}
-          note={
-            sources.prs_merged === "unavailable"
-              ? "Not tracked on this server"
-              : prsMergedZeroNote(totals.prs_merged, totals.tickets_done)
-          }
-          onOpen={
-            totals.prs_merged === null
-              ? undefined
-              : () => onDrill({ label: "PRs merged", metric: "merged_prs", range })
-          }
+          icon={GitCommitHorizontalIcon}
+          label="Changes landed"
+          value={String(totals.changes_landed)}
+          note={landedLinesNote(totals)}
+          onOpen={() => onDrill({ label: "Changes landed", metric: "changes_landed", range })}
         />
-        {totals.changes_landed != null && (
-          <StatTile
-            label="Changes landed"
-            value={String(totals.changes_landed)}
-            note={landedLinesNote(totals)}
-            onOpen={() => onDrill({ label: "Changes landed", metric: "changes_landed", range })}
-          />
-        )}
-        <StatTile
-          label="Spent"
-          value={formatCents(totals.spend_cents)}
-          note={sources.spend === "unavailable" ? "Not tracked on this server" : undefined}
-          onOpen={
-            totals.spend_cents === null
-              ? undefined
-              : () => onDrill({ label: "Spent", metric: "spend_usd", range })
-          }
-        />
-        <StatTile label="Team" value={<TeamValue members={summary.members} />} />
-        <StatTile
-          label="Tickets done"
-          value={String(totals.tickets_done)}
-          onOpen={() => onDrill({ label: "Tickets done", metric: "tickets_shipped", range })}
-        />
-      </dl>
-    </div>
+      )}
+      <StatTile
+        icon={WalletIcon}
+        label="Spent"
+        value={formatCents(totals.spend_cents)}
+        note={sources.spend === "unavailable" ? "Not tracked on this server" : undefined}
+        onOpen={
+          totals.spend_cents === null
+            ? undefined
+            : () => onDrill({ label: "Spent", metric: "spend_usd", range })
+        }
+      />
+      <StatTile icon={UsersIcon} label="Team" value={<TeamValue members={summary.members} />} />
+      <StatTile
+        icon={CircleCheckIcon}
+        label="Tickets done"
+        value={String(totals.tickets_done)}
+        onOpen={() => onDrill({ label: "Tickets done", metric: "tickets_shipped", range })}
+      />
+    </dl>
   );
 }
 
@@ -387,17 +367,13 @@ export function teamCount(members: readonly ProjectStatusMember[]): string {
     .join(" · ");
 }
 
-/** The team tile's value: big numbers, small words; in a narrow tile, one count per line. */
+/** The team tile's value: stacked counts with smaller labels. */
 function TeamValue({ members }: { members: readonly ProjectStatusMember[] }) {
   const words = "text-sm font-medium text-muted-foreground";
   return (
-    <span
-      data-testid="team-value"
-      className="flex items-baseline whitespace-nowrap @max-[12rem]/tile:flex-col @max-[12rem]/tile:items-start"
-    >
-      {teamParts(members).map((part, index) => (
+    <span data-testid="team-value" className="flex flex-col items-start gap-1">
+      {teamParts(members).map((part) => (
         <span key={part.noun}>
-          {index > 0 && <span className={cn(words, "mx-1.5 @max-[12rem]/tile:hidden")}>·</span>}
           {part.count}
           <span className={words}>
             {" "}
@@ -418,20 +394,33 @@ function TeamValue({ members }: { members: readonly ProjectStatusMember[] }) {
 }
 
 function StatTile({
+  icon: Icon,
   label,
   value,
   note,
   onOpen,
 }: {
+  icon: LucideIcon;
   label: string;
   value: ReactNode;
   note?: string;
   onOpen?: () => void;
 }) {
   return (
-    <div className="@container/tile rounded-lg border border-border/60 p-3">
-      <dt className="text-sm text-muted-foreground">{label}</dt>
-      <dd className="mt-1 text-2xl font-semibold tabular-nums">
+    <div
+      className={cn(
+        "@container/tile flex min-h-50 min-w-0 flex-col rounded-[16px] border border-border/60 bg-background p-3 shadow-sm transition-colors",
+        onOpen && "hover:border-border",
+      )}
+    >
+      <dt className="flex flex-col items-start gap-2 text-sm font-medium text-muted-foreground">
+        <span className="flex size-10 items-center justify-center rounded-xl bg-primary/5 text-primary">
+          <Icon aria-hidden className="size-5" />
+        </span>
+        {label}
+      </dt>
+      {note && <dd className="mt-3 text-sm leading-relaxed text-muted-foreground">{note}</dd>}
+      <dd className="mt-auto self-start pt-6 text-left text-3xl font-semibold tracking-tight tabular-nums">
         {onOpen ? (
           <button
             type="button"
@@ -445,7 +434,6 @@ function StatTile({
           value
         )}
       </dd>
-      {note && <dd className="mt-1 text-xs text-muted-foreground">{note}</dd>}
     </div>
   );
 }

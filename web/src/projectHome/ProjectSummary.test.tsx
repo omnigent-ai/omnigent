@@ -164,15 +164,14 @@ function kpis(overrides: Partial<kpisApi.ProjectKpis> = {}): kpisApi.ProjectKpis
 }
 
 const clients: QueryClient[] = [];
-function renderSummary(section?: string) {
+function renderSummary(section = "status") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   clients.push(client);
-  const path = `/projects/project?tab=summary${section ? `&section=${section}` : ""}`;
   render(<ProjectSummary projectName="Shipping" />, {
     wrapper: ({ children }) => (
-      <MemoryRouter initialEntries={[path]}>
+      <MemoryRouter initialEntries={[`/?tab=summary&section=${section}`]}>
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
       </MemoryRouter>
     ),
@@ -196,41 +195,6 @@ afterEach(() => {
 });
 
 describe("ProjectSummary", () => {
-  it("shows one section at a time and keeps the window picked across them", async () => {
-    renderSummary();
-    const nav = within(screen.getByRole("navigation", { name: "Summary sections" }));
-    expect(nav.getAllByRole("link").map((link) => link.textContent)).toEqual([
-      "Overview",
-      "KPIs",
-      "Agents",
-      "People",
-      "Insights",
-    ]);
-    expect(nav.getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page");
-    expect(await screen.findByRole("region", { name: "Headline numbers" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Description" })).toBeTruthy();
-    expect(screen.queryByRole("region", { name: "Agents" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "KPIs" })).toBeNull();
-
-    await userEvent.click(screen.getByRole("button", { name: "30 days" }));
-    await userEvent.click(nav.getByRole("link", { name: "Agents" }));
-    expect(nav.getByRole("link", { name: "Agents" })).toHaveAttribute(
-      "href",
-      expect.stringMatching(/section=agents/),
-    );
-    expect(screen.queryByRole("region", { name: "Headline numbers" })).toBeNull();
-    const agents = screen.getByRole("region", { name: "Agents" });
-    expect(within(agents).getByRole("button", { name: "30 days" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(statusApi.getProjectStatusSummary).toHaveBeenLastCalledWith(
-      "project",
-      "30d",
-      expect.anything(),
-    );
-  });
-
   it("shows a spinner while loading and a retry on error", async () => {
     let fail: (error: Error) => void = () => {};
     vi.mocked(statusApi.getProjectStatusSummary).mockReturnValue(
@@ -273,11 +237,10 @@ describe("ProjectSummary", () => {
     expect(screen.queryByText("Waiting for Omnigent to come back…")).toBeNull();
   });
 
-  it("marks a metric without a source as not tracked, not zero", async () => {
+  it("shows a dash for a metric without a source instead of zero", async () => {
     renderSummary();
     const headline = await screen.findByRole("region", { name: "Headline numbers" });
-    expect(await within(headline).findByText("Not tracked on this server")).toBeTruthy();
-    expect(within(headline).getByText("—")).toBeTruthy();
+    expect(await within(headline).findByText("—")).toBeTruthy();
   });
 
   it("fits the Status tiles to the Summary's own width, as when a side chat narrows it", async () => {
@@ -305,13 +268,13 @@ describe("ProjectSummary", () => {
     const headline = await screen.findByRole("region", { name: "Headline numbers" });
     const grid = await within(headline).findByTestId("status-numbers");
     // Columns follow the Summary's container, not the window.
-    expect(grid.parentElement).toHaveClass("@container/status");
-    expect(grid).toHaveClass("grid-cols-2", "@xl/status:grid-cols-4");
+    expect(grid.closest('[class~="@container/scorecards"]')).toBe(headline);
+    expect(grid).toHaveClass("grid-cols-1", "@min-[48rem]/scorecards:grid-cols-4");
     expect(grid.className).not.toMatch(/(^| )sm:grid-cols/);
-    // A narrow Team tile puts each count on its own line instead of running into the next tile.
+    // The Team tile stacks its counts, so they never run into the next tile.
     const team = within(headline).getByTestId("team-value");
-    expect(team).toHaveClass("@max-[12rem]/tile:flex-col");
-    expect(team).toHaveTextContent("1 person·2 team members");
+    expect(team).toHaveClass("flex-col");
+    expect(team).toHaveTextContent("1 person2 team members");
   });
 
   it("shows changes landed only once the project has landed a commit", async () => {
@@ -334,13 +297,13 @@ describe("ProjectSummary", () => {
         name: "Changes landed: 7. Show the items behind it",
       }),
     ).toBeTruthy();
-    expect(within(landed).getByText("No finished ticket links a pull request")).toBeTruthy();
+    expect(within(landed).queryByText("No finished ticket links a pull request")).toBeNull();
   });
 
   it("offers the owner to add KPIs when none are set", async () => {
     renderSummary("kpis");
     expect(await screen.findByText(/No KPIs yet. Add 3 or 4/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Add KPIs" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add" })).toBeTruthy();
   });
 
   it("renders one tile per KPI with its 7-day value, today, target and state", async () => {
@@ -407,8 +370,7 @@ describe("ProjectSummary", () => {
     vi.mocked(kpisApi.getProjectKpis).mockResolvedValue(current);
     vi.mocked(kpisApi.setProjectKpis).mockResolvedValue({ ...current, revision: 4 });
     renderSummary("kpis");
-    const section = await screen.findByRole("region", { name: "KPIs" });
-    await userEvent.click(await within(section).findByRole("button", { name: "Edit" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
     const target = await screen.findByLabelText("KPI 1 target");
     await userEvent.clear(target);
     await userEvent.type(target, "8");

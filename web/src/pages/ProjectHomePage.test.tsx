@@ -271,7 +271,8 @@ describe("ProjectHomePage views", () => {
       const scroller = screen.getByTestId("project-view-scroll");
       const body = screen.getByText(new RegExp(`^${tab} body$`, "i"));
       expect(scroller).toContainElement(body);
-      expect(scroller).toHaveClass("overflow-y-auto");
+      // The view clips; its own section body scrolls inside it.
+      expect(scroller).toHaveClass("overflow-hidden");
       expect(scroller).not.toContainElement(screen.getByRole("tablist", { name: "Project views" }));
     },
   );

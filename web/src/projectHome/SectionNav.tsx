@@ -3,16 +3,17 @@
 // and Back keep the place.
 
 import type { LucideIcon } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "@/lib/routing";
-import { nearestScrollParent } from "@/lib/scrollParent";
 import { cn } from "@/lib/utils";
 import { PROJECT_SECTION_PARAM } from "./projectHomeNavigation";
+import { SectionHeaderTarget } from "./SummarySectionHeader";
 
 export interface SectionNavItem<Key extends string> {
   key: Key;
   label: string;
   icon: LucideIcon;
+  dividerAfter?: boolean;
   /** Marks a section that needs the viewer, read out after its label, e.g. "2 proposed changes". */
   attention?: string;
 }
@@ -43,36 +44,29 @@ function SectionNav<Key extends string>({
   testId?: string;
 }) {
   const { pathname, search } = useLocation();
-  const list = useRef<HTMLUListElement>(null);
-  // On phones the chips scroll sideways; keep the selected one in view, as when a link opens it.
-  useEffect(() => {
-    const row = list.current;
-    const chip = row?.querySelector<HTMLElement>("[aria-current='page']");
-    if (!row || !chip || row.scrollWidth <= row.clientWidth) return;
-    const start = chip.offsetLeft;
-    const end = start + chip.offsetWidth;
-    if (start < row.scrollLeft) row.scrollLeft = start;
-    else if (end > row.scrollLeft + row.clientWidth) row.scrollLeft = end - row.clientWidth;
-  }, [selected]);
   return (
     <nav
       aria-label={label}
       className={cn(
         // Phones get a row of chips that stays in view; wider pages a list beside the section.
-        "sticky top-0 z-10 -mx-1 bg-background/95 px-1 py-2 backdrop-blur",
-        "@min-[48rem]/sections:top-4 @min-[48rem]/sections:mx-0 @min-[48rem]/sections:self-start @min-[48rem]/sections:bg-transparent @min-[48rem]/sections:p-0 @min-[48rem]/sections:backdrop-blur-none",
+        "z-10 -mx-1 shrink-0 bg-background/95 px-1 py-2 backdrop-blur",
+        "@min-[48rem]/sections:top-4 @min-[48rem]/sections:mx-0 @min-[48rem]/sections:self-start @min-[48rem]/sections:bg-transparent @min-[48rem]/sections:p-0 @min-[48rem]/sections:pt-2 @min-[48rem]/sections:backdrop-blur-none",
       )}
       data-testid={testId}
     >
-      <ul
-        ref={list}
-        className="relative flex gap-1.5 overflow-x-auto @min-[48rem]/sections:flex-col @min-[48rem]/sections:gap-px @min-[48rem]/sections:overflow-visible"
-      >
+      <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/sections:flex-col @min-[48rem]/sections:gap-px @min-[48rem]/sections:overflow-visible">
         {items.map((item, index) => {
           const current = item.key === selected;
           const Icon = item.icon;
           return (
-            <li key={item.key} className="shrink-0">
+            <li
+              key={item.key}
+              className={cn(
+                "shrink-0",
+                item.dividerAfter &&
+                  "@min-[48rem]/sections:mb-2 @min-[48rem]/sections:border-b @min-[48rem]/sections:border-border/60 @min-[48rem]/sections:pb-2",
+              )}
+            >
               <Link
                 to={`${pathname}${sectionSearch(search, item.key, index === 0)}`}
                 aria-current={current ? "page" : undefined}
@@ -87,9 +81,7 @@ function SectionNav<Key extends string>({
                 )}
               >
                 <Icon aria-hidden className="hidden size-4 shrink-0 @min-[48rem]/sections:block" />
-                <span className="min-w-0 flex-1 @min-[48rem]/sections:whitespace-normal">
-                  {item.label}
-                </span>
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
                 {item.attention && (
                   <>
                     <span aria-hidden className="size-2 shrink-0 rounded-full bg-brand-accent" />
@@ -127,21 +119,33 @@ export function SectionNavLayout<Key extends string>({
   testId?: string;
 }) {
   const content = useRef<HTMLDivElement>(null);
+  const [headerTarget, setHeaderTarget] = useState<HTMLDivElement | null>(null);
   const shown = useRef(selected);
   // A new section starts at its top, not wherever the last one was scrolled to.
   useEffect(() => {
     if (shown.current === selected) return;
     shown.current = selected;
-    const scroller = content.current && nearestScrollParent(content.current);
-    scroller?.scrollTo({ top: 0 });
+    if (content.current) content.current.scrollTop = 0;
   }, [selected]);
   return (
-    <div className="@container/sections">
+    <div className="@container/sections flex min-h-0 flex-1 flex-col overflow-hidden">
       {header}
-      <div className="@min-[48rem]/sections:grid @min-[48rem]/sections:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/sections:gap-10">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:grid @min-[48rem]/sections:grid-cols-[11rem_minmax(0,1fr)] @min-[48rem]/sections:grid-rows-[minmax(0,1fr)] @min-[48rem]/sections:gap-10">
         <SectionNav label={label} items={items} selected={selected} testId={testId} />
-        <div ref={content} className="mt-4 min-w-0 @min-[48rem]/sections:mt-0">
-          {children}
+        <div className="mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @min-[48rem]/sections:mt-0">
+          <div
+            ref={setHeaderTarget}
+            className="shrink-0 overflow-y-hidden pr-4 [scrollbar-gutter:stable]"
+          />
+          <div
+            ref={content}
+            data-testid={testId && `${testId}-content`}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-4 pb-[calc(2rem+var(--omnigent-inset-bottom,0px))] [scrollbar-gutter:stable]"
+          >
+            <SectionHeaderTarget.Provider value={headerTarget}>
+              {children}
+            </SectionHeaderTarget.Provider>
+          </div>
         </div>
       </div>
     </div>

@@ -36,6 +36,7 @@ import {
 } from "./ProjectMandateDialog";
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
 import { type SectionNavItem, SectionNavLayout, useSelectedSection } from "./SectionNav";
+import { SummarySectionHeader } from "./SummarySectionHeader";
 import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
 import { useProjectIdentities } from "./useProjectIdentities";
@@ -91,14 +92,9 @@ function RulesSection({
   testId: string;
 }) {
   return (
-    <section aria-label={title} className="max-w-[48rem] space-y-3" data-testid={testId}>
-      <div className="flex min-h-8 items-center gap-2">
-        <h2 className="min-w-0 flex-1 text-[length:calc(var(--text-ui)+2px)] font-semibold">
-          {title}
-        </h2>
-        {action}
-      </div>
-      {children}
+    <section aria-label={title} data-testid={testId}>
+      <SummarySectionHeader title={title} actions={action} />
+      <div className="max-w-[48rem] space-y-3">{children}</div>
     </section>
   );
 }
@@ -116,7 +112,7 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
       testId="project-rules-mandate"
       action={
         <Button
-          variant="ghost"
+          variant="outline"
           size="sm"
           onClick={() => setOpen(true)}
           data-testid="project-rules-mandate-open"
@@ -173,8 +169,6 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
   );
 }
 
-const REVIEW_STAGE_HINT = "Tickets moved here go to the project's Reviewer";
-
 /** An end stage's tag on the Rules page: what finishing there counts as. */
 function endStageTag(stage: TicketStage): string {
   return isCancelledStage(stage) ? "Ends · Cancelled" : "Ends · Done";
@@ -200,7 +194,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
         stages.supported &&
         canEdit && (
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
             onClick={() => setOpen(true)}
             data-testid="project-rules-stages-edit"
@@ -249,8 +243,8 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
               )}
               {stage.id === reviewStageId && (
                 <span
-                  className="rounded-full border border-border px-2 py-px text-xs font-normal whitespace-nowrap text-muted-foreground @min-[40rem]/rules:hidden"
-                  title={REVIEW_STAGE_HINT}
+                  className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground"
+                  title="Tickets moved here go to the project's Reviewer"
                   data-testid="project-rules-review-stage"
                 >
                   Review stage
@@ -266,22 +260,12 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
                 <p className="text-sm text-muted-foreground">No instructions</p>
               )}
             </div>
-            {/* Wide rows keep the tags in their own column, clear of the stage name. */}
-            {(stage.is_complete || stage.id === reviewStageId) && (
-              <span className="hidden gap-1 self-start @min-[40rem]/rules:flex">
-                {stage.id === reviewStageId && (
-                  <span
-                    className="rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground"
-                    title={REVIEW_STAGE_HINT}
-                  >
-                    Review stage
-                  </span>
-                )}
-                {stage.is_complete && (
-                  <span className="rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground">
-                    {endStageTag(stage)}
-                  </span>
-                )}
+            {stage.is_complete && (
+              <span
+                aria-hidden
+                className="hidden self-start rounded-full border border-border px-2 py-px text-xs whitespace-nowrap text-muted-foreground @min-[40rem]/rules:block"
+              >
+                {endStageTag(stage)}
               </span>
             )}
           </li>
@@ -403,7 +387,7 @@ export function ProjectRules({ projectName }: { projectName: string }) {
   );
   return (
     <div
-      className="@container/rules mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
+      className="@container/rules mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden px-1 pt-6 max-sm:px-4"
       data-testid="project-rules"
     >
       <SectionNavLayout
@@ -411,8 +395,6 @@ export function ProjectRules({ projectName }: { projectName: string }) {
         items={items}
         selected={selected}
         testId="project-rules-nav"
-        // The Rules tab names the page; like Summary, it opens straight onto its sections.
-        header={<h1 className="sr-only">How this project works</h1>}
       >
         {selected === "mandate" && <MandateRules projectName={projectName} projectId={projectId} />}
         {selected === "stages" && <StageRules projectName={projectName} projectId={projectId} />}

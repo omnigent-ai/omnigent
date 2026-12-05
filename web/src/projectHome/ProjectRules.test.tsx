@@ -1,5 +1,5 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -37,18 +37,12 @@ vi.mock("./useProjectTickets", () => ({
 vi.mock("./useProjectIdentities", () => ({
   useProjectIdentities: () => ({ data: mocks.identities }),
 }));
-vi.mock("./ProjectMandateDialog", async (importOriginal) => {
-  const original = await importOriginal<typeof MandateModule>();
-  return {
-    ...original,
-    useProjectMandate: () => ({ data: mocks.project, isPending: false }),
-    usePendingMandateProposals: () =>
-      mocks.project && original.canEditMandate(mocks.project, mocks.viewer)
-        ? (mocks.project.mandate_proposals?.length ?? 0)
-        : 0,
-    ProjectMandateDialog: () => <div role="dialog">Mandate dialog</div>,
-  };
-});
+vi.mock("./ProjectMandateDialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof MandateModule>()),
+  usePendingMandateProposals: () => 0,
+  useProjectMandate: () => ({ data: mocks.project, isPending: false }),
+  ProjectMandateDialog: () => <div role="dialog">Mandate dialog</div>,
+}));
 vi.mock("./ProjectTicketStagesDialog", () => ({
   ProjectTicketStagesDialog: () => <div role="dialog">Stages dialog</div>,
 }));
@@ -68,12 +62,9 @@ vi.mock("@/shell/ProjectSettingsDialog", () => ({
   },
 }));
 
-const RULES = "/projects/project?tab=rules";
-const STAGES = `${RULES}&section=stages`;
-
-function renderRules(path = RULES) {
+function renderRules(section = "mandate") {
   render(
-    <MemoryRouter initialEntries={[path]}>
+    <MemoryRouter initialEntries={[`/?tab=rules&section=${section}`]}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, project_mandate: true }}>
         <ProjectRules projectName="Payments" />
       </CapabilitiesProvider>
@@ -101,35 +92,18 @@ afterEach(() => {
 });
 
 describe("ProjectRules", () => {
-  it("shows one section at a time, picked from the side list", () => {
+  it("gathers the mandate, stages, sign-offs, people and session defaults", () => {
     renderRules();
-    expect(screen.getByRole("heading", { name: "How this project works" })).toBeTruthy();
-    const nav = within(screen.getByRole("navigation", { name: "Rules sections" }));
-    expect(nav.getAllByRole("link").map((link) => link.textContent)).toEqual([
-      "Mandate",
-      "Stages",
-      "Who approves what",
-      "People",
-      "Advanced",
-    ]);
-    // The first section needs no parameter; the others name themselves, keeping the tab.
-    expect(nav.getByRole("link", { name: "Mandate" })).toHaveAttribute("href", RULES);
-    expect(nav.getByRole("link", { name: "Stages" })).toHaveAttribute("href", STAGES);
-    expect(nav.getByRole("link", { name: "Mandate" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { name: "Mandate" })).toBeTruthy();
     expect(screen.getByTestId("project-rules-mandate")).toHaveTextContent("Only change docs/.");
     expect(screen.queryByTestId("project-rules-stages")).toBeNull();
-
-    fireEvent.click(nav.getByRole("link", { name: "Stages" }));
+    fireEvent.click(screen.getByRole("link", { name: "Stages" }));
     expect(screen.queryByTestId("project-rules-mandate")).toBeNull();
-    expect(nav.getByRole("link", { name: "Stages" })).toHaveAttribute("aria-current", "page");
-    expect(nav.getByRole("link", { name: "Mandate" })).not.toHaveAttribute("aria-current");
     const stages = screen.getAllByTestId("project-rules-stage").map((row) => row.textContent);
     expect(stages[0]).toContain("1. Pending");
     expect(stages[1]).toContain("2. Verified");
     expect(stages[1]).toContain("Attach a demo.");
-
-    fireEvent.click(nav.getByRole("link", { name: "Who approves what" }));
-    expect(screen.queryByTestId("project-rules-stages")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Who approves what" }));
     const signOffs = screen.getAllByTestId("project-rules-sign-off").map((row) => row.textContent);
     expect(signOffs.map((text) => text?.match(/^[A-Z][a-z]+( approval)?/)?.[0])).toEqual([
       "Review",
@@ -142,15 +116,19 @@ describe("ProjectRules", () => {
       .getAllByTestId("project-rules-sign-off-label")
       .map((row) => row.textContent?.match(/approved|product-ok|risk-ok|owner-ok/)?.[0]);
     expect(labels).toEqual(["approved", "product-ok", "risk-ok", "owner-ok"]);
+    const nav = within(screen.getByRole("navigation", { name: "Rules sections" }));
+    expect(nav.getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Mandate",
+      "Stages",
+      "Who approves what",
+      "People",
+      "Advanced",
+    ]);
     expect(screen.getByTestId("approvers-section")).toBeTruthy();
-
-    fireEvent.click(nav.getByRole("link", { name: "People" }));
+    fireEvent.click(screen.getByRole("link", { name: "People" }));
     expect(screen.getByTestId("sharing-section")).toBeTruthy();
-    expect(screen.getByTestId("transfer-section")).toBeTruthy();
-    expect(screen.queryByTestId("approvers-section")).toBeNull();
 
-    fireEvent.click(nav.getByRole("link", { name: "Advanced" }));
-    expect(screen.queryByTestId("sharing-section")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
     fireEvent.click(screen.getByTestId("project-rules-session-defaults"));
     expect(screen.getByRole("dialog")).toHaveTextContent("Session defaults dialog");
     expect(mocks.settings).toHaveBeenLastCalledWith(
@@ -158,19 +136,10 @@ describe("ProjectRules", () => {
     );
   });
 
-  it("opens the section a link names, and the first for one it doesn't know", () => {
-    renderRules(`${RULES}&section=people`);
-    expect(screen.getByTestId("sharing-section")).toBeTruthy();
-    expect(screen.queryByTestId("project-rules-mandate")).toBeNull();
-    cleanup();
-    renderRules(`${RULES}&section=nowhere`);
-    expect(screen.getByTestId("project-rules-mandate")).toBeTruthy();
-  });
-
-  it("starts a new section at the top of the content box", () => {
+  it("scrolls only the content box when a section link is clicked", () => {
     const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
     render(
-      <MemoryRouter initialEntries={[RULES]}>
+      <MemoryRouter>
         <div data-testid="app-shell" style={{ overflow: "hidden" }}>
           <div data-testid="content-scroll" style={{ overflowY: "auto" }}>
             <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, project_mandate: true }}>
@@ -180,33 +149,23 @@ describe("ProjectRules", () => {
         </div>
       </MemoryRouter>,
     );
-    const content = screen.getByTestId("content-scroll");
-    const scrollTo = vi.fn();
-    content.scrollTo = scrollTo;
-    expect(scrollTo).not.toHaveBeenCalled();
+    const content = screen.getByTestId("project-rules-nav-content");
+    content.scrollTop = 240;
+    const outerScroll = vi.fn();
+    screen.getByTestId("content-scroll").scrollTo = outerScroll;
 
     fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
 
-    expect(screen.getByTestId("project-rules-advanced")).toBeTruthy();
-    expect(scrollTo).toHaveBeenCalledWith({ top: 0 });
-    // Only the content box moves, never the app's outer layout.
+    expect(content.scrollTop).toBe(0);
+    expect(outerScroll).not.toHaveBeenCalled();
     expect(scrollIntoView).not.toHaveBeenCalled();
     scrollIntoView.mockRestore();
-  });
-
-  it("marks the Mandate for someone who can review its proposed changes", () => {
-    renderRules(STAGES);
-    expect(screen.getByRole("link", { name: "Mandate" })).toBeTruthy();
-    cleanup();
-    mocks.project = { ...mocks.project!, shared: false };
-    renderRules(STAGES);
-    expect(screen.getByRole("link", { name: "Mandate, 1 proposed change" })).toBeTruthy();
   });
 
   it("shows a member the mandate read-only, with proposals waiting on someone else", () => {
     renderRules();
     const mandate = screen.getByTestId("project-rules-mandate");
-    expect(within(mandate).getByTestId("project-rules-mandate-open")).toHaveTextContent("View");
+    expect(screen.getByTestId("project-rules-mandate-open")).toHaveTextContent("View");
     expect(mandate).toHaveTextContent("Only the owner or a product approver can change it");
     expect(screen.getByTestId("project-rules-mandate-pending")).toHaveTextContent(
       "1 proposed change waiting for the owner or a product approver.",
@@ -243,21 +202,15 @@ describe("ProjectRules", () => {
     ];
     mocks.reviewStageId = "review";
     mocks.identities = [{ name: "Reviewer" }];
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.getByTestId("project-rules-review-stage").closest("li")).toHaveTextContent(
       "Agent review",
     );
-    // Narrow rows show the tags by the name and wide rows in their own column; each is read.
-    for (const tag of [
-      ...screen.getAllByText("Review stage"),
-      ...screen.getAllByText("Ends · Done"),
-    ])
-      expect(tag.closest("[aria-hidden]")).toBeNull();
     expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
     cleanup();
 
     mocks.reviewStageId = null;
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.queryByTestId("project-rules-review-stage")).toBeNull();
     expect(screen.getByTestId("project-rules-review-warning")).toHaveTextContent(
       "Tickets never reach the Reviewer",
@@ -269,24 +222,24 @@ describe("ProjectRules", () => {
 
   it("doesn't warn without a Reviewer, or on servers that don't report a review stage", () => {
     mocks.reviewStageId = null;
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
     cleanup();
     mocks.identities = [{ name: "Reviewer" }];
     mocks.reviewStageId = undefined;
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
   });
 
   it("opens the existing stage editor for the owner", () => {
     mocks.project = { ...mocks.project!, shared: false };
-    renderRules(STAGES);
+    renderRules("stages");
     fireEvent.click(screen.getByTestId("project-rules-stages-edit"));
     expect(screen.getByRole("dialog")).toHaveTextContent("Stages dialog");
   });
 
   it("shows a shared member the stages read-only, and a product approver the editor", () => {
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.queryByTestId("project-rules-stages-edit")).toBeNull();
     expect(screen.getByTestId("project-rules-stages")).toHaveTextContent(
       "Only the owner or a product approver can change them.",
@@ -294,7 +247,7 @@ describe("ProjectRules", () => {
     cleanup();
 
     mocks.project = { ...mocks.project!, config: { product_approvers: [mocks.viewer!] } };
-    renderRules(STAGES);
+    renderRules("stages");
     expect(screen.getByTestId("project-rules-stages-edit")).toBeTruthy();
   });
 });

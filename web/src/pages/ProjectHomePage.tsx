@@ -535,8 +535,9 @@ function ProjectHomeMain({
           <div className="flex min-h-0 flex-1">
             <div
               hidden={hideBoard}
-              className={hideBoard ? "hidden" : "min-h-0 min-w-0 flex-1 overflow-y-auto"}
-              style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
+              className={
+                hideBoard ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+              }
               data-testid="project-view-scroll"
             >
               {view === "rules" ? (

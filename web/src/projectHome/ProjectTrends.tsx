@@ -1,4 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
+import { useId, useState } from "react";
+import { InfoIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ProjectStatusWindow } from "@/lib/projectStatusApi";
 import type { StatusItemMetric } from "@/lib/projectStatusItemsApi";
 import {
@@ -7,10 +10,24 @@ import {
   type ProjectStatusTrendDay,
   type ProjectStatusTrends,
 } from "@/lib/projectTrendsApi";
-import { cn } from "@/lib/utils";
 import type { StatusDrilldown } from "./ProjectStatusItems";
 
 type TrendField = Exclude<keyof ProjectStatusTrendDay, "day_utc">;
+
+const CALCULATIONS: Record<TrendField, string> = {
+  tickets_filed:
+    "Distinct project tickets created in each period, grouped by creation time. The total sums the period counts.",
+  tickets_finished:
+    "Distinct tickets moved into a done stage in each period. Tickets created already complete and tickets currently cancelled are excluded. A ticket can count in multiple periods if shipped again; the total sums those period counts.",
+  open_tickets:
+    "Tickets outside completed stages at the end of each period, reconstructed from stage history. Reopened tickets count as open again. The headline shows the latest count, not a sum.",
+  changes_landed:
+    "Distinct commits from tickets currently at or past the landed stage, excluding cancelled stages. Uses the verified commit, or the approved commit if none is verified, dated by the latest move into the landed range. Shared commits count once per period; the total sums period counts.",
+  prs_merged:
+    "Distinct pull requests from the project's merged-PR source, grouped by merge time. Pull requests without a recorded merge time cannot be placed on the chart. The total sums the period counts.",
+  spend_usd:
+    "Recorded project session spend in US dollars, summed by UTC day within each period. The total sums the displayed periods. Rolling windows include the daily spend for each UTC day they touch.",
+};
 
 interface TrendChart {
   field: TrendField;
@@ -73,6 +90,15 @@ function Chart({
   onDrill: (drilldown: StatusDrilldown) => void;
 }) {
   const { days } = trends;
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const tooltipId = useId();
+  const activeDay = activeIndex === null ? undefined : days[activeIndex];
+  const activeHorizontal =
+    activeIndex === null
+      ? 0
+      : days.length === 1
+        ? 200
+        : 8 + (activeIndex / (days.length - 1)) * 384;
   const max = Math.max(0, ...days.map((day) => day[chart.field] ?? 0));
   const unit = trends.bucket === "week" ? "week of " : "";
   const summary =
@@ -83,58 +109,165 @@ function Chart({
     ? () => onDrill({ label: chart.title, metric: chart.metric!, range: trends.window })
     : undefined;
   return (
-    <figure className="flex flex-col gap-2 rounded-lg border border-border/60 p-3">
-      <figcaption className="flex items-baseline justify-between gap-2 text-sm">
-        <span className="text-muted-foreground">{chart.title}</span>
+    <figure className="flex flex-col gap-2 overflow-hidden rounded-[16px] border border-border/60 bg-background">
+      <figcaption className="flex min-h-14 items-center justify-between gap-3 p-3 text-sm">
+        <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+          {chart.title}
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`How ${chart.title} is calculated`}
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <InfoIcon aria-hidden className="size-4" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-80 text-sm">
+                {CALCULATIONS[chart.field]} All periods use UTC. Ranges longer than 90 days use
+                seven-day buckets; shorter ranges use daily buckets. The current period is
+                incomplete.
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        </span>
         {drill ? (
           <button
             type="button"
-            className="rounded-sm font-medium tabular-nums underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="shrink-0 rounded-md bg-muted/50 px-2 py-1 text-sm font-medium text-foreground tabular-nums transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             aria-label={`${chart.title}: ${summary}. Show the items behind it`}
             onClick={drill}
           >
             {summary}
           </button>
         ) : (
-          <span className="font-medium tabular-nums">{summary}</span>
+          <span className="shrink-0 rounded-md bg-muted/50 px-2 py-1 text-sm font-medium text-foreground tabular-nums">
+            {summary}
+          </span>
         )}
       </figcaption>
       {max === 0 ? (
-        <p className="flex h-16 items-center justify-center rounded-md bg-muted/40 text-xs text-muted-foreground">
+        <p className="mx-3 flex h-40 items-center justify-center rounded-md bg-muted/40 text-sm text-muted-foreground">
           Nothing in this window
         </p>
       ) : (
-        <div
-          className={cn(
-            "flex h-16 items-end border-b border-border/60",
-            days.length > 31 ? "gap-px" : "gap-1",
+        <div className="relative mx-3">
+          <svg
+            viewBox="0 0 400 160"
+            preserveAspectRatio="none"
+            className="h-40 w-full overflow-visible text-primary"
+            role="group"
+            onPointerMove={(event) => {
+              const bounds = event.currentTarget.getBoundingClientRect();
+              if (!bounds.width) return;
+              const position = (((event.clientX - bounds.left) / bounds.width) * 400 - 8) / 384;
+              setActiveIndex(
+                Math.max(0, Math.min(days.length - 1, Math.round(position * (days.length - 1)))),
+              );
+            }}
+            onPointerLeave={() => setActiveIndex(null)}
+            aria-label={`${chart.title} per ${trends.bucket}: ${days
+              .map((day) => `${unit}${day.day_utc} ${format(day[chart.field], chart.money)}`)
+              .join(", ")}`}
+            data-testid="project-trend-line"
+          >
+            {[8, 80, 152].map((position) => (
+              <line
+                key={position}
+                x1="8"
+                x2="392"
+                y1={position}
+                y2={position}
+                className="stroke-border/60"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+            <path
+              d={days
+                .map((day, index) => {
+                  const value = day[chart.field];
+                  if (value === null) return "";
+                  const horizontal =
+                    days.length === 1 ? 200 : 8 + (index / (days.length - 1)) * 384;
+                  const vertical = 152 - (value / max) * 144;
+                  const command = index === 0 || days[index - 1][chart.field] === null ? "M" : "L";
+                  return `${command}${horizontal},${vertical}`;
+                })
+                .join(" ")}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+            />
+            {activeDay && (
+              <line
+                x1={activeHorizontal}
+                x2={activeHorizontal}
+                y1="8"
+                y2="152"
+                stroke="currentColor"
+                strokeDasharray="4 4"
+                opacity="0.6"
+                vectorEffect="non-scaling-stroke"
+                data-testid="project-trend-guide"
+              />
+            )}
+            {days.map((day, index) => {
+              const value = day[chart.field];
+              if (value === null) return null;
+              return (
+                <circle
+                  key={day.day_utc}
+                  cx={days.length === 1 ? 200 : 8 + (index / (days.length - 1)) * 384}
+                  cy={152 - (value / max) * 144}
+                  r={activeIndex === index ? 5 : 3}
+                  fill="currentColor"
+                  opacity={activeIndex === index ? 1 : index === days.length - 1 ? 0.5 : 1}
+                  tabIndex={0}
+                  role="img"
+                  aria-label={`${unit}${day.day_utc}: ${format(value, chart.money)}`}
+                  aria-describedby={activeIndex === index ? tooltipId : undefined}
+                  onFocus={() => setActiveIndex(index)}
+                  onBlur={() => setActiveIndex(null)}
+                >
+                  <title>{`${unit}${day.day_utc}${index === days.length - 1 ? " (so far)" : ""}: ${format(value, chart.money)}`}</title>
+                </circle>
+              );
+            })}
+          </svg>
+          {activeDay && (
+            <div
+              id={tooltipId}
+              role="tooltip"
+              className="pointer-events-none absolute top-2 z-10 max-w-[90%] rounded-lg border border-border bg-popover p-3 text-sm text-popover-foreground shadow-md"
+              style={
+                activeHorizontal > 200
+                  ? { right: `${100 - activeHorizontal / 4}%` }
+                  : { left: `${activeHorizontal / 4}%` }
+              }
+            >
+              <p className="text-muted-foreground">
+                {unit}
+                {activeDay.day_utc} · UTC
+              </p>
+              <p className="mt-1 font-medium">
+                {chart.title}: {format(activeDay[chart.field], chart.money)}
+              </p>
+              <p className="mt-1 text-muted-foreground">
+                {activeIndex === days.length - 1
+                  ? "Current period · still in progress"
+                  : trends.bucket === "week"
+                    ? "Seven-day period"
+                    : "Daily value"}
+              </p>
+            </div>
           )}
-          role="img"
-          aria-label={`${chart.title} per ${trends.bucket}: ${days
-            .map((day) => `${unit}${day.day_utc} ${format(day[chart.field], chart.money)}`)
-            .join(", ")}`}
-          data-testid="project-trend-bars"
-        >
-          {days.map((day, index) => {
-            const value = day[chart.field] ?? 0;
-            const height = value ? Math.max(6, (value / max) * 100) : 0;
-            const current = index === days.length - 1;
-            return (
-              <span
-                key={day.day_utc}
-                title={`${unit}${day.day_utc}${current ? " (so far)" : ""}: ${format(day[chart.field], chart.money)}`}
-                className="flex h-full flex-1 items-end justify-center"
-              >
-                <span
-                  className={cn("w-full max-w-3 rounded-t-sm bg-primary", current && "opacity-50")}
-                  style={{ height: `${height}%` }}
-                />
-              </span>
-            );
-          })}
         </div>
       )}
-      <p className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
+      <p className="flex justify-between px-3 pb-3 text-sm text-muted-foreground tabular-nums">
         <span>{days[0]?.day_utc}</span>
         <span>{trends.bucket === "week" ? "this week" : "today"}</span>
       </p>
@@ -159,11 +292,7 @@ export function ProjectTrends({
   if (!trends.data) return null;
   const charts = trendCharts(trends.data);
   return (
-    <div
-      className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
-      aria-label="Trends"
-      role="group"
-    >
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2" aria-label="Trends" role="group">
       {charts.map((chart) => (
         <Chart key={chart.field} chart={chart} trends={trends.data} onDrill={onDrill} />
       ))}

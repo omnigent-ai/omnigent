@@ -1,6 +1,14 @@
+import { SummarySectionHeader } from "./SummarySectionHeader";
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { InfoIcon } from "lucide-react";
+import {
+  InfoIcon,
+  MessageSquareIcon,
+  BotIcon,
+  UsersIcon,
+  RocketIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -51,8 +59,8 @@ function About({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-// One cell of a panel's grid; the grid's gaps show through as thin gray lines.
-const CELL = "flex min-w-0 flex-col justify-between gap-2 bg-background p-2.5";
+// Each metric keeps its label above its bottom-aligned value.
+const CELL = "flex min-h-28 min-w-0 flex-col gap-3 rounded-xl bg-muted/20 p-3";
 
 /**
  * One panel: a title, its question behind an info button, then a two-column grid of
@@ -60,12 +68,14 @@ const CELL = "flex min-w-0 flex-col justify-between gap-2 bg-background p-2.5";
  * so a panel has exactly the cells its numbers need and none sit empty.
  */
 function Panel({
+  icon: Icon,
   title,
   about,
   bar,
   stats,
 }: {
   title: string;
+  icon: LucideIcon;
   /** The question the panel answers and the decision it informs. */
   about: string;
   bar?: ReactNode;
@@ -76,27 +86,33 @@ function Panel({
   return (
     <section
       aria-label={title}
-      className="flex flex-col gap-3 rounded-lg border border-border/60 p-3"
+      className="flex flex-col overflow-hidden rounded-[16px] border border-border/60 bg-background shadow-sm"
       data-testid="insights-panel"
     >
-      <div className="flex items-center gap-1.5">
-        <h3 className="font-medium">{title}</h3>
+      <div className="flex items-center gap-2 p-3">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+          <Icon aria-hidden className="size-4" />
+        </span>
+        <h3 className="text-sm font-medium">{title}</h3>
         <About label={`About ${title}`}>{about}</About>
       </div>
       <dl
-        className="grid flex-1 auto-rows-[minmax(4.5rem,1fr)] grid-cols-2 gap-px overflow-hidden rounded-md border border-border/60 bg-border/60"
+        className="grid flex-1 auto-rows-fr grid-cols-2 gap-3 px-3 pb-3"
         data-testid="insights-grid"
       >
         {bar && (
-          <div className={cn(CELL, "col-span-2 justify-center")} data-testid="insights-cell">
-            <dt className="sr-only">{`${title} split`}</dt>
-            <dd>{bar}</dd>
+          <div className={cn(CELL, "order-last col-span-2")} data-testid="insights-cell">
+            <dt className="text-sm text-muted-foreground">
+              {title === "Starting work" ? "Work entry points" : "How roles were created"}
+            </dt>
+            <dd className="mt-auto">{bar}</dd>
           </div>
         )}
         {shown.map((stat, index) => (
           <Stat
             key={stat.label}
             {...stat}
+            primary={index === 0}
             wide={shown.length % 2 === 1 && index === shown.length - 1}
           />
         ))}
@@ -114,23 +130,28 @@ interface StatProps {
   note?: string;
 }
 
-/** A cell: the number top left, its label bottom left. */
+/** A metric with its label above the bottom-aligned number. */
 function Stat({
   value,
   label,
   warn = false,
   note,
   wide = false,
+  primary = false,
 }: StatProps & {
   /** Spans both columns: the panel's lone last number. */
   wide?: boolean;
+  primary?: boolean;
 }) {
   return (
     <div className={cn(CELL, wide && "col-span-2")} data-testid="insights-cell">
-      <dt className="text-xs break-words text-muted-foreground">{label}</dt>
+      <dt className="text-sm break-words text-muted-foreground">{label}</dt>
       <dd
         className={cn(
-          "order-first flex items-center gap-1 text-xl leading-tight font-semibold tabular-nums",
+          "mt-auto flex items-center gap-1 leading-tight tabular-nums",
+          primary
+            ? "text-3xl font-semibold tracking-tight"
+            : "text-lg font-medium text-muted-foreground",
           warn && "text-warning",
         )}
       >
@@ -149,7 +170,7 @@ function ShareBar({ parts }: { parts: { label: string; value: number; className:
     return (
       <div className="space-y-1.5">
         <div className="h-2 rounded-full bg-muted" aria-hidden />
-        <p className="text-xs text-muted-foreground">No data yet</p>
+        <p className="text-sm text-muted-foreground">No data yet</p>
       </div>
     );
   return (
@@ -163,7 +184,7 @@ function ShareBar({ parts }: { parts: { label: string; value: number; className:
           />
         ))}
       </div>
-      <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+      <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-muted-foreground">
         {parts.map((part) => (
           <span key={part.label} className="inline-flex items-center gap-1.5">
             <span aria-hidden className={cn("size-2 rounded-full", part.className)} />
@@ -185,10 +206,10 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
   return (
     <TooltipProvider delayDuration={200}>
       <div className="space-y-2">
-        {/* Cards go four across only where the space allows it, so cells keep room for labels. */}
         <div className="@container">
-          <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @4xl:grid-cols-4">
+          <div className="grid grid-cols-1 items-stretch gap-4 @xl:grid-cols-2">
             <Panel
+              icon={MessageSquareIcon}
               title="Starting work"
               about="Is chat or the board the real front door? This decides what the project page leads with."
               bar={
@@ -232,6 +253,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
               ]}
             />
             <Panel
+              icon={BotIcon}
               title="Lead and roles"
               about="Do people talk to roles, or route everything through tickets? This decides whether roles get their own chat entry points."
               stats={[
@@ -252,6 +274,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
               ]}
             />
             <Panel
+              icon={UsersIcon}
               title="Team"
               about="Do people trust the Lead to staff the project? If roles keep being reworked, invest in better role defaults."
               bar={
@@ -283,6 +306,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
               ]}
             />
             <Panel
+              icon={RocketIcon}
               title="Shipping"
               about="Is the factory productive, and where does work get stuck? This points performance and workflow fixes."
               stats={[
@@ -331,7 +355,7 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
           </div>
         </div>
         {unmeasured && (
-          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
             Messages aren't measured yet.
             <About label="Why messages aren't measured">{NOT_MEASURED}</About>
           </p>
@@ -357,7 +381,7 @@ export function InsightsPeopleTable({ people }: { people: TelemetryPerson[] }) {
   if (!people.length)
     return <p className="text-sm text-muted-foreground">No activity from people yet.</p>;
   return (
-    <div className="overflow-x-auto rounded-lg border border-border/60">
+    <div className="overflow-x-auto rounded-[16px] border border-border/60 bg-background">
       <table className="w-full text-sm">
         <thead className="border-b border-border/60 text-muted-foreground">
           <tr>
@@ -401,13 +425,12 @@ export function ProjectInsightsSection({
   projectId,
   statusWindow,
   isOwner,
-  action,
+  headerActions,
 }: {
   projectId: string;
   statusWindow: ProjectStatusWindow;
   isOwner: boolean;
-  /** A control at the end of the title row, such as the Summary's window picker. */
-  action?: ReactNode;
+  headerActions?: ReactNode;
 }) {
   const telemetry = useQuery({
     queryKey: projectTelemetryKey(projectId, statusWindow),
@@ -415,18 +438,21 @@ export function ProjectInsightsSection({
     staleTime: 60_000,
   });
   return (
-    <section aria-label="Insights" className="space-y-3" data-testid="project-insights">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="min-w-0 flex-1 text-[length:calc(var(--text-ui)+2px)] font-bold">
-          Insights
-        </h2>
-        {isOwner && (
-          <Button variant="ghost" size="sm" asChild>
-            <Link to="/insights">All your projects</Link>
-          </Button>
-        )}
-        {action}
-      </div>
+    <section aria-label="Insights" data-testid="project-insights">
+      <SummarySectionHeader
+        title="Insights"
+        about="How people and agents use this project, and what gets shipped."
+        actions={
+          <>
+            {headerActions}
+            {isOwner && (
+              <Button variant="outline" size="sm" asChild>
+                <Link to="/insights">All your projects</Link>
+              </Button>
+            )}
+          </>
+        }
+      />
       <TicketLoadError
         error={telemetry.error}
         hasData={telemetry.data !== undefined}
@@ -436,7 +462,7 @@ export function ProjectInsightsSection({
         <>
           <InsightsPanels numbers={insightsNumbers(telemetry.data)} />
           {telemetry.data.people && (
-            <div className="space-y-2">
+            <div className="mt-6 space-y-3 border-t border-border/60 pt-6">
               <h3 className="text-sm font-medium">{isOwner ? "By person" : "Your activity"}</h3>
               <InsightsPeopleTable people={telemetry.data.people} />
             </div>

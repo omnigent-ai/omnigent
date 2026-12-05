@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
-import type { ProjectStatusTrends } from "@/lib/projectTrendsApi";
-import { trendCharts } from "./ProjectTrends";
+import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { projectStatusTrendsKey, type ProjectStatusTrends } from "@/lib/projectTrendsApi";
+import { ProjectTrends, trendCharts } from "./ProjectTrends";
 
 function trends(overrides: Partial<ProjectStatusTrends["days"][number]> = {}): ProjectStatusTrends {
   return {
@@ -25,6 +27,26 @@ function trends(overrides: Partial<ProjectStatusTrends["days"][number]> = {}): P
 }
 
 describe("trendCharts", () => {
+  it("highlights a focused point and clears its guide and tooltip on blur", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    client.setQueryData(projectStatusTrendsKey("project", "7d"), trends());
+    render(
+      <QueryClientProvider client={client}>
+        <ProjectTrends projectId="project" statusWindow="7d" onDrill={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    const point = screen.getByRole("img", { name: "2026-03-10: 2" });
+    fireEvent.focus(point);
+    expect(screen.getByRole("tooltip").textContent).toContain("Tickets filed: 2");
+    expect(screen.getByRole("tooltip").textContent).toContain("still in progress");
+    expect(screen.getByTestId("project-trend-guide")).toBeTruthy();
+    fireEvent.blur(point);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(screen.queryByTestId("project-trend-guide")).toBeNull();
+    cleanup();
+    client.clear();
+  });
+
   it("charts changes landed instead of PRs once the project lands commits", () => {
     expect(trendCharts(trends()).map((chart) => chart.title)).toEqual([
       "Tickets filed",

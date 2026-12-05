@@ -1,3 +1,4 @@
+import { SummarySectionHeader } from "./SummarySectionHeader";
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
@@ -81,20 +82,22 @@ export function ProjectKpiTiles({
     <section
       aria-label={title}
       // Columns follow the space the tiles get (the Team dialog is much narrower than the page).
-      className="@container/kpis space-y-3"
+      className="@container/kpis"
       data-testid={identityId ? "role-kpi-slot" : "project-kpi-slot"}
     >
-      <div className="flex items-center gap-2">
-        <h2 className="min-w-0 flex-1 text-[length:calc(var(--text-ui)+2px)] font-bold">
-          {title}
-        </h2>
-        {kpis.data?.can_edit && (
-          <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
-            <PencilIcon aria-hidden />
-            {kpis.data.kpis.length ? "Edit" : "Add KPIs"}
-          </Button>
-        )}
-      </div>
+      <SummarySectionHeader
+        inline={identityId !== undefined}
+        title={title}
+        about="Key measures of success over the last seven full days."
+        actions={
+          kpis.data?.can_edit && (
+            <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
+              {kpis.data.kpis.length ? <PencilIcon aria-hidden /> : <PlusIcon aria-hidden />}
+              {kpis.data.kpis.length ? "Edit" : "Add"}
+            </Button>
+          )
+        }
+      />
       {kpis.isPending ? (
         <Spinner aria-label="Loading KPIs" />
       ) : kpis.isError ? (
