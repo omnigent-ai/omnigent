@@ -490,7 +490,7 @@ describe("Close and reopen pull request in the box", () => {
   type Action = NonNullable<Parameters<typeof PullRequestCommentForm>[0]["stateAction"]>;
   function action(overrides: Partial<Action> = {}): Action {
     return {
-      offer: { kind: "action", operation: "pull_request_close", label: "Close Pull Request" },
+      offer: { kind: "action", operation: "pull_request_close", label: "Close pull request" },
       running: false,
       runningOperation: null,
       notice: null,
@@ -539,11 +539,11 @@ describe("Close and reopen pull request in the box", () => {
     const stateAction = action();
     renderForm(stateAction);
     fireEvent.click(screen.getByRole("button", { name: "Add a comment…" }));
-    expect(footerButtons()).toEqual(["Cancel", "Close Pull Request", "Comment"]);
-    fireEvent.click(screen.getByRole("button", { name: "Close Pull Request" }));
+    expect(footerButtons()).toEqual(["Cancel", "Close pull request", "Comment"]);
+    fireEvent.click(screen.getByRole("button", { name: "Close pull request" }));
     expect(stateAction.run).toHaveBeenCalledExactlyOnceWith(false);
     // Closing alone is the page's own ⌘K row, on every tab; the box adds only its comment.
-    expect(paletteRow("Close Pull Request")).toBeUndefined();
+    expect(paletteRow("Close pull request")).toBeUndefined();
   });
 
   it("reads Close with comment while the box has text, and posts it first", () => {
@@ -557,16 +557,16 @@ describe("Close and reopen pull request in the box", () => {
   it("reads Reopen for a closed PR, and links to GitHub where this Mac can't change it", () => {
     const { unmount } = renderForm(
       action({
-        offer: { kind: "action", operation: "pull_request_reopen", label: "Reopen Pull Request" },
+        offer: { kind: "action", operation: "pull_request_reopen", label: "Reopen pull request" },
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Add a comment…" }));
-    expect(screen.getByRole("button", { name: "Reopen Pull Request" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reopen pull request" })).toBeInTheDocument();
     unmount();
     renderForm(action({ offer: { kind: "link", label: "Close on GitHub", url: PR_URL } }));
     fireEvent.click(screen.getByRole("button", { name: "Add a comment…" }));
     expect(screen.getByRole("link", { name: "Close on GitHub" })).toHaveAttribute("href", PR_URL);
-    expect(paletteRow("Close Pull Request")).toBeUndefined();
+    expect(paletteRow("Close pull request")).toBeUndefined();
   });
 
   it("shows nothing for a merged PR", () => {
@@ -602,8 +602,8 @@ describe("Close and reopen pull request in the box", () => {
     renderForm(refused);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-    expect(paletteRow("Try Closing Again")).toBeUndefined();
-    expect(paletteRow("Dismiss Close Notice")).toBeUndefined();
+    expect(paletteRow("Try closing again")).toBeUndefined();
+    expect(paletteRow("Dismiss close notice")).toBeUndefined();
   });
 
   it("holds Close while an earlier one's outcome is unknown, but leaves Comment alone", () => {
