@@ -963,6 +963,14 @@ describe("kpi keeper template", () => {
       expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
       expect(chart.textContent).toContain("Target");
       expect(chart.textContent).toContain("Threshold");
+      // With no tolerance the target and both edges coincide; their labels still stay 26 px apart.
+      const labelY = [...chart.querySelectorAll("text")]
+        .filter((node) => ["Target", "Threshold"].includes(node.textContent ?? ""))
+        .map((node) => Number(node.getAttribute("y")))
+        .sort((a, b) => a - b);
+      expect(labelY).toHaveLength(3);
+      for (let i = 1; i < labelY.length; i++)
+        expect(labelY[i] - labelY[i - 1]).toBeGreaterThanOrEqual(26);
       const legend = document.querySelector(".legend");
       expect(legend?.textContent).toContain("Target (objective)");
       expect(legend?.textContent).toContain("Threshold (band edge)");
@@ -1001,6 +1009,42 @@ describe("kpi keeper band and chart", () => {
     },
   );
 
+  it("treats a reading on a large-magnitude band edge as inside", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 100000.1,
+          tolerance: 0.1,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 100000 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.body.textContent).not.toContain("Latest is outside the band");
+  });
+
+  it("keeps non-finite band edges out of a chart whose arithmetic overflows", async () => {
+    const { load, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      series: {
+        s1: {
+          ...SERIES,
+          target: 1e308,
+          tolerance: 1e308,
+          points: [{ at: "2026-12-01T10:00:00Z", value: 1e308 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelector("[data-chart] svg")).not.toBeNull());
+    expect(document.querySelector("[data-chart] svg")?.innerHTML).not.toMatch(/NaN|Infinity/);
+  });
+
   it("draws both edges of a two-sided band, not only the upper one", async () => {
     const { load, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
@@ -1028,6 +1072,29 @@ describe("kpi keeper band and chart", () => {
 });
 
 describe("kpi keeper stale request messages", () => {
+  it("keeps the retry for an uncertain Go request after the watch moves on", async () => {
+    const page = startKeeper({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timeout"), { operationId: "go-operation" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ watches: { w1: PLANNED } });
+    await waitFor(() => expect(button("Go: start watching")).toBeDefined());
+    button("Go: start watching")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The request may have been accepted."),
+    );
+
+    const doc = await page.collection("watches").get("w1");
+    page.listeners.watches?.({
+      status: "live",
+      items: [{ ...doc!, version: "v2", value: WATCHING }],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.body.textContent).toContain("The request may have been accepted.");
+  });
+
   it("clears a pre-start request error once the watch has moved past that step", async () => {
     const page = startKeeper({ refuseRequests: true });
     await waitFor(() => expect(page.ready()).toBe(true));

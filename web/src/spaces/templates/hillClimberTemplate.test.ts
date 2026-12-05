@@ -2530,6 +2530,7 @@ describe("hill climber page order and counts", () => {
         t5: WAITING_TASK,
         t6: {
           climb_id: "c1",
+          session_id: "s6",
           hypothesis_id: "h6",
           title: "Pick the default page size",
           kind: "analysis",
@@ -2545,13 +2546,31 @@ describe("hill climber page order and counts", () => {
           detail: "Waiting on the page size decision.",
           ask: "How should the experiment proceed while the page size is undecided?",
         },
+        // Blocked on its own, with no shared decision: still a waiting item.
+        t8: {
+          climb_id: "c1",
+          title: "Wait for the staging window",
+          kind: "deploy",
+          status: "blocked",
+          detail: "Waiting on the staging window.",
+        },
+        // Blocked on the page size decision by its session, under another hypothesis.
+        t9: {
+          climb_id: "c1",
+          session_id: "s6",
+          hypothesis_id: "h9",
+          title: "Document the new page size",
+          kind: "other",
+          status: "blocked",
+          detail: "Waiting on the page size decision.",
+        },
       },
     });
     await waitFor(() =>
       expect(document.getElementById("needs-top")?.textContent).toContain("waiting on you"),
     );
-    // The approval and the page size decision: two decisions, not three items.
-    expect(document.getElementById("needs-top")?.textContent).toContain("2 waiting on you");
+    // The approval, the page size decision and the staging window: three decisions, not five items.
+    expect(document.getElementById("needs-top")?.textContent).toContain("3 waiting on you");
   });
 
   it("counts open suggestions only and lists saved ones apart", async () => {

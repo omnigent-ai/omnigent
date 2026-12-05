@@ -826,10 +826,11 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
-  // Both edges count as inside. Binary floats make 1.5 - 0.3 or 1.5 + 0.3 differ from the decimal
-  // edge by a few ulps, so both sides are rounded to 12 significant digits before comparing.
-  const decimal = (value) => Number(value.toPrecision(12));
-  const withinBand = (value, center, half) => Math.abs(decimal(value - center)) <= decimal(half);
+  // Both edges count as inside. Binary floats put a decimal edge (1.5 ± 0.3) a few ulps away from
+  // where it should be, and the error grows with the magnitude of the operands, so the allowance
+  // is a few ulps of the largest operand.
+  const withinBand = (value, center, half) =>
+    Math.abs(value - center) <= half + 8 * Number.EPSILON * Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -1347,7 +1348,7 @@ const PAGE_SCRIPT = `
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
     // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
-    const bandEdges = isNum(target) && isNum(st.tolerance) ? [target - st.tolerance, target + st.tolerance] : [];
+    const bandEdges = (isNum(target) && isNum(st.tolerance) ? [target - st.tolerance, target + st.tolerance] : []).filter(isNum);
     const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
@@ -1363,13 +1364,17 @@ const PAGE_SCRIPT = `
     const refs = chartHelpers.metricChartReferences({ target: target });
     for (const edge of bandEdges) refs.push({ v: edge, label: "Threshold", dash: "1 3" });
     const ly = refs.map((r) => y(r.v));
-    // Labels of references closer than 26 px are spread apart, each pair around its midpoint.
+    // Labels closer than 26 px form a cluster, spread 26 px apart around the cluster's middle.
     const byHeight = refs.map((_, i) => i).sort((a, b) => ly[a] - ly[b]);
-    for (let k = 1; k < byHeight.length; k++) {
-      const upper = byHeight[k - 1], lower = byHeight[k];
-      if (ly[lower] - ly[upper] >= 26) continue;
-      const mid = (ly[upper] + ly[lower]) / 2;
-      ly[upper] = mid - 13; ly[lower] = mid + 13;
+    for (let start = 0; start < byHeight.length; ) {
+      let end = start + 1;
+      while (end < byHeight.length && ly[byHeight[end]] - ly[byHeight[end - 1]] < 26) end++;
+      const members = byHeight.slice(start, end);
+      if (members.length > 1) {
+        const mid = members.reduce((sum, i) => sum + ly[i], 0) / members.length;
+        members.forEach((i, k) => { ly[i] = mid + (k - (members.length - 1) / 2) * 26; });
+      }
+      start = end;
     }
     refs.forEach((r, i) => {
       svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(r.v) + '" y2="' + y(r.v) + '" stroke="var(--ref)" stroke-width="1.5" stroke-dasharray="' + r.dash + '"/>';

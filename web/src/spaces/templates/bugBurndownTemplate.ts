@@ -521,17 +521,7 @@ const PAGE_SCRIPT = `
     const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" }));
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
-  // Identical notes from several keys in one render show once.
-  let notesShown = new Set();
-  function errLine(key) {
-    const e = errs.get(key);
-    if (!e) return null;
-    if (e.neutral) {
-      if (notesShown.has(e.message)) return null;
-      notesShown.add(e.message);
-      return h("p", { class: "sub small-text", role: "status" }, e.message);
-    }
-    const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
+  function errLine(key) { const e = errs.get(key); if (!e) return null; if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message); const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
@@ -653,7 +643,6 @@ const PAGE_SCRIPT = `
   function render() {
     const root = document.getElementById("main"), crumb = document.getElementById("crumb"), c = current();
     if (!root || !crumb) return;
-    notesShown = new Set();
     const active = document.activeElement;
     const focus = active && root.contains(active) && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, questionKey: active.getAttribute("data-question-key") } : null;
     crumb.textContent = c ? c.value.title : "Reproduce bugs and bring fixes to review";

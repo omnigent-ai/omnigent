@@ -427,8 +427,11 @@ describe("data story template", () => {
     expect(chart.textContent).toContain("Week");
     expect(chart.textContent).toContain("Signups");
     // Every value axis tick carries the unit.
-    const ticks = [...chart.querySelectorAll("text.axis-label")].map((node) => node.textContent);
-    expect(ticks.filter((tick) => /\d users$/.test(tick ?? ""))).not.toHaveLength(0);
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    for (const tick of ticks) expect(tick).toMatch(/\d users$/);
   });
 
   it.each([
