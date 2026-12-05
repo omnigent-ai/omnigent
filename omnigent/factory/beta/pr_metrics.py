@@ -390,8 +390,9 @@ def refresh(runtime: "FactoryRuntime", project: "Project") -> dict[str, Any]:
     kinds keep their own limits. There is no automatic retry loop.
 
     Tickets and events use the build's start time; session PR records reflect the
-    build's duration. A provider-config change can hide mixed-case cached rows
-    until an Editor refresh rebuilds their canonical identities.
+    build's duration. Changes to provider configuration or URL normalization rules
+    can hide cached rows whose canonical identities changed until an Editor refresh
+    finishes rebuilding them. The previous served head remains during that rebuild.
     """
     from omnigent.factory.beta.pr_metrics_build import step
 

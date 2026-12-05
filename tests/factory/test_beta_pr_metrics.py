@@ -241,6 +241,7 @@ def test_invalid_pr_urls_are_rejected(invalid_url: str) -> None:
 def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert pr_metrics_build.NORMALIZATION_VERSION == 2
     assert len(pr_key(URL)) == 32
     assert pr_key(URL + "/files") == pr_key(URL)
     assert pr_key("https://example.com/Team/Repo/pull/7") != pr_key(URL)
@@ -262,9 +263,51 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
 
 
 @pytest.mark.parametrize(
+    ("section", "change"),
+    [
+        ("ticket", {"events": True}),
+        ("ticket", {"events": -1}),
+        ("ticket", {"skips": 0.5}),
+        ("ticket", {"created_at": "1"}),
+        ("ticket", {"next": "0:" + "b" * 32 + "\n"}),
+        ("ticket", {"id": "not-an-id"}),
+        ("ticket", {"extra": 0}),
+        ("cleanup", {"rows": 1}),
+        ("cleanup", {"generation": "not-an-id"}),
+        ("cleanup", {"extra": False}),
+    ],
+)
+def test_saved_build_rejects_malformed_nested_progress(
+    section: str, change: dict[str, Any]
+) -> None:
+    ticket = {
+        "id": "a" * 32,
+        "created_at": 1,
+        "stage": None,
+        "next": None,
+        "moved_at": None,
+        "events": 0,
+        "skips": 0,
+    }
+    cleanup = {"generation": "b" * 32, "rows": True}
+    state = pr_metrics_build.BuildState(
+        generation="c" * 32,
+        started_at=1,
+        done_stages=["done"],
+        ticket=ticket,
+        cleanup=[cleanup],
+    ).model_dump()
+    assert state["ticket"] == ticket and state["cleanup"] == [cleanup]
+    state[section] = {**ticket, **change} if section == "ticket" else [{**cleanup, **change}]
+    with pytest.raises(ValidationError):
+        pr_metrics_build.BuildState.model_validate(state)
+
+
+@pytest.mark.parametrize(
     ("url", "output_url", "canonical"),
     [
         pytest.param(URL, URL, URL, id="example.com"),
+        pytest.param(URL, URL + "/pull/8", URL, id="ticket-pr-subpath-is-trimmed-on-intake"),
         pytest.param(
             "https://github.com/team/repo/pull/7",
             "https://github.com/Team/Repo/pull/7",
@@ -282,13 +325,15 @@ def test_pr_keys_preserve_canonical_identity_and_distinct_namespaces(
 def test_both_sources_deduplicate_and_the_strongest_session_claim_wins(
     runtime: FactoryRuntime, project: str, url: str, output_url: str, canonical: str
 ) -> None:
-    assert pull_request_url(output_url) == canonical
+    # Ticket intake trims PR subpages before the builder reads the stored output.
+    stored_output_url = pull_request_url(output_url)
+    assert stored_output_url == canonical
     suffix = "?_a=files" if "/pullrequest/" in url else "/files"
     attached = _session(runtime, project, url + suffix, relationship="attached")
     created = _session(runtime, project, url)
     _session(runtime, project, url + "8", state="OPEN")
-    first = _ticket(runtime, project, output_url)
-    second = _ticket(runtime, project, output_url + "?tab=checks")
+    first = _ticket(runtime, project, stored_output_url)
+    second = _ticket(runtime, project, stored_output_url + "?tab=checks")
     _ticket(runtime, project, url + "9", done=False)
     _ticket(runtime, project, None)
     items = refreshed_items(runtime, project)
@@ -1214,10 +1259,14 @@ def test_refresh_accepts_many_tickets_for_one_pr(
         reverse=True,
     )
     pages: list[int] = []
+    source_work = 0
+    work_per_step: list[int] = []
 
     def list_tickets(_project: str, *, after: str | None = None, limit: int) -> Any:
         from omnigent.factory.ticket_store import ticket_cursor
 
+        nonlocal source_work
+        source_work += 1
         first = (
             next(
                 (
@@ -1237,25 +1286,42 @@ def test_refresh_accepts_many_tickets_for_one_pr(
             selected, ticket_cursor(selected[-1]) if first + limit < len(sources) else None
         )
 
-    def list_events(_project: str, ticket: str, **_kwargs: Any) -> Any:
+    def list_events(_project: str, ticket: str, *, after: str | None = None, limit: int) -> Any:
+        nonlocal source_work
+        first = int(after.split(":")[0]) if after else 0
+        events = [
+            replace(event, ticket_id=ticket, position=1),
+            replace(
+                event,
+                ticket_id=ticket,
+                position=2,
+                kind="output",
+                payload={"type": "pull_request", "url": URL},
+            ),
+            replace(
+                event,
+                ticket_id=ticket,
+                position=3,
+                kind="updated",
+                created_at=moved[ticket],
+                payload={"changes": {"stage_id": "done"}},
+            ),
+        ]
+        selected = events[first : first + limit]
+        source_work += max(1, len(selected))
         return Page(
-            [
-                replace(event, ticket_id=ticket),
-                replace(
-                    event,
-                    ticket_id=ticket,
-                    kind="output",
-                    payload={"type": "pull_request", "url": URL},
-                ),
-                replace(
-                    event,
-                    ticket_id=ticket,
-                    kind="updated",
-                    created_at=moved[ticket],
-                    payload={"changes": {"stage_id": "done"}},
-                ),
-            ]
+            selected,
+            f"{selected[-1].position}:{selected[-1].id}" if first + limit < len(events) else None,
         )
+
+    list_docs = runtime.beta.list_docs
+
+    def staging_page(*args: Any, **kwargs: Any) -> Any:
+        nonlocal source_work
+        page = list_docs(*args, **kwargs)
+        if args[1] == "merged_prs_staging" and kwargs.get("prefix", "").count(":") == 2:
+            source_work += max(1, len(page.raw_keys))
+        return page
 
     one_step = pr_metrics.refresh
     engines = [
@@ -1266,13 +1332,17 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     calls = 0
 
     def bounded_step(factory: Any, entity: Any) -> Any:
-        nonlocal calls
+        nonlocal calls, source_work
         calls += 1
+        source_work = 0
         with recorded_build_budget(engines) as budget:
             result = one_step(factory, entity)
         assert budget["reads"] <= 600 and budget["writes"] <= 200 and budget["deletes"] <= 200
+        assert source_work <= pr_metrics_build.BATCH
+        work_per_step.append(source_work)
         return result
 
+    monkeypatch.setattr(runtime.beta, "list_docs", staging_page)
     monkeypatch.setattr(pr_metrics, "refresh", bounded_step)
     monkeypatch.setattr(runtime.tickets, "list_tickets", list_tickets)
     monkeypatch.setattr(runtime.tickets, "list_events", list_events)
@@ -1289,6 +1359,7 @@ def test_refresh_accepts_many_tickets_for_one_pr(
     )
     assert pages == list(range(ticket_total))
     assert calls < ticket_total  # Multiple short ticket phases share a bounded request.
+    assert max(work_per_step) == pr_metrics_build.BATCH
 
 
 def test_refresh_checks_every_payload_before_deleting_stale_rows(
