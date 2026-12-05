@@ -62,52 +62,15 @@ jobs:
 
       - name: Setup SSH Debug Session
         if: ${{ inputs.enable_ssh }}
-        shell: bash
+        uses: owenthereal/action-upterm@v1
+        with:
+          limit-access-to-actor: false
+          limit-access-to-users: ""
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
-        run: |
-          echo "=========================================="
-          echo "  SETTING UP SSH DEBUG SESSION"
-          echo "=========================================="
-          
-          # Install tmate
-          sudo apt-get update
-          sudo apt-get install -y tmate
-          
-          # Start tmate and get connection info
-          tmate -S /tmp/tmate.sock new-session -d -x 200 -y 50
-          
-          # Wait for tmate to be ready (with timeout)
-          for i in {1..30}; do
-            if tmate -S /tmp/tmate.sock wait tmate-ready 2>/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          
-          # Get SSH connection string
-          SSH_LINE=$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')
-          WEB_LINE=$(tmate -S /tmp/tmate.sock display -p '#{tmate_web}')
-          
-          echo ""
-          echo "=========================================="
-          echo "  SSH CONNECTION INFO"
-          echo "=========================================="
-          echo ""
-          echo "SSH: $SSH_LINE"
-          echo ""
-          echo "Web: $WEB_LINE"
-          echo ""
-          echo "=========================================="
-          echo ""
-          echo "Run: omnigent setup"
-          echo ""
-          
-          # Keep alive for 30 min
-          sleep 1800
 
       - name: Run agent
         if: ${{ !inputs.enable_ssh }}
