@@ -1490,8 +1490,13 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        forward_task = asyncio.current_task()
         while True:
             try:
+                # A transport cancel scope can consume CancelledError while
+                # leaving the caller's cancellation request pending.
+                if forward_task is not None and forward_task.cancelling():
+                    raise asyncio.CancelledError
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
