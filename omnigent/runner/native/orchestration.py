@@ -9449,6 +9449,8 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: A scheduled task's run created the session and pinned its model.
+    scheduled_task_session: bool = False
 
 
 def _claude_launch_metadata_from_envelope(
@@ -9459,6 +9461,7 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9484,6 +9487,7 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        scheduled_task_session=bool(snapshot.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)),
     )
 
 
@@ -9497,6 +9501,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
     )
 
@@ -9555,6 +9560,7 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        scheduled_task_session=bool(labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -10170,6 +10176,7 @@ async def _auto_create_claude_terminal(
     # A pick the provider cannot serve is dropped only once the fallback
     # terminal is actually up, so a failed launch never loses it.
     reset_pick_after_launch = False
+    unserved_pick: str | None = None
     # Explicit launches (model-flows design §4): consult the shared catalog
     # only when it can change the outcome — to validate an explicit request,
     # or to resolve a Default launch that would otherwise pass no ``--model``
@@ -10268,7 +10275,16 @@ async def _auto_create_claude_terminal(
                     offered = ", ".join(
                         str(row.get("id") or row.get("model") or "") for row in launch_catalog
                     )
-                    if fresh_rows:
+                    # A scheduled run's first launch has no one to see a fallback,
+                    # so it fails rather than doing the work on another model.
+                    refuse_scheduled_run = bool(
+                        fresh_rows
+                        and launch_metadata.scheduled_task_session
+                        and session_external_id is None
+                    )
+                    if refuse_scheduled_run:
+                        outcome = "refusing the scheduled run's launch"
+                    elif fresh_rows:
                         reset_pick_after_launch = True
                         outcome = (
                             "launching on the provider default and resetting the pick to Default"
@@ -10288,7 +10304,15 @@ async def _auto_create_claude_terminal(
                         outcome,
                         extra={"session_id": session_id},
                     )
+                    if refuse_scheduled_run:
+                        raise OmnigentError(
+                            f"{pick} isn't available on this host, so this automation run "
+                            "stopped instead of using another model. Change the automation's "
+                            "model and run it again.",
+                            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                        )
                     launch_model = unpinned_launch_model
+                    unserved_pick = pick
         if launch_model is None and launch_catalog:
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
@@ -10672,6 +10696,16 @@ async def _auto_create_claude_terminal(
     timings.mark("tmux_launch")
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
+    if unserved_pick is not None:
+        await _post_native_launch_notice(
+            session_id=session_id,
+            server_client=server_client,
+            code="claude_native_model_unavailable",
+            notice=(
+                f"{unserved_pick} isn't available on this host; "
+                f"using {launch_model or 'the default model'}."
+            ),
+        )
     # Surface the terminal on the live SSE stream so an already-connected
     # web UI enables the Terminal toggle immediately. The required-terminal
     # launch helper registers the resource and starts the activity watcher but

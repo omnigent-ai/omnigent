@@ -7799,7 +7799,23 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session", "labels", "external_session_id"),
+    [
+        ("interactive", {}, None),
+        ("scheduled_run", {"omnigent.scheduled_task_origin": "task_nightly"}, None),
+        (
+            "resumed_scheduled_session",
+            {"omnigent.scheduled_task_origin": "task_nightly"},
+            "5d1e8f0a-2b3c-4d5e-8f9a-0b1c2d3e4f5a",
+        ),
+    ],
+    ids=["interactive", "scheduled_run", "resumed_scheduled_session"],
+)
 async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_default(
+    session: str,
+    labels: dict[str, str],
+    external_session_id: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7808,8 +7824,9 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
 
     The pick outlives the provider it was made under, so a relaunch that
     cannot honor it must still bring the session back: it takes the Default
-    launch (the fresh catalog's ``isDefault`` row) and clears the persisted
-    pick, so the picker shows the Default the session now runs.
+    launch (the fresh catalog's ``isDefault`` row), clears the persisted pick,
+    and tells the session which model it now runs. A scheduled run's first
+    launch fails instead, keeping the pick, since no one would see the notice.
     """
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
@@ -7842,11 +7859,21 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     captured: dict[str, Any] = {}
 
     patches: list[dict[str, Any]] = []
+    notices: list[dict[str, Any]] = []
 
     def _handle_request(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
             patches.append(json.loads(request.content))
-        return httpx.Response(200, json={"model_override": "gpt-5.4", "labels": {}})
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            notices.append(json.loads(request.content)["data"]["item_data"])
+        return httpx.Response(
+            200,
+            json={
+                "model_override": "gpt-5.4",
+                "labels": labels,
+                "external_session_id": external_session_id,
+            },
+        )
 
     fake_client = httpx.AsyncClient(
         base_url="http://test-server",
@@ -7856,18 +7883,40 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
     async def _resolve() -> None:
         return None
 
-    await _auto_create_claude_terminal(
-        "1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6",
-        _RecordingClaudeRegistry(captured),
-        lambda _sid, _evt: None,
-        server_client=fake_client,
-        resolve_launch_config=_resolve,
-    )
-    args = captured["spec"].args
-    assert args[args.index("--model") + 1] == "claude-opus-4-8[1m]"
-    assert [body for body in patches if "model_override" in body] == [
-        {"model_override": "default"}
-    ]
+    async def _launch() -> None:
+        await _auto_create_claude_terminal(
+            "1a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6",
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+            resolve_launch_config=_resolve,
+        )
+
+    if session == "scheduled_run":
+        with pytest.raises(OmnigentError) as refused:
+            await _launch()
+        assert refused.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+        assert refused.value.message == (
+            "gpt-5.4 isn't available on this host, so this automation run stopped instead "
+            "of using another model. Change the automation's model and run it again."
+        )
+        assert "spec" not in captured
+        assert [body for body in patches if "model_override" in body] == []
+        assert notices == []
+    else:
+        await _launch()
+        args = captured["spec"].args
+        assert args[args.index("--model") + 1] == "claude-opus-4-8[1m]"
+        assert [body for body in patches if "model_override" in body] == [
+            {"model_override": "default"}
+        ]
+        assert [(notice["code"], notice["level"], notice["message"]) for notice in notices] == [
+            (
+                "claude_native_model_unavailable",
+                "info",
+                "gpt-5.4 isn't available on this host; using claude-opus-4-8[1m].",
+            )
+        ]
 
     await fake_client.aclose()
 

@@ -551,6 +551,11 @@ async def _wake_runner_for_model_change(
     """Restore a sleeping native session before applying an explicit model pick."""
     if await _get_runner_client(conv.id, runner_router) is not None:
         return conv
+    from omnigent.server.routes.sessions.routes_events import (
+        _raise_if_runner_on_another_replica,
+    )
+
+    await _raise_if_runner_on_another_replica(conv, request.app.state, conversation_store)
     runner_client, conv = await ensure_runner_connected(
         session_id=conv.id,
         conv=conv,
