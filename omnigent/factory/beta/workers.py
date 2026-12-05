@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import OmnigentError
@@ -277,6 +279,13 @@ def run_sweep(
                         project,
                         workspace,
                         error.code,
+                    )
+                except SQLAlchemyError as error:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d (%s)",
+                        project,
+                        workspace,
+                        type(error).__name__,
                     )
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)

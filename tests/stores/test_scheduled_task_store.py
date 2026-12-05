@@ -4410,12 +4410,24 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     assert last_cursor is None
 
 
-@pytest.mark.parametrize("created_by_link", [False, True])
+@pytest.mark.parametrize(
+    "created_by_link,cleanup_fails", [(False, False), (True, False), (True, True)]
+)
 def test_slack_unlink_stops_only_the_owners_manager(
-    store: SqlAlchemyScheduledTaskStore, created_by_link: bool
+    store: SqlAlchemyScheduledTaskStore,
+    db_uri: str,
+    created_by_link: bool,
+    cleanup_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from omnigent.factory.beta.slack_manager import stop_manager
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user in ("owner@example.com", "viewer@example.com"):
+        permissions.ensure_user(user)
     task_id = _uid("linked-slack-manager")
     store.create(
         task_id,
@@ -4427,6 +4439,7 @@ def test_slack_unlink_stops_only_the_owners_manager(
         "UTC",
         session_mode="continue",
     )
+    permissions.grant_for_scheduled_task("viewer@example.com", task_id, LEVEL_READ)
     binding = {
         "manager_task_id": task_id,
         "created_manager_task_id": task_id if created_by_link else None,
@@ -4434,7 +4447,25 @@ def test_slack_unlink_stops_only_the_owners_manager(
     with pytest.raises(OmnigentError):
         stop_manager(store, _uid("project"), binding, actor="other@example.com")
     assert store.get(task_id).state == "active"
-    stop_manager(store, _uid("project"), binding, actor="owner@example.com")
+
+    def refuse_cleanup(task_id: str) -> int:
+        raise ValueError("private grant failure")
+
+    with monkeypatch.context() as fault:
+        if cleanup_fails:
+            fault.setattr(permissions, "delete_for_scheduled_task", refuse_cleanup)
+        stop_manager(
+            store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
+        )
     assert task_id not in {task.id for task in store.list_active()}
+    if cleanup_fails:
+        assert "grant cleanup" in caplog.text
+        assert "private grant failure" not in caplog.text
+        assert permissions.list_for_scheduled_task(task_id)[0]
+        assert store.get(task_id) is None
+        stop_manager(
+            store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
+        )
+    assert bool(permissions.list_for_scheduled_task(task_id)[0]) is not created_by_link
     saved = store.get(task_id)
     assert saved is None or saved.state == ("deleted" if created_by_link else "paused")

@@ -25,6 +25,7 @@ from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -270,6 +271,79 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
     return source.id
 
 
+MANAGER_GRANT_PAGE_SIZE = 100
+
+
+def pause_manager(
+    tasks: ScheduledTaskStore, binding: dict[str, Any], *, actor: str | None
+) -> ScheduledTask | None:
+    """Pause reversibly and return the snapshot needed if the binding write fails."""
+    task_id = binding.get("manager_task_id")
+    previous = tasks.get(task_id) if task_id else None
+    if previous is None or previous.state == "deleted":
+        return None
+    _require_owner(previous, actor)
+    tasks.update(
+        previous.id,
+        state="paused",
+        guard=lambda current: _require_snapshot(current, previous, previous.state),
+    )
+    return previous
+
+
+def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: str) -> None:
+    _require_owner(current, previous.user_id)
+    if current.state != state or any(
+        getattr(current, name) != getattr(previous, name)
+        for name in (
+            "prompt",
+            "session_id",
+            "rrule",
+            "agent_id",
+            "session_mode",
+            "host_id",
+            "workspace",
+            "base_branch",
+        )
+    ):
+        raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+
+
+def restore_manager(
+    tasks: ScheduledTaskStore, previous: ScheduledTask | None, binding: dict[str, Any] | None
+) -> None:
+    """Restore only an unchanged paused task that its binding still names."""
+    if previous is None or binding is None or binding.get("manager_task_id") != previous.id:
+        return
+
+    tasks.update(
+        previous.id,
+        state=previous.state,
+        guard=lambda current: _require_snapshot(current, previous, "paused"),
+    )
+
+
+def _cleanup_manager_grants(
+    permissions: PermissionStore | None, task_id: str, *, bounded: bool
+) -> bool:
+    """Use ordinary deletion's grant cleanup, or one page for a retention step."""
+    if permissions is None:
+        return True
+    try:
+        if not bounded:
+            permissions.delete_for_scheduled_task(task_id)
+            return True
+        page, cursor = permissions.list_for_scheduled_task(task_id, limit=MANAGER_GRANT_PAGE_SIZE)
+        for grant in page:
+            permissions.revoke_for_scheduled_task(grant.user_id, task_id)
+        return cursor is None
+    except Exception as error:  # noqa: BLE001 - Keep the original result.
+        _logger.warning(
+            "Slack manager %s grant cleanup deferred (%s)", task_id, type(error).__name__
+        )
+        return False
+
+
 def stop_manager(
     tasks: ScheduledTaskStore,
     project_id: str,
@@ -277,31 +351,46 @@ def stop_manager(
     *,
     actor: str | None,
     bounded: bool = False,
+    permissions: PermissionStore | None = None,
 ) -> None:
-    """Stop polling before removing a binding; a failed stop leaves the binding intact."""
+    """Retire automatic tasks, keeping bounded retention work resumable on the binding."""
     del project_id
     task_id = binding.get("manager_task_id")
     if not task_id:
         return
     task = tasks.get(task_id)
-    if task is None or (task.state == "deleted" and not bounded):
-        return
-
-    def owned(current: ScheduledTask) -> None:
-        if current.user_id != actor:
-            raise OmnigentError(
-                "The Slack manager belongs to another owner", code=ErrorCode.CONFLICT
-            )
-
-    owned(task)
+    if task is not None:
+        _require_owner(task, actor)
     if binding.get("created_manager_task_id") == task_id:
-        tasks.delete(task_id, guard=owned, drain_history=not bounded)
-        if bounded and tasks.get(task_id) is not None:
-            raise OmnigentError(
-                "Slack manager history cleanup is pending", code=ErrorCode.CONFLICT
-            )
-    else:
-        tasks.update(task_id, state="paused", guard=owned)
+        tasks.delete(
+            task_id,
+            guard=lambda current: _require_owner(current, actor),
+            drain_history=not bounded,
+        )
+        grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
+        if bounded and (not grants_done or tasks.get(task_id) is not None):
+            raise OmnigentError("Slack manager cleanup is pending", code=ErrorCode.CONFLICT)
+    elif task is not None and task.state != "deleted":
+        tasks.update(task_id, state="paused", guard=lambda current: _require_owner(current, actor))
+
+
+def retire_manager(
+    tasks: ScheduledTaskStore,
+    project_id: str,
+    binding: dict[str, Any],
+    *,
+    actor: str | None,
+    permissions: PermissionStore | None,
+) -> None:
+    """After binding commit, leave a failed delete paused and log best-effort cleanup."""
+    try:
+        stop_manager(tasks, project_id, binding, actor=actor, permissions=permissions)
+    except Exception as error:  # noqa: BLE001 - Keep the original result.
+        _logger.warning(
+            "Could not retire Slack manager %s (%s)",
+            binding.get("manager_task_id"),
+            type(error).__name__,
+        )
 
 
 def ensure_manager(
@@ -316,7 +405,29 @@ def ensure_manager(
             else None
         )
         try:
-            return _ensure_manager(factory, project, binding_id, agent_id)
+            result = _ensure_manager(factory, project, binding_id, agent_id)
+            if (
+                tasks
+                and previous
+                and payload.get("created_manager_task_id") == previous.id
+                and result["manager_task_id"] != previous.id
+            ):
+                retire_manager(
+                    tasks,
+                    project.id,
+                    payload,
+                    actor=project.user_id,
+                    permissions=factory.slack_manager_permissions,
+                )
+                record(
+                    factory.beta,
+                    project.id,
+                    "manager_removed",
+                    actor=project.user_id,
+                    binding_id=binding_id,
+                    manager_task_id=previous.id,
+                )
+            return result
         except Exception:
             if tasks and previous and previous.state != "deleted":
                 try:
@@ -326,9 +437,15 @@ def ensure_manager(
                     ) == payload.get("manager_operation"):
                         replacement_id = current.payload.get("manager_task_id")
                         if replacement_id and replacement_id != previous.id:
-                            tasks.delete(
-                                replacement_id,
-                                guard=lambda task: _require_owner(task, project.user_id),
+                            stop_manager(
+                                tasks,
+                                project.id,
+                                {
+                                    "manager_task_id": replacement_id,
+                                    "created_manager_task_id": replacement_id,
+                                },
+                                actor=project.user_id,
+                                permissions=factory.slack_manager_permissions,
                             )
                             if not factory.beta.cleanup_claim_metadata(
                                 project.id,
@@ -444,6 +561,7 @@ def _ensure_manager(
         task_id = allocated
         task = None
     configuration = manager_configuration(project.id, binding_id, binding["channel_id"])
+    created_here = False
     if task is None:
         try:
             tasks.create(
@@ -458,6 +576,7 @@ def _ensure_manager(
                 kind=configuration["kind"],
                 state=state,
             )
+            created_here = True
         except IntegrityError:
             # Concurrent retries use the task id already reserved on the binding.
             saved = tasks.get(task_id)
@@ -487,7 +606,16 @@ def _ensure_manager(
         action = "manager_changed"
     current = store.get_doc(project.id, BINDING_KIND, binding_id)
     if current is None or current.payload.get("manager_task_id") != task_id:
-        tasks.delete(task_id, guard=lambda current: _require_owner(current, project.user_id))
+        if created_here:
+            stop_manager(
+                tasks,
+                project.id,
+                {"manager_task_id": task_id, "created_manager_task_id": task_id},
+                actor=project.user_id,
+                permissions=factory.slack_manager_permissions,
+            )
+        else:
+            pause_manager(tasks, {"manager_task_id": task_id}, actor=project.user_id)
         raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
     record(
         store,
@@ -528,7 +656,12 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
             if tasks is None:
                 raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
             stop_manager(
-                tasks, project_id, doc.payload, actor=doc.payload.get("linked_by"), bounded=True
+                tasks,
+                project_id,
+                doc.payload,
+                actor=doc.payload.get("linked_by"),
+                bounded=True,
+                permissions=factory.slack_manager_permissions,
             )
             record(
                 factory.beta,

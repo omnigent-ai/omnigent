@@ -817,16 +817,27 @@ async def test_manual_manager_unlink_pauses_instead_of_deleting(manager: Any) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "replacement", ["active_manual", "paused_manual", "paused_shared_automatic", "lost_binding"]
+    "replacement",
+    [
+        "active_manual",
+        "paused_manual",
+        "paused_shared_automatic",
+        "retire-fails",
+        "created-before-error",
+        "lost_binding",
+    ],
 )
 async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
-    manager: Any, replacement: str, monkeypatch: pytest.MonkeyPatch
+    manager: Any,
+    replacement: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from omnigent.factory.beta.slack_manager import ensure_manager
 
     env = manager
     task_id = env.task_id
-    if replacement == "paused_shared_automatic":
+    if replacement in ("paused_shared_automatic", "retire-fails"):
         from omnigent.server.auth import LEVEL_READ
 
         automatic = ensure_manager(
@@ -842,7 +853,16 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         env.tasks.update(task_id, state="paused")
     original = env.tasks.get(task_id)
 
+    created_before_error: list[str] = []
+    create = env.tasks.create
+
     def refuse_creation(*args: Any, **kwargs: Any) -> Any:
+        if replacement == "created-before-error":
+            from omnigent.server.auth import LEVEL_READ
+
+            created = create(*args, **kwargs)
+            created_before_error.append(created.id)
+            env.app.state.permission_store.grant_for_scheduled_task(BOB, created.id, LEVEL_READ)
         raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
 
     cleanup = env.app.state.factory.beta.cleanup_claim_metadata
@@ -865,6 +885,11 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
                 env.binding,
                 original.agent_id,
             )
+    if replacement == "created-before-error":
+        assert len(created_before_error) == 1
+        failed_id = created_before_error[0]
+        assert env.tasks.get(failed_id) is None
+        assert env.app.state.permission_store.list_for_scheduled_task(failed_id)[0] == []
     if replacement == "lost_binding":
         assert env.tasks.get(task_id).state == "paused"
         saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
@@ -878,6 +903,12 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
     assert env.tasks.get(task_id).state == original.state
     saved = env.app.state.factory.beta.get_doc(env.project, "slack_binding", env.binding)
     assert saved.payload["manager_task_id"] == task_id
+    if replacement == "retire-fails":
+
+        def refuse_retirement(*args: Any, **kwargs: Any) -> Any:
+            raise OmnigentError("Retirement failed", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(env.tasks, "delete", refuse_retirement)
     result = ensure_manager(
         env.app.state.factory,
         env.app.state.factory.project(env.project),
@@ -885,55 +916,127 @@ async def test_repair_replaces_a_manual_manager_and_keeps_it_paused(
         original.agent_id,
     )
     assert result["manager_task_id"] != original.id
-    assert env.tasks.get(original.id).state == "paused"
+    if replacement == "paused_shared_automatic":
+        assert env.tasks.get(original.id) is None
+        assert env.app.state.permission_store.list_for_scheduled_task(original.id)[0] == []
+    else:
+        assert env.tasks.get(original.id).state == "paused"
+        if replacement == "retire-fails":
+            assert "retire" in caplog.text
     created = env.tasks.get(result["manager_task_id"])
     assert created.session_id is None and created.session_mode == "continue"
     assert created.state == ("active" if replacement == "active_manual" else "paused")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_fails", [False, True])
+@pytest.mark.parametrize("failure", ["none", "pause", "label", "binding", "delete", "grants"])
 async def test_manual_association_stops_displaced_automatic_manager(
-    manager: Any, monkeypatch: pytest.MonkeyPatch, stop_fails: bool
+    manager: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from omnigent.factory.beta.slack_manager import ensure_manager
+    from omnigent.server.auth import LEVEL_READ
 
     env = manager
     project = env.app.state.factory.project(env.project)
     agent_id = env.tasks.get(env.task_id).agent_id
     automatic = ensure_manager(env.app.state.factory, project, env.binding, agent_id)
     automatic_id = automatic["manager_task_id"]
-    assert env.tasks.get(automatic_id).state == "active"
+    old_session = (await create_test_session(env.client))["id"]
+    env.conversations.set_labels(
+        old_session,
+        {
+            SCHEDULED_TASK_ORIGIN_LABEL_KEY: automatic_id,
+            forwarding.MANAGER_TARGET_LABEL: f"{env.project}:{env.binding}",
+        },
+    )
+    env.tasks.update(automatic_id, session_id=old_session)
+    env.tasks.create_run(uuid.uuid4().hex, automatic_id, "succeeded", 1)
+    permissions = env.app.state.permission_store
+    permissions.grant_for_scheduled_task(BOB, automatic_id, LEVEL_READ)
+    assert automatic_id in permissions.list_scheduled_tasks_shared_with([BOB])[0]
     removed_timers: list[str] = []
     env.app.state.scheduled_task_scheduler = SimpleNamespace(
         remove=removed_timers.append, update=lambda task: None
     )
     env.app.state.scheduled_task_dispatch_enabled = False
-    if stop_fails:
+    update = env.tasks.update
+    labels = env.app.state.factory.conversation_store.set_labels
+    metadata = env.app.state.factory.beta.update_claim_metadata
 
-        def refuse(*args: Any, **kwargs: Any) -> None:
-            raise OmnigentError("Stopping failed", code=ErrorCode.CONFLICT)
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OmnigentError("Operation failed", code=ErrorCode.CONFLICT)
 
-        monkeypatch.setattr(env.tasks, "delete", refuse)
-    response = await env.client.put(env.route, json={"task_id": env.task_id})
-    if stop_fails:
-        assert response.status_code == 409, response.text
-        binding = env.app.state.factory.beta.get_doc(
-            env.project, slack_link.BINDING_KIND, env.binding
-        )
-        assert binding.payload["manager_task_id"] == automatic_id
+    def pause(task_id: str, **kwargs: Any) -> Any:
+        if task_id == automatic_id and kwargs.get("state") == "paused":
+            return refuse()
+        return update(task_id, **kwargs)
+
+    def label(session_id: str, values: Any) -> Any:
+        if session_id == env.source:
+            return refuse()
+        return labels(session_id, values)
+
+    def binding(*args: Any, **kwargs: Any) -> Any:
+        if "manager_task_id" in args[3]:
+            return False
+        return metadata(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        if failure == "pause":
+            fault.setattr(env.tasks, "update", pause)
+        elif failure == "label":
+            fault.setattr(env.app.state.factory.conversation_store, "set_labels", label)
+        elif failure == "binding":
+            fault.setattr(env.app.state.factory.beta, "update_claim_metadata", binding)
+        elif failure == "delete":
+            fault.setattr(env.tasks, "delete", refuse)
+        elif failure == "grants":
+            fault.setattr(permissions, "delete_for_scheduled_task", refuse)
+        response = await env.client.put(env.route, json={"task_id": env.task_id})
+    saved = env.app.state.factory.beta.get_doc(env.project, slack_link.BINDING_KIND, env.binding)
+    if failure in ("pause", "label", "binding"):
+        assert response.status_code in (404, 409), response.text
+        assert saved.payload["manager_task_id"] == automatic_id
         assert env.tasks.get(automatic_id).state == "active"
+        assert len(env.tasks.list_runs(automatic_id)[0]) == 1
         assert removed_timers == []
     else:
         assert response.status_code == 200, response.text
+        assert saved.payload["manager_task_id"] == env.task_id
         assert removed_timers == [automatic_id]
-        assert (
-            env.tasks.get(automatic_id) is None or env.tasks.get(automatic_id).state == "deleted"
-        )
+        assert _context(env) is not None
+        if failure == "delete":
+            assert env.tasks.get(automatic_id).state == "paused"
+            assert len(env.tasks.list_runs(automatic_id)[0]) == 1
+            assert "retire" in caplog.text
+            permissions.revoke_for_scheduled_task(BOB, automatic_id)
+            env.tasks.update(automatic_id, state="active")
+            with pytest.raises(OmnigentError):
+                forwarding.forwarding_destination(
+                    env.app.state.factory,
+                    env.tasks,
+                    env.conversations.get_conversation(old_session),
+                )
+            reason = env.app.state.factory.slack_manager_preflight(
+                env.tasks, env.tasks.get(automatic_id), (env.project, env.binding)
+            )
+            assert "associate" in reason
+            assert env.tasks.get(automatic_id).state == "paused"
+        else:
+            assert env.tasks.get(automatic_id) is None
+            assert bool(permissions.list_for_scheduled_task(automatic_id)[0]) == (
+                failure == "grants"
+            )
+            if failure == "grants":
+                assert "grant cleanup" in caplog.text
+                # The raw grant survives, but its live-task listing and task lookup do not.
+                assert permissions.list_for_scheduled_task(automatic_id)[0]
+                assert permissions.list_scheduled_tasks_shared_with([BOB]) == ([], None)
         response = await env.client.delete(env.route.removesuffix("/manager"))
         assert response.status_code == 200, response.text
-        task = env.tasks.get(automatic_id)
-        assert task is None or task.state == "deleted"
         assert env.tasks.get(env.task_id).state == "paused"
 
 
@@ -965,8 +1068,7 @@ async def test_an_existing_name_scoped_manager_keeps_forwarding(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("associated", [False, True])
-@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("associated,shared", [(False, False), (True, False), (False, True)])
 async def test_manual_manager_bootstraps_then_association_resumes_it(
     manager: Any, associated: bool, shared: bool
 ) -> None:

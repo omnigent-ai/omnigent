@@ -436,8 +436,8 @@ async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
     assert [(event["action"], event["binding_id"]) for event in events] == [
         ("linked", binding),
         ("manager_created", binding),
-        ("manager_removed", binding),
         ("unlinked", binding),
+        ("manager_removed", binding),
     ]
     assert {event["actor"] for event in events} == {ALICE}
     assert {event["channel_id"] for event in events} == {CHANNEL, None}
@@ -525,6 +525,7 @@ async def test_link_provisions_one_private_continuing_manager(make: Any, durable
         "missing-session",
         "offline-host",
         "failed-update",
+        "lost-binding",
     ],
 )
 async def test_manager_drift_is_visible_and_repairable(
@@ -536,6 +537,31 @@ async def test_manager_drift_is_visible_and_repairable(
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
+    if drift == "lost-binding":
+        tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
+        update = tasks.update
+        get_doc = app.state.factory.beta.get_doc
+        changed = False
+
+        def update_then_lose(task_id: str, **kwargs: Any) -> Any:
+            nonlocal changed
+            result = update(task_id, **kwargs)
+            if "prompt" in kwargs:
+                changed = True
+            return result
+
+        def lose_binding(*args: Any, **kwargs: Any) -> Any:
+            return None if changed else get_doc(*args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(tasks, "update", update_then_lose)
+            fault.setattr(app.state.factory.beta, "get_doc", lose_binding)
+            failed = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert failed.status_code == 409, failed.text
+        assert tasks.get(task_id) is not None
+        assert tasks.get(task_id).state == "paused"
+        assert len(tasks.list_runs(task_id)[0]) == 1
+        return
     if drift == "deleted":
         tasks.delete(task_id)
     elif drift == "completed":
@@ -659,18 +685,25 @@ async def test_manager_drift_is_visible_and_repairable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("failure", ["damaged", "pause", "binding", "delete", "grants", "none"])
 async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
-    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str, damaged: bool
+    make: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from omnigent.server.auth import LEVEL_READ
+
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     tasks = app.state.scheduled_task_store
-    if damaged:
+    task_id = binding["manager_task_id"]
+    path = f"{_links(project)}/{binding['id']}"
+    if failure == "damaged":
         from tests.factory.test_beta_claims import _damage
 
         _damage(db_uri, project, slack_link.BINDING_KIND)
-        path = f"{_links(project)}/{binding['id']}"
         assert (await client.delete(path, headers=BOB_HEADERS)).status_code == 404
         assert (await client.delete(path)).status_code == 200
         assert _docs(db_uri, project, kinds.DOC_KINDS[slack_link.BINDING_KIND].code) == {}
@@ -681,30 +714,53 @@ async def test_unlink_stops_before_removing_and_failed_stop_keeps_both(
             binding["id"],
         )
         return
-    original = tasks.delete
-    calls = []
+    tasks.create_run(uuid.uuid4().hex, task_id, "succeeded", 1)
+    permissions = app.state.permission_store
+    permissions.grant_for_scheduled_task(BOB, task_id, LEVEL_READ)
+    update = tasks.update
 
-    def stop(task_id: str, **kwargs: Any) -> bool:
-        assert app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
-        calls.append(task_id)
-        raise OmnigentError("Stopping failed", code=ErrorCode.CONFLICT)
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OmnigentError("Operation failed", code=ErrorCode.CONFLICT)
 
-    monkeypatch.setattr(tasks, "delete", stop)
-    path = f"{_links(project)}/{binding['id']}"
-    refused = await client.delete(path)
-    assert refused.status_code == 409
-    assert tasks.get(binding["manager_task_id"]).state == "active"
-    assert (await client.get(_links(project))).json()["data"][0]["id"] == binding["id"]
-    monkeypatch.setattr(tasks, "delete", original)
-    assert (await client.delete(path)).status_code == 200
-    assert calls == [binding["manager_task_id"]]
-    remaining = tasks.get(binding["manager_task_id"])
-    assert remaining is None or remaining.state == "deleted"
+    def pause(selected: str, **kwargs: Any) -> Any:
+        if selected == task_id and kwargs.get("state") == "paused":
+            return refuse()
+        return update(selected, **kwargs)
+
+    with monkeypatch.context() as fault:
+        if failure == "pause":
+            fault.setattr(tasks, "update", pause)
+        elif failure == "binding":
+            fault.setattr(app.state.factory.beta, "delete_with_claim", refuse)
+        elif failure == "delete":
+            fault.setattr(tasks, "delete", refuse)
+        elif failure == "grants":
+            fault.setattr(permissions, "delete_for_scheduled_task", refuse)
+        response = await client.delete(path)
+    if failure in ("pause", "binding"):
+        assert response.status_code == 409, response.text
+        assert tasks.get(task_id).state == "active"
+        assert len(tasks.list_runs(task_id)[0]) == 1
+        assert (await client.get(_links(project))).json()["data"][0]["id"] == binding["id"]
+        assert (await client.delete(path)).status_code == 200
+    else:
+        assert response.status_code == 200, response.text
+        if failure == "delete":
+            assert tasks.get(task_id).state == "paused"
+            assert len(tasks.list_runs(task_id)[0]) == 1
+            assert "retire" in caplog.text
+        else:
+            assert tasks.get(task_id) is None
+            assert bool(permissions.list_for_scheduled_task(task_id)[0]) == (failure == "grants")
+            if failure == "grants":
+                assert "grant cleanup" in caplog.text
     assert (await client.get(_links(project))).json()["data"] == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("condition", ["readable", "damaged", "unsupported", "cipher-outage"])
+@pytest.mark.parametrize(
+    "condition", ["readable", "shared", "damaged", "unsupported", "cipher-outage"]
+)
 async def test_deleted_project_sweep_stops_manager_before_discarding_link(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, condition: str
 ) -> None:
@@ -751,6 +807,33 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
             tasks.get(task_id).state == "active"
         )  # Never interpret an unknown payload's task fields.
         return
+    if condition == "shared":
+        from omnigent.factory.beta import slack_manager
+        from omnigent.server.auth import LEVEL_READ
+
+        monkeypatch.setattr(slack_manager, "MANAGER_GRANT_PAGE_SIZE", 2, raising=False)
+        for index in range(9):
+            grantee = f"viewer{index}@example.com"
+            app.state.permission_store.ensure_user(grantee)
+            app.state.permission_store.grant_for_scheduled_task(grantee, task_id, LEVEL_READ)
+        original_stop = slack_manager.stop_manager
+
+        def bounded_stop(*args: Any, **kwargs: Any) -> Any:
+            before = len(app.state.permission_store.list_for_scheduled_task(task_id)[0])
+            try:
+                return original_stop(*args, **kwargs)
+            finally:
+                after = len(app.state.permission_store.list_for_scheduled_task(task_id)[0])
+                assert 0 <= before - after <= 2
+                if tasks.get(task_id) is None and after:
+                    assert (
+                        app.state.factory.beta.get_doc_after_gate(
+                            project, slack_link.BINDING_KIND, binding["id"]
+                        )
+                        is not None
+                    )
+
+        monkeypatch.setattr(slack_manager, "stop_manager", bounded_stop)
     monkeypatch.setattr(tasks, "_cleanup_batch_size", 2)
     # No persistent scheduler participates: repeated retention passes must finish cleanup.
     app.state.scheduled_task_dispatch_enabled = False
@@ -802,7 +885,7 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
         return removed
 
     monkeypatch.setattr(tasks, "delete", stop_while_bound)
-    for sweep in range(4):
+    for sweep in range(10 if condition == "shared" else 4):
         run_sweep(
             app.state.factory.beta,
             holder="slack-manager-test",
@@ -821,7 +904,8 @@ async def test_deleted_project_sweep_stops_manager_before_discarding_link(
                 )
                 is not None
             )
-    assert stopped == [task_id] * 4
+    assert stopped == [task_id] * (5 if condition == "shared" else 4)
+    assert app.state.permission_store.list_for_scheduled_task(task_id)[0] == []
     assert tasks.get(task_id) is None
     assert (
         app.state.factory.beta.list_docs_after_gate(project, slack_link.BINDING_KIND).items == []
@@ -880,20 +964,21 @@ async def test_repair_refuses_while_unlink_has_stopped_the_manager(
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
     stopped, finish = threading.Event(), threading.Event()
-    delete = tasks.delete
+    update = tasks.update
 
     def stop_then_wait(*args: Any, **kwargs: Any) -> Any:
-        result = delete(*args, **kwargs)
-        stopped.set()
-        assert finish.wait(30), "Unlink was not released"
+        result = update(*args, **kwargs)
+        if kwargs.get("state") == "paused":
+            stopped.set()
+            assert finish.wait(30), "Unlink was not released"
         return result
 
-    monkeypatch.setattr(tasks, "delete", stop_then_wait)
+    monkeypatch.setattr(tasks, "update", stop_then_wait)
     path = f"{_links(project)}/{binding['id']}"
     unlinking = asyncio.create_task(client.delete(path))
     try:
         assert await asyncio.to_thread(stopped.wait, 30)
-        assert tasks.get(task_id) is None
+        assert tasks.get(task_id).state == "paused"
         repair = await client.post(f"{path}/repair")
     finally:
         finish.set()

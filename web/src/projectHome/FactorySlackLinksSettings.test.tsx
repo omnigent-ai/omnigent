@@ -519,7 +519,7 @@ describe("Slack manager states", () => {
     renderSettings();
     expect(await screen.findByText(label)).toBeInTheDocument();
     if (state === "paused") {
-      expect(screen.getByText("Resume from Automations.")).toBeInTheDocument();
+      expect(screen.getByText(/Start a new session on the next run/)).toBeInTheDocument();
     }
     if (state === "needs_repair") {
       fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));

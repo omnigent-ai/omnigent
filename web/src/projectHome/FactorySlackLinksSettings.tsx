@@ -176,7 +176,11 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                   </p>
                 )}
                 {current.manager_state === "paused" && (
-                  <p className="text-muted-foreground text-xs">Resume from Automations.</p>
+                  <p className="text-muted-foreground text-xs">
+                    Resume from Automations. If it pauses again, remove sharing first. For an
+                    unusable session, choose Edit → Advanced settings → Session continuity → Start a
+                    new session on the next run → Save → Resume.
+                  </p>
                 )}
               </div>
               <div className="flex items-center gap-2">

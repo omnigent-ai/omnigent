@@ -977,7 +977,7 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     assert calls == [None]
 
 
-@pytest.mark.parametrize("failure", ["refusal", "cipher"])
+@pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])
 def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
     store: SqlAlchemyBetaFactoryStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -1008,6 +1008,10 @@ def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
         if failure == "cipher":
             store.list_docs_after_gate(project_id, "slack_binding")
         elif project_id == refused:
+            if failure == "storage":
+                from sqlalchemy.exc import SQLAlchemyError
+
+                raise SQLAlchemyError("private cleanup details")
             raise OmnigentError("private cleanup details", code=ErrorCode.CONFLICT)
 
     read_bindings = store.list_docs_after_gate
