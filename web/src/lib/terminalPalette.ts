@@ -23,6 +23,7 @@ const SURFACE_TOKENS = [
   "mutedForeground",
   "border",
   "selectionBackground",
+  "selectionForeground",
 ] as const satisfies readonly (keyof PaletteTokens)[];
 
 type SurfaceTokens = Pick<PaletteTokens, (typeof SURFACE_TOKENS)[number]>;
@@ -38,6 +39,8 @@ export interface TerminalSurfaceColors {
   border: string;
   destructive: string;
   selection: string;
+  /** Selected text, as the app's own selection draws it over `selection`. */
+  selectionForeground: string;
 }
 
 /** The palette on screen: the theme root's `data-theme`, which previews set too. */
@@ -77,6 +80,7 @@ export function terminalSurfaceColors(isDark: boolean): TerminalSurfaceColors {
     border: tokens.border,
     destructive: DESTRUCTIVE[scheme],
     selection: tokens.selectionBackground,
+    selectionForeground: tokens.selectionForeground,
   };
 }
 
@@ -142,6 +146,6 @@ export function terminalSurfaceStyle(
     "--destructive": colors.destructive,
     // The selection follows the terminal's appearance, which may not be the app's.
     "--selection-background": colors.selection,
-    "--selection-foreground": colors.foreground,
+    "--selection-foreground": colors.selectionForeground,
   } as CSSProperties;
 }
